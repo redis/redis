@@ -3065,6 +3065,7 @@ int clusterProcessPacket(clusterLink *link) {
     }
 
     sender = getNodeFromLinkAndMsg(link, hdr);
+    int sender_claims_to_be_master = !memcmp(hdr->slaveof, CLUSTER_NODE_NULL_NAME, CLUSTER_NAMELEN);
     if (sender && (hdr->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA)) {
         sender->flags |= CLUSTER_NODE_EXTENSIONS_SUPPORTED;
     }
@@ -3086,6 +3087,23 @@ int clusterProcessPacket(clusterLink *link) {
             sender->configEpoch = senderConfigEpoch;
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
                                  CLUSTER_TODO_FSYNC_CONFIG);
+
+            /* A master has claimed our election epoch or a later one. Retry
+             * promptly, but leave elections still waiting to request votes
+             * on their original schedule. Replicas report their master's epoch. */
+            if (sender_claims_to_be_master && server.cluster->failover_auth_time &&
+                server.cluster->failover_auth_sent &&
+                senderConfigEpoch >= server.cluster->failover_auth_epoch)
+            {
+                server.cluster->failover_auth_time = 0;
+                serverLog(LL_WARNING,
+                    "Failover election in progress for epoch %llu, but node %.40s (%s) "
+                    "claimed epoch %llu. Resetting the election.",
+                    (unsigned long long) server.cluster->failover_auth_epoch,
+                    sender->name, sender->human_nodename,
+                    (unsigned long long) senderConfigEpoch);
+                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_FAILOVER);
+            }
         }
         /* Update the replication offset info for this node. */
         sender->repl_offset = ntohu64(hdr->offset);
@@ -3268,9 +3286,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Check for role switch: slave -> master or master -> slave. */
         if (sender) {
-            if (!memcmp(hdr->slaveof,CLUSTER_NODE_NULL_NAME,
-                sizeof(hdr->slaveof)))
-            {
+            if (sender_claims_to_be_master) {
                 /* Node is a master. */
                 clusterSetNodeAsMaster(sender);
             } else {
@@ -4510,7 +4526,8 @@ void clusterFailoverReplaceYourMaster(void) {
      *    accordingly and detect that we switched to master role. */
     clusterDoBeforeSleep(CLUSTER_TODO_BROADCAST_PONG);
 
-    /* 5) If there was a manual failover in progress, clear the state. */
+    /* 5) The election is over. Clear its timer and any manual failover state. */
+    server.cluster->failover_auth_time = 0;
     resetManualFailover();
 
     /* 6) Handle the ASM task from previous master. */
