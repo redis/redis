@@ -981,6 +981,7 @@ void clusterInit(void) {
     server.cluster->failover_auth_time = 0;
     server.cluster->failover_auth_count = 0;
     server.cluster->failover_auth_rank = 0;
+    server.cluster->failover_failed_primary_rank = 0;
     server.cluster->failover_auth_epoch = 0;
     server.cluster->cant_failover_reason = CLUSTER_CANT_FAILOVER_NONE;
     server.cluster->lastVoteEpoch = 0;
@@ -4407,6 +4408,31 @@ int clusterGetSlaveRank(void) {
     return rank;
 }
 
+/* Rank this node's primary by shard ID among failed primaries that can be
+ * replaced. Staggering their replicas' elections reduces competition for votes
+ * in the same epoch. */
+static int clusterGetFailedPrimaryRank(void) {
+    serverAssert(nodeIsSlave(myself));
+    serverAssert(myself->slaveof);
+
+    int rank = 0;
+    mstime_t now = mstime();
+    mstime_t validity = server.cluster_node_timeout * server.cluster_slave_validity_factor;
+    dictIterator di;
+    dictEntry *de;
+
+    dictInitIterator(&di, server.cluster->nodes);
+    while ((de = dictNext(&di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (!nodeFailed(node) || !clusterNodeIsMaster(node) ||
+            node->numslots == 0 || node->numslaves == 0) continue;
+        if (server.cluster_slave_validity_factor && now - node->fail_time > validity) continue;
+        if (memcmp(node->shard_id, myself->shard_id, CLUSTER_NAMELEN) < 0) rank++;
+    }
+    dictResetIterator(&di);
+    return rank;
+}
+
 /* This function is called by clusterHandleSlaveFailover() in order to
  * let the slave log why it is not able to failover. Sometimes there are
  * not the conditions, but since the failover function is called again and
@@ -4609,17 +4635,23 @@ void clusterHandleSlaveFailover(void) {
          * less updated replication offset, are penalized. */
         server.cluster->failover_auth_time +=
             server.cluster->failover_auth_rank * 1000;
+        /* Allow earlier-ranked failed shards to start their elections first.
+         * Each rank adds another 500 milliseconds to the delay. */
+        server.cluster->failover_failed_primary_rank = clusterGetFailedPrimaryRank();
+        server.cluster->failover_auth_time += server.cluster->failover_failed_primary_rank * 500LL;
         /* However if this is a manual failover, no delay is needed. */
         if (server.cluster->mf_end) {
             server.cluster->failover_auth_time = mstime();
             server.cluster->failover_auth_rank = 0;
+            server.cluster->failover_failed_primary_rank = 0;
             clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_FAILOVER);
         }
         serverLog(LL_NOTICE,
             "Start of election delayed for %lld milliseconds "
-            "(rank #%d, offset %lld).",
+            "(rank #%d, primary rank #%d, offset %lld).",
             server.cluster->failover_auth_time - mstime(),
             server.cluster->failover_auth_rank,
+            server.cluster->failover_failed_primary_rank,
             replicationGetSlaveOffset());
         /* Now that we have a scheduled election, broadcast our offset
          * to all the other slaves so that they'll updated their offsets
@@ -4631,6 +4663,7 @@ void clusterHandleSlaveFailover(void) {
     /* It is possible that we received more updated offsets from other
      * slaves for the same master since we computed our election delay.
      * Update the delay if our rank changed.
+     * The failed primary rank can also change as other shards go down or recover.
      *
      * Not performed if this is a manual failover. */
     if (server.cluster->failover_auth_sent == 0 &&
@@ -4645,6 +4678,17 @@ void clusterHandleSlaveFailover(void) {
             serverLog(LL_NOTICE,
                 "Replica rank updated to #%d, added %lld milliseconds of delay.",
                 newrank, added_delay);
+        }
+
+        int new_failed_primary_rank = clusterGetFailedPrimaryRank();
+        if (new_failed_primary_rank != server.cluster->failover_failed_primary_rank) {
+            long long added_delay =
+                (new_failed_primary_rank - server.cluster->failover_failed_primary_rank) * 500LL;
+            server.cluster->failover_auth_time += added_delay;
+            server.cluster->failover_failed_primary_rank = new_failed_primary_rank;
+            serverLog(LL_NOTICE,
+                "Failed primary rank updated to #%d, added %lld milliseconds of delay.",
+                new_failed_primary_rank, added_delay);
         }
     }
 
