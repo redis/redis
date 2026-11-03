@@ -3741,7 +3741,8 @@ unsigned long long RM_GetClientId(RedisModuleCtx *ctx) {
 /* Return the ACL user name used by the client with the specified client ID.
  * Client ID can be obtained with RM_GetClientId() API. If the client does not
  * exist, NULL is returned and errno is set to ENOENT. If the client isn't
- * using an ACL user, NULL is returned and errno is set to ENOTSUP */
+ * using an ACL user, NULL is returned and errno is set to ENOTSUP. If the
+ * client's user was deleted, NULL is returned and errno is set to EACCES */
 RedisModuleString *RM_GetClientUserNameById(RedisModuleCtx *ctx, uint64_t id) {
     client *client = lookupClientByID(id);
     if (client == NULL) {
@@ -3751,6 +3752,11 @@ RedisModuleString *RM_GetClientUserNameById(RedisModuleCtx *ctx, uint64_t id) {
     
     if (client->user == NULL) {
         errno = ENOTSUP;
+        return NULL;
+    }
+
+    if (clientIsUnpriv(client)) {
+        errno = EACCES;
         return NULL;
     }
 
@@ -10801,6 +10807,8 @@ RedisModuleString *RM_GetModuleUserACLString(RedisModuleUser *user) {
  * The user name can be used later, in order to get a RedisModuleUser.
  * See more information in RM_GetModuleUserFromUserName.
  *
+ * NULL is returned if the client's user was deleted.
+ *
  * The returned string must be released with RedisModule_FreeString() or by
  * enabling automatic memory management. */
 RedisModuleString *RM_GetCurrentUserName(RedisModuleCtx *ctx) {
@@ -10809,6 +10817,9 @@ RedisModuleString *RM_GetCurrentUserName(RedisModuleCtx *ctx) {
     if (ctx->client == NULL || ctx->client->user == NULL || ctx->client->user->name == NULL) {
         return NULL;
     }
+    /* The UnprivUser placeholder is not a real ACL user, so its name must
+     * not be handed out to be looked up later. */
+    if (clientIsUnpriv(ctx->client)) return NULL;
 
     return RM_CreateString(ctx,ctx->client->user->name,sdslen(ctx->client->user->name));
 }
