@@ -1033,6 +1033,110 @@ start_server {tags {"acl external:skip"}} {
     }
 }
 
+foreach default_pass {0 1} {
+    start_server {tags {"acl external:skip"}} {
+        test "EXEC does not run queued work as the default user after current-user DELUSER (default password: $default_pass)" {
+            r ACL setuser attacker on nopass +multi +exec +acl +eval
+            r CONFIG SET acllog-max-len 1
+            r ACL LOG RESET
+            set rd [redis_deferring_client]
+            $rd AUTH attacker ""
+            assert_equal {OK} [$rd read]
+            # Existing connections stay authenticated as default.
+            if {$default_pass} { r ACL setuser default >defaultpass }
+            $rd MULTI
+            assert_equal {OK} [$rd read]
+            $rd ACL DELUSER attacker
+            assert_equal {QUEUED} [$rd read]
+            $rd EVAL {return redis.call('SET','secret','pwned')} 0
+            assert_equal {QUEUED} [$rd read]
+            $rd EXEC
+            # The client is closed once its user is deleted, and no more
+            # replies are sent to it, but the rest of the transaction runs.
+            catch {$rd read} e
+            assert_match "*I/O error*" $e
+            $rd close
+            assert_equal {} [r GET secret]
+            set entry [lindex [r ACL LOG] 0]
+            assert_equal {(unpriv)} [dict get $entry username]
+            assert_equal {eval} [dict get $entry object]
+            assert_equal {multi} [dict get $entry context]
+        }
+    }
+}
+
+start_server {tags {"acl external:skip"}} {
+    test "EXEC does not run queued work as the default user after the current user loses a Pub/Sub permission" {
+        r ACL setuser psuser on nopass +multi +exec +acl +eval +subscribe +hello &chan
+        set rd [redis_deferring_client]
+        # RESP3, so that the subscribed client can run MULTI.
+        $rd HELLO 3 AUTH psuser pass
+        $rd read
+        $rd SUBSCRIBE chan
+        $rd read
+        $rd MULTI
+        assert_equal {OK} [$rd read]
+        # Disconnects the client, since its subscription is no longer allowed.
+        $rd ACL SETUSER psuser resetchannels
+        assert_equal {QUEUED} [$rd read]
+        $rd EVAL {return redis.call('SET','secret','pwned')} 0
+        assert_equal {QUEUED} [$rd read]
+        $rd EXEC
+        catch {$rd read} e
+        assert_match "*I/O error*" $e
+        $rd close
+        assert_equal {} [r GET secret]
+    }
+
+    test "A blocked client of a deleted user does not pop an element pushed before it is freed" {
+        r ACL setuser popper on nopass +blpop ~mylist
+        set rd [redis_deferring_client]
+        $rd AUTH popper pass
+        assert_equal {OK} [$rd read]
+        $rd BLPOP mylist 0
+        wait_for_blocked_clients_count 1
+        # The client is freed asynchronously, after the EXEC. The RPUSH wakes it
+        # up before that, and its BLPOP must not run as the default user.
+        r MULTI
+        r ACL DELUSER popper
+        r RPUSH mylist a
+        assert_equal {1 1} [r EXEC]
+        assert_equal {a} [r LRANGE mylist 0 -1]
+        catch {$rd read} e
+        assert_match "*I/O error*" $e
+        $rd close
+    }
+}
+
+set unpriv_dir [tmpdir "server.acl-unpriv"]
+set unpriv_aclfile [file join $unpriv_dir users.acl]
+set fp [open $unpriv_aclfile w]
+puts $fp "user default on nopass ~* &* +@all"
+puts $fp "user loader on nopass +multi +exec +acl +eval"
+close $fp
+start_server [list overrides [list "dir" $unpriv_dir "aclfile" "users.acl"] tags [list "external:skip"]] {
+    test "EXEC does not run queued work as the default user after ACL LOAD removes the current user" {
+        set rd [redis_deferring_client]
+        $rd AUTH loader pass
+        assert_equal {OK} [$rd read]
+        $rd MULTI
+        assert_equal {OK} [$rd read]
+        $rd ACL LOAD
+        assert_equal {QUEUED} [$rd read]
+        $rd EVAL {return redis.call('SET','secret','pwned')} 0
+        assert_equal {QUEUED} [$rd read]
+        # Remove the user from the file before the queued ACL LOAD runs.
+        set fp [open $unpriv_aclfile w]
+        puts $fp "user default on nopass ~* &* +@all"
+        close $fp
+        $rd EXEC
+        catch {$rd read} e
+        assert_match "*I/O error*" $e
+        $rd close
+        assert_equal {} [r GET secret]
+    }
+}
+
 set server_path [tmpdir "server.acl"]
 exec cp -f tests/assets/user.acl $server_path
 start_server [list overrides [list "dir" $server_path "acl-pubsub-default" "allchannels" "aclfile" "user.acl"] tags [list "external:skip"]] {

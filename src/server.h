@@ -3529,6 +3529,9 @@ int isMutuallyExclusiveChildType(int type);
 /* acl.c -- Authentication related prototypes. */
 extern rax *Users;
 extern user *DefaultUser;
+extern user *UnprivUser;
+/* True if the client was switched to the UnprivUser because its user was deleted. */
+#define clientIsUnpriv(c) ((c)->user == UnprivUser)
 void ACLInit(void);
 /* Return values for ACLCheckAllPerm(). */
 #define ACL_OK 0
