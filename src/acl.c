@@ -24,6 +24,11 @@ user *DefaultUser;  /* Global reference to the default user.
                        AUTH or HELLO is used to authenticate with a
                        different user. */
 
+user *UnprivUser;   /* Placeholder user with no permissions.
+                       Clients whose user was deleted are switched to it
+                       until they are freed. It is not linked to the Users
+                       radix tree, so it can't be looked up by name. */
+
 list *UsersToLoad;  /* This is a list of users found in the configuration file
                        that we'll need to load in the final stage of Redis
                        initialization, after all the modules are already
@@ -40,6 +45,7 @@ static rax *commandId = NULL; /* Command name to id mapping */
 
 static unsigned long nextid = 0; /* Next command id that has not been assigned */
 
+#define ACL_UNPRIV_USERNAME "(unpriv)" /* Name of the UnprivUser. */
 #define ACL_MAX_CATEGORIES 64 /* Maximum number of command categories  */
 
 struct ACLCategoryItem {
@@ -489,7 +495,7 @@ void ACLFreeUserAndKillClients(user *u) {
              * in theory to set a different user is not needed.
              * However if there are bugs in Redis, soon or later
              * this may result in some security hole: it's much
-             * more defensive to set the default user and put
+             * more defensive to set the UnprivUser and put
              * it in non authenticated mode. */
             deauthenticateAndCloseClient(c);
         }
@@ -1419,6 +1425,15 @@ user *ACLCreateDefaultUser(void) {
     return new;
 }
 
+/* Create the UnprivUser placeholder: a user with no permissions that is not
+ * linked into the Users radix tree, so it can't be looked up by name. */
+user *ACLCreateUnprivUser(void) {
+    user *new = ACLCreateUnlinkedUser();
+    sdsfree(new->name);
+    new->name = sdsnew(ACL_UNPRIV_USERNAME);
+    return new;
+}
+
 /* Initialization of the ACL subsystem. */
 void ACLInit(void) {
     Users = raxNew();
@@ -1427,6 +1442,7 @@ void ACLInit(void) {
     listSetMatchMethod(UsersToLoad, ACLListMatchLoadedUser);
     ACLLog = listCreate();
     DefaultUser = ACLCreateDefaultUser();
+    UnprivUser = ACLCreateUnprivUser();
 }
 
 /* Check the username and password pair and return C_OK if they are valid,
@@ -2459,6 +2475,11 @@ sds ACLLoadFromFile(const char *filename) {
             client *c = listNodeValue(ln);
             /* a MASTER client can do everything (and user = NULL) so we can skip it */
             if (c->flags & CLIENT_MASTER)
+                continue;
+            /* Clients whose user was deleted stay unprivileged until they
+             * are freed: UnprivUser is not in the Users tree and must not
+             * be matched by name. */
+            if (clientIsUnpriv(c))
                 continue;
             user *original = c->user;
             list *channels = NULL;
