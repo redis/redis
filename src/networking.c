@@ -1711,7 +1711,11 @@ void clearClientConnectionState(client *c) {
 }
 
 void deauthenticateAndCloseClient(client *c) {
-    c->user = DefaultUser;
+    /* Switch to the UnprivUser, not the DefaultUser: if this is the current
+     * client (e.g. it deleted its own user inside EXEC), it keeps running
+     * commands until the end of the current one, and they must not run with
+     * the permissions of the default user. */
+    c->user = UnprivUser;
     c->authenticated = 0;
     /* We will write replies to this client later, so we can't
      * close it directly even if async. */
