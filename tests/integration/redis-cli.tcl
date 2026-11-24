@@ -551,6 +551,16 @@ start_server {tags {"cli"}} {
         assert_equal "tab\tnewline" [run_cli get key]
     }
 
+    test_tty_cli "Big number reply" {
+        assert_equal "(big number) 1234567999999999999999999999999999999" [run_cli -3 eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+    }
+
+    test_nontty_cli "Big number reply" {
+        assert_equal "1234567999999999999999999999999999999" [run_cli -3 eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+        assert_equal "1234567999999999999999999999999999999" [run_cli -3 --csv eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+        assert_equal {"1234567999999999999999999999999999999"} [run_cli --json eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+    }
+
     test_nontty_cli "Multi-bulk reply" {
         r del list
         r rpush list foo
