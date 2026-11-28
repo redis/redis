@@ -141,11 +141,12 @@ Reply: a map (a flat field/value array in RESP2).
 | `audit-samples`, `audit-errors` | answered spot checks of the answering snapshot that have had their turn (they are counted in the order they were asked), and how many disagreed |
 | `calibration-samples` | proof collected by the snapshot being tested (or answering) |
 | `pending` | requests waiting for `GLEARN` |
-| `missing` | requests that were needed as proof and never got their `GLEARN` |
+| `missing` | requests that were counted as proof without their answer and never got their `GLEARN` (what still waited for its turn when the gate stopped or started over is forgotten and not counted) |
 | `revocations` | times the gate stopped answering by itself |
 | `memory` | bytes |
 
-Rates, thresholds and `coverage` are doubles, counters are integers.
+Rates, thresholds and `coverage` are doubles (bulk strings in RESP2),
+counters are integers.
 `coverage` and `audit-errors / audit-samples` are measurements, not
 guarantees. A gate does its bookkeeping when it is written to, so `GINFO`
 shows an idle gate as of its last write.
@@ -175,7 +176,7 @@ before anything changes.
 ```python
 action, arg = r.execute_command("GPREDICT", key, "TEXT", text)
 if action == b"ACCEPT":
-    return arg
+    return arg.decode()
 label = teacher(text)                       # ABSTAIN and AUDIT
 if arg is not None:
     r.execute_command("GLEARN", key, arg, "LABEL", label)
@@ -210,15 +211,16 @@ probability `AUDIT`: that is an `AUDIT` reply. While a label has no proven
 threshold yet, every one of its requests goes to the teacher and every
 teacher answer counts as proof; nothing is wasted while warming up.
 
-**Proof.** For each label the gate tries 32 confidence thresholds between
-"answer everything" and 0.999, each with a betting test of its own (start
-with 1, bet against "the error rate above this threshold is worse than the
-target"; grow enough and the threshold is proven). The test may be checked
-after every answer without becoming unreliable. Proof always uses the guess
-recorded when the request was asked, never a recomputed one, and is counted
-in request order, so a slow teacher cannot bias it. The gate answers at the
-lowest proven threshold of each label, and keeps testing lower ones, so
-coverage grows over time.
+**Proof.** For each label the gate tries 32 confidence thresholds, from one
+that answers everything or nearly everything up to 0.999 (0.998 for a score
+gate; section 5 has the exact ends), each with a betting test of its own
+(start with 1, bet against "the error rate above this threshold is worse
+than the target"; grow enough and the threshold is proven). The test may be
+checked after every answer without becoming unreliable. Proof always uses
+the guess recorded when the request was asked, never a recomputed one, and
+is counted in request order, so a slow teacher cannot bias it. The gate
+answers at the lowest proven threshold of each label, and keeps testing
+lower ones, so coverage grows over time.
 
 **Late and lost answers.** When newer answers are waiting behind a late
 one, proof waits for it for a quarter of the feedback timeout (15 seconds by
@@ -229,15 +231,16 @@ forgotten. That is the cautious reading. While a threshold is being proven,
 a lost answer costs proof (about `2.5 / ALPHA` more requests each), and
 answers lost as often as `ALPHA` allows errors stop proof altogether. A
 classifier gate leaves such a debt behind with its next snapshot; a score
-gate carries it until it is paid, or until `GRESET`. If your teacher often
-needs more than a few seconds, raise `gate.feedback-timeout`; proof and the
-drift detector then also wait longer behind an answer that never comes.
+gate carries it until it is paid, until it stops and starts over by itself
+(see below), or until `GRESET`. If your teacher often needs more than a few
+seconds, raise `gate.feedback-timeout`; proof and the drift detector then
+also wait longer behind an answer that never comes.
 
-**No answers at all.** When 32 requests in a row end without an answer and
-no answer of any request has arrived since the first of them was asked, the
-feedback path is broken and the gate cannot check itself. It stops
-answering, keeps its model, and proves itself again as soon as answers
-arrive.
+**No answers at all.** When 32 requests that were needed as proof end
+without an answer in a row, and no answer of any request has arrived since
+the first of them was asked, the feedback path is broken and the gate
+cannot check itself. It stops answering, keeps its model, and proves itself
+again as soon as answers arrive.
 
 **Replacing the answering snapshot.** A newer snapshot takes over only when
 it has proven thresholds of its own and answers more of the same
@@ -271,12 +274,16 @@ feedback path cannot make it trust anything unchecked.
 
 **Redis.** A gate is one key. `GPREDICT` runs on the primary. Replicas and
 the AOF receive what actually happened (the random draw, the clock, the
-recorded guess), never the command, so they never re-roll dice. An `ACCEPT`
-is not replicated and not written to the AOF; the request counters and
-`coverage` are therefore kept by the primary only. After a restart, a
+recorded guess), never the command, so they never re-roll dice. A request
+that is given no id (an `ACCEPT`, or an `ABSTAIN` without one) is not
+replicated and not written to the AOF, apart from a clock tick when a
+waiting request has just timed out. The request counters and `coverage`
+are therefore kept by the primary only: a replica, or a gate loaded from an
+AOF, shows them for the recorded requests alone. After a restart, a
 failover, a `RESTORE` or any other reload Redis cannot show that nothing
 was lost, so the gate keeps its model, drops its proof and its waiting
-requests at its first write, and proves itself again by itself.
+requests at its first write (they are counted nowhere), and proves itself
+again by itself.
 
 ## 4. The guarantee
 
@@ -285,9 +292,9 @@ of requests at or above it on which the snapshot disagrees with the teacher.
 With probability at least `1 - DELTA` over the life of the key, the gate
 never answers at a threshold whose risk is above that label's error rate.
 
-This holds if requests are independent and alike and the teacher's labels
-are correct. It does not need every answer to arrive: an answer the gate is
-not told counts against it, never for it.
+This holds if requests are independent and alike and `GLEARN` reports what
+the teacher said. It does not need every answer to arrive: an answer the
+gate is not told counts against it, never for it.
 
 It does not hold for traffic unlike what the gate has seen, for one user or
 one request, or across a restart or failover that lost writes. The drift
@@ -308,7 +315,7 @@ independence the proof relies on.
 | snapshot dropped | after 10 times the proof a flawless threshold of the strictest label needs, times the number of labels the gate may answer, without taking over (classifier); requests it left to the teacher although their label is one the gate may answer count like proof |
 | feedback timeout | 1 minute (`gate.feedback-timeout`, milliseconds); proof moves on without a late answer after a quarter of it, or as soon as more than 16,384 newer answers wait |
 | waiting requests | 4,096 (3,072 while they are only wanted as training examples; 16 MiB of stored clues) |
-| answers missing in a row before the gate stops | 32 |
+| requests needed as proof that end without an answer in a row before the gate stops | 32 |
 | drift detector | likelihood ratios for 2x and 4x the error rate (at most halfway to 1), averaged, over blocks of 64, 512 and 4,096 spot checks taken in the order they were asked, each when proof gets to it; alarm at 1,000, and at 10^9 with the spot checks that had no answer then counted as disagreements (an answer that still arrives while its block lasts is counted for what it is) |
 
 The two names in parentheses are server configuration values, read when a
@@ -317,13 +324,13 @@ gate is created.
 Where this differs from the reference design. The reference walks the
 thresholds in a fixed order from the most confident one down; here each is
 tested on its own, which reaches a first proven threshold sooner (far
-sooner for a model that is rarely very sure) and ends with one to three
-points less coverage. The reference uses a running likelihood-ratio
-detector (e-CUSUM), which is sound when answers arrive in order; here the
-detector takes the spot checks in the order they were asked, in blocks, so
-that answers arriving late or in batches cannot set it off and a late
-answer can still be counted. Lost answers are not part of the reference
-design.
+sooner for a model that is rarely very sure) and, for a model that is often
+sure, ends with one to three points less coverage. The reference uses a
+running likelihood-ratio detector (e-CUSUM), which is sound when answers
+arrive in order; here the detector takes the spot checks in the order they
+were asked, in blocks, so that answers arriving late or in batches cannot
+set it off and a late answer can still be counted. Lost answers are not
+part of the reference design.
 
 ## 6. Left out on purpose
 
@@ -347,12 +354,12 @@ built and tested on Linux x86-64 only.
   and the encoding (250,000 corrupted or made-up payloads in every run:
   none may crash, leak, or load into a gate that cannot be saved and loaded
   again). They also pass under the address and undefined-behaviour
-  sanitizers.
+  sanitizers (the encoding test with 75,000 payloads there).
 * Two simulations (about 154,000 checks): many thousands of gates, to see
   that a threshold whose risk is above the target is proven in fewer than
   `DELTA` of the lives, and what the drift detector makes of late and lost
-  answers; and the whole protocol with late, lost, repeated and reordered
-  answers, outages and slow teachers.
+  answers; and the whole protocol with late, lost and reordered answers,
+  outages and slow teachers.
 * Four suites that drive a real server, 541 tests: every command and every
   error; a gate's life from `COLD` to `ACTIVE`, drift, late and lost
   answers; RDB, AOF, `DUMP` and `RESTORE`, restarts; replication through a
@@ -374,7 +381,7 @@ answering:
 | `GLEARN` | 3.5 microseconds |
 | memory, score gate | 36 KB |
 | memory, classifier gate | 34 KB, plus 33 KB per label for each copy of the model (one while it learns, two or three from its first snapshot on; a gate with two labels needs one label's worth per copy), plus about 1 KB per waiting request with 200 bytes of text |
-| replication and AOF | an `ACCEPT` writes nothing; any other `GPREDICT` about 170 bytes (score gate) or the text that was read plus about 190 bytes (classifier gate); a `GLEARN` about 90 bytes |
+| replication and AOF | a `GPREDICT` that returns no id (`ACCEPT`, or `ABSTAIN` without an id) writes nothing of its own, only a clock tick of about 60 bytes when a waiting request has just timed out; one that returns an id about 170 bytes (score gate) or the text that was read plus about 190 bytes (classifier gate); a `GLEARN` about 90 bytes |
 
 **Known limits.**
 
@@ -389,14 +396,15 @@ answering:
   gate with ten spot checks a second whose answers all take 16 to 30
   seconds keeps stopping itself and answers a tenth of the time. Raise
   `gate.feedback-timeout` until the slow answers fit into a quarter of it.
-* The drift detector is slower than the one of the reference design. After
-  a jump to twice the error target it needs a median of 485 spot checks at
-  `ALPHA 0.05` (the reference: 255); after a jump to "half wrong", 18 (12).
-  In exchange it raises about a tenth of the false alarms (at exactly the
-  target, one in 250,000 spot checks against one in 31,000), and answers
-  that arrive late or in batches cannot set it off. It sees spot checks
-  only: with the default `AUDIT`, one request in twenty of those the gate
-  answers.
+* The drift detector is slower than a running detector of the kind the
+  reference design uses (e-CUSUM, here with the same likelihood ratios and
+  alarm level). After a jump to twice the error target it needs a median of
+  485 spot checks at `ALPHA 0.05` (the running detector: 255); after a jump
+  to "half wrong", 18 (12). In exchange it raises about a tenth of the
+  false alarms (at exactly the target, one in 250,000 spot checks against
+  one in 31,000), and answers that arrive late or in batches cannot set it
+  off. It sees spot checks only: with the default `AUDIT`, one request in
+  twenty of those the gate answers.
 * A newer snapshot takes over when it answers more, not when it would
   answer equally much more accurately. A stale snapshot that answers
   everything is ended by the drift detector, which also forgets the model.

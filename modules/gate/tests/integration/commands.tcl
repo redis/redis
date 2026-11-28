@@ -5016,7 +5016,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 0 [gcmd_info cf:fast:cls learned]
         # The request of a classifier that tests nothing was wanted as an
         # example only: it is forgotten, not missing ("requests that were
-        # needed as proof and never got their GLEARN").
+        # counted as proof without their answer and never got their
+        # GLEARN").
         assert_equal 0 [gcmd_info cf:fast:cls missing]
         set info [r ginfo cf:slow]
         assert_equal 0 [dict get $info missing]
@@ -8994,7 +8995,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 1 [dict get $seen info pending]
         # ... and when its time is up the request it moved on without is a
         # missing answer: proof was applied without it (SPEC 2: "requests
-        # that were needed as proof and never got their GLEARN").
+        # that were counted as proof without their answer and never got
+        # their GLEARN").
         assert_equal 0 [gcmd_late $late dp7 lost info pending]
         assert_equal 1 [gcmd_late $late dp7 lost info missing]
         # dg: at its first write after the timeout the first is given up

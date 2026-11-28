@@ -287,7 +287,8 @@ typedef struct gateCounters {
     uint64_t missing;      /* requests applied as proof without their
                             * answer, which then never came */
     uint64_t dropped;      /* requests forgotten unanswered that were never
-                            * applied as proof */
+                            * applied as proof (what a reset or a recovery
+                            * forgets is counted nowhere) */
     uint64_t promotions;
     uint64_t revocations;  /* times a serving generation was withdrawn */
     uint64_t retired;      /* candidates dropped at their budget */
@@ -355,7 +356,9 @@ gateStateId gateState(const gate *g);
 
 /* 1 if gateMaintain(g, now_ms) would change anything besides the clock: a
  * waiting request has timed out, proof is due to move on without a late
- * answer, or a snapshot is due. Pure. */
+ * answer, or a snapshot is due. Pure. (For a gate that is at rest, as every
+ * gate the core has worked on is. One that was just decoded may also hold
+ * requests whose snapshot is gone, which gateMaintain() clears.) */
 int gateMaintenanceDue(const gate *g, int64_t now_ms);
 
 /* Advance the clock, time out waiting requests (oldest first: unanswered

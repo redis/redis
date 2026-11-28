@@ -4744,10 +4744,8 @@ TEST(blind_then_queue_head) {
      * detector, a spot check without an answer. The 20th takes the block to
      * stat(20, 20) = 1.74e9 (19 give 5.8e8): the gate cannot be checked any
      * more. The 21st is then proof for nothing: 20 missing answers, never
-     * 21. (Whether the request that stopped the gate begins a run of
-     * missing answers of its own is left open here: nothing can add to a
-     * run while the gate is blind, and the answer that makes it see ends
-     * it. See the report.) */
+     * 21. The request that stopped the gate begins no run of missing
+     * answers of its own: a gate that has just gone blind keeps none. */
     CHECK(driftStat(ALPHA, 20, 20) >= log(1e9) && driftStat(ALPHA, 19, 19) < log(1e9));
     for (calls = 1; calls <= 2; calls++) {
         gate *g = activeScoreGate(t);
@@ -4775,7 +4773,7 @@ TEST(blind_then_queue_head) {
         CHECK_EQ_INT(g->stats.revocations, 1);
         CHECK_EQ_INT(g->stats.missing, 20);
         CHECK_EQ_INT(g->stats.dropped, 1);
-        CHECK(g->missing_run < 2);
+        CHECK_EQ_INT(g->missing_run, 0);
         CHECK_EQ_INT(g->npending, 0);
         CHECK_EQ_INT(g->generations, 1);
         CHECK_EQ_INT(answer(g, t + TIMEOUT + 1, last.seq, 1), 0);
@@ -8391,7 +8389,7 @@ TEST(score_gate_refuses_labels_and_clues) {
  * encoding has no place for such a number: a gate that has recorded one
  * cannot be decoded again until the request is gone. That is why this test
  * checks the invariants itself and leaves the round trip of the scratch
- * build out. See the report.) */
+ * build out.) */
 TEST(score_that_is_not_a_number) {
     static const double bad[] = {NAN, -INFINITY}, us[] = {U_SPOT, U_PLAIN};
     uint64_t before, seen[GATE_THRESHOLDS];

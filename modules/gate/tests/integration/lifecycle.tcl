@@ -2494,8 +2494,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # way it is the 20th spot check that does it, and the two are the
         # same gate afterwards, `missing` included: each has 20 requests
         # that were counted as proof without an answer and never got one
-        # (SPEC section 2: "requests that were needed as proof and never
-        # got their GLEARN").
+        # (SPEC section 2: "requests that were counted as proof without
+        # their answer and never got their GLEARN").
         set timeout 800
         foreach key {o:quiet o:written} {
             lc_seed 23

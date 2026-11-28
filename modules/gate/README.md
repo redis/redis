@@ -62,7 +62,7 @@ The whole client is this:
 ```python
 action, arg = r.execute_command("GPREDICT", key, "TEXT", text)
 if action == b"ACCEPT":
-    return arg                              # the gate answered
+    return arg.decode()                     # the gate answered
 label = teacher(text)                       # ABSTAIN or AUDIT: ask the teacher
 if arg is not None:
     r.execute_command("GLEARN", key, arg, "LABEL", label)
@@ -105,25 +105,31 @@ If Redis is unreachable or replies with an error, call the teacher.
 
 * A gate is one key. `GPREDICT` is a write command and runs on the primary.
 * Replicas and the AOF receive what actually happened, never the command, so
-  nothing random is ever replayed. An `ACCEPT` writes nothing.
+  nothing random is ever replayed. A `GPREDICT` that returns no id (`ACCEPT`,
+  or `ABSTAIN` without an id) writes nothing, apart from a clock tick when a
+  waiting request has just timed out.
 * After a restart or a failover a gate keeps its model but proves itself
   again before answering.
 * Send `GLEARN` for every id you are given, once the teacher has answered.
-  If the teacher fails, send nothing: an id that gets no `GLEARN` within
-  `gate.feedback-timeout` counts as a wrong guess, which is the safe
-  reading. A gate whose answers stop arriving, or whose spot checks go
-  unanswered many times in a row (16 at `ALPHA 0.05`), stops answering by
-  itself and proves itself again when the answers are back.
+  If the teacher fails, send nothing: an id that was needed as proof and
+  gets no `GLEARN` within `gate.feedback-timeout` counts as a wrong guess,
+  which is the safe reading. A gate whose answers stop arriving, or whose
+  spot checks go unanswered many times in a row (16 at `ALPHA 0.05`), stops
+  answering by itself and proves itself again when the answers are back.
 * Answers should arrive within a quarter of `gate.feedback-timeout` (15
   seconds by default). A spot check answered later than that counts as
-  unanswered until its answer arrives, so a gate whose teacher is usually
-  slower keeps stopping itself: `revocations` in `GINFO` grows while
-  `missing` stays low. Raise the timeout until the teacher's slow answers
-  fit into a quarter of it. A longer timeout has a price: behind an answer
-  that never comes, proof and the drift alarm wait for up to a quarter of
-  it, and waiting requests are kept longer.
-* After an outage that lost many answers a score gate needs a long run of
-  right answers before it answers again; `GRESET` starts its proof afresh.
+  unanswered until its answer arrives. A gate that asks some 16 spot checks
+  or more (at `ALPHA 0.05`) while such answers are on their way keeps
+  stopping itself: `revocations` in `GINFO` grows while `missing` stays
+  low. A quieter gate only takes longer to prove itself. Raise the timeout
+  until the teacher's slow answers fit into a quarter of it. A longer
+  timeout has a price: behind an answer that never comes, proof and the
+  drift alarm wait for up to a quarter of it, and waiting requests are kept
+  longer.
+* Lost answers that do not stop a score gate (while it proves itself, or
+  mixed with answers that arrive) leave it needing a long run of right
+  answers before it answers again; `GRESET` starts its proof afresh. After
+  an outage that stopped it, a gate starts afresh by itself.
 * Keep gates out of reach of eviction (`noeviction` or a `volatile-*`
   policy): an evicted gate is simply gone.
 * Suggested ACLs: application servers `+gpredict +glearn`, operators the

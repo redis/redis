@@ -863,8 +863,10 @@ void gateMaintain(gate *g, int64_t now_ms) {
         if (o->flags & GATE_OBS_PROVISIONAL) {
             /* Already counted as an error: now it is one for good. Proof
              * was applied without its answer, so it is a missing answer
-             * whether or not its snapshot is still there; only a live one
-             * can add to the run that stops the gate. */
+             * whether or not its snapshot is still there. Only a live one
+             * can add to the run that stops the gate, and in a state the
+             * gate reached by itself not even that: proof moves on only
+             * past a request that has seen a newer answer arrive. */
             int live = gateObsLive(g, o);
 
             gateObsUnlink(g, o);
