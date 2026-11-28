@@ -346,7 +346,8 @@ built and tested on Linux x86-64 only.
   against a second, independent model of the rules above, argument parsing,
   and the encoding (250,000 corrupted or made-up payloads in every run:
   none may crash, leak, or load into a gate that cannot be saved and loaded
-  again).
+  again). They also pass under the address and undefined-behaviour
+  sanitizers.
 * Two simulations (about 154,000 checks): many thousands of gates, to see
   that a threshold whose risk is above the target is proven in fewer than
   `DELTA` of the lives, and what the drift detector makes of late and lost
