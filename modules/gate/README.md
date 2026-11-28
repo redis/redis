@@ -136,8 +136,11 @@ If Redis is unreachable or replies with an error, call the teacher.
   (milliseconds, default 60000; use at least four times the slowest answer
   you expect from your teacher on a normal day, and ten times its usual
   response time or more).
-* Size: a score gate takes about 36 KB, a classifier gate about 32 KB per
-  label and model copy (up to three copies), plus what waits for feedback.
+* Size: a score gate takes about 36 KB; a classifier gate 34 KB plus 33 KB
+  per label for each copy of its model (one while it learns, up to three
+  from its first snapshot on; a gate with two labels needs one label's
+  worth per copy); and each request that waits for feedback about 1 KB at
+  200 bytes of text.
 
 ## Tests
 

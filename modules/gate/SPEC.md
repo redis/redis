@@ -335,4 +335,77 @@ later without changing the commands above.
 
 ## 7. Status
 
-STATUS_PLACEHOLDER
+Experimental. The gate is a loadable module (`modules/gate`) written against
+the public module API; nothing in the server itself was changed. It was
+built and tested on Linux x86-64 only.
+
+**What is tested.**
+
+* Unit tests of every layer, about 1.9 million checks in all: the betting
+  test and the drift detector, the model, the clues, the gate itself
+  against a second, independent model of the rules above, argument parsing,
+  and the encoding (250,000 corrupted or made-up payloads in every run:
+  none may crash, leak, or load into a gate that cannot be saved and loaded
+  again).
+* Two simulations (about 154,000 checks): many thousands of gates, to see
+  that a threshold whose risk is above the target is proven in fewer than
+  `DELTA` of the lives, and what the drift detector makes of late and lost
+  answers; and the whole protocol with late, lost, repeated and reordered
+  answers, outages and slow teachers.
+* Four suites that drive a real server, 541 tests: every command and every
+  error; a gate's life from `COLD` to `ACTIVE`, drift, late and lost
+  answers; RDB, AOF, `DUMP` and `RESTORE`, restarts; replication through a
+  chain of replicas, failover, full and partial resynchronization, with the
+  digests of every node compared after each scenario.
+* The tests were tested too: of 239 one-line changes made to the code on
+  purpose, they caught 232; the other 7 were judged to change nothing that
+  can be observed.
+
+**What it costs.** One core of a small virtual machine, a gate that is
+answering:
+
+| | |
+|---|---|
+| `GPREDICT`, score gate | 2 microseconds of server time; 700,000 a second from 50 pipelining clients |
+| `GPREDICT`, classifier gate, 60 bytes of text | 7 microseconds; 330,000 a second |
+| `GPREDICT`, classifier gate, 600 bytes of text | 41 microseconds; 51,000 a second |
+| `GPREDICT`, classifier gate, 4,096 bytes or more | 265 microseconds |
+| `GLEARN` | 3.5 microseconds |
+| memory, score gate | 36 KB |
+| memory, classifier gate | 34 KB, plus 33 KB per label for each copy of the model (one while it learns, two or three from its first snapshot on; a gate with two labels needs one label's worth per copy), plus about 1 KB per waiting request with 200 bytes of text |
+| replication and AOF | an `ACCEPT` writes nothing; any other `GPREDICT` about 170 bytes (score gate) or the text that was read plus about 190 bytes (classifier gate); a `GLEARN` about 90 bytes |
+
+**Known limits.**
+
+* The guarantee is about traffic like the traffic the gate was proven on.
+  Requests of a new kind that the model is confidently wrong about are only
+  noticed by the spot checks, after some of them were answered.
+* Feedback has to be mostly there and mostly in time. Answers lost about as
+  often as `ALPHA` allows errors keep a gate from proving anything: in the
+  simulation a gate with `ALPHA 0.05` works with 1% of its answers lost and
+  never answers with 5% lost. Answers slower than a quarter of the feedback
+  timeout count as missing until they arrive: with the default timeout, a
+  gate with ten spot checks a second whose answers all take 16 to 30
+  seconds keeps stopping itself and answers a tenth of the time. Raise
+  `gate.feedback-timeout` until the slow answers fit into a quarter of it.
+* The drift detector is slower than the one of the reference design. After
+  a jump to twice the error target it needs a median of 485 spot checks at
+  `ALPHA 0.05` (the reference: 255); after a jump to "half wrong", 18 (12).
+  In exchange it raises about a tenth of the false alarms (at exactly the
+  target, one in 250,000 spot checks against one in 31,000), and answers
+  that arrive late or in batches cannot set it off. It sees spot checks
+  only: with the default `AUDIT`, one request in twenty of those the gate
+  answers.
+* A newer snapshot takes over when it answers more, not when it would
+  answer equally much more accurately. A stale snapshot that answers
+  everything is ended by the drift detector, which also forgets the model.
+* `GINFO` says how often a gate stopped by itself (`revocations`), not why.
+* Long texts are not free: reading the clues of a text costs about 65
+  microseconds per KB, up to the 4,096 bytes that are read.
+* Primary and replicas must run the same build of the module on the same
+  kind of machine, because replicas repeat the primary's arithmetic.
+  `INFO gate` counts replicated operations that did not fit.
+* There is only version 1 of the encoding and of the replication stream; no
+  upgrade from one version to another has been exercised.
+* Not there: keyspace notifications, `COPY`, tests on a cluster (a gate is a
+  single key, so nothing special is expected there).
