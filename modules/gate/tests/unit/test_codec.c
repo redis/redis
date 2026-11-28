@@ -28,9 +28,11 @@
  * The rest drives gates through the real API into every state of their
  * life, takes them through the codec and compares state and behaviour:
  * requests waiting for an answer, answers waiting for an older answer,
- * requests the proof has moved on without, spot checks that wait, that
- * disagreed and that were lost, a candidate compared with the generation
- * that answers, gates that went blind and gates that can see again, gates
+ * requests the proof has moved on without, spot checks whose turn has not
+ * come, spot checks that the drift detector counted without an answer and
+ * that wait under their number, answers that arrived late and answers that
+ * never came, a candidate compared with the generation that answers, gates
+ * that went blind and gates that can see again, gates
  * at the end of their request numbers, their snapshot numbers, their
  * counters and their clock. One test takes a gate through the codec after
  * every operation of a long random history (every few for the larger
@@ -162,7 +164,8 @@ static uint64_t get(const unsigned char *p, size_t width) {
 #define REGION_BYTES 56     /* four log wealths, three counters */
 #define PAIRED_BYTES 8      /* one counter for each region, after all of them */
 #define DRIFT_BYTES 40      /* two counters, then three 32-bit counts of
-                             * disagreements and three of lost answers */
+                             * disagreements and three of spot checks that
+                             * were counted without an answer */
 #define REQUEST_BYTES 76    /* without its clues, eight bytes each */
 #define COUNTERS_BYTES 120  /* fifteen 64-bit fields */
 
@@ -185,10 +188,10 @@ static uint64_t get(const unsigned char *p, size_t width) {
 #define REGION_N 32
 #define REGION_ERRORS 40
 #define REGION_CERTIFIED 48
-#define DRIFT_ASKED 0
+#define DRIFT_COUNTED 0
 #define DRIFT_ERRORS 8
 #define DRIFT_WRONG 16
-#define DRIFT_LOST 28
+#define DRIFT_LATE 28
 #define REQUEST_CREATED 8
 #define REQUEST_FLAGS 16
 #define REQUEST_CAND_GEN 44
@@ -327,7 +330,7 @@ static size_t counter_offsets(const gate *g, const layout *l, size_t *at) {
         }
         for (i = 0; i < g->nrows * GATE_THRESHOLDS; i++) at[n++] = paired_at(g, base, i);
         for (i = 0; i < g->nrows; i++) {
-            at[n++] = drift_at(g, base, i) + DRIFT_ASKED;
+            at[n++] = drift_at(g, base, i) + DRIFT_COUNTED;
             at[n++] = drift_at(g, base, i) + DRIFT_ERRORS;
         }
     }
@@ -385,11 +388,11 @@ static const char *generation_diff(const gate *g, const gateGeneration *a,
     }
     for (uint32_t r = 0; r < g->nrows; r++) {
         DIFF(policy[r]);
-        DIFF(drift[r].asked);
+        DIFF(drift[r].counted);
         DIFF(drift[r].errors);
         for (int s = 0; s < GATE_DRIFT_SCALES; s++) {
             DIFF(drift[r].wrong[s]);
-            DIFF(drift[r].lost[s]);
+            DIFF(drift[r].late[s]);
         }
     }
     return "";
@@ -763,6 +766,11 @@ static int is_live(const gate *g, const gateObs *o) {
     return (o->flags & GATE_OBS_SERV) && g->serving && g->serving->gen == o->serv_gen;
 }
 
+/* A spot check, as CHANGES.md section 10 defines it: a recorded request
+ * that was audited, that the serving generation would have answered, and
+ * that is proof for it. */
+#define SPOT_CHECK (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV)
+
 typedef struct waiting {
     int unanswered;  /* evidence without its answer, still in its turn */
     int answered;    /* evidence with its answer, waiting for its turn */
@@ -770,18 +778,24 @@ typedef struct waiting {
     int gone;        /* ... of which for generations that are gone */
     int training;    /* requests that are not evidence */
     int clues;       /* requests that hold clues */
-    int spots;       /* spot checks of the generation that serves, without
-                      * their answer */
-    int stale;       /* spot checks of a generation that is gone, or whose
-                      * proof flag was dropped */
+    int spots;       /* spot checks of the generation that serves whose turn
+                      * has not come, with their answer or without: the
+                      * detector has not heard of them */
+    int late;        /* spot checks of the generation that serves that its
+                      * detector counted without an answer: they carry the
+                      * number they were counted under */
+    int stale;       /* requests that carry the number of a detector that
+                      * went with its generation */
     int before;      /* asked before the last answer arrived (below the
                       * answer mark) */
 } waiting;
 
 static waiting count_waiting(const gate *g) {
-    waiting w = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    waiting w = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
     for (const gateObs *o = g->oldest; o; o = o->next) {
+        int serves = g->serving && g->serving->gen == o->serv_gen;
+
         if (o->flags & GATE_OBS_RESOLVED) {
             w.answered++;
         } else if (o->flags & GATE_OBS_PROVISIONAL) {
@@ -793,12 +807,10 @@ static waiting count_waiting(const gate *g) {
             w.training++;
         }
         if (o->x.n) w.clues++;
-        if (o->spot && !(o->flags & GATE_OBS_RESOLVED)) {
-            if ((o->flags & GATE_OBS_SERV) && g->serving && g->serving->gen == o->serv_gen)
-                w.spots++;
-            else
-                w.stale++;
-        }
+        if ((o->flags & SPOT_CHECK) == SPOT_CHECK && serves && !(o->flags & GATE_OBS_PROVISIONAL))
+            w.spots++;
+        if (o->spot && serves) w.late++;
+        if (o->spot && !serves) w.stale++;
         if (o->seq < g->answer_mark) w.before++;
     }
     return w;
@@ -1138,15 +1150,15 @@ static const char golden_score_text[] =
     "07000000000000001864e5cf8b01000009000000ffffffffffffffff *14 e43f "
     "*8 0300000000000000ffffffff *12 "
     "08000000000000000c66e5cf8b0100001b000000ffffffffffffffff *14 a03f "
-    "*8 03000000000000000100000046 *11 "
+    "*8 030000000000000001 *15 "
     "64000000000000003c000000000000000a000000000000001e00000000000000 "
     "040000000000000064 *13 "
     "e83f28000000000000001e000000000000000200000000000000010000000000 "
     "00000300000000000000010000000000000002 *15";
 
-#define GOLDEN_CLASSIFIER_BYTES 308474
+#define GOLDEN_CLASSIFIER_BYTES 308558
 #define GOLDEN_CLASSIFIER_NOW 129
-#define GOLDEN_CLASSIFIER_COUNTERS 308354
+#define GOLDEN_CLASSIFIER_COUNTERS 308438
 
 static const char golden_classifier_text[] =
     "4741544501000100009a9999999999b93f000000000000b03f000000000000d0 "
@@ -1174,20 +1186,23 @@ static const char golden_classifier_text[] =
     "*3399 06 *511 02 *39 "
     "5802000000000000090000000000000001000000020000000300000004000000 "
     "0500000006 *43 "
-    "0b00000000000000060000000200000000000000e86be5cf8b01000000000000 "
+    "0b00000000000000070000000200000000000000e86be5cf8b01000000000000 "
     "ffffffffffffffff *32 ffffffff *8 "
     "0200000003000000a00f00000000803f000080bf03000000000000004004e6cf "
     "8b010000250000000000000002 *9 "
     "e43f000000000000e13f07000000000000000500000000000000ffffffff *8 "
-    "0200000007000000fe1f00000000003f0000c03f0500000000000000b015e7cf "
-    "8b0100000d00000001 *13 "
+    "0200000007000000fe1f00000000003f0000c03f0400000000000000a0eee6cf "
+    "8b0100002b0000000100000001 *9 "
+    "e63f000000000080ef3f07000000000000000500000000000000ffffffff5702 "
+    "00000000000001000000ff0f0000000020400500000000000000b015e7cf8b01 "
+    "00000d00000001 *13 "
     "e83f000000000000e03f07000000000000000500000000000000ffffffff *8 "
     "030000000500000064000000ff1f00000000803f000000bf0000803e06000000 "
     "00000000b115e7cf8b0100001f0000000000000001 *9 "
-    "ec3f000000000000ee3f07000000000000000500000000000000020000005702 "
-    "*10 0900000000000000404ae7cf8b010000020000000200000001 *9 "
+    "ec3f000000000000ee3f0700000000000000050000000000000002 *15 "
+    "0900000000000000404ae7cf8b010000020000000200000001 *9 "
     "dc3f000000000000ef3f07000000000000000500000000000000ffffffff *8 01 "
-    "*10 c00a00000000000000404ae7cf8b010000030000000100000001 *9 "
+    "*10 c00a00000000000000404ae7cf8b0100002b0000000100000001 *9 "
     "ea3f000000000000ed3f06000000000000000400000000000000ffffffff0504 "
     "03020100000001000000090000000000403fe803000000000000bc0200000000 "
     "00006400000000000000c80000000000000007 *8 02 *12 "
@@ -1204,8 +1219,8 @@ static const char golden_blind_text[] =
     "3f000000000700000060ea000000000000a8a7a6a5a4a3a2a1b8b7b6b5b4b3b2 "
     "b101 *8 5c26050000000004 *16 "
     "0100000000006745230100000000000089674523010000000300000000604523 "
-    "01000000b09825050000000024000000ffffffffffffffff000000000000ee3f "
-    "*8 04 *15 ffffffff *13 "
+    "01000000b0982505000000002b000000ffffffffffffffff *14 ee3f *8 "
+    "0400000000000000ffffffff11 *12 "
     "67452301000000185826050000000001000000ffffffffffffffff *32 "
     "ffffffff *12 8867452301000000005c2605 *8 ffffffffffffffff *32 "
     "ffffffff *12 840300000000000064000000000000003200000000000000ee02 "
@@ -1278,11 +1293,13 @@ static gateObs *new_request(uint64_t seq, int64_t created_ms, uint32_t flags) {
 
 /* The score gate of the first reference blob. It answers (generation 3
  * serves, its widest region is proven) and nothing is being tested. Seventy
- * spot checks have been asked: the second block of 64 is open, with one
- * disagreement and one lost answer in it, and the first blocks of 512 and
- * 4,096, with more. Three requests wait: a spot check the proof has moved
- * on without, a request that waits for its answer, and behind that a spot
- * check with its answer. Seven answers in a row are missing, and the last
+ * spot checks have been counted by its drift detector: the second block of
+ * 64 is open, with one disagreement and one spot check without an answer in
+ * it, and the first blocks of 512 and 4,096, with more. Three requests
+ * wait: a spot check the proof has moved on without, which the detector
+ * counted without an answer as its 61st; a request that waits for its
+ * answer; and behind that a spot check with its answer, which has no number
+ * (its turn has not come). Seven answers in a row are missing, and the last
  * answer that arrived did so when request 6 was the next to be asked. The
  * policy is set by hand: the decoder must find the same. */
 static gate *golden_score_gate(void) {
@@ -1343,7 +1360,6 @@ static gate *golden_score_gate(void) {
     o->serv_score = 0.03125;
     o->serv_gen = 3;
     o->result = 1;
-    o->spot = 70;
     gateObsLink(g, o);
 
     g->stats = (gateCounters){
@@ -1357,21 +1373,25 @@ static gate *golden_score_gate(void) {
 /* The classifier of the second reference blob: three labels (one with a
  * stricter error rate, one deferred), paused, generation 5 serving and
  * generation 7 being tested. The candidate has a paired table and has
- * missed five requests; the serving generation has asked 600 spot checks
+ * missed five requests; the serving generation has counted 600 spot checks
  * of its second label, so that blocks of all three lengths are open at
- * different places, each with disagreements and lost answers of its own.
- * Six requests wait: one kept for training from before any snapshot, one
- * the proof has moved on without, an unanswered piece of evidence, an
- * answered spot check behind it, one recorded while paused, and a spot
- * check of a generation that is gone, kept for training. The last answer
+ * different places, each with disagreements and spot checks without an
+ * answer of its own. Seven requests wait: one kept for training from before
+ * any snapshot; one the proof has moved on without (proof for the candidate
+ * only: no spot check, no number); a spot check of the second label that
+ * the proof has moved on without, counted as the 599th of its detector; an
+ * unanswered piece of evidence; an answered spot check behind it (its turn
+ * has not come: no number); one recorded while paused; and a spot check
+ * that a generation that is gone had counted without an answer, under a
+ * number that means nothing to the detectors of today. The last answer
  * arrived when request 4 was the next to be asked. Without 'requests'
  * nothing waits. */
 static gate *golden_classifier_gate(int requests) {
     static const char *const labels[] = {"spam", "ham", "h\xc3\xa9llo \xe2\x9c\x93"};
     static const size_t lens[] = {4, 3, 10};
     static const uint32_t idx2[] = {3, 4000}, idx3[] = {7, 8190}, idx5[] = {5, 100, 8191};
-    static const uint32_t idx9[] = {0}, idx10[] = {9};
-    static const float val2[] = {1.0f, -1.0f}, val3[] = {0.5f, 1.5f};
+    static const uint32_t idx4[] = {4095}, idx9[] = {0}, idx10[] = {9};
+    static const float val2[] = {1.0f, -1.0f}, val3[] = {0.5f, 1.5f}, val4[] = {2.5f};
     static const float val5[] = {1.0f, -0.5f, 0.25f}, val9[] = {-2.0f}, val10[] = {0.75f};
     gateConfig cfg;
     char err[160] = "";
@@ -1475,6 +1495,17 @@ static gate *golden_classifier_gate(int requests) {
         o->serv_gen = 5;
         set_clues(&o->x, 2, idx3, val3);
         gateObsLink(g, o);
+        o = new_request(4, 1700000100000ll, GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT |
+                                            GATE_OBS_SERV | GATE_OBS_PROVISIONAL);
+        o->cand_label = 1;
+        o->serv_label = 1;
+        o->cand_score = 0.6875;
+        o->serv_score = 0.984375;
+        o->cand_gen = 7;
+        o->serv_gen = 5;
+        o->spot = 599;
+        set_clues(&o->x, 1, idx4, val4);
+        gateObsLink(g, o);
         o = new_request(5, 1700000110000ll, GATE_OBS_AUDIT | GATE_OBS_CAND | GATE_OBS_SERV);
         o->cand_label = 1;
         o->serv_label = 0;
@@ -1493,7 +1524,6 @@ static gate *golden_classifier_gate(int requests) {
         o->cand_gen = 7;
         o->serv_gen = 5;
         o->result = 2;
-        o->spot = 599;
         gateObsLink(g, o);
         o = new_request(9, 1700000123456ll, GATE_OBS_WOULD_ACCEPT);
         o->cand_label = 2;
@@ -1504,7 +1534,8 @@ static gate *golden_classifier_gate(int requests) {
         o->serv_gen = 5;
         set_clues(&o->x, 1, idx9, val9);
         gateObsLink(g, o);
-        o = new_request(10, 1700000123456ll, GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT);
+        o = new_request(10, 1700000123456ll, GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT |
+                                             GATE_OBS_SERV | GATE_OBS_PROVISIONAL);
         o->cand_label = 1;
         o->serv_label = 1;
         o->cand_score = 0.8125;
@@ -1524,9 +1555,10 @@ static gate *golden_classifier_gate(int requests) {
     return g;
 }
 
-/* The gate of the third reference blob: a score gate whose answers stopped
- * arriving. It holds no generation. Three requests wait: one the proof had
- * moved on without before the generation it was proof for was dropped, and
+/* The gate of the third reference blob: a score gate that could no longer
+ * be checked. It holds no generation. Three requests wait: a spot check the
+ * proof had moved on without, counted without an answer as the 17th of its
+ * detector before the generation it was a spot check of was dropped, and
  * two recorded while blind so that there is an id to answer. The last
  * answer arrived when the second of them was the next to be asked. */
 static gate *golden_blind_gate(void) {
@@ -1552,9 +1584,11 @@ static gate *golden_blind_gate(void) {
     g->answer_mark = 0x123456700ull;
 
     g->next_seq = 0x123456789ull;
-    o = new_request(0x123456000ull, 86350000, GATE_OBS_CAND | GATE_OBS_PROVISIONAL);
-    o->cand_score = 0.9375;
-    o->cand_gen = 4;
+    o = new_request(0x123456000ull, 86350000, GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT |
+                                              GATE_OBS_SERV | GATE_OBS_PROVISIONAL);
+    o->serv_score = 0.9375;
+    o->serv_gen = 4;
+    o->spot = 17;
     gateObsLink(g, o);
     gateObsLink(g, new_request(0x123456700ull, 86399000, GATE_OBS_AUDIT));
     gateObsLink(g, new_request(0x123456788ull, 86400000, 0));
@@ -1643,11 +1677,11 @@ TEST(reference_score_gate) {
         CHECK(d->serving->paired[0] == 9 && d->serving->paired[1] == 4);
         CHECK(d->serving->paired[2] == 4 && d->serving->paired[3] == 1);
         CHECK(d->serving->paired[4] == 0 && d->serving->paired[31] == 0);
-        CHECK(drift->asked == 70 && drift->errors == 3);
+        CHECK(drift->counted == 70 && drift->errors == 3);
         CHECK(drift->wrong[0] == 1 && drift->wrong[1] == 2 && drift->wrong[2] == 2);
-        CHECK(drift->lost[0] == 1 && drift->lost[1] == 2 && drift->lost[2] == 3);
-        /* Of 70 spot checks, six are in the second block of 64, and all of
-         * them in the first block of 512 and of 4,096. */
+        CHECK(drift->late[0] == 1 && drift->late[1] == 2 && drift->late[2] == 3);
+        /* Of 70 spot checks counted, six are in the second block of 64, and
+         * all of them in the first block of 512 and of 4,096. */
         CHECK_EQ_INT(gateDriftOpen(drift, 0), 6);
         CHECK_EQ_INT(gateDriftOpen(drift, 1), 70);
         CHECK_EQ_INT(gateDriftOpen(drift, 2), 70);
@@ -1665,11 +1699,13 @@ TEST(reference_score_gate) {
         CHECK(late != NULL && late == d->oldest && late->enext == NULL);
         CHECK(late && late->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV |
                                       GATE_OBS_PROVISIONAL));
+        /* Only the request the proof has moved on without carries the
+         * number the detector counted it under. */
         CHECK(late && late->serv_score == 0.75 && late->result == -1 && late->spot == 61);
         CHECK(head != NULL && head == d->ehead && head->enext == d->etail && head->spot == 0);
         CHECK(gateFindObservation(d, 8) == d->newest && d->newest == d->etail);
         CHECK_EQ_INT(d->newest->result, 1);
-        CHECK_EQ_INT(d->newest->spot, 70);
+        CHECK_EQ_INT(d->newest->spot, 0);
         CHECK(d->newest->serv_score == 0.03125);
         /* The bar is log(3 * 4) + log(1 * 32) - log(0.01); the widest
          * region is proven, so the gate answers from score 0 up. */
@@ -1689,13 +1725,13 @@ TEST(reference_classifier_gate) {
                               GOLDEN_CLASSIFIER_NOW, GOLDEN_CLASSIFIER_COUNTERS);
 
     /* 8 + config 97 + ledger 62 + trainer 1 + 98324 + two generations of
-     * 1 + 72 + 98324 + 3 * (32 * 64 + 40) + 12 + six requests of 76 with
-     * nine clues of 8 + counters 120, a model being 8 + 3 * 8192 * 4 +
+     * 1 + 72 + 98324 + 3 * (32 * 64 + 40) + 12 + seven requests of 76 with
+     * ten clues of 8 + counters 120, a model being 8 + 3 * 8192 * 4 +
      * 3 * 4. */
-    CHECK_EQ_INT(GOLDEN_CLASSIFIER_BYTES, 308474);
+    CHECK_EQ_INT(GOLDEN_CLASSIFIER_BYTES, 308558);
     if (d != NULL) {
         const gateObs *late = gateFindObservation(d, 3), *head = gateFindObservation(d, 5);
-        const gateObs *stale = gateFindObservation(d, 10);
+        const gateObs *spot = gateFindObservation(d, 4), *stale = gateFindObservation(d, 10);
         const gateGeneration *c = d->candidate, *s = d->serving;
 
         CHECK_EQ_INT(d->cfg.nclasses, 3);
@@ -1730,45 +1766,64 @@ TEST(reference_classifier_gate) {
         CHECK(s->paired[0] == 0 && s->paired[32] == 6 && s->paired[33] == 0);
         CHECK_EQ_INT(s->regions[32 + 7].n, 73);
         /* The drift detectors, one for each label. Of the 600 spot checks
-         * of the second label, 24 are in the block of 64 now open (the
-         * tenth), 88 in the second block of 512 and all in the first of
-         * 4,096. */
-        CHECK(s->drift[0].asked == 2 && s->drift[0].errors == 0 && s->drift[0].wrong[2] == 0);
-        CHECK(s->drift[1].asked == 600 && s->drift[1].errors == 9);
+         * counted for the second label, 24 are in the block of 64 now open
+         * (the tenth), 88 in the second block of 512 and all in the first
+         * of 4,096. */
+        CHECK(s->drift[0].counted == 2 && s->drift[0].errors == 0 && s->drift[0].wrong[2] == 0);
+        CHECK(s->drift[1].counted == 600 && s->drift[1].errors == 9);
         CHECK(s->drift[1].wrong[0] == 1 && s->drift[1].wrong[1] == 2 && s->drift[1].wrong[2] == 3);
-        CHECK(s->drift[1].lost[0] == 4 && s->drift[1].lost[1] == 5 && s->drift[1].lost[2] == 6);
-        CHECK(s->drift[2].asked == 0 && s->drift[2].lost[2] == 0);
-        CHECK(c->drift[1].asked == 0 && c->drift[1].wrong[0] == 0);
+        CHECK(s->drift[1].late[0] == 4 && s->drift[1].late[1] == 5 && s->drift[1].late[2] == 6);
+        CHECK(s->drift[2].counted == 0 && s->drift[2].late[2] == 0);
+        CHECK(c->drift[1].counted == 0 && c->drift[1].wrong[0] == 0);
         CHECK_EQ_INT(gateDriftOpen(&s->drift[1], 0), 24);
         CHECK_EQ_INT(gateDriftOpen(&s->drift[1], 1), 88);
         CHECK_EQ_INT(gateDriftOpen(&s->drift[1], 2), 600);
-        CHECK_EQ_INT(d->npending, 6);
-        CHECK_EQ_INT(d->pending_bytes, 6 * sizeof(gateObs) + 9 * 8);
+        CHECK_EQ_INT(d->npending, 7);
+        CHECK_EQ_INT(d->pending_bytes, 7 * sizeof(gateObs) + 10 * 8);
         CHECK_EQ_INT(d->newest->seq, 10);
         CHECK(d->newest->prev->seq == 9 && d->newest->prev->x.val[0] == -2.0f);
-        /* The spot check of a generation that is gone: its number means
-         * nothing to the detectors of today, and stays what it was. */
+        /* The spot check the proof has moved on without: it carries the
+         * number the detector of its label (the second) counted it under,
+         * for the day its answer arrives. */
+        CHECK(spot != NULL && spot->spot == 599 && spot->result == -1);
+        CHECK(spot && spot->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV |
+                                      GATE_OBS_PROVISIONAL));
+        CHECK(spot && spot->cand_gen == 7 && spot->serv_gen == 5);
+        CHECK(spot && spot->cand_label == 1 && spot->serv_label == 1);
+        CHECK(spot && spot->cand_score == 0.6875 && spot->serv_score == 0.984375);
+        CHECK(spot && spot->created_ms == 1700000100000ll);
+        CHECK(spot && spot->x.n == 1 && spot->x.idx[0] == 4095 && spot->x.val[0] == 2.5f);
+        /* The one of a generation that is gone: its number means nothing
+         * to the detectors of today, and stays what it was. */
         CHECK(stale != NULL && stale == d->newest && stale->spot == 0x0102030405ull);
-        CHECK(stale && stale->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT));
+        CHECK(stale && stale->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV |
+                                        GATE_OBS_PROVISIONAL));
         CHECK(stale && stale->cand_gen == 6 && stale->serv_gen == 4 && stale->result == -1);
         CHECK(stale && stale->cand_label == 1 && stale->serv_label == 1);
         CHECK(stale && stale->cand_score == 0.8125 && stale->serv_score == 0.90625);
         CHECK(stale && stale->x.n == 1 && stale->x.idx[0] == 9 && stale->x.val[0] == 0.75f);
-        CHECK_EQ_INT(gateFindObservation(d, 6)->spot, 599);
+        /* Nothing else has a number: not the request the proof has moved
+         * on without that is no spot check, not the answered spot check
+         * whose turn has not come, not the one recorded while paused. */
         CHECK(late && head && late->spot == 0 && head->spot == 0);
+        CHECK_EQ_INT(gateFindObservation(d, 6)->spot, 0);
+        CHECK_EQ_INT(gateFindObservation(d, 9)->spot, 0);
+        CHECK_EQ_INT(gateFindObservation(d, 2)->spot, 0);
 
         /* What is not stored. The queue of evidence is the unanswered
-         * request and the answered one behind it; the request the proof
-         * has moved on without keeps its clues for the day its label
-         * arrives, and is not in the queue. */
+         * request and the answered one behind it; the requests the proof
+         * has moved on without keep their clues for the day their labels
+         * arrive, and are not in the queue. */
         CHECK_EQ_INT(d->nevidence, 2);
         CHECK_EQ_INT(d->nanswered, 1);
-        CHECK_EQ_INT(gateUnanswered(d), 5);
+        CHECK_EQ_INT(gateUnanswered(d), 6);
         CHECK(head != NULL && head == d->ehead && head->x.n == 3);
         CHECK(head && head->x.idx[2] == 8191 && head->x.val[1] == -0.5f);
         CHECK(head && head->cand_score == 0.75 && head->serv_score == 0.5);
         CHECK(head && head->enext == d->etail && d->etail->seq == 6 && d->etail->result == 2);
-        CHECK(late != NULL && late->enext == NULL && late->next == head);
+        CHECK(late != NULL && late->enext == NULL && late->next == spot);
+        CHECK(spot != NULL && spot->enext == NULL && spot->next == head);
+        CHECK(stale != NULL && stale->enext == NULL && d->etail != stale);
         CHECK(late && late->flags == (GATE_OBS_AUDIT | GATE_OBS_CAND | GATE_OBS_PROVISIONAL));
         CHECK(late && late->x.n == 2 && late->x.idx[1] == 8190 && late->x.val[1] == 1.5f);
         CHECK(late && late->cand_score == 0.625 && late->serv_score == 0.53125);
@@ -1827,10 +1882,15 @@ TEST(reference_blind_gate) {
         CHECK(d->answer_mark == 0x123456700ull);
         CHECK_EQ_INT(count_waiting(d).before, 1);
         CHECK_EQ_INT(d->npending, 3);
-        CHECK(late && late->seq == 0x123456000ull && late->cand_gen == 4 && late->spot == 0);
-        CHECK(late && late->flags == (GATE_OBS_CAND | GATE_OBS_PROVISIONAL));
-        CHECK(late && late->cand_score == 0.9375 && late->created_ms == 86350000);
+        /* The spot check of the generation that went when the gate could
+         * no longer be checked: it keeps its id and its number. */
+        CHECK(late && late->seq == 0x123456000ull && late->serv_gen == 4 && late->spot == 17);
+        CHECK(late && late->cand_gen == 0 && late->cand_score == 0.0);
+        CHECK(late && late->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV |
+                                      GATE_OBS_PROVISIONAL));
+        CHECK(late && late->serv_score == 0.9375 && late->created_ms == 86350000);
         CHECK(late && late->next && late->next->flags == GATE_OBS_AUDIT);
+        CHECK(late && late->next && late->next->spot == 0 && d->newest->spot == 0);
         CHECK(d->newest->seq == 0x123456788ull && d->newest->flags == 0);
         CHECK_EQ_INT(d->stats.missing, 96);
         CHECK_EQ_INT(d->stats.dropped, 12);
@@ -1957,16 +2017,16 @@ TEST(digest_fields) {
     DIGEST_CASE(ref, 0, g->candidate->paired[3]++);
     DIGEST_CASE(ref, 0, g->candidate->paired[95] = 1);
     DIGEST_CASE(ref, 0, g->serving->paired[32] = 0);
-    DIGEST_CASE(ref, 0, g->serving->drift[1].asked++);
+    DIGEST_CASE(ref, 0, g->serving->drift[1].counted++);
     DIGEST_CASE(ref, 0, g->serving->drift[1].errors++);
-    DIGEST_CASE(ref, 0, g->serving->drift[0].asked = 0);
-    DIGEST_CASE(ref, 0, g->candidate->drift[2].asked = 1);
+    DIGEST_CASE(ref, 0, g->serving->drift[0].counted = 0);
+    DIGEST_CASE(ref, 0, g->candidate->drift[2].counted = 1);
     for (int s = 0; s < GATE_DRIFT_SCALES; s++) {
         DIGEST_CASE(ref, 0, g->serving->drift[1].wrong[s]++);
-        DIGEST_CASE(ref, 0, g->serving->drift[1].lost[s]--);
-        DIGEST_CASE(ref, 0, g->serving->drift[0].lost[s] = 1);
+        DIGEST_CASE(ref, 0, g->serving->drift[1].late[s]--);
+        DIGEST_CASE(ref, 0, g->serving->drift[0].late[s] = 1);
     }
-    DIGEST_CASE(ref, 0, gateFindObservation(g, 6)->spot--);
+    DIGEST_CASE(ref, 0, gateFindObservation(g, 4)->spot--);
     DIGEST_CASE(ref, 0, gateFindObservation(g, 10)->spot = 0);
     DIGEST_CASE(ref, 0, gateFindObservation(g, 9)->spot = 1);
     gateFree(ref);
@@ -2055,11 +2115,13 @@ TEST(score_active) {
 
     CHECK(gateState(g) == GATE_STATE_ACTIVE);
     CHECK(g->candidate == NULL && g->serving->policy[0] >= 0);
-    /* Every spot check that was asked has been answered (and was counted
-     * when its answer arrived), or still waits for its answer. */
+    /* Every spot check that was asked has had its turn with its answer in
+     * (the detector counted it then, and it is an answered spot check), or
+     * still waits for its turn: the detector has not heard of those. */
     CHECK(g->serving->audits >= 5);
-    CHECK_EQ_INT(g->serving->drift[0].asked, g->serving->audits + (uint64_t)w.spots);
-    CHECK_EQ_INT(g->serving->drift[0].asked, g->stats.audited);
+    CHECK_EQ_INT(g->serving->drift[0].counted, g->serving->audits);
+    CHECK_EQ_INT(g->stats.audited, g->serving->drift[0].counted + (uint64_t)w.spots);
+    CHECK(w.late == 0 && w.stale == 0);
     CHECK(g->stats.accepted > 0 && g->stats.audited > 0 && g->stats.promotions == 1);
     CHECK(gateCoverage(g) > 0.0 && gateCoverage(g) < 1.0);
     CHECK(w.unanswered == 1 && w.answered == 2 && w.provisional == 0);
@@ -2440,8 +2502,9 @@ TEST(score_provisional) {
 }
 
 /* A request the proof has moved on without outlives the generation it was
- * proof for: here a drift alarm drops it. The request waits on, for
- * nothing; when its time is up it is dropped, not missed. */
+ * proof for: here a drift alarm drops it. The request waits on; when its
+ * time is up it is a missing answer (proof was applied without it), but it
+ * starts no run. */
 TEST(score_provisional_for_nothing) {
     gate *g = new_gate(GATE_KIND_SCORE, 0), *copy;
     sim s = {8, g->now_ms, 0};
@@ -2471,8 +2534,8 @@ TEST(score_provisional_for_nothing) {
         dropped = copy->stats.dropped;
         gateMaintain(copy, o->created_ms + SIM_TIMEOUT);
         CHECK(gateFindObservation(copy, late) == NULL);
-        CHECK_EQ_INT(copy->stats.missing, missing);
-        CHECK_EQ_INT(copy->stats.dropped, dropped + 1);
+        CHECK_EQ_INT(copy->stats.missing, missing + 1);
+        CHECK_EQ_INT(copy->stats.dropped, dropped);
         CHECK_EQ_INT(copy->missing_run, 0);
     }
     gateFree(copy);
@@ -2731,9 +2794,47 @@ TEST(score_answer_mark) {
 
 /* ------------------------------- Spot checks -----------------------------
  * The states of gate_core.h's DRIFT paragraph and of the drift detector of
- * gate_stats.h: spot checks are numbered when they are asked, cut into
- * blocks of 64, 512 and 4,096, and a disagreement or a lost answer counts
- * in the blocks of its spot check that are still open. */
+ * gate_stats.h, as CHANGES.md section 10 has them. The detector of a row
+ * takes the spot checks of the serving generation in the order they were
+ * asked, each when its turn comes as proof: right or wrong if its answer
+ * is in, and without an answer if proof moves on without it (it has kept
+ * answered requests waiting for a quarter of the feedback timeout) or if
+ * its time is up. It cuts them into blocks of 64, 512 and 4,096. A spot
+ * check that was counted without an answer waits on and carries the number
+ * it was counted under; when its answer arrives after all it is set right
+ * in the blocks of that number that are still open. A spot check whose
+ * turn has not come has not been counted and has no number: a copy must
+ * count it when the original does, and under the same number.
+ *
+ * With ALPHA 0.2 the two alternatives of the detector are error rates of
+ * 0.4 and 0.6: a disagreement multiplies its two likelihood ratios by 2
+ * and by 3, any other spot check by 0.75 and by 0.5. The statistic of a
+ * block is their average; the alarm is at 1,000, and at 1e9 when the spot
+ * checks that were counted without an answer are taken for disagreements.
+ * (The numbers below follow from these rules by hand; they were checked
+ * with exact fractions by a model of the rules that never runs the code.) */
+
+/* What these tests look at in the generation that serves and in the drift
+ * detector of its first row, looked up again at every check: a generation
+ * that was withdrawn when it should not have been must show as failed
+ * checks, not as a crash (an empty generation and an empty detector stand
+ * in for it). */
+static const gateGeneration no_generation;
+static const gateDrift no_detector;
+
+#define SERVING(g) ((g)->serving ? (const gateGeneration *)(g)->serving : &no_generation)
+#define DETECTOR(g) ((g)->serving ? (const gateDrift *)&(g)->serving->drift[0] : &no_detector)
+
+/* 1 if the open blocks of a detector (of 64, of 512 and of 4,096 spot
+ * checks) hold this many disagreements ... */
+static int holds_wrong(const gateDrift *d, uint32_t in64, uint32_t in512, uint32_t in4096) {
+    return d->wrong[0] == in64 && d->wrong[1] == in512 && d->wrong[2] == in4096;
+}
+
+/* ... and this many spot checks that were counted without an answer. */
+static int holds_late(const gateDrift *d, uint32_t in64, uint32_t in512, uint32_t in4096) {
+    return d->late[0] == in64 && d->late[1] == in512 && d->late[2] == in4096;
+}
 
 /* A score gate that answers, by the shortest way: right guesses with a
  * score of 0.9, each answered at once, until generation 1 has proven its
@@ -2764,233 +2865,560 @@ static gate *score_answering(int64_t timeout) {
 }
 
 /* A spot check of a score gate that answers: score 0.5 and a draw below
- * AUDIT (0.3). Returns its id. */
+ * AUDIT (0.3). It gets no number when it is asked: the detector hears of
+ * it when its turn comes. Returns its id. */
 static uint64_t ask_spot_check(gate *g, int64_t now) {
     uint64_t id = ask_score(g, now, 0.5, 0.1);
     const gateObs *o = gateFindObservation(g, id);
 
-    MUST(o != NULL && o->spot != 0);
-    MUST(o != NULL && o->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV));
+    MUST(o != NULL && o->spot == 0);
+    MUST(o != NULL && o->flags == SPOT_CHECK);
     return id;
 }
 
-/* 600 spot checks, so that blocks of all three lengths are open at
- * different places: the tenth block of 64 holds spot checks 577 to 600,
- * the second block of 512 holds 513 to 600, the first of 4,096 all of
- * them. Three answers disagree (spot checks 10, 520 and 590) and four are
- * lost (2, 5, 530 and 595), each reported after all 600 were asked: a
- * disagreement or lost answer counts in the blocks of its spot check that
- * are still open then. The last three spot checks still wait. */
+/* The number a waiting request carries: the one a detector counted it
+ * under without its answer, 0 if it was not counted. NOT_WAITING if the
+ * request does not wait. */
+#define NOT_WAITING (~0ull)
+
+static uint64_t number_of(const gate *g, uint64_t id) {
+    const gateObs *o = gateFindObservation(g, id);
+
+    return o ? o->spot : NOT_WAITING;
+}
+
+/* 600 spot checks of a gate whose feedback timeout is a minute, so that
+ * proof waits a quarter of a minute for a late answer. The first 597 are
+ * asked one millisecond apart; all but seven are answered at once, and
+ * their cheap results were right. The second gets no answer and everything
+ * behind it waits, answered or not: only the first has had its turn
+ * ('stage' 1).
+ * Half a minute later three more are asked (2). By then proof has moved on
+ * without the seven: the detector has counted them without an answer,
+ * under the numbers 2, 5, 10, 520, 530, 590 and 595, and between them the
+ * 590 that had their answers. With 597 counted, the tenth block of 64
+ * (spot checks 577 to 640) holds 21 of them, the second block of 512 (513
+ * to 1,024) holds 85 and the first block of 4,096 all of them: blocks of
+ * all three lengths are open at different places.
+ * Then the answers of 10, 520 and 590 arrive after all, and disagree (3):
+ * four spot checks still wait under their numbers, and the open blocks of
+ * all three lengths hold disagreements and spot checks without an answer.
+ * A minute after spot check 595 was asked the other four are given up (4).
+ * The last three still wait for their turn, and have not been counted. */
 static gate *score_with_spot_checks(int stage, uint64_t *id) {
     gate *g = score_answering(60000);
     int64_t t1 = g->created_ms + 1000, t2 = t1 + 30000;
 
-    /* 597 spot checks one millisecond apart; all but seven are answered
-     * at once, and their cheap results were right. */
     for (int i = 1; i <= 597; i++) {
         id[i] = ask_spot_check(g, t1 + i);
         if (i == 2 || i == 5 || i == 10 || i == 520 || i == 530 || i == 590 || i == 595) continue;
         MUST(gateLearn(g, t1 + i, g->epoch, id[i], 1) == 1);
     }
     if (stage < 2) return g;
-    /* Half a minute later (proof waits a quarter of a minute for a late
-     * answer) three more are asked. */
     for (int i = 598; i <= 600; i++) id[i] = ask_spot_check(g, t2);
     if (stage < 3) return g;
-    /* Three of the late answers arrive, and disagree; and a minute after
-     * spot check 595 was asked the other four are given up. */
     MUST(gateLearn(g, t2 + 1, g->epoch, id[10], 0) == 1);
     MUST(gateLearn(g, t2 + 1, g->epoch, id[520], 0) == 1);
     MUST(gateLearn(g, t2 + 1, g->epoch, id[590], 0) == 1);
+    if (stage < 4) return g;
     gateMaintain(g, t1 + 595 + 60000);
     return g;
 }
 
 TEST(score_spot_checks) {
+    static const int late[] = {2, 5, 10, 520, 530, 590, 595};
     uint64_t id[601], first;
     gate *g = score_with_spot_checks(1, id), *copy;
     int64_t t1 = g->created_ms + 1000, t2 = t1 + 30000;
-    const gateDrift *d;
+    const gateObs *o;
+    int numbered = 0;
     waiting w;
 
     first = id[1];
     CHECK_EQ_INT(first, 36);
-    d = &g->serving->drift[0];
     w = count_waiting(g);
-    CHECK_EQ_INT(gateFindObservation(g, id[2])->spot, 2);
-    CHECK_EQ_INT(gateFindObservation(g, id[595])->spot, 595);
-    CHECK_EQ_INT(d->asked, 597);
-    CHECK(d->errors == 0 && d->wrong[2] == 0 && d->lost[2] == 0);
-    /* An answered spot check is counted when its answer arrives, though
-     * as proof it waits for its turn: everything after the second waits. */
-    CHECK_EQ_INT(g->serving->audits, 590);
-    CHECK_EQ_INT(g->serving->audit_errors, 0);
+    /* The first spot check was answered at once and nothing older waited:
+     * its turn came, and it is the one spot check the detector has
+     * counted. The second holds up the other 595, answered or not: none of
+     * them has been counted (neither by the detector nor as an answered
+     * spot check), and none has a number. */
+    CHECK_EQ_INT(DETECTOR(g)->counted, 1);
+    CHECK(DETECTOR(g)->errors == 0 && DETECTOR(g)->wrong[2] == 0 && DETECTOR(g)->late[2] == 0);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 0), 1);
+    CHECK_EQ_INT(SERVING(g)->audits, 1);
+    CHECK_EQ_INT(SERVING(g)->audit_errors, 0);
     CHECK_EQ_INT(g->nanswered, 589);
     CHECK_EQ_INT(g->npending, 596);
-    CHECK(w.spots == 7 && w.unanswered == 7 && w.answered == 589 && w.provisional == 0);
-    CHECK_EQ_INT(g->serving->samples, 35 + 1);
+    CHECK(w.spots == 596 && w.unanswered == 7 && w.answered == 589);
+    CHECK(w.provisional == 0 && w.late == 0 && w.stale == 0);
+    for (o = g->oldest; o; o = o->next) numbered += o->spot != 0;
+    CHECK_EQ_INT(numbered, 0);
+    CHECK_EQ_INT(SERVING(g)->samples, 35 + 1);
+    CHECK_EQ_INT(g->stats.audited, 597);
+    /* Proof waits for the answer of the second, asked at t1 + 2, for a
+     * quarter of a minute. */
+    CHECK_EQ_INT(gateMaintenanceDue(g, t1 + 2 + 15000 - 1), 0);
+    CHECK_EQ_INT(gateMaintenanceDue(g, t1 + 2 + 15000), 1);
     CHECK(check_copy(g));
+
+    /* A copy counts the spot checks that wait when the original would,
+     * and as the original would. At that moment proof moves on without
+     * the second, which becomes number 2 of the detector, and the third
+     * and the fourth have their turn. The fifth is three milliseconds
+     * younger: it still holds up the rest. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL) {
+        gateMaintain(copy, t1 + 2 + 15000 - 1);
+        CHECK_EQ_INT(DETECTOR(copy)->counted, 1);
+        gateMaintain(copy, t1 + 2 + 15000);
+        CHECK(DETECTOR(copy)->counted == 4 && DETECTOR(copy)->errors == 0);
+        CHECK(holds_late(DETECTOR(copy), 1, 1, 1));
+        CHECK_EQ_INT(number_of(copy, id[2]), 2);
+        CHECK_EQ_INT(number_of(copy, id[3]), NOT_WAITING);
+        CHECK_EQ_INT(number_of(copy, id[5]), 0);
+        CHECK_EQ_INT(SERVING(copy)->audits, 3);
+        CHECK(SERVING(copy)->samples == 35 + 4 && SERVING(copy)->errors == 1);
+        CHECK_EQ_INT(copy->npending, 594);
+        CHECK(check_copy(copy));
+        gateFree(copy);
+    }
 
     /* Half a minute later three more are asked: proof has moved on
      * without the seven. */
     gateFree(g);
     g = score_with_spot_checks(2, id);
-    d = &g->serving->drift[0];
     w = count_waiting(g);
-    CHECK(w.provisional == 7 && w.unanswered == 3 && w.answered == 0 && w.spots == 10);
-    CHECK_EQ_INT(g->serving->samples, 35 + 597);
-    CHECK_EQ_INT(g->serving->errors, 7);
-    CHECK_EQ_INT(d->asked, 600);
+    CHECK(w.provisional == 7 && w.late == 7 && w.unanswered == 3 && w.answered == 0);
+    CHECK(w.spots == 3 && w.stale == 0);
+    /* As proof each of the seven is a wrong guess for now. */
+    CHECK_EQ_INT(SERVING(g)->samples, 35 + 597);
+    CHECK_EQ_INT(SERVING(g)->errors, 7);
+    /* To the detector they are spot checks without an answer: 590 and 595
+     * in the open block of 64, those and 520 and 530 in the open block of
+     * 512, all seven in the block of 4,096. Nothing is known to disagree. */
+    CHECK(DETECTOR(g)->counted == 597 && DETECTOR(g)->errors == 0);
+    CHECK(holds_wrong(DETECTOR(g), 0, 0, 0));
+    CHECK(holds_late(DETECTOR(g), 2, 4, 7));
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 0), 21);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 1), 85);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 2), 597);
+    /* Each of the seven carries the number it was counted under: its
+     * place among the spot checks in the order they were asked. The three
+     * that were asked last have none. */
+    for (size_t i = 0; i < COUNTOF(late); i++) CHECK_EQ_INT(number_of(g, id[late[i]]), late[i]);
+    for (int i = 598; i <= 600; i++) CHECK_EQ_INT(number_of(g, id[i]), 0);
+    /* The answered spot checks: the 590 whose turn came with an answer. */
+    CHECK_EQ_INT(SERVING(g)->audits, 590);
+    CHECK_EQ_INT(SERVING(g)->audit_errors, 0);
+    CHECK(gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
     CHECK(check_copy(g));
 
-    /* Three of the late answers arrive, and disagree. Spot check 10 is in
-     * blocks of 64 and of 512 that have ended; 520 in a block of 64 that
-     * has ended; 590 in three open blocks. */
+    /* Three of the late answers arrive, and disagree. Spot check 10 was
+     * counted in blocks of 64 and of 512 that have ended; 520 in a block
+     * of 64 that has ended; 590 in three open blocks. In each block that
+     * is still open the spot check is no longer one without an answer: it
+     * is a disagreement. */
     CHECK_EQ_INT(gateLearn(g, t2 + 1, g->epoch, id[10], 0), 1);
-    CHECK(d->wrong[0] == 0 && d->wrong[1] == 0 && d->wrong[2] == 1);
+    CHECK(holds_wrong(DETECTOR(g), 0, 0, 1));
+    CHECK(holds_late(DETECTOR(g), 2, 4, 6));
     CHECK_EQ_INT(gateLearn(g, t2 + 1, g->epoch, id[520], 0), 1);
-    CHECK(d->wrong[0] == 0 && d->wrong[1] == 1 && d->wrong[2] == 2);
+    CHECK(holds_wrong(DETECTOR(g), 0, 1, 2));
+    CHECK(holds_late(DETECTOR(g), 2, 3, 5));
     CHECK_EQ_INT(gateLearn(g, t2 + 1, g->epoch, id[590], 0), 1);
-    CHECK(d->wrong[0] == 1 && d->wrong[1] == 2 && d->wrong[2] == 3);
-    CHECK_EQ_INT(d->errors, 3);
-    CHECK_EQ_INT(g->serving->audits, 593);
-    CHECK_EQ_INT(g->serving->audit_errors, 3);
+    CHECK(holds_wrong(DETECTOR(g), 1, 2, 3));
+    CHECK(holds_late(DETECTOR(g), 1, 2, 4));
+    CHECK(DETECTOR(g)->counted == 597 && DETECTOR(g)->errors == 3);
+    /* An answered spot check is counted as one when the answer of a late
+     * one arrives, too. As proof the three stay the wrong guesses they
+     * were taken for. */
+    CHECK_EQ_INT(SERVING(g)->audits, 593);
+    CHECK_EQ_INT(SERVING(g)->audit_errors, 3);
+    CHECK_EQ_INT(SERVING(g)->errors, 7);
     CHECK_EQ_INT(g->answer_mark, first + 600);
-    CHECK(check_copy(g));
-
-    /* A minute after spot check 595 was asked the other four are given
-     * up: 2 and 5 count in the block of 4,096 only, 530 also in the block
-     * of 512, 595 in all three. They were asked before the last answer
-     * arrived, so they are lost answers and no run of missing ones. */
-    gateMaintain(g, t1 + 595 + 60000);
+    CHECK_EQ_INT(g->npending, 7);
     w = count_waiting(g);
-    CHECK(d->lost[0] == 1 && d->lost[1] == 2 && d->lost[2] == 4);
-    CHECK(d->wrong[0] == 1 && d->wrong[1] == 2 && d->wrong[2] == 3);
-    CHECK(d->asked == 600 && d->errors == 3);
-    CHECK_EQ_INT(gateDriftOpen(d, 0), 24);
-    CHECK_EQ_INT(gateDriftOpen(d, 1), 88);
-    CHECK_EQ_INT(gateDriftOpen(d, 2), 600);
-    CHECK_EQ_INT(g->stats.missing, 4);
-    CHECK_EQ_INT(g->missing_run, 0);
-    CHECK(!g->blind && gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
-    CHECK_EQ_INT(g->serving->audits, 593);
-    CHECK_EQ_INT(g->serving->samples, 35 + 597);
-    CHECK_EQ_INT(g->serving->errors, 7);
-    /* A score of 0.5 lies in regions 0 to 3 (thresholds 1 - 0.002^(t/31):
-     * 0.4520 for t = 3, 0.5515 for t = 4). */
-    CHECK(g->serving->regions[3].n == 35 + 597 && g->serving->regions[3].errors == 7);
-    CHECK(g->serving->regions[4].n == 35 && g->serving->regions[4].errors == 0);
-    CHECK_EQ_INT(g->stats.audited, 600);
-    CHECK_EQ_INT(g->stats.requests, 635);
-    CHECK_EQ_INT(g->npending, 3);
-    CHECK(w.spots == 3 && w.unanswered == 3 && w.provisional == 0 && w.before == 3);
-    CHECK(g->oldest && g->oldest->spot == 598 && g->newest->spot == 600);
+    CHECK(w.provisional == 4 && w.late == 4 && w.spots == 3 && w.stale == 0);
     CHECK(check_copy(g));
     /* (The same state, built in one go for the tests further down.) */
     copy = score_with_spot_checks(3, id);
     CHECK_EQ_STR(gate_diff(g, copy), "");
     gateFree(copy);
 
-    /* A copy counts on where the original would: the answer of spot check
-     * 599 disagrees, in three open blocks. */
+    /* What a copy makes of a late answer that agrees: 595 is taken back
+     * out of its three open blocks and 2 out of the one block of its
+     * number that is still open, and neither is a wrong guess any more. */
     copy = clone(g);
     CHECK(copy != NULL);
     if (copy != NULL) {
-        const gateDrift *dc = &copy->serving->drift[0];
-
-        CHECK_EQ_INT(gateLearn(copy, t1 + 595 + 60000, copy->epoch, id[599], 0), 1);
-        CHECK(dc->wrong[0] == 2 && dc->wrong[1] == 3 && dc->wrong[2] == 4 && dc->errors == 4);
-        CHECK(dc->lost[0] == 1 && dc->lost[1] == 2 && dc->lost[2] == 4);
-        CHECK(copy->serving->audits == 594 && copy->serving->audit_errors == 4);
+        CHECK_EQ_INT(gateLearn(copy, t2 + 2, copy->epoch, id[595], 1), 1);
+        CHECK(holds_late(DETECTOR(copy), 0, 1, 3));
+        CHECK_EQ_INT(gateLearn(copy, t2 + 2, copy->epoch, id[2], 1), 1);
+        CHECK(holds_late(DETECTOR(copy), 0, 1, 2));
+        CHECK(holds_wrong(DETECTOR(copy), 1, 2, 3));
+        CHECK(DETECTOR(copy)->counted == 597 && DETECTOR(copy)->errors == 3);
+        CHECK(SERVING(copy)->audits == 595 && SERVING(copy)->audit_errors == 3);
+        CHECK_EQ_INT(SERVING(copy)->errors, 5);
+        /* A score of 0.5 lies in regions 0 to 3 (thresholds
+         * 1 - 0.002^(t/31): 0.4520 for t = 3, 0.5515 for t = 4). */
+        if (copy->serving != NULL) {
+            CHECK(copy->serving->regions[3].n == 35 + 597 && copy->serving->regions[3].errors == 5);
+            CHECK(copy->serving->regions[4].n == 35 && copy->serving->regions[4].errors == 0);
+        }
         CHECK(check_copy(copy));
         gateFree(copy);
     }
-    check_round_trip(g, 31);
-}
 
-/* Six disagreements in a fresh block are one short of the alarm: with
- * ALPHA 0.2 a disagreement multiplies the two likelihood ratios by 2 and
- * by 3, a right or unanswered spot check by 0.75 and by 0.5, and the alarm
- * is at 1,000: (2^6 + 3^6) / 2 = 396.5, and with a seventh spot check
- * asked and not answered (2^6 * 0.75 + 3^6 * 0.5) / 2 = 206.25; when that
- * one disagrees too it is (2^7 + 3^7) / 2 = 1157.5. A copy must raise the
- * alarm where the original does. */
-static gate *score_short_of_the_alarm(void) {
-    gate *g = score_answering(60000);
-    int64_t t1 = g->created_ms + 1000;
-
-    for (int i = 1; i <= 7; i++) {
-        uint64_t id = ask_spot_check(g, t1 + i);
-
-        if (i < 7) MUST(gateLearn(g, t1 + i, g->epoch, id, 0) == 1);
+    /* A minute after spot check 595 was asked the other four are given up
+     * for good. The detector is not told: it counted them without an
+     * answer when their turn came, and that is what they stay. They were
+     * asked before the last answer arrived, so they are lost answers and
+     * no run of missing ones. */
+    gateMaintain(g, t1 + 595 + 60000);
+    w = count_waiting(g);
+    CHECK(holds_late(DETECTOR(g), 1, 2, 4));
+    CHECK(holds_wrong(DETECTOR(g), 1, 2, 3));
+    CHECK(DETECTOR(g)->counted == 597 && DETECTOR(g)->errors == 3);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 0), 21);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 1), 85);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 2), 597);
+    CHECK_EQ_INT(g->stats.missing, 4);
+    CHECK_EQ_INT(g->missing_run, 0);
+    CHECK(!g->blind && gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
+    CHECK_EQ_INT(SERVING(g)->audits, 593);
+    CHECK_EQ_INT(SERVING(g)->samples, 35 + 597);
+    CHECK_EQ_INT(SERVING(g)->errors, 7);
+    if (g->serving != NULL) {
+        CHECK(g->serving->regions[3].n == 35 + 597 && g->serving->regions[3].errors == 7);
+        CHECK(g->serving->regions[4].n == 35 && g->serving->regions[4].errors == 0);
     }
-    return g;
-}
-
-TEST(score_one_disagreement_short_of_the_alarm) {
-    gate *g = score_short_of_the_alarm(), *copy;
-    int64_t t1 = g->created_ms + 1000;
-    const gateDrift *d = &g->serving->drift[0];
-    uint64_t last = g->newest ? g->newest->seq : 0;
-
-    CHECK(d->asked == 7 && d->errors == 6);
-    CHECK(d->wrong[0] == 6 && d->wrong[1] == 6 && d->wrong[2] == 6);
-    CHECK(d->lost[0] == 0 && d->lost[1] == 0 && d->lost[2] == 0);
-    CHECK(g->serving->audits == 6 && g->serving->audit_errors == 6);
-    CHECK(gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
-    CHECK_EQ_INT(count_waiting(g).spots, 1);
+    CHECK_EQ_INT(g->stats.audited, 600);
+    CHECK_EQ_INT(g->stats.requests, 635);
+    CHECK_EQ_INT(g->npending, 3);
+    CHECK(w.spots == 3 && w.unanswered == 3 && w.provisional == 0 && w.late == 0 && w.before == 3);
+    CHECK(g->oldest && g->oldest->spot == 0 && g->newest->spot == 0);
     CHECK(check_copy(g));
+    copy = score_with_spot_checks(4, id);
+    CHECK_EQ_STR(gate_diff(g, copy), "");
+    gateFree(copy);
 
+    /* A copy counts on where the original would. The answer of spot check
+     * 599 arrives and disagrees. 598 is older, has no answer, and is more
+     * than a quarter of a minute old: now that an answer waits behind it,
+     * proof moves on without it at once. It is counted as number 598, and
+     * 599 as a disagreement, both in three open blocks. 600 waits on. */
     copy = clone(g);
     CHECK(copy != NULL);
     for (int which = 0; which < 2 && copy != NULL; which++) {
         gate *x = which ? copy : g;
 
-        CHECK_EQ_INT(gateLearn(x, t1 + 8, x->epoch, last, 0), 1);
-        /* The alarm: the generation is withdrawn, and a score gate starts
-         * its next round of testing at once. */
-        CHECK(x->serving == NULL && x->stats.revocations == 1 && !x->blind);
-        CHECK(x->candidate != NULL && x->candidate->gen == 2 && x->generations == 2);
-        CHECK_EQ_INT(x->npending, 0);
-        CHECK(gateState(x) == GATE_STATE_CALIBRATING);
+        CHECK_EQ_INT(gateLearn(x, t1 + 595 + 60000, x->epoch, id[599], 0), 1);
+        CHECK(DETECTOR(x)->counted == 599 && DETECTOR(x)->errors == 4);
+        CHECK(holds_wrong(DETECTOR(x), 2, 3, 4));
+        CHECK(holds_late(DETECTOR(x), 2, 3, 5));
+        CHECK(SERVING(x)->audits == 594 && SERVING(x)->audit_errors == 4);
+        CHECK(SERVING(x)->samples == 35 + 599 && SERVING(x)->errors == 9);
+        CHECK_EQ_INT(number_of(x, id[598]), 598);
+        CHECK_EQ_INT(number_of(x, id[599]), NOT_WAITING);
+        CHECK_EQ_INT(number_of(x, id[600]), 0);
+        CHECK_EQ_INT(x->npending, 2);
     }
     if (copy != NULL) CHECK_EQ_STR(gate_diff(g, copy), "");
     gateFree(copy);
-    check_round_trip(g, 32);
+    check_round_trip(g, 31);
 }
 
-/* Lost spot checks stop a gate that answers: it can no longer rule out
- * that it got worse. Counted as disagreements, 19 lost answers of 20 spot
- * checks asked give (2^19 * 0.75 + 3^19 * 0.5) / 2 = 2.9e8, short of the
- * 1e9 at which the gate gives up; the twentieth gives (2^20 + 3^20) / 2 =
- * 1.7e9. (No answer arrives meanwhile, so they are also a run of missing
- * answers: of 20, short of the 32 that would do the same.) The gate keeps
- * what it has learned and is blind until an answer arrives. */
-static gate *score_short_of_blind(void) {
+/* Disagreements that wait for their turn. Six spot checks are answered at
+ * once and disagree: (2^6 + 3^6) / 2 = 396.5, short of the alarm at 1,000.
+ * The seventh gets no answer. 'behind' more are asked after it and
+ * answered at once, and they disagree too: but their turn has not come,
+ * the detector has not heard of them, and the gate answers on. What comes
+ * next depends on the seventh:
+ *   - its answer arrives and disagrees: (2^7 + 3^7) / 2 = 1157.5, the
+ *     alarm, at the seventh disagreement in the order of the requests;
+ *   - its answer arrives and agrees, or proof moves on without it (it
+ *     then counts as right for this statistic): (2^6 * 0.75 + 3^6 * 0.5)
+ *     / 2 = 206.25; with the first of those behind it (2^7 * 0.75 +
+ *     3^7 * 0.5) / 2 = 594.75, and with the second (2^8 * 0.75 +
+ *     3^8 * 0.5) / 2 = 1736.25, the alarm.
+ * A copy must hold the answers that wait, and raise the alarm when the
+ * original does. */
+static gate *score_short_of_the_alarm(int behind) {
     gate *g = score_answering(60000);
     int64_t t1 = g->created_ms + 1000;
 
-    for (int i = 1; i <= 19; i++) ask_spot_check(g, t1 + i);
-    ask_spot_check(g, t1 + 5000);
-    gateMaintain(g, t1 + 19 + 60000);
+    for (int i = 1; i <= 7 + behind; i++) {
+        uint64_t id = ask_spot_check(g, t1 + i);
+
+        if (i != 7) MUST(gateLearn(g, t1 + i, g->epoch, id, 0) == 1);
+    }
     return g;
 }
 
-TEST(score_one_lost_answer_short_of_blind) {
-    gate *g = score_short_of_blind(), *copy;
+TEST(score_disagreements_short_of_the_alarm) {
+    for (int trial = 0; trial < 6; trial++) {
+        /* How many disagreements wait behind the seventh, and what
+         * becomes of it: its answer disagrees (0), agrees (1), or proof
+         * moves on without it (2). */
+        int behind = 1 + trial / 3, way = trial % 3, alarm = way == 0 || behind == 2;
+        gate *g = score_short_of_the_alarm(behind), *copy;
+        int64_t t1 = g->created_ms + 1000;
+        uint64_t seventh = g->oldest ? g->oldest->seq : 0;
+        waiting w = count_waiting(g);
+
+        /* Six disagreements have been counted. Those behind the seventh
+         * have not, though their answers are in. */
+        CHECK(DETECTOR(g)->counted == 6 && DETECTOR(g)->errors == 6);
+        CHECK(holds_wrong(DETECTOR(g), 6, 6, 6));
+        CHECK(holds_late(DETECTOR(g), 0, 0, 0));
+        CHECK(SERVING(g)->audits == 6 && SERVING(g)->audit_errors == 6);
+        CHECK(SERVING(g)->samples == 35 + 6 && SERVING(g)->errors == 6);
+        CHECK(gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
+        CHECK(w.spots == 1 + behind && w.unanswered == 1 && w.answered == behind && w.late == 0);
+        CHECK_EQ_INT(seventh, 35 + 7);
+        CHECK(check_copy(g));
+
+        copy = clone(g);
+        CHECK(copy != NULL);
+        for (int which = 0; which < 2 && copy != NULL; which++) {
+            gate *x = which ? copy : g;
+            uint64_t last;
+
+            if (way == 0) {
+                CHECK_EQ_INT(gateLearn(x, t1 + 20, x->epoch, seventh, 0), 1);
+            } else if (way == 1) {
+                CHECK_EQ_INT(gateLearn(x, t1 + 20, x->epoch, seventh, 1), 1);
+            } else {
+                /* Proof waits a quarter of a minute for the seventh. */
+                gateMaintain(x, t1 + 7 + 15000 - 1);
+                CHECK(x->serving != NULL && x->serving->drift[0].counted == 6);
+                gateMaintain(x, t1 + 7 + 15000);
+            }
+            if (!alarm) {
+                /* One disagreement was behind the seventh: with it seven
+                 * of eight disagree, which is not the alarm. */
+                CHECK(x->serving != NULL && x->stats.revocations == 0);
+                if (x->serving == NULL) continue;
+                CHECK(DETECTOR(x)->counted == 8 && DETECTOR(x)->errors == 7);
+                CHECK(holds_wrong(DETECTOR(x), 7, 7, 7));
+                if (way == 1) {
+                    CHECK(holds_late(DETECTOR(x), 0, 0, 0));
+                    CHECK(SERVING(x)->audits == 8 && SERVING(x)->audit_errors == 7);
+                    CHECK(SERVING(x)->samples == 35 + 8 && SERVING(x)->errors == 7);
+                    CHECK_EQ_INT(x->npending, 0);
+                } else {
+                    CHECK(holds_late(DETECTOR(x), 1, 1, 1));
+                    CHECK(SERVING(x)->audits == 7 && SERVING(x)->audit_errors == 7);
+                    CHECK(SERVING(x)->samples == 35 + 8 && SERVING(x)->errors == 8);
+                    CHECK_EQ_INT(x->npending, 1);
+                    CHECK_EQ_INT(number_of(x, seventh), 7);
+                }
+                if (which == 0) CHECK(check_copy(x));
+                /* The next disagreement is the alarm. */
+                last = ask_spot_check(x, t1 + 16000);
+                CHECK_EQ_INT(gateLearn(x, t1 + 16000, x->epoch, last, 0), 1);
+            }
+            /* The alarm: the generation is withdrawn, and a score gate
+             * starts its next round of testing at once. */
+            CHECK(x->serving == NULL && x->stats.revocations == 1 && !x->blind);
+            CHECK(x->candidate != NULL && x->candidate->gen == 2 && x->generations == 2);
+            CHECK(gateState(x) == GATE_STATE_CALIBRATING);
+            /* A seventh that proof has moved on without waits on, with
+             * the number of a detector that is gone, and its id is good
+             * for an answer until its time is up. */
+            CHECK_EQ_INT(x->npending, way == 2 ? 1 : 0);
+            if (way == 2) {
+                CHECK_EQ_INT(number_of(x, seventh), 7);
+                CHECK_EQ_INT(count_waiting(x).stale, 1);
+                if (which == 0) CHECK(check_copy(x));
+                CHECK_EQ_INT(gateLearn(x, t1 + 17000, x->epoch, seventh, 1), 1);
+                CHECK_EQ_INT(x->npending, 0);
+            }
+        }
+        if (copy != NULL) CHECK_EQ_STR(gate_diff(g, copy), "");
+        gateFree(copy);
+        check_round_trip(g, 32 + (uint64_t)trial * 100);
+    }
+}
+
+/* Spot checks that get no answer stop a gate that answers: it can no
+ * longer rule out that it got worse. Taken for disagreements, 19 of them
+ * give (2^19 + 3^19) / 2 = 5.8e8, short of the 1e9 at which the gate gives
+ * up, and a twentieth (2^20 + 3^20) / 2 = 1.7e9. The gate then keeps what
+ * it has learned and is blind until an answer arrives.
+ *
+ * Nineteen spot checks are asked one millisecond apart and a twentieth
+ * five seconds later; none of them is answered. A spot check is counted
+ * without an answer when proof moves on without it, or else when it is
+ * given up:
+ *   'given_up' 0: a 21st is asked right after the twentieth and answered
+ *       at once. A quarter of a minute after the nineteen were asked proof
+ *       moves on without them: they are counted, and wait on with their
+ *       numbers. The gate stops a quarter of a minute after the twentieth
+ *       was asked, when proof moves on without that one too.
+ *   'given_up' 1: nothing is ever answered, so proof has nothing to move
+ *       on to. The nineteen are counted when their time is up, a minute
+ *       after they were asked (they are also a run of 19 missing answers,
+ *       short of the 32 that would stop the gate as well), and the gate
+ *       stops when the twentieth is given up.
+ * Returns the gate when the nineteen have been counted. */
+static gate *score_short_of_blind(int given_up) {
+    gate *g = score_answering(60000);
     int64_t t1 = g->created_ms + 1000;
-    const gateDrift *d = &g->serving->drift[0];
+    uint64_t id;
+
+    for (int i = 1; i <= 19; i++) ask_spot_check(g, t1 + i);
+    ask_spot_check(g, t1 + 5000);
+    if (given_up) {
+        gateMaintain(g, t1 + 19 + 60000);
+        return g;
+    }
+    id = ask_spot_check(g, t1 + 5001);
+    MUST(gateLearn(g, t1 + 5001, g->epoch, id, 1) == 1);
+    gateMaintain(g, t1 + 19 + 15000);
+    return g;
+}
+
+TEST(score_one_late_answer_short_of_blind) {
+    gate *g = score_short_of_blind(0), *copy;
+    int64_t t1 = g->created_ms + 1000;
+    /* The spot checks are requests 36, 37, ... */
+    const uint64_t third = 35 + 3, twentieth = 35 + 20;
+    const gateObs *o;
+    uint64_t n = 0;
     waiting w;
 
     w = count_waiting(g);
-    CHECK(d->asked == 20 && d->errors == 0);
-    CHECK(d->lost[0] == 19 && d->lost[1] == 19 && d->lost[2] == 19);
-    CHECK(d->wrong[0] == 0 && d->wrong[1] == 0 && d->wrong[2] == 0);
+    CHECK(DETECTOR(g)->counted == 19 && DETECTOR(g)->errors == 0);
+    CHECK(holds_late(DETECTOR(g), 19, 19, 19));
+    CHECK(holds_wrong(DETECTOR(g), 0, 0, 0));
+    /* Nothing has been given up, and no answered spot check has had its
+     * turn. As proof the nineteen are wrong guesses for now. */
+    CHECK_EQ_INT(g->stats.missing, 0);
+    CHECK_EQ_INT(g->missing_run, 0);
+    CHECK_EQ_INT(SERVING(g)->audits, 0);
+    CHECK(SERVING(g)->samples == 35 + 19 && SERVING(g)->errors == 19);
+    CHECK(gateState(g) == GATE_STATE_ACTIVE && !g->blind && g->stats.revocations == 0);
+    CHECK(w.provisional == 19 && w.late == 19 && w.stale == 0);
+    CHECK(w.spots == 2 && w.unanswered == 1 && w.answered == 1);
+    /* The nineteen wait on, each with its number: the last of them is the
+     * last spot check the detector has counted. The twentieth and the
+     * answered one behind it have none. */
+    for (o = g->oldest; o && n < 19; o = o->next) CHECK(o->spot == ++n);
+    CHECK(o != NULL && o == g->ehead && o->seq == twentieth && o->spot == 0);
+    CHECK(g->newest != NULL && g->newest->spot == 0 && g->newest->result == 1);
+    CHECK_EQ_INT(g->npending, 21);
+    CHECK_EQ_INT(gateMaintenanceDue(g, t1 + 5000 + 15000 - 1), 0);
+    CHECK_EQ_INT(gateMaintenanceDue(g, t1 + 5000 + 15000), 1);
+    CHECK(check_copy(g));
+
+    /* An answer that still arrives while the block of its spot check
+     * lasts is counted for what it is. What a copy makes of one that
+     * agrees: the third is taken back out, and when proof moves on
+     * without the twentieth that is 19 of 20 again, (2^19 * 0.75 +
+     * 3^19 * 0.5) / 2 = 2.9e8. The gate answers on, and the answered spot
+     * check behind the twentieth has its turn. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL) {
+        CHECK_EQ_INT(gateLearn(copy, t1 + 19 + 15000 + 1, copy->epoch, third, 1), 1);
+        CHECK(DETECTOR(copy)->counted == 19 && DETECTOR(copy)->errors == 0);
+        CHECK(holds_late(DETECTOR(copy), 18, 18, 18));
+        CHECK(SERVING(copy)->audits == 1 && SERVING(copy)->errors == 18);
+        gateMaintain(copy, t1 + 5000 + 15000);
+        CHECK(copy->serving != NULL && !copy->blind && copy->stats.revocations == 0);
+        CHECK(DETECTOR(copy)->counted == 21 && DETECTOR(copy)->errors == 0);
+        CHECK(holds_late(DETECTOR(copy), 19, 19, 19));
+        CHECK(SERVING(copy)->audits == 2 && SERVING(copy)->errors == 19);
+        CHECK_EQ_INT(number_of(copy, twentieth), 20);
+        CHECK_EQ_INT(copy->npending, 19);
+        CHECK(check_copy(copy));
+        gateFree(copy);
+    }
+    /* And of one that disagrees: a disagreement in the place of a spot
+     * check without an answer leaves the gate as far from giving up as it
+     * was (and one disagreement among nineteen spot checks is far from the
+     * other alarm). The twentieth stops it. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL) {
+        CHECK_EQ_INT(gateLearn(copy, t1 + 19 + 15000 + 1, copy->epoch, third, 0), 1);
+        CHECK(copy->serving != NULL && copy->stats.revocations == 0);
+        CHECK(DETECTOR(copy)->counted == 19 && DETECTOR(copy)->errors == 1);
+        CHECK(holds_wrong(DETECTOR(copy), 1, 1, 1));
+        CHECK(holds_late(DETECTOR(copy), 18, 18, 18));
+        CHECK(SERVING(copy)->audits == 1 && SERVING(copy)->audit_errors == 1);
+        CHECK_EQ_INT(SERVING(copy)->errors, 19);
+        CHECK(check_copy(copy));
+        gateMaintain(copy, t1 + 5000 + 15000);
+        CHECK(copy->serving == NULL && copy->blind == 1 && copy->stats.revocations == 1);
+        gateFree(copy);
+    }
+
+    copy = clone(g);
+    CHECK(copy != NULL);
+    for (int which = 0; which < 2 && copy != NULL; which++) {
+        gate *x = which ? copy : g;
+        waiting wx;
+
+        gateMaintain(x, t1 + 5000 + 15000 - 1);
+        CHECK(x->serving != NULL && !x->blind);
+        /* Proof moves on without the twentieth: the gate stops now, not
+         * three quarters of a minute later when the request is given up. */
+        gateMaintain(x, t1 + 5000 + 15000);
+        CHECK(x->serving == NULL && x->candidate == NULL);
+        CHECK_EQ_INT(x->blind, 1);
+        CHECK_EQ_INT(x->stats.revocations, 1);
+        CHECK(gateState(x) == GATE_STATE_COLD);
+        /* Not one answer has been given up. The twenty keep their ids
+         * until they are answered or their time is up, and their numbers,
+         * which are those of a detector that is gone. The answered spot
+         * check that waited behind them is forgotten. */
+        CHECK_EQ_INT(x->stats.missing, 0);
+        CHECK_EQ_INT(x->missing_run, 0);
+        CHECK_EQ_INT(x->npending, 20);
+        wx = count_waiting(x);
+        CHECK(wx.provisional == 20 && wx.gone == 20 && wx.stale == 20 && wx.late == 0);
+        CHECK_EQ_INT(number_of(x, twentieth), 20);
+        CHECK_EQ_INT(number_of(x, third), 3);
+        if (which == 0) CHECK(check_copy(x));
+        /* An answer makes the gate see again, and test again. */
+        CHECK_EQ_INT(gateLearn(x, t1 + 5000 + 15000 + 5, x->epoch, third, 1), 1);
+        CHECK(!x->blind && x->candidate != NULL && x->candidate->gen == 2);
+        CHECK_EQ_INT(x->npending, 19);
+        /* When their time is up the others are missing answers: proof
+         * was applied without them. They start no run: what they were
+         * proof for is gone. */
+        gateMaintain(x, t1 + 5000 + 60000);
+        CHECK_EQ_INT(x->npending, 0);
+        CHECK_EQ_INT(x->stats.missing, 19);
+        CHECK_EQ_INT(x->stats.dropped, 0);
+        CHECK_EQ_INT(x->missing_run, 0);
+    }
+    if (copy != NULL) CHECK_EQ_STR(gate_diff(g, copy), "");
+    gateFree(copy);
+    check_round_trip(g, 33);
+}
+
+TEST(score_one_lost_answer_short_of_blind) {
+    gate *g = score_short_of_blind(1), *copy;
+    int64_t t1 = g->created_ms + 1000;
+    waiting w;
+
+    w = count_waiting(g);
+    /* The nineteen were counted when they were given up, and are gone.
+     * The twentieth still waits for its turn: it has not been counted. */
+    CHECK(DETECTOR(g)->counted == 19 && DETECTOR(g)->errors == 0);
+    CHECK(holds_late(DETECTOR(g), 19, 19, 19));
+    CHECK(holds_wrong(DETECTOR(g), 0, 0, 0));
     CHECK_EQ_INT(g->stats.missing, 19);
     CHECK_EQ_INT(g->missing_run, 19);
-    CHECK_EQ_INT(g->serving->audits, 0);
+    CHECK_EQ_INT(SERVING(g)->audits, 0);
+    CHECK(SERVING(g)->samples == 35 + 19 && SERVING(g)->errors == 19);
     CHECK(gateState(g) == GATE_STATE_ACTIVE && !g->blind && g->stats.revocations == 0);
-    CHECK(w.spots == 1 && w.unanswered == 1 && w.before == 0);
+    CHECK(w.spots == 1 && w.unanswered == 1 && w.before == 0 && w.late == 0 && w.provisional == 0);
+    CHECK_EQ_INT(g->npending, 1);
+    CHECK(g->oldest != NULL && g->oldest->spot == 0);
     CHECK(check_copy(g));
 
     copy = clone(g);
@@ -3005,13 +3433,17 @@ TEST(score_one_lost_answer_short_of_blind) {
         CHECK_EQ_INT(x->blind, 1);
         CHECK_EQ_INT(x->stats.revocations, 1);
         CHECK_EQ_INT(x->stats.missing, 20);
+        /* The alarm ends the run of missing answers (CHANGES.md 3), also
+         * when it is the detector that raises it: a gate that has just
+         * gone blind remembers no run, as before section 10 and as when
+         * proof moves on without the twentieth (the test above). */
         CHECK_EQ_INT(x->missing_run, 0);
         CHECK_EQ_INT(x->npending, 0);
         CHECK(gateState(x) == GATE_STATE_COLD);
     }
     if (copy != NULL) CHECK_EQ_STR(gate_diff(g, copy), "");
     gateFree(copy);
-    check_round_trip(g, 33);
+    check_round_trip(g, 34);
 }
 
 /* --------------------------- Candidate and serving ------------------------
@@ -3183,9 +3615,9 @@ TEST(classifier_paired_and_missed) {
      * the nine requests since (not the one it guessed the third label
      * for); wrong six times. Three were spot checks, two of them wrong. */
     CHECK(s->samples == 47 && s->errors == 6 && s->audits == 3 && s->audit_errors == 2);
-    CHECK(s->drift[0].asked == 3 && s->drift[0].errors == 2);
+    CHECK(s->drift[0].counted == 3 && s->drift[0].errors == 2);
     CHECK(s->drift[0].wrong[0] == 2 && s->drift[0].wrong[1] == 2 && s->drift[0].wrong[2] == 2);
-    CHECK(s->drift[1].asked == 0 && s->drift[2].asked == 0);
+    CHECK(s->drift[1].counted == 0 && s->drift[2].counted == 0);
     CHECK(s->paired[0] == 0 && s->paired[32] == 0 && s->missed == 0);
     CHECK_EQ_INT(g->trainer.updates, 68);
     CHECK_EQ_INT(g->snapshot_updates, 59);
@@ -3194,13 +3626,17 @@ TEST(classifier_paired_and_missed) {
     CHECK(gateState(g) == GATE_STATE_ACTIVE);
     CHECK(check_copy(g));
 
-    /* With a spot check waiting that is proof for both. */
+    /* With a spot check waiting that is proof for both. It waits for its
+     * turn: the detector has counted three and not this one, which has no
+     * number. */
     gateFree(g);
     g = classifier_with_paired_table();
     o = g->newest;
     CHECK_EQ_INT(g->npending, 1);
-    CHECK(o != NULL && o->spot == 4);
+    CHECK(o != NULL && o->spot == 0);
     CHECK(o != NULL && o->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_EVIDENCE));
+    CHECK(g->serving != NULL && g->serving->drift[0].counted == 3);
+    CHECK_EQ_INT(count_waiting(g).spots, 1);
     CHECK(g->candidate != NULL && g->candidate->missed == 2 && g->candidate->paired[0] == 2);
     /* A copy promotes where the original does, and that depends on the
      * table: the candidate takes over when it has a proven threshold and
@@ -3251,87 +3687,263 @@ TEST(classifier_paired_and_missed) {
     check_round_trip(g, 36);
 }
 
-/* Spot checks that outlive their generation: the drift alarm withdraws the
- * generation they were spot checks of. In a classifier they stay, for the
- * model to learn from their answers (their proof flags are dropped), and
- * keep the number they had: it means nothing to the detectors of the
- * generation that answers next, which have handed out fewer. 'stage' 1
- * stops when the three wait, 2 after the alarm. */
+/* That gate when proof has moved on without the spot check that waits:
+ * one more spot check is asked and answered at once (both generations
+ * guessed the first label with 0.9, and were right), and half a second
+ * after the first was asked proof stops waiting for it. The detector of
+ * the first label had counted three spot checks, two of them
+ * disagreements: this one is its fourth, counted without an answer, and
+ * the answered one its fifth. To both generations it is a wrong guess for
+ * now, and for the candidate it is paired like any other of its proof
+ * requests, in the ten regions that hold the serving generation's 0.9. */
+static gate *classifier_with_late_spot_check(void) {
+    gate *g = classifier_with_paired_table();
+    int64_t now = g->created_ms + 100;
+
+    guess_and_learn(g, now + 11, 0.1, 0, 0.9, 0, 0.9, 0);
+    gateMaintain(g, now + 10 + SIM_GRACE);
+    return g;
+}
+
+TEST(classifier_spot_check_passed_by) {
+    gate *g = classifier_with_paired_table(), *copy;
+    int64_t now = g->created_ms + 100;
+    uint64_t late = g->newest ? g->newest->seq : 0;
+    const gateObs *o;
+
+    /* One millisecond before, with the answered one waiting behind. */
+    guess_and_learn(g, now + 11, 0.1, 0, 0.9, 0, 0.9, 0);
+    gateMaintain(g, now + 10 + SIM_GRACE - 1);
+    CHECK(g->serving != NULL && g->serving->drift[0].counted == 3 && g->serving->samples == 47);
+    CHECK(g->npending == 2 && g->nanswered == 1 && number_of(g, late) == 0);
+    CHECK(check_copy(g));
+    gateFree(g);
+
+    g = classifier_with_late_spot_check();
+    o = gateFindObservation(g, late);
+    CHECK(g->serving != NULL && g->candidate != NULL && g->npending == 1);
+    if (g->serving == NULL || g->candidate == NULL || o == NULL) {
+        gateFree(g);
+        return;
+    }
+    CHECK(o->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_EVIDENCE |
+                       GATE_OBS_PROVISIONAL));
+    CHECK(o->spot == 4 && o->result == -1 && o->x.n > 0 && o->serv_gen == 1 && o->cand_gen == 2);
+    CHECK(g->serving->drift[0].counted == 5 && g->serving->drift[0].errors == 2);
+    CHECK(holds_wrong(&g->serving->drift[0], 2, 2, 2));
+    CHECK(holds_late(&g->serving->drift[0], 1, 1, 1));
+    CHECK(g->serving->drift[1].counted == 0 && g->candidate->drift[0].counted == 0);
+    CHECK(g->serving->samples == 49 && g->serving->errors == 7);
+    CHECK(g->serving->audits == 4 && g->serving->audit_errors == 2);
+    CHECK(g->candidate->samples == 6 && g->candidate->errors == 1 && g->candidate->missed == 2);
+    CHECK(g->candidate->paired[0] == 4 && g->candidate->paired[1] == 4);
+    CHECK(g->candidate->paired[9] == 3 && g->candidate->paired[10] == 1);
+    CHECK(gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
+    CHECK_EQ_INT(count_waiting(g).late, 1);
+    CHECK(check_copy(g));
+
+    /* What a copy makes of the label when it arrives and agrees with both
+     * guesses: neither generation holds it as a wrong guess any more, the
+     * detector no longer as a spot check without an answer, and the model
+     * has learned from the clues the request kept. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL) {
+        uint64_t learned = copy->trainer.updates;
+
+        CHECK_EQ_INT(gateLearn(copy, now + 10 + SIM_GRACE + 1, copy->epoch, late, 0), 1);
+        CHECK(copy->serving != NULL && copy->candidate != NULL && copy->npending == 0);
+        if (copy->serving != NULL && copy->candidate != NULL) {
+            CHECK(copy->serving->errors == 6 && copy->candidate->errors == 0);
+            CHECK(copy->serving->audits == 5 && copy->serving->audit_errors == 2);
+            CHECK(copy->serving->drift[0].counted == 5 && copy->serving->drift[0].errors == 2);
+            CHECK(holds_wrong(&copy->serving->drift[0], 2, 2, 2));
+            CHECK(holds_late(&copy->serving->drift[0], 0, 0, 0));
+        }
+        CHECK_EQ_INT(copy->trainer.updates, learned + 1);
+        CHECK(check_copy(copy));
+        gateFree(copy);
+    }
+    /* And when it disagrees with both: a third disagreement among five
+     * spot checks, (2^3 * 0.75^2 + 3^3 * 0.5^2) / 2 = 5.6, far from the
+     * alarm. The original does the same. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    for (int which = 0; which < 2 && copy != NULL; which++) {
+        gate *x = which ? copy : g;
+
+        CHECK_EQ_INT(gateLearn(x, now + 10 + SIM_GRACE + 1, x->epoch, late, 1), 1);
+        CHECK(x->serving != NULL && x->candidate != NULL && x->npending == 0);
+        if (x->serving == NULL || x->candidate == NULL) continue;
+        CHECK(x->serving->errors == 7 && x->candidate->errors == 1);
+        CHECK(x->serving->audits == 5 && x->serving->audit_errors == 3);
+        CHECK(x->serving->drift[0].counted == 5 && x->serving->drift[0].errors == 3);
+        CHECK(holds_wrong(&x->serving->drift[0], 3, 3, 3));
+        CHECK(holds_late(&x->serving->drift[0], 0, 0, 0));
+    }
+    if (copy != NULL) CHECK_EQ_STR(gate_diff(g, copy), "");
+    gateFree(copy);
+    check_round_trip(g, 46);
+}
+
+/* Spot checks that outlive their generation. Three spot checks of the
+ * first label get no answer, nine more are answered at once, and disagree,
+ * and a thirteenth gets no answer either. The nine wait behind the three:
+ * the detector has heard of none of the thirteen, and the gate answers on
+ * ('stage' 1). Half a second after the three were asked (proof waits that
+ * long for an answer when the feedback timeout is two seconds) proof moves
+ * on without them: the detector counts them without an answer, under the
+ * numbers 1, 2 and 3, and the nine have their turn. Three spot checks that
+ * count as right and eight disagreements give (2^8 * 0.75^3 + 3^8 * 0.5^3)
+ * / 2 = 464.1 at the ALPHA of 0.2 of this label, and the ninth
+ * disagreement 1338.2: the alarm (2). The generation is withdrawn. In a
+ * classifier the requests it leaves behind stay, for the model to learn
+ * from their answers. The three keep the number they were counted under:
+ * it means nothing to the detectors of the generation that answers next.
+ * The thirteenth, whose turn never came, has none, and its proof flags
+ * are dropped. Then the gate learns again and answers again; one spot
+ * check of the new generation has its turn and another waits (3). */
 static gate *classifier_with_stale_spot_checks(int stage) {
     gate *g = classifier_two_generations();
     int64_t now = g->now_ms;
     uint64_t rng = 37;
     int n;
 
-    /* Three spot checks of the first label that get no answer. */
     for (int i = 0; i < 3; i++) MUST(ask_guess(g, now + 1, 0.1, 0, 0.9, 0, 0.9, 0) != 0);
+    for (n = 0; n < 9; n++) guess_and_learn(g, now + 2 + n, 0.1, 0, 0.9, 0, 0.9, 1);
+    MUST(ask_guess(g, now + 11, 0.1, 0, 0.9, 0, 0.9, 0) != 0);
     if (stage < 2) return g;
-    /* Spot checks whose answers disagree, until the alarm. */
-    for (n = 0; g->stats.revocations == 0 && n < 50; n++)
-        guess_and_learn(g, now + 2 + n, 0.1, 0, 0.9, 0, 0.9, 1);
+    gateMaintain(g, now + 1 + SIM_GRACE);
     if (stage < 3) return g;
-    /* The gate learns again and answers again, and asks a spot check. */
+    /* The gate learns again and answers again, and asks two spot checks:
+     * the answer of the first arrives at once. */
     for (int i = 0; i < 20; i++) {
         gateSparse x;
 
         make_clues(&rng, (uint32_t)i % 3, &x);
-        MUST(gateTrain(g, now + 20, &x, i % 3) == GATE_OK);
+        MUST(gateTrain(g, now + 520, &x, i % 3) == GATE_OK);
         gateSparseFree(&x);
     }
     for (n = 0; g->serving == NULL && n < 100; n++)
-        guess_and_learn(g, now + 21 + n, 0.9, -1, 0.0, 0, 0.95, 0);
-    MUST(ask_guess(g, now + 80, 0.1, 0, 0.9, 0, 0.9, 0) != 0);
+        guess_and_learn(g, now + 521 + n, 0.9, -1, 0.0, 0, 0.95, 0);
+    guess_and_learn(g, now + 640, 0.1, 0, 0.9, 0, 0.9, 0);
+    MUST(ask_guess(g, now + 650, 0.1, 0, 0.9, 0, 0.9, 0) != 0);
     return g;
 }
 
 TEST(classifier_spot_checks_of_a_generation_that_is_gone) {
-    gate *g = classifier_with_stale_spot_checks(1);
+    const uint32_t passed_by = GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_EVIDENCE |
+                               GATE_OBS_PROVISIONAL;
+    gate *g = classifier_with_stale_spot_checks(1), *copy;
+    int64_t now = g->created_ms + 100; /* where classifier_two_generations() left the clock */
     const gateObs *o;
-    uint64_t n = 0;
+    uint64_t n = 0, ids[3] = {0, 0, 0};
     waiting w;
 
+    /* Nothing has had its turn. Nine disagreements are in, and the gate
+     * answers on: the detector takes the spot checks in the order they
+     * were asked, and the oldest three have no answer. */
     w = count_waiting(g);
-    CHECK(w.spots == 3 && w.stale == 0 && w.unanswered == 3);
-    for (o = g->oldest; o; o = o->next) CHECK(o->spot == ++n);
+    CHECK(g->serving != NULL && g->serving->drift[0].counted == 0 && g->serving->audits == 0);
+    CHECK(w.spots == 13 && w.unanswered == 4 && w.answered == 9 && w.late == 0 && w.stale == 0);
+    for (o = g->oldest; o; o = o->next) n += o->spot != 0;
+    CHECK_EQ_INT(n, 0);
+    CHECK(gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
+    CHECK_EQ_INT(g->stats.audited, 13);
+    CHECK_EQ_INT(gateMaintenanceDue(g, now + SIM_GRACE), 0);
+    CHECK_EQ_INT(gateMaintenanceDue(g, now + 1 + SIM_GRACE), 1);
     CHECK(check_copy(g));
+    /* A copy holds the nine answers, and stops when the original would. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL) {
+        gateMaintain(copy, now + SIM_GRACE);
+        CHECK(copy->serving != NULL && copy->stats.revocations == 0);
+        CHECK_EQ_INT(copy->serving ? copy->serving->drift[0].counted : 99, 0);
+        gateMaintain(copy, now + 1 + SIM_GRACE);
+        CHECK(copy->serving == NULL && copy->stats.revocations == 1);
+        gateFree(copy);
+    }
     gateFree(g);
 
-    /* Spot checks whose answers disagree, until the alarm. The three that
-     * wait count as right (0.75 and 0.5 each, at the ALPHA of 0.2 of this
-     * label): (2^8 * 0.75^3 + 3^8 * 0.5^3) / 2 = 464.1 after eight
-     * disagreements, 1338.2 after nine. As proof the answers wait behind
-     * the three; the detector hears of each when it arrives. */
     g = classifier_with_stale_spot_checks(2);
     w = count_waiting(g);
     CHECK_EQ_INT(g->stats.revocations, 1);
-    CHECK_EQ_INT(g->stats.requests, 39 + 3 + 9);
+    CHECK_EQ_INT(g->stats.requests, 39 + 3 + 9 + 1);
     CHECK_EQ_INT(g->stats.learned, 39 + 9);
     /* The alarm of a classifier: both generations and the model go. */
     CHECK(g->serving == NULL && g->candidate == NULL && g->trainer.updates == 0);
     CHECK(gateState(g) == GATE_STATE_COLD && !g->blind);
-    CHECK_EQ_INT(g->npending, 3);
-    CHECK(w.spots == 0 && w.stale == 3 && w.training == 3 && w.clues == 3);
+    CHECK_EQ_INT(g->npending, 4);
+    CHECK(w.provisional == 3 && w.gone == 3 && w.stale == 3 && w.late == 0 && w.spots == 0);
+    CHECK(w.training == 1 && w.clues == 4 && w.unanswered == 0 && w.answered == 0);
+    /* The three that proof moved on without keep everything: their flags,
+     * the generations they name, and the numbers 1, 2 and 3. */
     n = 0;
-    for (o = g->oldest; o; o = o->next) {
-        CHECK(o->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT));
+    for (o = g->oldest; o && n < 3; o = o->next) {
+        ids[n] = o->seq;
+        CHECK(o->flags == passed_by);
         CHECK(o->spot == ++n && o->serv_gen == 1 && o->cand_gen == 2);
     }
+    /* The thirteenth is kept for training, and was never counted. */
+    CHECK(o != NULL && o == g->newest && o->flags == (GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT));
+    CHECK(o != NULL && o->spot == 0 && o->serv_gen == 1 && o->x.n > 0);
     CHECK(check_copy(g));
+    /* A copy takes the answer of one of them, and learns from it. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL) {
+        CHECK_EQ_INT(gateLearn(copy, now + 600, copy->epoch, ids[1], 1), 1);
+        CHECK(copy->npending == 3 && copy->trainer.updates == 1);
+        CHECK(check_copy(copy));
+        gateFree(copy);
+    }
     gateFree(g);
 
     /* The gate learns again: twenty examples, a snapshot (generation 3,
      * which must reach 32 * 2 * 12 / DELTA = 3840: 48 right guesses at
-     * ALPHA 0.2), and it answers again while the three still wait. */
+     * ALPHA 0.2), and it answers again while the four still wait. Its
+     * detector of the first label has counted one spot check. */
     g = classifier_with_stale_spot_checks(3);
     w = count_waiting(g);
-    CHECK_EQ_INT(g->stats.learned, 39 + 9 + 48);
+    CHECK_EQ_INT(g->stats.learned, 39 + 9 + 48 + 1);
     CHECK(g->serving != NULL && g->serving->gen == 3 && g->serving->policy[0] == 0);
-    CHECK(g->serving && g->serving->drift[0].asked == 1);
-    CHECK(w.spots == 1 && w.stale == 3);
-    CHECK_EQ_INT(g->npending, 4);
-    CHECK(g->newest && g->newest->spot == 1 && g->newest->serv_gen == 3);
-    CHECK(g->oldest && g->oldest->next && g->oldest->next->next);
-    CHECK(g->oldest->next->next->spot == 3 && g->oldest->next->next->serv_gen == 1);
+    CHECK(g->candidate != NULL && g->candidate->gen == 4);
+    CHECK(g->serving && g->serving->drift[0].counted == 1 && g->serving->audits == 1);
+    CHECK(w.spots == 1 && w.late == 0 && w.stale == 3 && w.training == 1);
+    CHECK_EQ_INT(g->npending, 5);
+    CHECK(g->newest && g->newest->spot == 0 && g->newest->serv_gen == 3);
+    CHECK(g->oldest && g->oldest->spot == 1 && g->oldest->serv_gen == 1);
+    o = g->oldest && g->oldest->next ? g->oldest->next->next : NULL;
+    CHECK(o != NULL && o->spot == 3 && o->serv_gen == 1);
+    CHECK(check_copy(g));
+    /* The numbers of the three are those of a detector that is gone: two
+     * of them are numbers the detector of today has not counted, and one
+     * is a number it has. A copy knows whose they are: when the answers of
+     * two of them arrive (they disagree with the guesses that were
+     * recorded) the detector of today is not told, and when the time of
+     * the third is up it is a missing answer that starts no run. */
+    copy = clone(g);
+    CHECK(copy != NULL);
+    if (copy != NULL && copy->serving != NULL) {
+        const gateDrift *dc = &copy->serving->drift[0];
+        uint64_t dropped = copy->stats.dropped;
+
+        CHECK_EQ_INT(gateLearn(copy, now + 700, copy->epoch, ids[0], 1), 1);
+        CHECK_EQ_INT(gateLearn(copy, now + 700, copy->epoch, ids[1], 1), 1);
+        CHECK(dc->counted == 1 && dc->errors == 0 && copy->serving->audits == 1);
+        CHECK(dc->wrong[0] == 0 && dc->wrong[2] == 0 && dc->late[0] == 0 && dc->late[2] == 0);
+        CHECK_EQ_INT(copy->serving->audit_errors, 0);
+        CHECK_EQ_INT(copy->npending, 3);
+        gateMaintain(copy, now + 1 + SIM_TIMEOUT);
+        CHECK_EQ_INT(copy->npending, 2);
+        CHECK_EQ_INT(copy->stats.dropped, dropped);
+        CHECK_EQ_INT(copy->stats.missing, 1);
+        CHECK_EQ_INT(copy->missing_run, 0);
+        CHECK(copy->serving != NULL && dc->counted == 1);
+        CHECK(check_copy(copy));
+    }
+    gateFree(copy);
     check_round_trip(g, 37);
 }
 
@@ -3805,7 +4417,8 @@ TEST(hostile_header) {
 }
 
 /* The layout of a blob says what version 1 looks like now. It has changed
- * twice under the same version number (nothing was ever released). Before
+ * twice under the same version number (nothing was ever released), and a
+ * third change left the layout alone and changed a meaning. Before
  * the gate knew about lost answers the ledger had no blind flag and no run
  * of missing answers: five bytes less. Before the last round of changes
  * the ledger had no answer mark, a generation had no paired table, a drift
@@ -3875,6 +4488,23 @@ TEST(previous_layouts) {
 
         blob_free(&b);
         gateFree(gates[i]);
+    }
+
+    /* The third change kept every byte where it was and changed what a
+     * number means (CHANGES.md section 10): a spot check used to get its
+     * number when it was asked, and to keep it while it waited for its
+     * answer or for its turn, and after its proof flag was dropped. A blob
+     * of that round that holds such a request, as its reference blobs did,
+     * is refused: it is not read as something else. */
+    {
+        gate *score = golden_score_gate(), *ref = golden_classifier_gate(1);
+
+        HOSTILE(score, "invalid spot check", g->newest->spot = 70);
+        HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->spot = 599);
+        HOSTILE(ref, "invalid spot check",
+                gateFindObservation(g, 10)->flags = GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT);
+        gateFree(score);
+        gateFree(ref);
     }
 }
 
@@ -4107,7 +4737,9 @@ TEST(policy_follows_the_regions) {
 TEST(hostile_requests) {
     gate *ref = golden_classifier_gate(1), *score = golden_score_gate();
     layout l = layout_of(ref), ls = layout_of(score);
-    size_t at = request_at(ref, &l, 2) + REQUEST_NCLUES; /* request 5 has three clues */
+    /* Request 5 is the fourth that waits (after 2, 3 and 4), with three
+     * clues. */
+    size_t five = request_at(ref, &l, 3), at = five + REQUEST_NCLUES;
     blob b;
 
     HOSTILE(ref, "requests out of order", gateFindObservation(g, 2)->seq = 0);
@@ -4136,7 +4768,8 @@ TEST(hostile_requests) {
     HOSTILE(ref, "answered request outside the evidence queue",
             g->oldest->flags = GATE_OBS_RESOLVED; g->oldest->result = 1);
     HOSTILE(ref, "answered request outside the evidence queue",
-            g->newest->flags |= GATE_OBS_RESOLVED; g->newest->result = 1);
+            gateFindObservation(g, 9)->flags |= GATE_OBS_RESOLVED;
+            gateFindObservation(g, 9)->result = 1);
     HOSTILE(ref, "answered live evidence left at the head",
             gateFindObservation(g, 5)->flags |= GATE_OBS_RESOLVED;
             gateFindObservation(g, 5)->result = 1; gateSparseFree(&gateFindObservation(g, 5)->x));
@@ -4149,15 +4782,17 @@ TEST(hostile_requests) {
     HOSTILE(ref, "request counted as an error is not unanswered evidence",
             g->oldest->flags = GATE_OBS_PROVISIONAL);
     HOSTILE(ref, "request counted as an error is not unanswered evidence",
-            g->newest->flags |= GATE_OBS_PROVISIONAL);
+            gateFindObservation(g, 9)->flags |= GATE_OBS_PROVISIONAL);
     HOSTILE(ref, "request counted as an error is not unanswered evidence",
             gateFindObservation(g, 3)->flags = GATE_OBS_AUDIT | GATE_OBS_PROVISIONAL);
     HOSTILE(ref, "request counted as an error is not unanswered evidence",
             gateFindObservation(g, 6)->flags |= GATE_OBS_PROVISIONAL);
     HOSTILE(score, "request counted as an error is not unanswered evidence",
             g->newest->flags |= GATE_OBS_PROVISIONAL);
+    /* (With the number it was counted under, a request that is no proof
+     * for the serving generation is refused sooner: hostile_spot_checks.) */
     HOSTILE(score, "request counted as an error is not unanswered evidence",
-            g->oldest->flags &= ~(uint32_t)GATE_OBS_EVIDENCE);
+            g->oldest->flags &= ~(uint32_t)GATE_OBS_EVIDENCE; g->oldest->spot = 0);
     HOSTILE(ref, "invalid request answer", gateFindObservation(g, 3)->result = 1);
     HOSTILE(score, "invalid request answer", g->oldest->result = 0);
     PATCHED(score, request_at(score, &ls, 0) + REQUEST_RESULT, 1, 4, "invalid request answer");
@@ -4180,10 +4815,10 @@ TEST(hostile_requests) {
     HOSTILE(ref, "invalid request guess", g->generations = 6);
     /* The numbers of the generations a request names, in the blob: eight
      * bytes each, held to the snapshots the gate has taken (7). */
-    PATCHED(ref, request_at(ref, &l, 2) + REQUEST_CAND_GEN, 8, 8, "invalid request guess");
-    PATCHED(ref, request_at(ref, &l, 2) + REQUEST_SERV_GEN, TOP, 8, "invalid request guess");
-    PATCHED(ref, request_at(ref, &l, 2) + REQUEST_SERV_GEN + 7, 0x80, 1, "invalid request guess");
-    PATCHED(ref, request_at(ref, &l, 2) + REQUEST_CAND_GEN + 4, 1, 1, "invalid request guess");
+    PATCHED(ref, five + REQUEST_CAND_GEN, 8, 8, "invalid request guess");
+    PATCHED(ref, five + REQUEST_SERV_GEN, TOP, 8, "invalid request guess");
+    PATCHED(ref, five + REQUEST_SERV_GEN + 7, 0x80, 1, "invalid request guess");
+    PATCHED(ref, five + REQUEST_CAND_GEN + 4, 1, 1, "invalid request guess");
     HOSTILE(score, "invalid request guess", g->oldest->serv_label = 0);
     HOSTILE(score, "invalid request guess", g->oldest->cand_label = 0);
     /* A guess of a label that is never answered proves nothing, and a
@@ -4220,7 +4855,7 @@ TEST(hostile_requests) {
     PATCHED(ref, at, 0xffffffffu, 4, "too many clues");
     PATCHED(ref, at, GATE_DIM, 4, "truncated");
     /* 60 clues are 480 bytes: 388 follow (its own three clues, three more
-     * requests with two clues, and the counters). */
+     * requests with two clues between them, and the counters). */
     PATCHED(ref, at, 60, 4, "truncated");
 
     /* The number of requests. Nothing follows the count here ... */
@@ -4327,8 +4962,10 @@ TEST(hostile_paired_table) {
  * what it states. It states the rules of the new fields by itself (the
  * decoder asks two of them before it gets there, with words of its own). */
 TEST(invariants_of_the_new_fields) {
+    static const char not_counted[] = "spot check number on a request that was not counted as one";
     gate *g = golden_classifier_gate(1);
     char err[160] = "";
+    gateObs *o;
 
     CHECK(gateCheckInvariants(g, err, sizeof(err)));
     g->answer_mark = g->next_seq + 1;
@@ -4349,6 +4986,70 @@ TEST(invariants_of_the_new_fields) {
     g->serving->paired[32] = 91; /* more than its 90 samples */
     CHECK(!gateCheckInvariants(g, err, sizeof(err)));
     CHECK_EQ_STR(err, "serving: paired counts inconsistent");
+    g->serving->paired[32] = 6;
+    CHECK(gateCheckInvariants(g, err, sizeof(err)));
+    /* A spot check number: only on a spot check that proof has moved on
+     * without (CHANGES.md section 10). Not on an answered spot check that
+     * waits for its turn, not on evidence that waits for its answer, not
+     * on a request proof has moved on without that was no spot check ... */
+    o = gateFindObservation(g, 6);
+    o->spot = 1;
+    CHECK(!gateCheckInvariants(g, err, sizeof(err)));
+    CHECK_EQ_STR(err, not_counted);
+    o->spot = 0;
+    o = gateFindObservation(g, 5);
+    o->spot = 1;
+    CHECK(!gateCheckInvariants(g, err, sizeof(err)));
+    CHECK_EQ_STR(err, not_counted);
+    o->spot = 0;
+    o = gateFindObservation(g, 3);
+    o->spot = 1;
+    CHECK(!gateCheckInvariants(g, err, sizeof(err)));
+    CHECK_EQ_STR(err, not_counted);
+    o->spot = 0;
+    CHECK(gateCheckInvariants(g, err, sizeof(err)));
+    /* ... and not on the one that holds it without the audit, or without
+     * having been one the gate would have answered, or once it is no
+     * longer one that proof has moved on without. */
+    o = gateFindObservation(g, 4);
+    CHECK_EQ_INT(o->spot, 599);
+    o->flags &= ~(uint32_t)GATE_OBS_AUDIT;
+    CHECK(!gateCheckInvariants(g, err, sizeof(err)));
+    CHECK_EQ_STR(err, not_counted);
+    o->flags ^= GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT;
+    CHECK(!gateCheckInvariants(g, err, sizeof(err)));
+    CHECK_EQ_STR(err, not_counted);
+    o->flags |= GATE_OBS_WOULD_ACCEPT;
+    CHECK(gateCheckInvariants(g, err, sizeof(err)));
+    o->flags &= ~(uint32_t)GATE_OBS_PROVISIONAL;
+    CHECK(!gateCheckInvariants(g, err, sizeof(err)));
+    CHECK_EQ_STR(err, not_counted);
+    o->flags |= GATE_OBS_PROVISIONAL;
+    CHECK(gateCheckInvariants(g, err, sizeof(err)));
+    /* The numbers themselves are the decoder's to check. The core takes
+     * any, and its detector ignores one it has not counted (gate_stats.h):
+     * the answer of a request that claims to be spot check 601 of the 600
+     * leaves the open blocks as they are, where the answer of number 599
+     * would take a spot check without an answer out of each of them. */
+    o->spot = TOP;
+    CHECK(gateCheckInvariants(g, err, sizeof(err)));
+    for (uint64_t number = 601; number >= 599; number -= 2) {
+        gate *x = golden_classifier_gate(1);
+
+        gateFindObservation(x, 4)->spot = number;
+        CHECK_EQ_INT(gateLearn(x, x->now_ms, x->epoch, 4, 1), 1);
+        CHECK(x->serving != NULL && x->serving->gen == 5 && gateFindObservation(x, 4) == NULL);
+        if (x->serving != NULL) {
+            const gateDrift *d = &x->serving->drift[1];
+
+            CHECK(d->counted == 600 && d->errors == 9);
+            CHECK(d->wrong[0] == 1 && d->wrong[1] == 2 && d->wrong[2] == 3);
+            if (number == 601) CHECK(d->late[0] == 4 && d->late[1] == 5 && d->late[2] == 6);
+            else CHECK(d->late[0] == 3 && d->late[1] == 4 && d->late[2] == 5);
+            CHECK(gateCheckInvariants(x, err, sizeof(err)));
+        }
+        gateFree(x);
+    }
     gateFree(g);
 }
 
@@ -4398,21 +5099,21 @@ TEST(paired_table_at_the_serving_policy) {
     gateFree(ref);
 }
 
-/* The spot checks of the reference score gate get these numbers, so that
- * its detector may hold fewer than the 70 they were handed out of. */
-static void set_asked(gate *g, uint64_t asked) {
-    g->serving->drift[0].asked = asked;
+/* The detector of the reference score gate has counted this many spot
+ * checks, and the one that waits under a number was the first of them: so
+ * that the detector may have counted fewer than the 70 of the blob. */
+static void set_counted(gate *g, uint64_t counted) {
+    g->serving->drift[0].counted = counted;
     g->oldest->spot = 1;
-    g->newest->spot = asked;
 }
 
-/* The drift detectors. Disagreements and lost answers are counted for the
- * block now open of each length, and there are no more of them together
- * than spot checks asked in that block; and no more disagreements in all
- * than spot checks. Of the 600 spot checks of the reference classifier's
- * second label, 24 are in the open block of 64, 88 in that of 512 and all
- * in that of 4,096; it holds 1, 2, 3 disagreements and 4, 5, 6 lost
- * answers. */
+/* The drift detectors. Disagreements and spot checks without an answer are
+ * counted for the block now open of each length, and there are no more of
+ * them together than spot checks counted in that block; and no more
+ * disagreements in all than spot checks. Of the 600 spot checks of the
+ * reference classifier's second label, 24 are in the open block of 64, 88
+ * in that of 512 and all in that of 4,096; it holds 1, 2, 3 disagreements
+ * and 4, 5, 6 spot checks without an answer. */
 TEST(hostile_drift_detectors) {
     gate *ref = golden_classifier_gate(1), *score = golden_score_gate();
     layout l = layout_of(ref);
@@ -4422,74 +5123,74 @@ TEST(hostile_drift_detectors) {
 
     HOSTILE(ref, "invalid drift detector", g->serving->drift[1].wrong[0] = 21);
     ACCEPTED(ref, g->serving->drift[1].wrong[0] = 20);
-    HOSTILE(ref, "invalid drift detector", g->serving->drift[1].lost[0] = 24);
-    ACCEPTED(ref, g->serving->drift[1].lost[0] = 23);
+    HOSTILE(ref, "invalid drift detector", g->serving->drift[1].late[0] = 24);
+    ACCEPTED(ref, g->serving->drift[1].late[0] = 23);
     HOSTILE(ref, "invalid drift detector", g->serving->drift[1].wrong[1] = 84);
     ACCEPTED(ref, g->serving->drift[1].wrong[1] = 83);
-    HOSTILE(ref, "invalid drift detector", g->serving->drift[1].lost[1] = 87);
-    ACCEPTED(ref, g->serving->drift[1].lost[1] = 86);
+    HOSTILE(ref, "invalid drift detector", g->serving->drift[1].late[1] = 87);
+    ACCEPTED(ref, g->serving->drift[1].late[1] = 86);
     HOSTILE(ref, "invalid drift detector", g->serving->drift[1].wrong[2] = 595);
     ACCEPTED(ref, g->serving->drift[1].wrong[2] = 594);
-    HOSTILE(ref, "invalid drift detector", g->serving->drift[1].lost[2] = 598);
-    ACCEPTED(ref, g->serving->drift[1].lost[2] = 597);
+    HOSTILE(ref, "invalid drift detector", g->serving->drift[1].late[2] = 598);
+    ACCEPTED(ref, g->serving->drift[1].late[2] = 597);
     /* The two are added without wrapping around. */
     HOSTILE(ref, "invalid drift detector",
-            g->serving->drift[1].wrong[0] = g->serving->drift[1].lost[0] = 0x80000000u);
+            g->serving->drift[1].wrong[0] = g->serving->drift[1].late[0] = 0x80000000u);
     HOSTILE(ref, "invalid drift detector",
-            g->serving->drift[1].wrong[2] = 0xffffffffu; g->serving->drift[1].lost[2] = 1);
+            g->serving->drift[1].wrong[2] = 0xffffffffu; g->serving->drift[1].late[2] = 1);
     /* 32 bits each, the disagreements of the three lengths first: the top
      * byte of the first count, and of the last. */
     PATCHED(ref, at + DRIFT_WRONG + 3, 1, 1, "invalid drift detector");
-    PATCHED(ref, at + DRIFT_LOST + 11, 0x80, 1, "invalid drift detector");
-    /* A detector that has asked nothing has no block open: the one of the
-     * label that is never answered, and those of a candidate. */
+    PATCHED(ref, at + DRIFT_LATE + 11, 0x80, 1, "invalid drift detector");
+    /* A detector that has counted nothing has no block open: the one of
+     * the label that is never answered, and those of a candidate. */
     HOSTILE(ref, "invalid drift detector", g->serving->drift[2].wrong[2] = 1);
-    HOSTILE(ref, "invalid drift detector", g->serving->drift[2].lost[0] = 1);
-    HOSTILE(ref, "invalid drift detector", g->candidate->drift[0].lost[1] = 1);
+    HOSTILE(ref, "invalid drift detector", g->serving->drift[2].late[0] = 1);
+    HOSTILE(ref, "invalid drift detector", g->candidate->drift[0].late[1] = 1);
 
-    /* Where the blocks begin and end. With 64 asked the first block of 64
-     * is the open one, and full; with 65 the second, with one spot check
-     * in it. The same at 512 and 513, and at 4,096 and 4,097. */
-    ACCEPTED(score, set_asked(g, 64); g->serving->drift[0].wrong[0] = 40;
-             g->serving->drift[0].lost[0] = 24);
-    HOSTILE(score, "invalid drift detector", set_asked(g, 64);
-            g->serving->drift[0].wrong[0] = 41; g->serving->drift[0].lost[0] = 24);
-    ACCEPTED(score, set_asked(g, 65); g->serving->drift[0].wrong[0] = 0;
-             g->serving->drift[0].lost[0] = 1; g->serving->drift[0].wrong[1] = 40;
-             g->serving->drift[0].lost[1] = 25);
-    HOSTILE(score, "invalid drift detector", set_asked(g, 65);
-            g->serving->drift[0].wrong[0] = 1; g->serving->drift[0].lost[0] = 1);
-    ACCEPTED(score, set_asked(g, 512); g->serving->drift[0].wrong[1] = 500;
-             g->serving->drift[0].lost[1] = 12; g->serving->drift[0].lost[0] = 63;
+    /* Where the blocks begin and end. With 64 counted the first block of
+     * 64 is the open one, and full; with 65 the second, with one spot
+     * check in it. The same at 512 and 513, and at 4,096 and 4,097. */
+    ACCEPTED(score, set_counted(g, 64); g->serving->drift[0].wrong[0] = 40;
+             g->serving->drift[0].late[0] = 24);
+    HOSTILE(score, "invalid drift detector", set_counted(g, 64);
+            g->serving->drift[0].wrong[0] = 41; g->serving->drift[0].late[0] = 24);
+    ACCEPTED(score, set_counted(g, 65); g->serving->drift[0].wrong[0] = 0;
+             g->serving->drift[0].late[0] = 1; g->serving->drift[0].wrong[1] = 40;
+             g->serving->drift[0].late[1] = 25);
+    HOSTILE(score, "invalid drift detector", set_counted(g, 65);
+            g->serving->drift[0].wrong[0] = 1; g->serving->drift[0].late[0] = 1);
+    ACCEPTED(score, set_counted(g, 512); g->serving->drift[0].wrong[1] = 500;
+             g->serving->drift[0].late[1] = 12; g->serving->drift[0].late[0] = 63;
              g->serving->drift[0].errors = 512);
-    HOSTILE(score, "invalid drift detector", set_asked(g, 512);
-            g->serving->drift[0].wrong[1] = 500; g->serving->drift[0].lost[1] = 13);
-    ACCEPTED(score, set_asked(g, 513); g->serving->drift[0].lost[0] = 0;
-             g->serving->drift[0].wrong[1] = 1; g->serving->drift[0].lost[1] = 0;
+    HOSTILE(score, "invalid drift detector", set_counted(g, 512);
+            g->serving->drift[0].wrong[1] = 500; g->serving->drift[0].late[1] = 13);
+    ACCEPTED(score, set_counted(g, 513); g->serving->drift[0].late[0] = 0;
+             g->serving->drift[0].wrong[1] = 1; g->serving->drift[0].late[1] = 0;
              g->serving->drift[0].wrong[2] = 510);
-    HOSTILE(score, "invalid drift detector", set_asked(g, 513);
-            g->serving->drift[0].lost[0] = 0; g->serving->drift[0].wrong[1] = 1;
-            g->serving->drift[0].lost[1] = 1);
-    ACCEPTED(score, set_asked(g, 4096); g->serving->drift[0].wrong[2] = 96;
-             g->serving->drift[0].lost[2] = 4000);
-    HOSTILE(score, "invalid drift detector", set_asked(g, 4096);
-            g->serving->drift[0].wrong[2] = 97; g->serving->drift[0].lost[2] = 4000);
-    ACCEPTED(score, set_asked(g, 4097); g->serving->drift[0].wrong[2] = 1;
-             g->serving->drift[0].lost[2] = 0; g->serving->drift[0].wrong[0] = 1;
-             g->serving->drift[0].lost[0] = 0; g->serving->drift[0].wrong[1] = 0;
-             g->serving->drift[0].lost[1] = 1);
-    HOSTILE(score, "invalid drift detector", set_asked(g, 4097);
-            g->serving->drift[0].lost[0] = 0; g->serving->drift[0].wrong[1] = 1;
-            g->serving->drift[0].lost[1] = 0; g->serving->drift[0].wrong[2] = 1;
-            g->serving->drift[0].lost[2] = 1);
+    HOSTILE(score, "invalid drift detector", set_counted(g, 513);
+            g->serving->drift[0].late[0] = 0; g->serving->drift[0].wrong[1] = 1;
+            g->serving->drift[0].late[1] = 1);
+    ACCEPTED(score, set_counted(g, 4096); g->serving->drift[0].wrong[2] = 96;
+             g->serving->drift[0].late[2] = 4000);
+    HOSTILE(score, "invalid drift detector", set_counted(g, 4096);
+            g->serving->drift[0].wrong[2] = 97; g->serving->drift[0].late[2] = 4000);
+    ACCEPTED(score, set_counted(g, 4097); g->serving->drift[0].wrong[2] = 1;
+             g->serving->drift[0].late[2] = 0; g->serving->drift[0].wrong[0] = 1;
+             g->serving->drift[0].late[0] = 0; g->serving->drift[0].wrong[1] = 0;
+             g->serving->drift[0].late[1] = 1);
+    HOSTILE(score, "invalid drift detector", set_counted(g, 4097);
+            g->serving->drift[0].late[0] = 0; g->serving->drift[0].wrong[1] = 1;
+            g->serving->drift[0].late[1] = 0; g->serving->drift[0].wrong[2] = 1;
+            g->serving->drift[0].late[2] = 1);
     /* The last spot check there is: 2^62 is a multiple of all three
      * lengths, so every block is full. */
-    ACCEPTED(score, set_asked(g, TOP); g->serving->drift[0].errors = TOP;
-             g->serving->drift[0].wrong[0] = 64; g->serving->drift[0].lost[0] = 0;
-             g->serving->drift[0].wrong[1] = 0; g->serving->drift[0].lost[1] = 512;
-             g->serving->drift[0].wrong[2] = 4000; g->serving->drift[0].lost[2] = 96);
-    HOSTILE(score, "invalid drift detector", set_asked(g, TOP);
-            g->serving->drift[0].wrong[0] = 65; g->serving->drift[0].lost[0] = 0);
+    ACCEPTED(score, set_counted(g, TOP); g->serving->drift[0].errors = TOP;
+             g->serving->drift[0].wrong[0] = 64; g->serving->drift[0].late[0] = 0;
+             g->serving->drift[0].wrong[1] = 0; g->serving->drift[0].late[1] = 512;
+             g->serving->drift[0].wrong[2] = 4000; g->serving->drift[0].late[2] = 96);
+    HOSTILE(score, "invalid drift detector", set_counted(g, TOP);
+            g->serving->drift[0].wrong[0] = 65; g->serving->drift[0].late[0] = 0);
 
     /* No more disagreements than spot checks. The encoder never writes
      * more (see below), so these are patched in. */
@@ -4498,20 +5199,21 @@ TEST(hostile_drift_detectors) {
     PATCHED_OK(ref, at + DRIFT_ERRORS, 0, 8);
     PATCHED(ref, drift_at(ref, l.serving, 2) + DRIFT_ERRORS, 1, 8, "invalid drift detector");
     PATCHED(ref, drift_at(ref, l.candidate, 0) + DRIFT_ERRORS, 1, 8, "invalid drift detector");
-    PATCHED(ref, at + DRIFT_ASKED, TOP + 1, 8, "counter out of range");
-    PATCHED(ref, at + DRIFT_ASKED + 7, 0x80, 1, "counter out of range");
+    PATCHED(ref, at + DRIFT_COUNTED, TOP + 1, 8, "counter out of range");
+    PATCHED(ref, at + DRIFT_COUNTED + 7, 0x80, 1, "counter out of range");
     PATCHED(ref, at + DRIFT_ERRORS, TOP + 1, 8, "counter out of range");
     PATCHED(ref, at + DRIFT_ERRORS, ~0ull, 8, "counter out of range");
 
     /* What the encoder makes of a detector that holds more disagreements
-     * than spot checks (the core counts one for each disagreeing answer it
-     * is told of, whether or not the detector handed out that many): as
-     * many as spot checks. And at most the limit of every counter. */
+     * than spot checks (the core no longer leaves one behind: it counts a
+     * disagreeing answer only while there are fewer; the encoder is held
+     * to it all the same): as many as spot checks. And at most the limit
+     * of every counter, also for the number of the spot check that waits. */
     g = clone(ref);
     g->serving->drift[1].errors = 601;
     b = encode(g, 0);
     CHECK_EQ_INT(get(b.p + at + DRIFT_ERRORS, 8), 600);
-    CHECK_EQ_INT(get(b.p + at + DRIFT_ASKED, 8), 600);
+    CHECK_EQ_INT(get(b.p + at + DRIFT_COUNTED, 8), 600);
     check_accepted(&b, 79);
     blob_free(&b);
     g->serving->drift[1].errors = ~0ull;
@@ -4521,11 +5223,12 @@ TEST(hostile_drift_detectors) {
     CHECK_EQ_INT(get(b.p + drift_at(ref, l.serving, 2) + DRIFT_ERRORS, 8), 0);
     check_accepted(&b, 80);
     blob_free(&b);
-    g->serving->drift[1].asked = TOP + 64 * 9 + 24; /* the same place in every block */
+    g->serving->drift[1].counted = TOP + 64 * 9 + 24; /* the same place in every block */
     g->serving->drift[1].errors = TOP + 1000;
-    gateFindObservation(g, 6)->spot = TOP + 599;
+    gateFindObservation(g, 4)->spot = TOP + 599;
     b = encode(g, 0);
-    CHECK(get(b.p + at + DRIFT_ERRORS, 8) == TOP && get(b.p + at + DRIFT_ASKED, 8) == TOP);
+    CHECK(get(b.p + at + DRIFT_ERRORS, 8) == TOP && get(b.p + at + DRIFT_COUNTED, 8) == TOP);
+    CHECK(get(b.p + request_at(ref, &l, 2) + REQUEST_SPOT, 8) == TOP);
     check_accepted(&b, 81);
     blob_free(&b);
     gateFree(g);
@@ -4534,73 +5237,131 @@ TEST(hostile_drift_detectors) {
     gateFree(score);
 }
 
-/* Spot checks: requests that carry a number of the drift detector. */
+/* Spot check numbers (CHANGES.md section 10). A request carries one only
+ * if a drift detector counted it without its answer: a spot check (audited,
+ * would have been answered, proof for the serving generation) that proof
+ * has moved on without, of a generation that has a number. And the number
+ * is one the detector of its row has counted, if the generation the
+ * request names is still there. */
 TEST(hostile_spot_checks) {
+    static const uint32_t four[] = {GATE_OBS_AUDIT, GATE_OBS_WOULD_ACCEPT, GATE_OBS_SERV,
+                                    GATE_OBS_PROVISIONAL};
+    const uint32_t passed_by = SPOT_CHECK | GATE_OBS_PROVISIONAL;
     gate *ref = golden_classifier_gate(1), *score = golden_score_gate();
     gate *blind = golden_blind_gate();
     layout l = layout_of(ref), ls = layout_of(score);
-    const uint32_t spot_flags = GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT;
 
-    /* A spot check is an audited request that the serving generation
-     * would have answered: it carries both flags, whatever has become of
-     * its proof flag, and the number of that generation. */
+    CHECK(score->oldest->flags == passed_by && score->oldest->spot == 61);
+    CHECK(gateFindObservation(ref, 4)->flags == passed_by && blind->oldest->flags == passed_by);
+
+    /* No number on a request whose turn has not come: one that waits for
+     * its answer at the head of the queue, an answered spot check behind
+     * it (whatever the number: the last the detector has counted, or the
+     * next), a request kept for training, one recorded while paused ... */
     HOSTILE(score, "invalid spot check", g->oldest->next->spot = 1);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 9)->spot = 1);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 2)->spot = 1);
+    HOSTILE(score, "invalid spot check", g->newest->spot = 1);
+    HOSTILE(score, "invalid spot check", g->newest->spot = 70);
+    HOSTILE(score, "invalid spot check", g->newest->spot = 71);
     HOSTILE(ref, "invalid spot check", gateFindObservation(g, 5)->spot = 1);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->spot = 1);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->spot = 600);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 2)->spot = 1);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 9)->spot = 1);
+    HOSTILE(blind, "invalid spot check", g->newest->spot = 1);
+    HOSTILE(blind, "invalid spot check", g->oldest->next->flags = SPOT_CHECK;
+            g->oldest->next->serv_gen = 4; g->oldest->next->spot = 1);
+    /* ... or on one that proof has moved on without and that was no spot
+     * check. */
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 3)->spot = 1);
     HOSTILE(ref, "invalid spot check", gateFindObservation(g, 3)->spot = 600);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 10)->flags = GATE_OBS_AUDIT);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 10)->flags = GATE_OBS_WOULD_ACCEPT);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->flags &= ~GATE_OBS_AUDIT);
-    HOSTILE(blind, "invalid spot check", g->oldest->next->flags = spot_flags;
-            g->oldest->next->spot = 1);
+    /* Each one of the four flags is needed: a request that holds a number
+     * and lacks one is refused, whether the generation it names serves, is
+     * gone, or went with everything else when the gate could no longer be
+     * checked. (The decoder says so before gateCheckInvariants() gets to
+     * say what else is wrong with a request that is no proof at all.) */
+    for (size_t i = 0; i < COUNTOF(four); i++) {
+        HOSTILE(score, "invalid spot check", g->oldest->flags &= ~four[i]);
+        HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->flags &= ~four[i]);
+        HOSTILE(ref, "invalid spot check", gateFindObservation(g, 10)->flags &= ~four[i]);
+        HOSTILE(blind, "invalid spot check", g->oldest->flags &= ~four[i]);
+        /* Without its number such a request is one of the ordinary kinds
+         * (three of them; the fourth is no proof and cannot have been
+         * passed by). */
+        if (four[i] != GATE_OBS_SERV)
+            ACCEPTED(ref, gateFindObservation(g, 4)->flags &= ~four[i];
+                     gateFindObservation(g, 4)->spot = 0);
+    }
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->flags = GATE_OBS_PROVISIONAL |
+            GATE_OBS_CAND);
+    /* Being proof for the candidate as well changes nothing. */
+    ACCEPTED(ref, gateFindObservation(g, 4)->flags |= GATE_OBS_CAND);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->flags =
+            GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_CAND | GATE_OBS_PROVISIONAL);
+    /* A request that names no serving generation was never a spot check. */
     HOSTILE(ref, "invalid spot check", gateFindObservation(g, 10)->serv_gen = 0;
             gateFindObservation(g, 10)->serv_label = -1);
+    HOSTILE(score, "invalid spot check", g->oldest->serv_gen = 0);
+    HOSTILE(blind, "invalid spot check", g->oldest->serv_gen = 0);
 
-    /* Its number is one the detector of its row has handed out, if the
+    /* Its number is one the detector of its row has counted, if the
      * generation still serves: 600 for the second label of the reference
      * classifier, 2 for the first, none for the one that is never
      * answered; 70 in the reference score gate. */
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->spot = 601);
-    ACCEPTED(ref, gateFindObservation(g, 6)->spot = 600);
-    ACCEPTED(ref, gateFindObservation(g, 6)->spot = 1);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->serv_label = 0);
-    ACCEPTED(ref, gateFindObservation(g, 6)->serv_label = 0; gateFindObservation(g, 6)->spot = 2);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->serv_label = 0;
-            gateFindObservation(g, 6)->spot = 3);
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->serv_label = 2;
-            gateFindObservation(g, 6)->spot = 1);
-    HOSTILE(score, "invalid spot check", g->newest->spot = 71);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->spot = 601);
+    ACCEPTED(ref, gateFindObservation(g, 4)->spot = 600);
+    ACCEPTED(ref, gateFindObservation(g, 4)->spot = 1);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->serv_label = 0);
+    ACCEPTED(ref, gateFindObservation(g, 4)->serv_label = 0; gateFindObservation(g, 4)->spot = 2);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->serv_label = 0;
+            gateFindObservation(g, 4)->spot = 3);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->serv_label = 2;
+            gateFindObservation(g, 4)->spot = 1);
+    HOSTILE(ref, "invalid spot check", g->serving->drift[1].counted = 598);
+    ACCEPTED(ref, g->serving->drift[1].counted = 599);
+    HOSTILE(score, "invalid spot check", g->oldest->spot = 71);
     HOSTILE(score, "invalid spot check", g->oldest->spot = TOP);
-    ACCEPTED(score, g->oldest->spot = 70); /* the same number twice */
-    /* Also when its proof flag is gone (the request is kept for training). */
-    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 6)->flags = spot_flags;
-            gateFindObservation(g, 6)->result = -1; gateFindObservation(g, 6)->spot = 601);
-    ACCEPTED(ref, gateFindObservation(g, 6)->flags = spot_flags;
-             gateFindObservation(g, 6)->result = -1);
+    ACCEPTED(score, g->oldest->spot = 70);
+    ACCEPTED(score, g->oldest->spot = 1);
+    /* Two requests may hold the same number (the core never leaves that
+     * behind, and copes with it: see closed_whatever_decodes). */
+    ACCEPTED(score, g->newest->flags = passed_by; g->newest->result = -1; g->newest->spot = 61);
+    /* The number is a counter like the others, eight bytes of it. */
+    PATCHED(ref, request_at(ref, &l, 2) + REQUEST_SPOT, TOP + 1, 8, "counter out of range");
     PATCHED(ref, request_at(ref, &l, 5) + REQUEST_SPOT, TOP + 1, 8, "counter out of range");
     PATCHED(ref, request_at(ref, &l, 3) + REQUEST_SPOT, ~0ull, 8, "counter out of range");
     PATCHED(score, request_at(score, &ls, 0) + REQUEST_SPOT + 7, 0x80, 1, "counter out of range");
+    PATCHED(score, request_at(score, &ls, 0) + REQUEST_SPOT + 4, 1, 1, "invalid spot check");
+    PATCHED_OK(score, request_at(score, &ls, 0) + REQUEST_SPOT, 0x46, 1);
 
     /* The spot check of a generation that is gone keeps whatever number
-     * it had: the detector that handed it out went with the generation. */
+     * it had: the detector that counted it went with the generation. */
     ACCEPTED(ref, gateFindObservation(g, 10)->spot = TOP);
     ACCEPTED(ref, gateFindObservation(g, 10)->spot = 1);
-    ACCEPTED(ref, gateFindObservation(g, 6)->serv_gen = 4);
+    ACCEPTED(ref, gateFindObservation(g, 4)->serv_gen = 4; gateFindObservation(g, 4)->spot = 601);
     ACCEPTED(score, g->oldest->serv_gen = 2; g->newest->serv_gen = 1; g->oldest->spot = TOP);
-    /* A request that would be a spot check and has no number is none to
-     * the detector. */
-    ACCEPTED(ref, gateFindObservation(g, 6)->spot = 0);
-    ACCEPTED(score, g->oldest->spot = 0; g->newest->spot = 0);
+    ACCEPTED(blind, g->oldest->spot = TOP);
+    ACCEPTED(blind, g->oldest->serv_gen = 1; g->oldest->spot = 1);
+    /* A spot check that proof has moved on without and that has no number
+     * was not counted (the detector had counted its last, or another
+     * generation served when its turn came): its answer is no news to any
+     * detector. */
+    ACCEPTED(ref, gateFindObservation(g, 4)->spot = 0);
+    ACCEPTED(score, g->oldest->spot = 0);
+    ACCEPTED(blind, g->oldest->spot = 0);
 
     /* No request was a spot check of the candidate, which has not served
      * yet. But it may come to serve, with the detectors the blob gives
      * it, and then the number must be one of theirs: so it must be now. */
     HOSTILE(ref, "invalid spot check", gateFindObservation(g, 10)->serv_gen = 7);
     HOSTILE(ref, "invalid spot check", gateFindObservation(g, 10)->serv_gen = 7;
-            g->candidate->drift[1].asked = 0x0102030404ull);
+            g->candidate->drift[1].counted = 0x0102030404ull);
     ACCEPTED(ref, gateFindObservation(g, 10)->serv_gen = 7;
-             g->candidate->drift[1].asked = 0x0102030405ull);
+             g->candidate->drift[1].counted = 0x0102030405ull);
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->serv_gen = 7);
+    ACCEPTED(ref, gateFindObservation(g, 4)->serv_gen = 7; g->candidate->drift[1].counted = 599);
+    /* The row is the one of the serving guess, there too. */
+    HOSTILE(ref, "invalid spot check", gateFindObservation(g, 4)->serv_gen = 7;
+            g->candidate->drift[0].counted = 599);
 
     gateFree(ref);
     gateFree(score);
@@ -4614,7 +5375,10 @@ TEST(hostile_spot_checks) {
  * an answered request (16) is evidence (4 or 8) waiting for its turn; a
  * request the proof has moved on without (32) is evidence without an
  * answer; and answered evidence that is still proof for something does not
- * wait at the head of the queue, where its turn has come. */
+ * wait at the head of the queue, where its turn has come. And from
+ * CHANGES.md section 10: a request carries a spot check number only if it
+ * was audited (1), would have been answered (2), is proof for the serving
+ * generation (8) and proof has moved on without it (32). */
 TEST(request_flags) {
     static const char *const reasons[] = {
         "answered request outside the evidence queue",
@@ -4639,8 +5403,9 @@ TEST(request_flags) {
             /* Which of the three rules the request breaks. */
             int broken[3] = {answered && !evidence, provisional && (!evidence || answered),
                              answered && queued && !behind && !gone};
-            /* A spot check was audited and would have been answered. */
-            int no_spot_check = spot && (flags & 3) != 3;
+            /* Only a spot check that proof has moved on without carries
+             * a number. */
+            int no_spot_check = spot && (flags & (1 | 2 | 8 | 32)) != (1 | 2 | 8 | 32);
             int valid = !broken[0] && !broken[1] && !broken[2] && !no_spot_check;
             gate *g = clone(bare), *copy;
             char err[160] = "";
@@ -4705,9 +5470,10 @@ TEST(request_flags) {
      * 7, times the four ways of bits 1 and 2: 28. Behind another request,
      * or for generations that are gone, 16 with evidence and without 32 is
      * fine too: 3 more, times four: 40 each. With a spot check number
-     * bits 1 and 2 are both set, one way instead of four: 7 + 10 + 10. */
-    CHECK_EQ_INT(accepted, 28 + 40 + 40 + 7 + 10 + 10);
-    CHECK_EQ_INT(refused, 6 * 64 - 135);
+     * bits 1, 2, 8 and 32 are set and 16 is not: the request may be proof
+     * for the candidate as well or not, two ways, wherever it waits. */
+    CHECK_EQ_INT(accepted, 28 + 40 + 40 + 2 + 2 + 2);
+    CHECK_EQ_INT(refused, 6 * 64 - 114);
     CHECK_EQ_INT(closure_failures, before);
 
     /* No other bit means anything. */
@@ -4816,7 +5582,8 @@ TEST(unusual_but_valid) {
     /* A blind gate that remembers a run, is paused, or holds nothing. */
     ACCEPTED(blind, g->missing_run = GATE_MISSING_RUN - 1);
     ACCEPTED(blind, g->paused = 1);
-    ACCEPTED(blind, g->generations = 0; g->oldest->flags = 0; g->oldest->cand_gen = 0);
+    ACCEPTED(blind, g->generations = 0; g->oldest->flags = 0; g->oldest->serv_gen = 0;
+             g->oldest->spot = 0);
     /* A gate that holds nothing at all without being blind: a score gate
      * whose snapshot could not be allocated starts like that, and one that
      * has used up its snapshot numbers ends like that. */
@@ -4833,7 +5600,7 @@ TEST(unusual_but_valid) {
              g->newest->result = 0);
     /* ... a request the proof has moved on without that is newer than one
      * it still waits for, or newer than an answered one ... */
-    ACCEPTED(score, g->oldest->flags &= ~(uint32_t)GATE_OBS_PROVISIONAL;
+    ACCEPTED(score, g->oldest->flags &= ~(uint32_t)GATE_OBS_PROVISIONAL; g->oldest->spot = 0;
              g->oldest->next->flags |= GATE_OBS_PROVISIONAL);
     ACCEPTED(ref, gateFindObservation(g, 6)->flags = GATE_OBS_CAND | GATE_OBS_PROVISIONAL;
              gateFindObservation(g, 6)->result = -1; gateFindObservation(g, 6)->spot = 0);
@@ -4853,9 +5620,30 @@ TEST(unusual_but_valid) {
     ACCEPTED(score, g->candidate = g->serving; g->serving = NULL; g->candidate->promoted_ms = 0;
              g->candidate->audits = g->candidate->audit_errors = 0);
     /* A candidate that is older than the generation that serves, with
-     * detectors that have asked spot checks, and a serving generation
+     * detectors that have counted spot checks, and a serving generation
      * with a paired table and missed requests. */
     ACCEPTED(ref, g->candidate->gen = 3; g->candidate->drift[0] = g->serving->drift[1]);
+    /* Detectors and waiting requests that do not account for each other.
+     * Spot checks without an answer in the open blocks and no request
+     * that waits under a number (the core leaves that behind when they
+     * were given up); requests that wait under a number and none in the
+     * blocks (their blocks have ended); every spot check of an open block
+     * without an answer, or every one a disagreement. */
+    ACCEPTED(score, g->oldest->spot = 0);
+    ACCEPTED(score, memset(g->serving->drift[0].late, 0, sizeof(g->serving->drift[0].late)));
+    ACCEPTED(score, g->serving->drift[0].wrong[0] = 0; g->serving->drift[0].late[0] = 6;
+             g->serving->drift[0].wrong[1] = 0; g->serving->drift[0].late[1] = 70;
+             g->serving->drift[0].wrong[2] = 0; g->serving->drift[0].late[2] = 70);
+    ACCEPTED(score, g->serving->drift[0].wrong[0] = 6; g->serving->drift[0].late[0] = 0;
+             g->serving->drift[0].wrong[1] = 70; g->serving->drift[0].late[1] = 0;
+             g->serving->drift[0].wrong[2] = 70; g->serving->drift[0].late[2] = 0;
+             g->serving->drift[0].errors = 70);
+    /* A number on a request that is proof for the generation that serves
+     * through its candidate guess only (it names another one as serving):
+     * the number is that other generation's, and the detectors of today
+     * never hear of it. */
+    ACCEPTED(ref, gateFindObservation(g, 10)->flags |= GATE_OBS_CAND;
+             gateFindObservation(g, 10)->cand_gen = 5);
 
     gateFree(ref);
     gateFree(score);
@@ -4882,7 +5670,7 @@ TEST(every_counter_is_bounded) {
      * next request number and the spot check number of each request;
      * fourteen at the end. */
     static const size_t expect[] = {
-        3 + 1 + 2 * (7 + 1 + 4 * 96 + 2 * 3) + 1 + 6 + 14,
+        3 + 1 + 2 * (7 + 1 + 4 * 96 + 2 * 3) + 1 + 7 + 14,
         3 + (7 + 4 * 32 + 2) + 1 + 3 + 14,
         3 + 1 + 3 + 14,
     };
@@ -4950,7 +5738,7 @@ static size_t counter_fields(gate *g, uint64_t **field, int *special) {
         }
         for (uint32_t i = 0; i < g->nrows * GATE_THRESHOLDS; i++) field[n++] = &gen->paired[i];
         for (uint32_t i = 0; i < g->nrows; i++) {
-            field[n++] = &gen->drift[i].asked;
+            field[n++] = &gen->drift[i].counted;
             special[n] = 2;
             field[n++] = &gen->drift[i].errors;
         }
@@ -5010,13 +5798,13 @@ TEST(every_counter_is_written_within_its_limit) {
         n = counter_offsets(g, &l, at);
         CHECK_EQ_INT(counter_fields(g, field, special), n);
         for (size_t c = 0; c < n; c++) {
-            uint64_t old = *field[c], asked = 0;
+            uint64_t old = *field[c], counted = 0;
             int pair = special[c] == 2, ok = 1;
 
             if (special[c] == 1) continue; /* see request_counters_beyond_the_limit */
             /* A drift detector is written with no more disagreements than
              * spot checks: for this, as many spot checks. */
-            if (pair) asked = *field[c - 1];
+            if (pair) counted = *field[c - 1];
             *field[c] = own;
             if (pair) *field[c - 1] = own;
             b = encode(g, 0);
@@ -5042,7 +5830,7 @@ TEST(every_counter_is_written_within_its_limit) {
                 blob_free(&b);
             }
             *field[c] = old;
-            if (pair) *field[c - 1] = asked;
+            if (pair) *field[c - 1] = counted;
             if (!ok && bad++ < 5) printf("  the counter at byte %zu is not written as it must\n", at[c]);
         }
         CHECK_EQ_INT(bad, 0);
@@ -5205,6 +5993,85 @@ TEST(snapshot_numbers_run_out_classifier) {
     check_round_trip(g, 40);
 }
 
+/* The last spot checks. A detector counts 2^62 of them and no more
+ * (CHANGES.md section 10). From then on the spot checks of its row still
+ * have their turn as proof and as answered spot checks, but the detector
+ * is not told: its counts stay where they are, and a spot check that proof
+ * moves on without gets no number. (2^62 is a multiple of every block
+ * length: with two numbers left, the open blocks hold all but two of
+ * their spot checks.) */
+TEST(spot_checks_run_out) {
+    gate *g = score_answering(60000);
+    int64_t t1 = g->created_ms + 1000;
+    uint64_t id[12];
+
+    g->serving->drift[0].counted = TOP - 2;
+    g = through_codec(g);
+    if (g == NULL) return;
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 0), 62);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 1), 510);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 2), 4094);
+    /* Eleven spot checks: the first and the third get no answer, the
+     * others are answered at once and disagree. All wait for the first. */
+    for (int i = 1; i <= 11; i++) {
+        id[i] = ask_spot_check(g, t1 + i);
+        if (i != 1 && i != 3) MUST(gateLearn(g, t1 + i, g->epoch, id[i], 0) == 1);
+    }
+    CHECK(DETECTOR(g)->counted == TOP - 2 && SERVING(g)->audits == 0);
+    CHECK(check_copy(g));
+
+    /* Proof moves on without the first: it is spot check 2^62 - 1, and
+     * the second, a disagreement, is the last one the detector counts. */
+    gateMaintain(g, t1 + 1 + 15000);
+    CHECK(DETECTOR(g)->counted == TOP && DETECTOR(g)->errors == 1);
+    CHECK(holds_wrong(DETECTOR(g), 1, 1, 1));
+    CHECK(holds_late(DETECTOR(g), 1, 1, 1));
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 0), 64);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 1), 512);
+    CHECK_EQ_INT(gateDriftOpen(DETECTOR(g), 2), 4096);
+    CHECK(number_of(g, id[1]) == TOP - 1);
+    CHECK(number_of(g, id[2]) == NOT_WAITING && number_of(g, id[3]) == 0);
+    CHECK(SERVING(g)->audits == 1 && SERVING(g)->audit_errors == 1);
+    CHECK_EQ_INT(g->npending, 10);
+    CHECK(check_copy(g));
+
+    /* Two milliseconds later proof moves on without the third: the
+     * detector counts no more, so it gets no number, and the eight
+     * disagreements behind it raise no alarm. They are proof, and answered
+     * spot checks, like any other. */
+    gateMaintain(g, t1 + 3 + 15000);
+    CHECK(g->serving != NULL && gateState(g) == GATE_STATE_ACTIVE && g->stats.revocations == 0);
+    if (g->serving == NULL) {
+        gateFree(g);
+        return;
+    }
+    CHECK(DETECTOR(g)->counted == TOP && DETECTOR(g)->errors == 1);
+    CHECK(holds_wrong(DETECTOR(g), 1, 1, 1));
+    CHECK(holds_late(DETECTOR(g), 1, 1, 1));
+    CHECK(number_of(g, id[1]) == TOP - 1 && number_of(g, id[3]) == 0);
+    CHECK(gateFindObservation(g, id[3]) != NULL &&
+          gateFindObservation(g, id[3])->flags == (SPOT_CHECK | GATE_OBS_PROVISIONAL));
+    CHECK_EQ_INT(g->npending, 2);
+    CHECK(SERVING(g)->samples == 35 + 11 && SERVING(g)->errors == 11);
+    CHECK(SERVING(g)->audits == 9 && SERVING(g)->audit_errors == 9);
+    CHECK(check_copy(g));
+
+    /* The answer of the first arrives, and disagrees: its block is still
+     * open (and stays so for good). The answer of the third is no news to
+     * the detector. */
+    CHECK_EQ_INT(gateLearn(g, t1 + 3 + 15001, g->epoch, id[1], 0), 1);
+    CHECK(DETECTOR(g)->counted == TOP && DETECTOR(g)->errors == 2);
+    CHECK(holds_wrong(DETECTOR(g), 2, 2, 2));
+    CHECK(holds_late(DETECTOR(g), 0, 0, 0));
+    CHECK(SERVING(g)->audits == 10 && SERVING(g)->audit_errors == 10);
+    CHECK(check_copy(g));
+    CHECK_EQ_INT(gateLearn(g, t1 + 3 + 15002, g->epoch, id[3], 0), 1);
+    CHECK(DETECTOR(g)->counted == TOP && DETECTOR(g)->errors == 2);
+    CHECK(holds_wrong(DETECTOR(g), 2, 2, 2) && holds_late(DETECTOR(g), 0, 0, 0));
+    CHECK(g->serving != NULL && g->npending == 0);
+    check_round_trip(g, 45);
+}
+
 /* The end of the clock. Past INT64_MAX - GATE_MAX_FEEDBACK_TIMEOUT_MS the
  * gate's clock stays where it is, whatever time it is handed: nothing gets
  * older and nothing times out, but everything else goes on. */
@@ -5289,12 +6156,11 @@ static gate *made_score_gate(double alpha, int serving) {
 }
 
 /* A request of a gate made by hand that names generation 1 as the one that
- * served: a spot check with this number, or (number 0) proof for it as the
- * candidate. */
+ * served: a spot check that proof has moved on without and that a detector
+ * counted under this number, or (number 0) proof for it as the candidate. */
 static void add_request(gate *g, uint64_t spot) {
     gateObs *o = new_request(g->next_seq++, g->now_ms,
-                             spot ? GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT | GATE_OBS_SERV
-                                  : GATE_OBS_CAND);
+                             spot ? SPOT_CHECK | GATE_OBS_PROVISIONAL : GATE_OBS_CAND);
 
     if (spot) {
         o->serv_gen = 1;
@@ -5308,10 +6174,12 @@ static void add_request(gate *g, uint64_t spot) {
 }
 
 /* The ways in which a gate that had decoded did not go through the codec
- * again, as this round of tests found them, each with the shortest history
- * that shows it. Whether the decoder refuses such a blob, or the core and
- * the encoder cope with what becomes of it, is not what is asked here: if
- * it decodes, what the core makes of it must close. */
+ * again, as the last round of tests found them, and the ways this round
+ * looked for with the spot checks counted where section 10 counts them:
+ * each with the shortest history that shows it. Whether the decoder
+ * refuses such a blob, or the core and the encoder cope with what becomes
+ * of it, is not what is asked here: if it decodes, what the core makes of
+ * it must close. */
 TEST(closed_whatever_decodes) {
     long failures = closure_failures;
     int decoded = 0;
@@ -5352,31 +6220,47 @@ TEST(closed_whatever_decodes) {
         decoded++;
     }
 
-    /* 3. A drift detector that has heard as many disagreements as it has
-     * asked spot checks, and a spot check that waits and disagrees too ... */
+    /* 3. A drift detector that holds as many disagreements as spot checks
+     * (three), and a spot check it counted without an answer whose answer
+     * arrives and disagrees too: it is an answered spot check that
+     * disagreed, and the detector holds no more disagreements than spot
+     * checks ... */
     g = made_score_gate(0.9, 1);
-    g->serving->drift[0].asked = 3;
+    g->serving->drift[0].counted = 3;
     g->serving->drift[0].errors = 3;
     add_request(g, 2);
     d = through_codec(g);
     if (d != NULL) {
         CHECK_EQ_INT(gateLearn(d, d->now_ms + 1, d->epoch, 1, 0), 1);
-        CHECK(d->serving != NULL && d->serving->audit_errors == 1);
+        CHECK(d->serving != NULL && d->serving->audits == 1 && d->serving->audit_errors == 1);
+        CHECK(d->serving != NULL && d->serving->drift[0].errors == 3);
         CHECK(closes(d, "after a disagreement more than spot checks"));
         gateFree(d);
         decoded++;
     }
-    /* ... and two spot checks that wait with the same number, and both
-     * disagree. */
+    /* ... and two spot checks that wait under the same number, the only
+     * one the detector has counted, and both disagree. The block holds one
+     * spot check without an answer: the first answer makes it a
+     * disagreement, and the second finds none left to set right. */
     g = made_score_gate(0.9, 1);
-    g->serving->drift[0].asked = 1;
+    g->serving->drift[0].counted = 1;
+    g->serving->drift[0].late[0] = g->serving->drift[0].late[1] = g->serving->drift[0].late[2] = 1;
     add_request(g, 1);
     add_request(g, 1);
     d = through_codec(g);
     if (d != NULL) {
+        const gateDrift *dd;
+
         CHECK_EQ_INT(gateLearn(d, d->now_ms + 1, d->epoch, 1, 0), 1);
+        CHECK(d->serving != NULL);
+        dd = d->serving ? &d->serving->drift[0] : NULL;
+        CHECK(dd && dd->errors == 1 && dd->wrong[0] == 1 && dd->late[0] == 0);
         CHECK_EQ_INT(gateLearn(d, d->now_ms + 1, d->epoch, 2, 0), 1);
         CHECK(d->serving != NULL && d->serving->audit_errors == 2);
+        dd = d->serving ? &d->serving->drift[0] : NULL;
+        CHECK(dd && dd->counted == 1 && dd->errors == 1);
+        CHECK(dd && dd->wrong[0] == 1 && dd->wrong[1] == 1 && dd->wrong[2] == 1);
+        CHECK(dd && dd->late[0] == 0 && dd->late[1] == 0 && dd->late[2] == 0);
         CHECK(closes(d, "after two disagreements of one spot check"));
         gateFree(d);
         decoded++;
@@ -5406,15 +6290,17 @@ TEST(closed_whatever_decodes) {
     blob_free(&b);
     gateFree(g);
 
-    /* 5. A spot check that names the candidate as the generation it was a
-     * spot check of (with a number the candidate's detector has not
-     * handed out, and with one it has), and the candidate takes over. */
-    for (uint64_t asked = 0; asked <= 5; asked += 5) {
+    /* 5. A spot check that proof has moved on without and that names the
+     * candidate as the generation it was a spot check of (with a number
+     * the candidate's detector has not counted, and with one it has), and
+     * the candidate takes over: the number is now one of the detector of
+     * the generation that serves. Then its answer arrives, and agrees. */
+    for (uint64_t counted = 0; counted <= 5; counted += 5) {
         g = made_score_gate(0.2, 0);
-        g->candidate->drift[0].asked = asked;
+        g->candidate->drift[0].counted = counted;
+        g->candidate->drift[0].late[0] = g->candidate->drift[0].late[2] = (uint32_t)counted;
         add_request(g, 0);
         add_request(g, 5);
-        g->newest->flags &= ~(uint32_t)GATE_OBS_SERV; /* kept, and proof for nothing */
         b = encode(g, 0);
         d = gateDecode(b.p, b.n, NULL, 0);
         if (d != NULL) {
@@ -5422,6 +6308,13 @@ TEST(closed_whatever_decodes) {
             CHECK(d->serving != NULL && d->serving->gen == 1 && d->candidate == NULL);
             CHECK(d->npending == 1 && d->newest->spot == 5);
             CHECK(closes(d, "after the candidate that a spot check names took over"));
+            CHECK_EQ_INT(gateLearn(d, d->now_ms + 2, d->epoch, 2, 1), 1);
+            CHECK(d->serving != NULL && d->serving->audits == 1 && d->serving->audit_errors == 0);
+            CHECK(d->serving != NULL && d->serving->drift[0].counted == 5);
+            CHECK(d->serving != NULL && d->serving->drift[0].late[0] == 4);
+            CHECK(d->serving != NULL && d->serving->drift[0].late[1] == 0);
+            CHECK(d->serving != NULL && d->serving->drift[0].late[2] == 4);
+            CHECK(closes(d, "after the answer of a spot check that names the candidate"));
             gateFree(d);
             decoded++;
         }
@@ -5430,8 +6323,106 @@ TEST(closed_whatever_decodes) {
     }
     /* (Two of them are refused as they are: the proof through a label
      * that is never answered, and the spot check number the candidate's
-     * detector has not handed out.) */
+     * detector has not counted.) */
     CHECK_EQ_INT(decoded, 5);
+
+    /* 6. A spot check that waits for its turn and names the candidate as
+     * the generation that served (and is proof for it as the candidate,
+     * too). Proof moves on without it while that generation is still the
+     * candidate: no detector counts it, and it gets no number. With that
+     * the candidate, which has a proven threshold already, takes over.
+     * Then the answer arrives and disagrees: an answer the detector of the
+     * generation that now serves was never asked to wait for. */
+    g = made_score_gate(0.2, 0);
+    o = new_request(g->next_seq++, g->now_ms, SPOT_CHECK | GATE_OBS_CAND);
+    o->serv_gen = o->cand_gen = 1;
+    o->serv_score = o->cand_score = 0.5;
+    gateObsLink(g, o);
+    add_request(g, 0);
+    add_request(g, 0);
+    d = through_codec(g);
+    if (d != NULL) {
+        int64_t now = d->now_ms;
+
+        /* The answer of the second, and a quarter of the feedback
+         * timeout. */
+        CHECK_EQ_INT(gateLearn(d, now + 1, d->epoch, 2, 1), 1);
+        CHECK(d->candidate != NULL && d->serving == NULL && d->npending == 3);
+        gateMaintain(d, now + SIM_GRACE);
+        CHECK(d->serving != NULL && d->serving->gen == 1 && d->candidate == NULL);
+        CHECK(d->npending == 2 && d->oldest != NULL && d->oldest->seq == 1 && d->oldest->spot == 0);
+        CHECK(d->oldest != NULL &&
+              d->oldest->flags == (SPOT_CHECK | GATE_OBS_CAND | GATE_OBS_PROVISIONAL));
+        CHECK(d->serving != NULL && d->serving->drift[0].counted == 0);
+        CHECK(closes(d, "after proof moved on without a spot check of the candidate"));
+        CHECK_EQ_INT(gateLearn(d, now + SIM_GRACE + 1, d->epoch, 1, 0), 1);
+        CHECK(d->serving != NULL && d->serving->drift[0].counted == 0);
+        CHECK(d->serving != NULL && d->serving->drift[0].errors == 0 && d->serving->audits == 0);
+        CHECK(closes(d, "after the late answer of a spot check that was never counted"));
+        gateFree(d);
+    }
+
+    /* 7. A detector whose open blocks hold nothing but spot checks without
+     * an answer, far beyond the level at which the gate gives up (a blob
+     * can say so; the core would have stopped at the twentieth), and one
+     * more: the gate goes blind, and the requests keep their numbers. */
+    g = made_score_gate(0.2, 1);
+    g->serving->drift[0].counted = 4000;
+    g->serving->drift[0].late[0] = 32;
+    g->serving->drift[0].late[1] = 416;
+    g->serving->drift[0].late[2] = 4000;
+    add_request(g, 4000);
+    o = new_request(g->next_seq++, g->now_ms, SPOT_CHECK);
+    o->serv_gen = 1;
+    o->serv_score = 0.5;
+    gateObsLink(g, o);
+    o = new_request(g->next_seq++, g->now_ms, SPOT_CHECK | GATE_OBS_RESOLVED);
+    o->serv_gen = 1;
+    o->serv_score = 0.5;
+    o->result = 1;
+    gateObsLink(g, o);
+    d = through_codec(g);
+    if (d != NULL) {
+        gateMaintain(d, d->now_ms + SIM_GRACE);
+        CHECK(d->blind && d->serving == NULL && d->stats.revocations == 1);
+        CHECK(d->npending == 2 && d->oldest->spot == 4000 && d->newest->spot == 4001);
+        CHECK(closes(d, "after one spot check without an answer too many"));
+        CHECK_EQ_INT(gateLearn(d, d->now_ms + 1, d->epoch, 1, 0), 1);
+        CHECK(closes(d, "after the answer of a spot check of a detector that is gone"));
+        gateFree(d);
+    }
+
+    /* 8. A score that is not a number. A request recorded with one could
+     * not be saved (the decoder lets no such number in), so none is
+     * recorded (CHANGES.md section 10): the request is refused, whether it
+     * would have been a spot check, an answer of the gate or proof for the
+     * generation that is tested, and the gate is what it was. */
+    for (int serving = 0; serving < 2; serving++) {
+        static const double bad[] = {NAN, INFINITY, -INFINITY};
+        blob before, after;
+
+        g = serving ? score_answering(60000) : new_gate(GATE_KIND_SCORE, 0);
+        before = encode(g, 0);
+        for (size_t i = 0; i < COUNTOF(bad); i++) {
+            gatePredictResult res;
+            gateEval ev;
+
+            memset(&ev, 0, sizeof(ev));
+            ev.serving.label = ev.candidate.label = -1;
+            ev.has_serving = g->serving != NULL;
+            ev.has_candidate = g->candidate != NULL;
+            if (g->serving) ev.serving.score = bad[i];
+            if (g->candidate) ev.candidate.score = bad[i];
+            CHECK(gatePredict(g, g->now_ms, 0.1, &ev, NULL, &res) == GATE_ERR);
+            CHECK(gatePredict(g, g->now_ms, 0.9, &ev, NULL, &res) == GATE_ERR);
+        }
+        after = encode(g, 0);
+        CHECK(blob_equal(&before, &after));
+        CHECK(g->npending == 0 && closes(g, "after a score that is not a number"));
+        blob_free(&before);
+        blob_free(&after);
+        gateFree(g);
+    }
     CHECK_EQ_INT(closure_failures, failures);
 }
 
@@ -5488,12 +6479,12 @@ static gate *to_the_limits(gate *g, uint64_t counters, uint64_t numbers, uint64_
         /* Spot checks, with the disagreements and the numbers of the ones
          * that wait. The blocks begin elsewhere now: they start empty. */
         for (uint32_t r = 0; r < g->nrows; r++) {
-            if (gen->drift[r].asked == 0) continue;
-            shift = TOP - counters - gen->drift[r].asked;
-            gen->drift[r].asked += shift;
+            if (gen->drift[r].counted == 0) continue;
+            shift = TOP - counters - gen->drift[r].counted;
+            gen->drift[r].counted += shift;
             gen->drift[r].errors += shift;
             memset(gen->drift[r].wrong, 0, sizeof(gen->drift[r].wrong));
-            memset(gen->drift[r].lost, 0, sizeof(gen->drift[r].lost));
+            memset(gen->drift[r].late, 0, sizeof(gen->drift[r].late));
             for (gateObs *o = g->oldest; o; o = o->next) {
                 uint32_t row = g->cfg.kind == GATE_KIND_CLASSIFIER ? (uint32_t)o->serv_label : 0;
 
@@ -5712,17 +6703,22 @@ TEST(truncated_blobs) {
     check_truncations(classifier_with_everything(33, 2), 509, 509);
     check_truncations(classifier_blind(34, &was), 127, 127);
     check_truncations(golden_classifier_gate(1), 8191, 8191);
-    /* Spot checks that wait, disagreed and were lost; the answer mark in
-     * the middle of 41 requests; a candidate with its paired table (every
-     * prefix that ends in the regions, the table or the detectors of its
-     * two generations); spot checks of a generation that is gone; a gate
-     * near all its limits. */
+    /* Spot checks that wait under the number they were counted under
+     * next to ones whose turn has not come, with disagreements and spot
+     * checks without an answer in the open blocks of all three lengths;
+     * nineteen that wait under their numbers; answered ones that wait
+     * behind an older one; the answer mark in the middle of 41 requests; a
+     * candidate with its paired table (every prefix that ends in the
+     * regions, the table or the detectors of its two generations);
+     * numbers of a generation that is gone; a gate near all its limits. */
     check_truncations(score_with_spot_checks(3, id), 1, 1);
-    check_truncations(score_short_of_blind(), 1, 1);
+    check_truncations(score_short_of_blind(0), 1, 1);
+    check_truncations(score_short_of_the_alarm(2), 1, 1);
     check_truncations(score_with_mark_in_the_middle(), 1, 1);
-    check_truncations(classifier_with_paired_table(), 4099, 1);
+    check_truncations(classifier_with_late_spot_check(), 4099, 1);
     check_truncations(classifier_with_stale_spot_checks(3), 8191, 61);
     check_truncations(to_the_limits(score_with_requests(43, 1), 3, 40, 2, 30000), 1, 1);
+    check_truncations(to_the_limits(score_with_spot_checks(3, id), 2, 40, 2, 30000), 1, 1);
 }
 
 /* --------------------------- Allocation failures ------------------------- */
@@ -5828,8 +6824,9 @@ TEST(allocation_failures) {
     check_allocation_failures(classifier_blind(42, &was));
     check_allocation_failures(golden_classifier_gate(1));
     check_allocation_failures(score_with_spot_checks(3, id));
+    check_allocation_failures(score_short_of_blind(0));
     check_allocation_failures(score_with_mark_in_the_middle());
-    check_allocation_failures(classifier_with_paired_table());
+    check_allocation_failures(classifier_with_late_spot_check());
     check_allocation_failures(classifier_with_stale_spot_checks(3));
     check_allocation_failures(to_the_limits(classifier_with_everything(44, 3), 3, 40, 2, 30000));
 }
@@ -5919,10 +6916,15 @@ typedef struct tally {
     long seeing;      /* no longer blind, right after having been */
     long both;        /* answering while a newer snapshot is tested */
     long full;        /* full */
-    long spots;       /* with spot checks waiting for their answer */
-    long stale;       /* with spot checks of a generation that is gone */
+    long spots;       /* with spot checks waiting for their turn */
+    long numbered;    /* with spot checks that wait under the number the
+                       * detector of the serving generation counted them
+                       * under */
+    long stale;       /* with requests that carry the number of a detector
+                       * that is gone */
     long wrong;       /* answering, with disagreements in an open block */
-    long lost;        /* answering, with lost answers in an open block */
+    long late;        /* answering, with spot checks without an answer in
+                       * an open block */
     long paired;      /* with a candidate that has a paired table */
     long missed;      /* with a candidate that has missed requests */
     long middle;      /* with the answer mark between waiting requests */
@@ -5931,7 +6933,7 @@ typedef struct tally {
 
 static void look_at(const gate *g, tally *t, int *was_blind) {
     waiting w = count_waiting(g);
-    int wrong = 0, lost = 0;
+    int wrong = 0, late = 0;
 
     t->checked++;
     if (w.answered) t->answered++;
@@ -5944,15 +6946,16 @@ static void look_at(const gate *g, tally *t, int *was_blind) {
     if (g->candidate && g->serving) t->both++;
     if (gateFull(g)) t->full++;
     if (w.spots) t->spots++;
+    if (w.late) t->numbered++;
     if (w.stale) t->stale++;
     for (uint32_t r = 0; g->serving && r < g->nrows; r++) {
         for (int s = 0; s < GATE_DRIFT_SCALES; s++) {
             if (g->serving->drift[r].wrong[s]) wrong = 1;
-            if (g->serving->drift[r].lost[s]) lost = 1;
+            if (g->serving->drift[r].late[s]) late = 1;
         }
     }
     t->wrong += wrong;
-    t->lost += lost;
+    t->late += late;
     if (g->candidate && paired_any(g, g->candidate)) t->paired++;
     if (g->candidate && g->candidate->missed) t->missed++;
     if (w.before > 0 && w.before < (int)g->npending) t->middle++;
@@ -5999,15 +7002,15 @@ TEST(every_state_on_the_way) {
         if (run[i].k == 3) CHECK(t.missed > 0);
         /* With the seed of every ordinary run each kind also went blind
          * and saw again, and had spot checks waiting. The first two had
-         * disagreements and lost answers in the blocks of a detector (the
-         * third, with a label it never answers and a stricter one, answers
-         * too rarely for that), and the classifiers compared a candidate
-         * with the generation that serves. (Other seeds take the three
-         * histories elsewhere: what they must all get to, taken together,
-         * is checked below.) */
+         * disagreements and spot checks without an answer in the blocks of
+         * a detector (the third, with a label it never answers and a
+         * stricter one, answers too rarely for that), and the classifiers
+         * compared a candidate with the generation that serves. (Other
+         * seeds take the three histories elsewhere: what they must all get
+         * to, taken together, is checked below.) */
         if (fuzz_seed == 0) {
             CHECK(t.blind > 0 && t.recorded > 0 && t.seeing > 0 && t.spots > 0);
-            if (run[i].k < 3) CHECK(t.wrong > 0 && t.lost > 0);
+            if (run[i].k < 3) CHECK(t.wrong > 0 && t.late > 0);
             if (run[i].k >= 2) CHECK(t.paired > 0);
         }
         all.checked += t.checked;
@@ -6021,9 +7024,10 @@ TEST(every_state_on_the_way) {
         all.both += t.both;
         all.full += t.full;
         all.spots += t.spots;
+        all.numbered += t.numbered;
         all.stale += t.stale;
         all.wrong += t.wrong;
-        all.lost += t.lost;
+        all.late += t.late;
         all.paired += t.paired;
         all.missed += t.missed;
         all.middle += t.middle;
@@ -6035,15 +7039,17 @@ TEST(every_state_on_the_way) {
            "seeing again, %ld with two generations\n",
            all.checked, all.answered, all.provisional, all.gone, all.run, all.blind,
            all.recorded, all.seeing, all.both);
-    printf("  %ld with spot checks waiting (%ld of a generation that is gone), %ld with "
-           "disagreements and %ld with lost answers in an open block, %ld with a paired "
-           "table, %ld with missed requests, %ld with the answer mark between waiting "
-           "requests (%ld of them in a run of missing answers)\n",
-           all.spots, all.stale, all.wrong, all.lost, all.paired, all.missed, all.middle,
-           all.both_ways);
+    printf("  %ld with spot checks waiting for their turn, %ld with spot checks waiting under "
+           "their number (%ld under the number of a detector that is gone), %ld with "
+           "disagreements and %ld with spot checks without an answer in an open block, %ld "
+           "with a paired table, %ld with missed requests, %ld with the answer mark between "
+           "waiting requests (%ld of them in a run of missing answers)\n",
+           all.spots, all.numbered, all.stale, all.wrong, all.late, all.paired, all.missed,
+           all.middle, all.both_ways);
     CHECK(all.checked >= 3 * steps / 11 && all.both > 0);
     CHECK(all.blind > 0 && all.recorded > 0 && all.seeing > 0);
-    CHECK(all.spots > 0 && all.wrong > 0 && all.lost > 0 && all.paired > 0 && all.missed > 0);
+    CHECK(all.spots > 0 && all.wrong > 0 && all.late > 0 && all.paired > 0 && all.missed > 0);
+    CHECK(all.numbered > 0);
 }
 
 /* A burst of requests without answers, at chosen moments of a history: the
@@ -6138,6 +7144,7 @@ TEST(bursts_on_the_way) {
 /* ---------------------------- Random corruption -------------------------- */
 
 static long fuzz_planned = 0, fuzz_accepted = 0, fuzz_rejected = 0;
+static long fuzz_numbered = 0; /* ... accepted, with a request that waits under a number */
 
 /* Field-sized runs that numbers tend to be wrong in: extremes, infinities
  * and NaN as a double and as two floats, a weight just over the limit, one
@@ -6145,7 +7152,8 @@ static long fuzz_planned = 0, fuzz_accepted = 0, fuzz_rejected = 0;
  * lengths of the blocks of spot checks and one more, and as two 32-bit
  * numbers: the longest run of missing answers and one more, which is also
  * the flag of a request the proof has moved on without, alone and with an
- * answer, and the length of a block. */
+ * answer, and the length of a block; the flags of a spot check that proof
+ * has moved on without, and of one that waits for its turn. */
 static const uint64_t fuzz_runs[] = {
     0, ~0ull, 1, 0x7fffffffffffffffull, 0x8000000000000000ull, 0xffffffff00000000ull,
     0x7ff0000000000000ull, 0xfff0000000000000ull, 0x7ff8000000000000ull,
@@ -6154,6 +7162,7 @@ static const uint64_t fuzz_runs[] = {
     0x3fffffffffffffffull, 64, 65, 512, 513, 4096, 4097,
     0x0000001f0000001full, 0x0000002000000020ull, 0x0000003000000030ull,
     0x0000002400000024ull, 0x0000001400000014ull, 0x0000004000000040ull,
+    0x0000002b0000002bull, 0x0000000b0000000bull,
 };
 
 /* 'count' corruptions of the encoding of 'g': one byte, one bit, a few
@@ -6215,9 +7224,11 @@ static void corrupt(gate *g, const char *name, long count, uint64_t seed) {
         } else {
             long before = closure_failures;
             blob again = encode(copy, 0);
+            waiting w = count_waiting(copy);
 
             MUST(again.n == b.n && memcmp(again.p, buf, b.n) == 0);
             blob_free(&again);
+            if (w.late || w.stale) fuzz_numbered++;
             /* One in five hundred lives long instead. */
             if (fuzz_accepted % 500 == 499) live_long(copy, r, 2000);
             else exercise(copy, r, fuzz_accepted % 8 == 0);
@@ -6286,28 +7297,35 @@ TEST(random_corruptions) {
     CORRUPT(score_with_late_answers(), 8, 55);
     CORRUPT(score_blind(&audited, &plain), 5, 56);
     CORRUPT(score_seeing_again(), 5, 57);
-    /* Spot checks that wait, disagreed and were lost, in blocks of all
-     * lengths; a detector one disagreement short of the alarm and one a
-     * lost answer short of giving up; the last answer in the middle of
-     * the waiting requests; a gate near all its limits. */
+    /* Spot checks that wait under their numbers and spot checks whose
+     * turn has not come, with disagreements and spot checks without an
+     * answer in open blocks of all lengths; a detector short of the alarm
+     * with two disagreements waiting for their turn; one a spot check
+     * without an answer short of giving up, with nineteen that wait under
+     * their numbers; the last answer in the middle of the waiting
+     * requests; a gate near all its limits, whose detector has two spot
+     * checks left to count and whose waiting requests hold the numbers
+     * just below. */
     CORRUPT(score_with_spot_checks(3, id), 10, 63);
-    CORRUPT(score_short_of_the_alarm(), 5, 64);
-    CORRUPT(score_short_of_blind(), 5, 65);
+    CORRUPT(score_short_of_the_alarm(2), 5, 64);
+    CORRUPT(score_short_of_blind(0), 5, 65);
     CORRUPT(score_with_mark_in_the_middle(), 5, 66);
-    CORRUPT(to_the_limits(score_with_requests(57, 1), 3, 40, 2, 30000), 8, 67);
+    CORRUPT(to_the_limits(score_with_spot_checks(3, id), 2, 40, 2, 30000), 8, 67);
     CORRUPT(classifier_learning(54), 3, 58);
     CORRUPT(classifier_with_late_answers(55), 3, 59);
     CORRUPT(classifier_blind(56, &was), 2, 60);
     CORRUPT(golden_classifier_gate(1), 3, 61);
-    /* A candidate with its paired table and missed requests; spot checks
-     * of a generation that is gone next to those of one that serves; a
-     * classifier near its limits. */
-    CORRUPT(classifier_with_paired_table(), 3, 68);
+    /* A candidate with its paired table and missed requests, and a spot
+     * check that waits under its number with its clues; numbers of a
+     * detector that is gone next to a spot check of the generation that
+     * serves; a classifier near its limits. */
+    CORRUPT(classifier_with_late_spot_check(), 3, 68);
     CORRUPT(classifier_with_stale_spot_checks(3), 2, 69);
     CORRUPT(to_the_limits(classifier_with_everything(58, 3), 2, (uint64_t)1 << 40, 3, 30000), 2, 70);
-    printf("  %ld corruptions: %ld refused, %ld decoded and used, the closure property "
-           "checked %ld times\n",
-           fuzz_accepted + fuzz_rejected, fuzz_rejected, fuzz_accepted, closure_checks - checked);
+    printf("  %ld corruptions: %ld refused, %ld decoded and used (%ld of them with requests "
+           "that wait under a spot check number), the closure property checked %ld times\n",
+           fuzz_accepted + fuzz_rejected, fuzz_rejected, fuzz_accepted, fuzz_numbered,
+           closure_checks - checked);
     /* Each of them was tried (the shares above are rounded down, by less
      * than one corruption for each of the twenty blobs). */
     CHECK_EQ_INT(fuzz_accepted + fuzz_rejected, fuzz_planned);
@@ -6316,6 +7334,8 @@ TEST(random_corruptions) {
      * weight) and one that is caught. (With a few hundred corruptions for
      * twenty blobs "a lot" is not a number to count on.) */
     if (fuzz_count >= 2000) CHECK(fuzz_accepted * 10 > fuzz_count && fuzz_rejected * 10 > fuzz_count);
+    /* A good part of what got in holds requests under a number. */
+    if (fuzz_count >= 2000) CHECK(fuzz_numbered * 10 > fuzz_accepted);
     /* Whatever decoded and was used went through the codec again. */
     CHECK_EQ_INT(closure_failures, failures);
     CHECK(closure_checks - checked >= fuzz_accepted);
@@ -6332,6 +7352,8 @@ TEST(random_corruptions) {
  * decodes, and must close. */
 
 static long made_up_planned = 0, made_up = 0, made_up_decoded = 0;
+static long made_up_numbered = 0; /* ... decoded, with a request that waits under a number */
+static long made_up_odd = 0;      /* ... under a number the core would not have left there */
 
 /* A number that matters to a counter: small, around the length of a block
  * of spot checks, or at the limit. */
@@ -6359,20 +7381,26 @@ static uint64_t some_generation(const gate *g, uint64_t *rng) {
     }
 }
 
-/* The number of a spot check: none, one the detector of the request's row
- * has handed out (the last, the first, the one of another request), one it
- * has not, or the last there is. */
+/* The number of a spot check: none, one that the detector of the request's
+ * row has counted in the generation the request names (the last, the
+ * first, any, the one of another request), the next it would count, or the
+ * last there is. (For a generation that is gone, now and then by the
+ * detector of the one that serves.) */
 static uint64_t some_spot(const gate *g, const gateObs *o, uint64_t *rng) {
-    uint64_t r = gate_test_rand64(rng), asked = 0;
+    uint64_t r = gate_test_rand64(rng), counted = 0;
     uint32_t row = g->cfg.kind == GATE_KIND_CLASSIFIER ? (uint32_t)o->serv_label : 0;
+    const gateGeneration *gen = NULL;
 
-    if (g->serving && row < g->nrows) asked = g->serving->drift[row].asked;
+    if (g->serving && g->serving->gen == o->serv_gen) gen = g->serving;
+    else if (g->candidate && g->candidate->gen == o->serv_gen) gen = g->candidate;
+    else if ((r >> 40) % 4 == 0) gen = g->serving;
+    if (gen && row < g->nrows) counted = gen->drift[row].counted;
     switch (r % 7) {
     case 0: return 0;
     case 1: return 1;
-    case 2: return asked;
-    case 3: return asked + 1;
-    case 4: return asked ? 1 + (r >> 8) % asked : 0;
+    case 2: return counted;
+    case 3: return counted + 1;
+    case 4: return counted ? 1 + (r >> 8) % counted : 0;
     case 5: return g->oldest->spot ? g->oldest->spot : g->newest->spot;
     default: return TOP;
     }
@@ -6401,13 +7429,24 @@ static void make_up_request(gate *g, gateObs *o, uint64_t *rng) {
         break;
     case 8: o->spot = some_spot(g, o, rng); break;
     case 9:
-        /* A spot check of the generation that serves, or of another. */
-        o->flags |= GATE_OBS_AUDIT | GATE_OBS_WOULD_ACCEPT;
-        if ((r >> 8) % 2) o->flags |= GATE_OBS_SERV;
-        if (g->serving && (r >> 12) % 4) {
-            o->serv_gen = g->serving->gen;
-            o->serv_label = classifier ? (int32_t)((r >> 16) % k) : -1;
+        /* A spot check that proof has moved on without: of the generation
+         * that serves, of the candidate or of another, with a number or
+         * without; now and then with an answer all the same, or without
+         * one of the flags that go with a number. */
+        o->flags |= SPOT_CHECK | GATE_OBS_PROVISIONAL;
+        if ((r >> 8) % 8) {
+            o->flags &= ~(uint32_t)GATE_OBS_RESOLVED;
+            o->result = -1;
         }
+        if ((r >> 11) % 8 == 0) o->flags &= ~(1u << ((r >> 14) % 6));
+        switch ((r >> 20) % 8) {
+        case 0: break;
+        case 1: if (g->candidate) o->serv_gen = g->candidate->gen; break;
+        case 2: o->serv_gen = some_generation(g, rng); break;
+        default: if (g->serving) o->serv_gen = g->serving->gen;
+        }
+        if ((r >> 24) % 16)
+            o->serv_label = classifier && o->serv_gen ? (int32_t)((r >> 28) % k) : -1;
         o->spot = some_spot(g, o, rng);
         break;
     case 10: o->created_ms = (int64_t)((uint64_t)g->now_ms - (r >> 8) % 5000); break;
@@ -6422,7 +7461,7 @@ static void make_up_generation(gate *g, gateGeneration *gen, uint64_t *rng) {
     gateRegion *reg = &gen->regions[row * GATE_THRESHOLDS + t];
     gateDrift *d = &gen->drift[row];
 
-    switch (r % 15) {
+    switch (r % 16) {
     case 0: gen->samples = some_count(rng); break;
     case 1: gen->errors = some_count(rng); break;
     case 2: gen->missed = some_count(rng); break;
@@ -6457,20 +7496,35 @@ static void make_up_generation(gate *g, gateGeneration *gen, uint64_t *rng) {
         break;
     case 10:
         /* A detector at a place of its own, with no more disagreements
-         * and lost answers than its open blocks hold (or one more). */
-        d->asked = some_count(rng);
-        d->errors = (r >> 24) % 3 ? d->asked : d->asked / 2;
+         * and spot checks without an answer than its open blocks hold (or
+         * one more). */
+        d->counted = some_count(rng);
+        d->errors = (r >> 24) % 3 ? d->counted : d->counted / 2;
         for (int s = 0; s < GATE_DRIFT_SCALES; s++) {
             uint32_t open = gateDriftOpen(d, s) + ((r >> 28) % 16 == 0);
 
             d->wrong[s] = open ? (uint32_t)(gate_test_rand64(rng) % (open + 1)) : 0;
-            d->lost[s] = (r >> 32) % 2 ? open - d->wrong[s] : 0;
+            d->late[s] = (r >> 32) % 2 ? open - d->wrong[s] : 0;
         }
         break;
-    case 11: d->errors = (r >> 24) % 2 ? d->asked : d->asked + 1; break;
+    case 11: d->errors = (r >> 24) % 2 ? d->counted : d->counted + 1; break;
     case 12: gen->gen = some_generation(g, rng); break;
     case 13:
-        for (int s = 0; s < GATE_DRIFT_SCALES; s++) d->wrong[s] = d->lost[s] = 0;
+        for (int s = 0; s < GATE_DRIFT_SCALES; s++) d->wrong[s] = d->late[s] = 0;
+        break;
+    case 14:
+        /* A detector that has counted just as many spot checks as the
+         * number a waiting request holds, or one less, or one more, with
+         * every spot check of its open blocks one without an answer. */
+        if (g->oldest == NULL) break;
+        shift = g->oldest->spot ? g->oldest->spot : g->newest->spot;
+        if (shift == 0 || shift >= TOP) break;
+        d->counted = shift - 1 + (r >> 24) % 3;
+        if (d->errors > d->counted) d->errors = d->counted;
+        for (int s = 0; s < GATE_DRIFT_SCALES; s++) {
+            d->wrong[s] = 0;
+            d->late[s] = (r >> 28) % 2 ? gateDriftOpen(d, s) : 0;
+        }
         break;
     default: gen->promoted_ms = (r >> 24) % 2 ? 0 : g->now_ms;
     }
@@ -6569,6 +7623,36 @@ static void make_up_ledger(gate *g, uint64_t *rng) {
     }
 }
 
+/* 1 if a gate holds numbers the core would not have left behind, though
+ * the decoder lets them in: two requests of one generation and row under
+ * the same number, a number that names the candidate's detector, or more
+ * requests under numbers of the open block of a detector that serves than
+ * that block holds spot checks without an answer. */
+static int odd_numbers(const gate *g) {
+    for (const gateObs *o = g->oldest; o; o = o->next) {
+        uint32_t row = g->cfg.kind == GATE_KIND_CLASSIFIER ? (uint32_t)o->serv_label : 0;
+        uint32_t same = 0, in_block = 0;
+
+        if (o->spot == 0) continue;
+        if (g->candidate && g->candidate->gen == o->serv_gen) return 1;
+        for (const gateObs *x = g->oldest; x; x = x->next) {
+            uint32_t xrow = g->cfg.kind == GATE_KIND_CLASSIFIER ? (uint32_t)x->serv_label : 0;
+
+            if (x->spot == 0 || x->serv_gen != o->serv_gen || xrow != row) continue;
+            if (x->spot == o->spot) same++;
+            if ((x->spot - 1) / 64 == (o->spot - 1) / 64) in_block++;
+        }
+        if (same > 1) return 1;
+        if (g->serving && g->serving->gen == o->serv_gen && row < g->nrows) {
+            const gateDrift *d = &g->serving->drift[row];
+
+            if (d->counted && (o->spot - 1) / 64 == (d->counted - 1) / 64 && in_block > d->late[0])
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* 'count' made-up states from 'g': each a copy with one to six changes.
  * Releases 'g'. */
 static void make_up(gate *g, const char *name, long count, uint64_t seed) {
@@ -6607,10 +7691,14 @@ static void make_up(gate *g, const char *name, long count, uint64_t seed) {
         if (copy == NULL) {
             MUST(err[0] != '\0');
         } else {
+            waiting w = count_waiting(copy);
+
             made_up_decoded++;
             again = encode(copy, 0);
             MUST(blob_equal(&b, &again));
             blob_free(&again);
+            if (w.late || w.stale) made_up_numbered++;
+            made_up_odd += odd_numbers(copy);
             /* One in two hundred lives long instead. */
             if (made_up_decoded % 200 == 0) live_long(copy, before, 2000);
             else exercise(copy, before, made_up_decoded % 4 == 0);
@@ -6635,15 +7723,17 @@ TEST(random_states) {
     MAKE_UP(score_with_requests(93, 0), 8, 93);
     MAKE_UP(score_with_late_answers(), 10, 94);
     MAKE_UP(score_with_spot_checks(3, id), 14, 95);
-    MAKE_UP(score_short_of_the_alarm(), 8, 96);
-    MAKE_UP(score_short_of_blind(), 8, 97);
-    MAKE_UP(to_the_limits(score_with_requests(98, 1), 3, 40, 2, 30000), 10, 98);
+    MAKE_UP(score_short_of_the_alarm(2), 8, 96);
+    MAKE_UP(score_short_of_blind(0), 8, 97);
+    MAKE_UP(to_the_limits(score_with_spot_checks(3, id), 2, 40, 2, 30000), 10, 98);
     MAKE_UP(golden_classifier_gate(1), 8, 99);
-    MAKE_UP(classifier_with_paired_table(), 8, 100);
+    MAKE_UP(classifier_with_late_spot_check(), 8, 100);
     MAKE_UP(classifier_with_stale_spot_checks(3), 4, 101);
     MAKE_UP(to_the_limits(classifier_with_everything(102, 3), 2, (uint64_t)1 << 40, 3, 30000), 4, 102);
-    printf("  %ld made-up states: %ld decoded and used, the closure property checked %ld "
-           "times\n", made_up, made_up_decoded, closure_checks - checked);
+    printf("  %ld made-up states: %ld decoded and used (%ld of them with requests that wait "
+           "under a spot check number, %ld with numbers the core would not leave behind), the "
+           "closure property checked %ld times\n",
+           made_up, made_up_decoded, made_up_numbered, made_up_odd, closure_checks - checked);
     /* Each of them was made (a quarter as many as corruptions, shared out
      * over twelve gates and rounded down). */
     CHECK_EQ_INT(made_up, made_up_planned);
@@ -6651,6 +7741,10 @@ TEST(random_states) {
     /* Most of them get in, and many are refused. */
     if (made_up >= 500)
         CHECK(made_up_decoded * 4 > made_up && (made_up - made_up_decoded) * 10 > made_up);
+    /* Many of those that got in hold requests under a number, and some of
+     * them numbers that only a blob can put there. */
+    if (made_up >= 500)
+        CHECK(made_up_numbered * 4 > made_up_decoded && made_up_odd * 100 > made_up);
     CHECK_EQ_INT(closure_failures, failures);
 }
 
@@ -6697,9 +7791,11 @@ int main(int argc, char **argv) {
     RUN(score_answer_mark);
 
     RUN(score_spot_checks);
-    RUN(score_one_disagreement_short_of_the_alarm);
+    RUN(score_disagreements_short_of_the_alarm);
+    RUN(score_one_late_answer_short_of_blind);
     RUN(score_one_lost_answer_short_of_blind);
     RUN(classifier_paired_and_missed);
+    RUN(classifier_spot_check_passed_by);
     RUN(classifier_spot_checks_of_a_generation_that_is_gone);
 
     RUN(widest_classifier);
@@ -6731,6 +7827,7 @@ int main(int argc, char **argv) {
     RUN(request_numbers_run_out);
     RUN(snapshot_numbers_run_out);
     RUN(snapshot_numbers_run_out_classifier);
+    RUN(spot_checks_run_out);
     RUN(clock_at_its_end);
     RUN(closed_whatever_decodes);
     RUN(error_buffer);

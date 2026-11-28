@@ -112,8 +112,16 @@ If Redis is unreachable or replies with an error, call the teacher.
   If the teacher fails, send nothing: an id that gets no `GLEARN` within
   `gate.feedback-timeout` counts as a wrong guess, which is the safe
   reading. A gate whose answers stop arriving, or whose spot checks go
-  unanswered many times in a row, stops answering by itself and proves
-  itself again when the answers are back.
+  unanswered many times in a row (16 at `ALPHA 0.05`), stops answering by
+  itself and proves itself again when the answers are back.
+* Answers should arrive within a quarter of `gate.feedback-timeout` (15
+  seconds by default). A spot check answered later than that counts as
+  unanswered until its answer arrives, so a gate whose teacher is usually
+  slower keeps stopping itself: `revocations` in `GINFO` grows while
+  `missing` stays low. Raise the timeout until the teacher's slow answers
+  fit into a quarter of it. A longer timeout has a price: behind an answer
+  that never comes, proof and the drift alarm wait for up to a quarter of
+  it, and waiting requests are kept longer.
 * After an outage that lost many answers a score gate needs a long run of
   right answers before it answers again; `GRESET` starts its proof afresh.
 * Keep gates out of reach of eviction (`noeviction` or a `volatile-*`
@@ -125,8 +133,9 @@ If Redis is unreachable or replies with an error, call the teacher.
   not fit the gate they were sent to. It should stay 0.
 * Two server settings are read when a gate is created:
   `gate.snapshot-examples` (default 1000) and `gate.feedback-timeout`
-  (milliseconds, default 60000; use about ten times your teacher's usual
-  response time, or more).
+  (milliseconds, default 60000; use at least four times the slowest answer
+  you expect from your teacher on a normal day, and ten times its usual
+  response time or more).
 * Size: a score gate takes about 36 KB, a classifier gate about 32 KB per
   label and model copy (up to three copies), plus what waits for feedback.
 

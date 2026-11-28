@@ -214,20 +214,31 @@ void gateDriftInit(gateDrift *d);
 /* Count the next spot check, in the order the spot checks were asked.
  * 'outcome' is GATE_DRIFT_RIGHT, GATE_DRIFT_WRONG or GATE_DRIFT_LATE
  * (anything else is taken as wrong). Its number (1, 2, 3, ...) is stored
- * in '*number' unless that is NULL. Returns GATE_DRIFT_ALARM_WORSE when the
- * disagreements of a block reach the alarm level 'log_alarm' (the natural
- * log of A) or a statistic is not a finite number; otherwise
+ * in '*number' unless that is NULL.
+ *
+ * A right spot check is never an alarm. A wrong one returns
+ * GATE_DRIFT_ALARM_WORSE when the disagreements of a block reach the alarm
+ * level 'log_alarm' (the natural log of A), or when that statistic or the
+ * level is not a number. A wrong or late one returns
  * GATE_DRIFT_ALARM_UNCHECKED when disagreements and missing answers
- * together reach 'log_late_alarm'; otherwise GATE_DRIFT_QUIET. A detector
- * that has counted GATE_COUNT_MAX spot checks counts no more: number 0,
- * GATE_DRIFT_QUIET. */
+ * together reach 'log_late_alarm' (or that statistic or level is not a
+ * number) and the first alarm was not raised. A late spot check is not
+ * compared with 'log_alarm': the first statistic only fell. Otherwise
+ * GATE_DRIFT_QUIET. A detector that has counted GATE_COUNT_MAX spot checks
+ * counts no more: number 0, GATE_DRIFT_QUIET. */
 int gateDriftCount(gateDrift *d, const gateDriftBets *b, int outcome, double log_alarm,
                    double log_late_alarm, uint64_t *number);
 
 /* The answer of spot check 'number', which was counted as GATE_DRIFT_LATE,
  * has arrived; 'wrong' says whether it disagreed. In every block that is
- * still open the spot check becomes what it is. Returns a verdict like
- * gateDriftCount(). A number that was never handed out is ignored. */
+ * still open the spot check becomes what it is. A right answer returns
+ * GATE_DRIFT_QUIET; a wrong one is judged like a wrong spot check, also
+ * when every block it was counted in has ended. A number that was never
+ * handed out is ignored. Calling this for a spot check that was not
+ * counted late, or twice for the same one, is the caller's error: the
+ * detector stays within its bounds (never more disagreements than spot
+ * checks, never more wrong and late ones than the open block holds) but
+ * may take another late spot check of the block for it. */
 int gateDriftAnswer(gateDrift *d, const gateDriftBets *b, uint64_t number, int wrong,
                     double log_alarm, double log_late_alarm);
 

@@ -284,9 +284,10 @@ typedef struct gateCounters {
     uint64_t observations; /* ids handed out */
     uint64_t learned;      /* feedback used (GLEARN replied 1) */
     uint64_t ignored;      /* feedback not used (GLEARN replied 0) */
-    uint64_t missing;      /* evidence applied without its answer */
-    uint64_t dropped;      /* requests forgotten unanswered that were not
-                            * (or no longer) proof for anything */
+    uint64_t missing;      /* requests applied as proof without their
+                            * answer, which then never came */
+    uint64_t dropped;      /* requests forgotten unanswered that were never
+                            * applied as proof */
     uint64_t promotions;
     uint64_t revocations;  /* times a serving generation was withdrawn */
     uint64_t retired;      /* candidates dropped at their budget */

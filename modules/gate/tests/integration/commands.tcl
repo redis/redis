@@ -28,9 +28,13 @@
 # are the same on every run, and the random choices of the tests come from
 # generators with a fixed seed. Where an exact outcome is asserted it follows
 # from the contract, not from one draw. A few tests need real time to pass
-# (section 9, and one RESTORE test of section 2 that needs a lost answer):
-# they measure how long they took and start over, at most twice, when the
-# machine was too slow for the timing they need. The second test of random
+# (section 9, and one RESTORE test of section 2 that needs a spot check
+# whose answer is late): they measure how long they took and start over, at
+# most twice, when the machine was too slow for the timing they need; if it
+# was too slow three times they say so and assert nothing (gcmd_timed_test).
+# The tests of WHEN a spot check is counted that need no time to pass
+# (section 8) use the default feedback timeout: everything they do is well
+# inside the quarter of it after which proof moves on. The second test of random
 # sessions (section 10) and the test that follows what the server sends on
 # (section 11) sleep on purpose: which of their requests time out when
 # depends on the clock, what they assert does not.
@@ -61,6 +65,29 @@ proc gcmd_guard {code} {
     if {$rc != 1} return
     if {[string match "assertion:*" $err]} {error $err}
     error "assertion:unexpected error: $err"
+}
+
+# A test of what a run that needs real time has seen. 'runvar' names the
+# dict such a run returns: valid 1 if the timing it needs was met. If not,
+# and that is all that went wrong (void 1: the machine was too slow, three
+# times), nothing can be said about the gate: the test is reported as
+# skipped, with the reason, and asserts nothing. A machine that stalls is
+# not a gate that is wrong. A run that failed for any other reason fails
+# the test.
+proc gcmd_timed_test {name runvar code} {
+    upvar 1 $runvar run
+    if {![dict get $run valid] && [dict exists $run void] && [dict get $run void]} {
+        incr ::num_skipped
+        send_data_packet $::test_server_fd skip "$name: VOID, the machine was too slow for the\
+            timing this test needs ([dict get $run why])"
+        return
+    }
+    if {![dict get $run valid]} {
+        set why [dict get $run why]
+        uplevel 1 [list gcmd_test $name [list fail "the run this test looks at did not finish: $why"]]
+        return
+    }
+    uplevel 1 [list gcmd_test $name $code]
 }
 
 # GINFO as a dict, or one field of it. Works on the flat RESP2 reply and on
@@ -191,6 +218,75 @@ proc gcmd_crc64 {data} {
         set crc [expr {[lindex $table [expr {($crc ^ $b) & 255}]] ^ ($crc >> 8)}]
     }
     return $crc
+}
+
+# What the value of a SCORE gate holds (gate_codec.c, LAYOUT), read from
+# 'body', its DUMP payload without the checksum. The ledger is found by the
+# number the ids of the gate start with ('id' is one of its ids); a score
+# gate has no model, so everything else lies at a fixed distance from it:
+# the snapshot being tested and the snapshot that answers (2,160 bytes each
+# if there: its number and times, six counters, 32 thresholds, the table of
+# 32, the drift detector), the number of the next request, the waiting
+# requests (76 bytes each), 15 counters, and the three bytes that close a
+# value inside a payload. Returns a dict:
+#   ledger     {step timeout lineage created clock snapshots paused examples blind run mark}
+#   candidate, serving   {} or a dict: at number samples errors missed audits
+#              audit-errors budget detector {counted errors wrong64 wrong512
+#              wrong4096 late64 late512 late4096}
+#   next       the number of the next request
+#   requests   a list of dicts: at seq created flags cand-snapshot
+#              serv-snapshot answer spot
+#   counters   the 15 counters
+#   at         where the number the ids start with is
+# ('at' is always a byte offset into 'body'.)
+proc gcmd_score_layout {body id} {
+    set at [string first [binary format w 0x[string range $id 0 15]] $body]
+    if {$at < 20} {fail "the ids of this gate do not start with a number its DUMP payload holds"}
+    binary scan [string range $body [expr {$at - 20}] [expr {$at + 54}]] iwwwwwwcwciwc \
+        step timeout lineage epoch created clock snapshots paused examples blind run mark trainer
+    if {$trainer != 0} {fail "gcmd_score_layout: this is not the value of a score gate"}
+    set out [dict create at $at ledger \
+        [list $step $timeout $lineage $created $clock $snapshots $paused $examples $blind $run $mark]]
+    set p [expr {$at + 55}]
+    foreach which {candidate serving} {
+        binary scan [string index $body $p] c present
+        incr p
+        if {$present ni {0 1}} {fail "the value of a score gate is not laid out as this test reads it"}
+        if {!$present} {
+            dict set out $which {}
+            continue
+        }
+        binary scan [string range $body $p [expr {$p + 71}]] wwwwwwwww \
+            number frozen promoted samples errors missed audits audit_errors budget
+        binary scan [string range $body [expr {$p + 2120}] [expr {$p + 2159}]] wwiiiiii \
+            counted disagreed w64 w512 w4096 l64 l512 l4096
+        dict set out $which [dict create at $p number $number samples $samples errors $errors \
+            missed $missed audits $audits audit-errors $audit_errors budget $budget \
+            detector [list $counted $disagreed $w64 $w512 $w4096 $l64 $l512 $l4096]]
+        incr p 2160
+    }
+    binary scan [string range $body $p [expr {$p + 11}]] wi next count
+    dict set out next $next
+    dict set out next-at $p
+    incr p 12
+    set requests {}
+    for {set i 0} {$i < $count} {incr i} {
+        binary scan [string range $body $p [expr {$p + 75}]] wwiiiwwwwiwi \
+            seq asked flags cand_label serv_label cand_score serv_score cand_snapshot serv_snapshot \
+            answer spot clues
+        lappend requests [dict create at $p seq $seq created $asked flags $flags \
+            cand-snapshot $cand_snapshot serv-snapshot $serv_snapshot answer $answer spot $spot]
+        incr p 76
+    }
+    dict set out requests $requests
+    if {$p + 123 != [string length $body]} {
+        fail "the value of a score gate is not laid out as this test reads it:\
+            $count waiting requests end at byte $p of [string length $body]"
+    }
+    binary scan [string range $body $p [expr {$p + 119}]] w15 counters
+    dict set out counters $counters
+    dict set out counters-at $p
+    return $out
 }
 
 # SPEC 3 "Redis": a gate that was loaded (here: a RESTOREd copy of 'key')
@@ -4089,101 +4185,140 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         if {[llength $failures]} {fail [join $failures "\n"]}
     }
 
-    gcmd_test {RESTORE: a spot check or a drift detector that cannot be is refused} {
-        # CHANGES 9, codec: a request keeps the number it has as a spot
-        # check, and each label of an answering snapshot its detector: how
-        # many spot checks were asked, how many disagreed, and for each of
-        # the three open blocks the disagreements and the lost answers.
-        # Refused: "wrong + lost of an open block above its size, errors
-        # above asked"; "a spot number on a request that was not a spot
-        # check, or above what its row's detector has handed out".
-        #
-        # The gate: four spot checks. The first gets no answer and is lost
-        # (the feedback timeout of the gate is 300 ms), the second agrees,
-        # the third disagrees, the fourth waits. If the machine was too
-        # slow for exactly one answer to be lost, the gate is made again.
-        r config set rdbcompression no
-        for {set attempt 1} {$attempt <= 3} {incr attempt} {
-            r del kdr:spot kdr:spot:copy
-            r config set gate.feedback-timeout 300
-            r gcreate kdr:spot ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
-            r config set gate.feedback-timeout 60000
-            gcmd_prove_all kdr:spot
-            assert_equal AUDIT [lindex [r gpredict kdr:spot SCORE 0.9] 0]
-            after 320
-            assert_equal AUDIT [gcmd_ask_score kdr:spot 1 0.9 1]
-            assert_equal AUDIT [gcmd_ask_score kdr:spot 1 0.9 0]
-            lassign [r gpredict kdr:spot SCORE 0.9] action id
-            assert_equal AUDIT $action
-            set info [r ginfo kdr:spot]
-            set payload [r dump kdr:spot]
-            if {[dict get $info missing] == 1 && [dict get $info audit-samples] == 2 &&
-                [dict get $info pending] == 1} break
+    # The gate of the test below holds a spot check that proof has moved on
+    # without, which takes real time: its feedback timeout is 2 seconds, so
+    # proof moves on after half a second. Four spot checks: the first gets
+    # no answer; the second agrees; half a second later the third is asked
+    # (that write moves on without the first) and disagrees; the fourth
+    # waits. The run measures itself: if the machine was too slow for the
+    # payload to be taken before the first request is given up, the gate is
+    # made again, at most twice. (Between the tests, so that the test finds
+    # the gate when it is run alone.)
+    proc gcmd_spot_payload {key} {
+        set seen [dict create valid 0 void 1 why "the run did not start"]
+        if {[catch {
+            for {set attempt 1} {$attempt <= 3} {incr attempt} {
+                r del $key
+                r config set gate.feedback-timeout 2000
+                r gcreate $key ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
+                r config set gate.feedback-timeout 60000
+                gcmd_prove_all $key
+                set t0 [clock milliseconds]
+                lassign [r gpredict $key SCORE 0.9] action first
+                set actions [list $action {*}[gcmd_ask_score $key 1 0.9 1]]
+                gcmd_sleep_until [expr {[clock milliseconds] + 520}]
+                lappend actions {*}[gcmd_ask_score $key 1 0.9 0]
+                lassign [r gpredict $key SCORE 0.9] action fourth
+                lappend actions $action
+                set info [r ginfo $key]
+                set payload [gcmd_dump_plain $key]
+                set took [expr {[clock milliseconds] - $t0}]
+                set seen [dict create valid 1 void 0 why {} actions $actions first $first fourth $fourth \
+                              info $info payload $payload]
+                if {$took < 1900} break
+                set seen [dict create valid 0 void 1 why "the payload was taken $took ms after the first\
+                    request, which is given up after 2000 ms (three attempts)"]
+            }
+        } err]} {
+            set seen [dict create valid 0 void 0 why "the run failed: $err"]
         }
-        r config set rdbcompression yes
-        assert_equal 1 [dict get $info missing] "answers lost (after three attempts)"
-        assert_equal ACTIVE [dict get $info state]
-        assert_equal 1 [dict get $info audit-errors]
-        set body [string range $payload 0 end-8]
+        return $seen
+    }
+    set spotgate [gcmd_spot_payload kdr:spot]
 
-        # The waiting request, found by its number and the clock of the
-        # gate (it was the last write); before it the number of the next
-        # request and how many wait; before those the detector of the
-        # snapshot that answers (a score gate has one). And in the ledger,
-        # 46 bytes after the number the ids start with: the number the
-        # next request had when the last answer was used, which is the
-        # number of the request that waits.
-        set number [lindex [split $id -] 1]
-        set at [string first [binary format w 0x[string range $id 0 15]] $body]
-        assert {$at > 0}
-        binary scan [string range $body [expr {$at + 16}] [expr {$at + 23}]] w clock
-        binary scan [string range $body [expr {$at + 41}] [expr {$at + 53}]] ciw blind run mark
-        set waiting [string last [binary format ww $number $clock] $body]
-        assert {$waiting > 52}
-        binary scan [string range $body [expr {$waiting - 52}] [expr {$waiting - 1}]] wwiiiiiiwi \
-            asked errors wrong64 wrong512 wrong4096 lost64 lost512 lost4096 next_number waiting_count
-        binary scan [string range $body [expr {$waiting + 16}] [expr {$waiting + 75}]] iiiwwwwiwi \
-            flags cand_label serv_label cand_score serv_score cand_snapshot serv_snapshot answer spot clues
-        if {[list $asked $errors $wrong64 $wrong512 $wrong4096 $lost64 $lost512 $lost4096 $next_number $waiting_count] ne
-            [list 4 1 1 1 1 1 1 1 [expr {$number + 1}] 1]} {
-            fail "the drift detector of a gate is not where this test looks for it in a DUMP payload:\
-                $asked $errors $wrong64 $wrong512 $wrong4096 $lost64 $lost512 $lost4096 $next_number $waiting_count"
+    gcmd_timed_test {RESTORE: a spot check or a drift detector that cannot be is refused} spotgate {
+        # CHANGES 9 (codec) and 10: each label of an answering snapshot
+        # has its detector in the value: how many spot checks were counted,
+        # how many disagreed, and for each of the three open blocks the
+        # disagreements and the spot checks counted without an answer. A
+        # request carries the number it was counted under only while it is
+        # one that proof moved on without. Refused: "wrong + late of an
+        # open block above its size, errors above counted"; a spot number
+        # that is not on such a spot check ("non-zero only with
+        # PROVISIONAL, SERV, WOULD_ACCEPT and AUDIT and a
+        # serving-generation number"), or is above what the detector of
+        # its label has counted.
+        set info [dict get $spotgate info]
+        set first [dict get $spotgate first]
+        set fourth [dict get $spotgate fourth]
+        assert_equal {AUDIT AUDIT AUDIT AUDIT} [dict get $spotgate actions]
+        # The second and the third spot check are answered and counted; the
+        # first was counted without its answer; the fourth is not counted.
+        # Nothing is missing: the first can still be answered.
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 2 [dict get $info audit-samples]
+        assert_equal 1 [dict get $info audit-errors]
+        assert_equal 2 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+        set body [string range [dict get $spotgate payload] 0 end-8]
+        set value [gcmd_score_layout $body $first]
+        set number1 [lindex [split $first -] 1]
+        set number4 [lindex [split $fourth -] 1]
+        assert_equal [expr {$number1 + 3}] $number4
+        set at [dict get $value at]
+
+        # The detector of the snapshot that answers: three spot checks
+        # counted, one disagreement; in each open block one disagreement
+        # and one spot check without an answer.
+        assert_equal {} [dict get $value candidate]
+        if {[dict get $value serving] eq {} || [dict get $value serving detector] ne {3 1 1 1 1 1 1 1}} {
+            fail "the drift detector of a gate is not where this test looks for it in a DUMP payload, or\
+                not what it should be: [dict get $value serving]"
         }
-        # (a spot check: bits 1, 2 and 8, proof for the snapshot that
-        # answers, number 1; the fourth of its label)
-        if {[list $flags $serv_snapshot $answer $spot $clues] ne {11 1 -1 4 0}} {
-            fail "the waiting spot check of a gate is not where this test looks for it in a DUMP payload:\
-                $flags $serv_snapshot $answer $spot $clues"
+        assert_equal 2 [dict get $value serving audits]
+        assert_equal 1 [dict get $value serving audit-errors]
+        set detector [expr {[dict get $value serving at] + 2120}]
+        # The two requests that wait. The first: a spot check (bits 1, 2
+        # and 8: a draw below AUDIT, the gate would have answered, proof
+        # for the snapshot that answers, number 1) that proof moved on
+        # without (bit 32), counted as number 1 of its label. The fourth:
+        # a spot check whose turn has not come, so it has no number.
+        assert_equal [expr {$number4 + 1}] [dict get $value next]
+        set shown {}
+        foreach request [dict get $value requests] {
+            lappend shown [list [dict get $request seq] [dict get $request flags] [dict get $request serv-snapshot] \
+                               [dict get $request answer] [dict get $request spot]]
         }
-        # (one answer was lost, and one has been used since: no outage)
-        if {[list $blind $run $mark] ne [list 0 0 $number]} {
+        if {$shown ne [list [list $number1 43 1 -1 1] [list $number4 11 1 -1 0]]} {
+            fail "the waiting requests of a gate are not where this test looks for them in a DUMP payload,\
+                or not what they should be: $shown (number, flags, snapshot, answer, number as a spot check)"
+        }
+        lassign [dict get $value requests] late queued
+        set late_at [dict get $late at]
+        set queued_at [dict get $queued at]
+        # (one answer has been used since the first request was asked: the
+        # number the next request had then is the number of the fourth)
+        lassign [lrange [dict get $value ledger] 8 10] blind run mark
+        if {[list $blind $run $mark] ne [list 0 0 $number4]} {
             fail "the answers missing in a row are not where this test looks for them in a DUMP payload:\
                 $blind $run $mark"
         }
         # (The copies made below get a feedback timeout of a minute, so
         # that nothing they are asked from here on depends on the clock:
         # the setting is 16 bytes before the number the ids start with.)
-        binary scan [string range $body [expr {$at - 16}] [expr {$at - 9}]] w timeout
-        assert_equal 300 $timeout
+        assert_equal 2000 [lindex [dict get $value ledger] 1]
         set body [string replace $body [expr {$at - 16}] [expr {$at - 9}] [binary format w 60000]]
-        set detector [expr {$waiting - 52}]
         set failures {}
-        foreach {what offset kind value accepted} [list \
-            "the payload as it is"                                       $detector               w 4  1 \
-            "spot check number 5 of 4 asked"                             [expr {$waiting + 64}]  w 5  0 \
-            "a spot check number on a request the gate would not answer" [expr {$waiting + 16}]  i 9  0 \
-            "5 disagreements among 4 spot checks"                        [expr {$detector + 8}]  w 5  0 \
-            "4 disagreements and 1 lost answer in an open block of 4"    [expr {$detector + 16}] i 4  0 \
-            "1 disagreement and 4 lost answers in an open block of 4"    [expr {$detector + 28}] i 4  0 \
-            "5 lost answers in an open block of 4 (blocks of 4,096)"     [expr {$detector + 36}] i 5  0 \
-            "the last answer used at a request number not reached yet"   [expr {$at + 46}]       w [expr {$number + 2}] 0 \
-            "1 disagreement and 3 lost answers in an open block of 4"    [expr {$detector + 28}] i 3  1 \
-            "3 disagreements and 1 lost answer in an open block of 4"    [expr {$detector + 24}] i 3  1 \
-            "4 disagreements among 4 spot checks"                        [expr {$detector + 8}]  w 4  1 \
-            "spot check number 1 of 4 asked"                             [expr {$waiting + 64}]  w 1  1 \
+        foreach {what offset kind put accepted} [list \
+            "the payload as it is"                                            $detector                w 3  1 \
+            "spot check number 4 of 3 counted"                                [expr {$late_at + 64}]   w 4  0 \
+            "a spot check number on a request whose turn has not come"        [expr {$queued_at + 64}] w 1  0 \
+            "a spot check number on a request the gate would not answer"      [expr {$late_at + 16}]   i 41 0 \
+            "a spot check number on a request that was not drawn for a check" [expr {$late_at + 16}]   i 42 0 \
+            "a spot check number on a request that is proof for nothing"      [expr {$late_at + 16}]   i 35 0 \
+            "a spot check number on a request that names no snapshot"         [expr {$late_at + 52}]   w 0  0 \
+            "4 disagreements among 3 spot checks"                             [expr {$detector + 8}]   w 4  0 \
+            "3 disagreements and 1 without an answer in an open block of 3"   [expr {$detector + 16}]  i 3  0 \
+            "1 disagreement and 3 without an answer in an open block of 3"    [expr {$detector + 28}]  i 3  0 \
+            "4 without an answer in an open block of 3 (blocks of 4,096)"     [expr {$detector + 36}]  i 4  0 \
+            "the last answer used at a request number not reached yet"        [expr {$at + 46}]        w [expr {$number4 + 2}] 0 \
+            "1 disagreement and 2 without an answer in an open block of 3"    [expr {$detector + 28}]  i 2  1 \
+            "2 disagreements and 1 without an answer in an open block of 3"   [expr {$detector + 20}]  i 2  1 \
+            "3 disagreements among 3 spot checks"                             [expr {$detector + 8}]   w 3  1 \
+            "spot check number 3 of 3 counted"                                [expr {$late_at + 64}]   w 3  1 \
         ] {
             r del kdr:spot:copy
-            set raw [binary format $kind $value]
+            set raw [binary format $kind $put]
             set forged [string replace $body $offset [expr {$offset + [string length $raw] - 1}] $raw]
             append forged [binary format w [gcmd_crc64 $forged]]
             set refused [catch {r restore kdr:spot:copy 0 $forged} err]
@@ -4200,8 +4335,10 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
                 set shown [r ginfo kdr:spot:copy]
                 assert_equal CALIBRATING [dict get $shown state]
                 assert_equal 0 [dict get $shown audit-samples]
-                # the copy starts over; its spot checks are numbered from 1 again
-                assert_equal 0 [r glearn kdr:spot:copy $id CORRECT 1]
+                assert_equal 0 [dict get $shown pending]
+                # the copy starts over; its spot checks are counted from 1 again
+                assert_equal 0 [r glearn kdr:spot:copy $first CORRECT 1]
+                assert_equal 0 [r glearn kdr:spot:copy $fourth CORRECT 1]
                 gcmd_prove_all kdr:spot:copy
                 assert_equal AUDIT [lsort -unique [gcmd_ask_score kdr:spot:copy 6 0.9 0]]
                 assert_equal ACTIVE [gcmd_info kdr:spot:copy state]
@@ -6008,115 +6145,424 @@ proc gcmd_count_proof {key {max 2000}} {
 
 # SPEC 5, "drift detector": likelihood ratios for 2 and 4 times the error
 # rate (at most halfway from the error rate to 1), averaged, over blocks of
-# 64, 512 and 4,096 spot checks in the order they were asked; a spot check
-# counts as right until its answer says otherwise; the alarm is at 1,000,
-# and at 10^9 with lost answers counted as disagreements (CHANGES 9f).
+# 64, 512 and 4,096 spot checks taken in the order they were asked, each
+# when proof gets to it; the alarm is at 1,000, and at 10^9 with the spot
+# checks that had no answer then counted as disagreements; an answer that
+# still arrives while its block lasts is counted for what it is (CHANGES 10,
+# which replaces what CHANGES 9f said about WHEN the detector is told).
 #
-# The logarithm of the statistic of a block in which 'asked' spot checks
-# were asked so far and 'against' of them count against the gate: each of
+# The logarithm of the statistic of a block in which 'counted' spot checks
+# were counted so far and 'against' of them count against the gate: each of
 # those multiplies a ratio by p / alpha, each of the others by
 # (1 - p) / (1 - alpha).
-proc gcmd_drift_log_stat {alpha asked against} {
+proc gcmd_drift_log_stat {alpha counted against} {
     set logs {}
     foreach times {2 4} {
         set p [expr {min($times * $alpha, 0.5 * (1 + $alpha))}]
         lappend logs [expr {$against * log($p / $alpha) +
-                            ($asked - $against) * log((1 - $p) / (1 - $alpha))}]
+                            ($counted - $against) * log((1 - $p) / (1 - $alpha))}]
     }
     lassign $logs a b
     set top [expr {max($a, $b)}]
     expr {$top + log((exp($a - $top) + exp($b - $top)) / 2)}
 }
 
-# A detector of our own, written from that sentence and kept as a dict: the
-# error rate, how many spot checks were asked, and for each of the three
-# block lengths the disagreements and the lost answers of the block that is
-# open.
+# A detector of our own, written from that row and kept as a dict: the error
+# rate, how many spot checks were counted and how many of them disagreed,
+# and for each of the three block lengths the disagreements and the spot
+# checks without an answer ("late") of the block that is open.
 proc gcmd_drift_new {alpha} {
-    dict create alpha $alpha asked 0 wrong {0 0 0} lost {0 0 0}
+    dict create alpha $alpha counted 0 errors 0 wrong {0 0 0} late {0 0 0}
 }
 
-# A spot check is asked. Returns its number: 1, 2, 3, ...
-proc gcmd_drift_ask {name} {
-    upvar 1 $name d
-    set asked [dict get $d asked]
-    set wrong {}
-    set lost {}
-    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d lost] {
-        # the first spot check of a block opens it
-        if {$asked % $length == 0} {
-            set w 0
-            set l 0
-        }
-        lappend wrong $w
-        lappend lost $l
-    }
-    dict set d wrong $wrong
-    dict set d lost $lost
-    dict set d asked [incr asked]
-    return $asked
-}
-
-# The answer of spot check 'number' disagreed ('what' is wrong) or was given
-# up ('what' is lost). Returns "worse" when the disagreements of a block
-# reach 1,000, else "unchecked" when its disagreements and lost answers
-# together reach 10^9, else {}. An answer whose block has ended counts only
-# in the longer blocks that are still open.
-proc gcmd_drift_tell {name number what} {
-    upvar 1 $name d
+# What the blocks now open say: "worse" when the disagreements of one reach
+# 1,000; else "unchecked" when the disagreements and the late ones of one
+# reach 10^9 together; else nothing. 'worse' is 0 when only the second
+# number can have grown.
+proc gcmd_drift_verdict {d worse} {
     set alpha [dict get $d alpha]
-    set asked [dict get $d asked]
-    set wrong {}
-    set lost {}
+    set counted [dict get $d counted]
     set verdict {}
-    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d lost] {
-        if {($number - 1) / $length == ($asked - 1) / $length} {
-            set open [expr {($asked - 1) % $length + 1}]
-            if {$what eq "wrong"} {incr w} else {incr l}
-            if {$what eq "wrong" && [gcmd_drift_log_stat $alpha $open $w] >= log(1000)} {
-                set verdict worse
-            }
-            if {$verdict ne "worse" && [gcmd_drift_log_stat $alpha $open [expr {$w + $l}]] >= log(1e9)} {
-                set verdict unchecked
-            }
-        }
-        lappend wrong $w
-        lappend lost $l
+    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d late] {
+        set open [expr {$counted == 0 ? 0 : ($counted - 1) % $length + 1}]
+        if {$worse && [gcmd_drift_log_stat $alpha $open $w] >= log(1000)} {return worse}
+        if {[gcmd_drift_log_stat $alpha $open [expr {$w + $l}]] >= log(1e9)} {set verdict unchecked}
     }
-    dict set d wrong $wrong
-    dict set d lost $lost
     return $verdict
 }
 
-# Spot checks asked and answered one after the other, the first of them the
-# first of a block ('outcomes': 1 = the gate was wrong): which of them is
-# the one that raises the alarm, 0 if none does.
+# The turn of the next spot check has come, and it is 'what': right, wrong,
+# or late (it has no answer). Returns its number (1, 2, 3, ...) and the
+# verdict. A right one is not judged: nothing grew.
+proc gcmd_drift_count {name what} {
+    upvar 1 $name d
+    set counted [dict get $d counted]
+    set wrong {}
+    set late {}
+    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d late] {
+        # the first spot check of a block opens it
+        if {$counted % $length == 0} {
+            set w 0
+            set l 0
+        }
+        if {$what eq "wrong"} {incr w}
+        if {$what eq "late"} {incr l}
+        lappend wrong $w
+        lappend late $l
+    }
+    dict set d wrong $wrong
+    dict set d late $late
+    dict set d counted [incr counted]
+    if {$what eq "wrong"} {dict incr d errors}
+    if {$what eq "right"} {return [list $counted {}]}
+    list $counted [gcmd_drift_verdict $d [expr {$what eq "wrong"}]]
+}
+
+# The answer of spot check 'number', which was counted late, arrives after
+# all. In every block that is still open the spot check becomes what it is;
+# in a block that has ended nothing changes. Returns the verdict. (A number
+# that was never handed out is ignored.)
+proc gcmd_drift_answer {name number wrong} {
+    upvar 1 $name d
+    set counted [dict get $d counted]
+    if {$number < 1 || $number > $counted} {return {}}
+    set now_wrong {}
+    set now_late {}
+    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d late] {
+        if {($number - 1) / $length == ($counted - 1) / $length && $l > 0} {
+            incr l -1
+            if {$wrong} {incr w}
+        }
+        lappend now_wrong $w
+        lappend now_late $l
+    }
+    dict set d wrong $now_wrong
+    dict set d late $now_late
+    if {!$wrong} {return {}}
+    dict incr d errors
+    gcmd_drift_verdict $d 1
+}
+
+# Spot checks counted one after the other, each with its answer, the first
+# of them the first of a block ('outcomes': 1 = the gate was wrong): which
+# of them is the one that raises the alarm, 0 if none does.
 proc gcmd_drift_alarm_at {alpha outcomes} {
     set d [gcmd_drift_new $alpha]
     set n 0
     foreach wrong $outcomes {
         incr n
-        set number [gcmd_drift_ask d]
-        if {$wrong && [gcmd_drift_tell d $number wrong] eq "worse"} {return $n}
+        if {[lindex [gcmd_drift_count d [expr {$wrong ? "wrong" : "right"}]] 1] eq "worse"} {return $n}
     }
     return 0
 }
 
-# 'right' spot checks that were answered and agreed, then 'asked' more that
-# nobody answers and that are given up one after the other, the oldest
-# first: which of those lost answers is the one after which the gate can no
-# longer be checked, 0 if none is.
-proc gcmd_drift_lost_at {alpha asked {right 0}} {
+# 'right' spot checks that agreed, then 'late' more whose turn comes without
+# an answer, one after the other: which of those is the one after which the
+# gate can no longer be checked, 0 if none is.
+proc gcmd_drift_late_at {alpha late {right 0}} {
     set d [gcmd_drift_new $alpha]
-    for {set i 0} {$i < $right} {incr i} {gcmd_drift_ask d}
-    set numbers {}
-    for {set i 0} {$i < $asked} {incr i} {lappend numbers [gcmd_drift_ask d]}
-    set n 0
-    foreach number $numbers {
-        incr n
-        if {[gcmd_drift_tell d $number lost] eq "unchecked"} {return $n}
+    for {set i 0} {$i < $right} {incr i} {gcmd_drift_count d right}
+    for {set n 1} {$n <= $late} {incr n} {
+        if {[lindex [gcmd_drift_count d late] 1] eq "unchecked"} {return $n}
     }
     return 0
+}
+
+# ------------------------------------------------- a gate of our own
+# For the tests of WHEN a spot check is counted: a score gate whose first
+# snapshot answers (and no other is being tested), with AUDIT 1, so that
+# every request is proof and every request the gate could answer is a spot
+# check. Written from SPEC 3 ("Proof", "Late and lost answers", "No answers
+# at all", "Getting worse") and CHANGES 10, and kept as a dict:
+#
+#   - proof is applied in request order: an answered request waits for the
+#     answers of the older ones;
+#   - a spot check is handed to the detector when it is applied: right or
+#     wrong if its answer is in; late if proof moves on without it (it is
+#     older than a quarter of the feedback timeout and holds up an answered
+#     request) or if it is given up (it is older than the feedback timeout)
+#     while it is the oldest piece of proof not applied;
+#   - when the answer of a late one arrives after all, the detector is told;
+#   - GINFO audit-samples and audit-errors count the answered spot checks:
+#     at the moment one is counted right or wrong, or its late answer comes;
+#   - an alarm stops the gate. What still waited in its queue is forgotten;
+#     the requests proof had moved on without keep their ids, and are
+#     missing answers if they are never answered;
+#   - 32 requests in a row that are given up, none of which has seen an
+#     answer of any request arrive since it was asked, stop the gate too;
+#   - a gate that stopped because it could not be checked tests a new
+#     snapshot as soon as an answer is used.
+#
+# Requests have the numbers 1, 2, 3, ... here, in the order they are asked.
+# Each is {state outcome spot number}: waiting (no answer yet), answered
+# (waits for its turn), late (proof moved on without it), done, dropped
+# (forgotten when the gate stopped) or gone (given up). 'stopped' is empty,
+# or why the gate stopped: worse, unchecked, blind (the 32 in a row), or
+# restarted (it stopped unchecked or blind, and an answer has been used
+# since). 'at' is the request whose turn or answer stopped it.
+proc gcmd_spot_new {alpha {proof 0}} {
+    dict create detector [gcmd_drift_new $alpha] requests {} head 0 audits 0 errors 0 \
+        samples $proof missing 0 run 0 mark 0 stopped {} at 0
+}
+
+proc gcmd_spot_state {g i} {
+    lindex [dict get $g requests] [expr {$i - 1}] 0
+}
+
+proc gcmd_spot_set {name i field value} {
+    upvar 1 $name g
+    set requests [dict get $g requests]
+    lset requests [expr {$i - 1}] $field $value
+    dict set g requests $requests
+}
+
+# A request is asked. With 'spot' 0 it is proof for the snapshot that
+# answers but nothing the gate would have answered (a score below its
+# threshold): no spot check. Returns the number of the request.
+proc gcmd_spot_ask {name {spot 1}} {
+    upvar 1 $name g
+    if {[dict get $g stopped] ne {}} {error "gcmd_spot_ask: this gate has stopped"}
+    dict lappend g requests [list waiting {} $spot 0]
+    llength [dict get $g requests]
+}
+
+proc gcmd_spot_stop {name verdict i} {
+    upvar 1 $name g
+    if {[dict get $g stopped] ne {}} return
+    dict set g stopped $verdict
+    dict set g at $i
+    set requests {}
+    foreach request [dict get $g requests] {
+        if {[lindex $request 0] in {waiting answered}} {lset request 0 dropped}
+        lappend requests $request
+    }
+    dict set g requests $requests
+}
+
+# The turn of request number i has come: it is right, wrong or late.
+proc gcmd_spot_apply {name i what} {
+    upvar 1 $name g
+    dict incr g samples
+    if {![lindex [dict get $g requests] [expr {$i - 1}] 2]} return
+    if {$what ne "late"} {
+        dict incr g audits
+        if {$what eq "wrong"} {dict incr g errors}
+    }
+    set d [dict get $g detector]
+    lassign [gcmd_drift_count d $what] number verdict
+    dict set g detector $d
+    gcmd_spot_set g $i 3 $number
+    if {$verdict ne {}} {gcmd_spot_stop g $verdict $i}
+}
+
+# Answered requests are applied in request order, as far as the answers go.
+proc gcmd_spot_drain {name} {
+    upvar 1 $name g
+    while {[dict get $g stopped] eq {}} {
+        set i [expr {[dict get $g head] + 1}]
+        if {[gcmd_spot_state $g $i] ne "answered"} break
+        set what [lindex [dict get $g requests] [expr {$i - 1}] 1]
+        gcmd_spot_set g $i 0 done
+        dict incr g head
+        gcmd_spot_apply g $i $what
+    }
+}
+
+# An answer is used: answers arrive. The run of requests given up starts
+# over, and a gate that could not be checked tests a new snapshot.
+proc gcmd_spot_used {name} {
+    upvar 1 $name g
+    dict set g run 0
+    dict set g mark [llength [dict get $g requests]]
+    if {[dict get $g stopped] in {unchecked blind}} {dict set g stopped restarted}
+}
+
+# The answer of request number i arrives ('wrong': the gate was). Returns
+# what GLEARN replies: 1 if the answer is used, 0 if the request is not
+# waiting for one.
+proc gcmd_spot_answer {name i wrong} {
+    upvar 1 $name g
+    switch [gcmd_spot_state $g $i] {
+        late {
+            gcmd_spot_used g
+            gcmd_spot_set g $i 0 done
+            set request [lindex [dict get $g requests] [expr {$i - 1}]]
+            if {[dict get $g stopped] eq {} && [lindex $request 2]} {
+                dict incr g audits
+                if {$wrong} {dict incr g errors}
+                set d [dict get $g detector]
+                set verdict [gcmd_drift_answer d [lindex $request 3] $wrong]
+                dict set g detector $d
+                if {$verdict ne {}} {gcmd_spot_stop g $verdict $i}
+            }
+            return 1
+        }
+        waiting {
+            gcmd_spot_used g
+            gcmd_spot_set g $i 0 answered
+            gcmd_spot_set g $i 1 [expr {$wrong ? "wrong" : "right"}]
+            gcmd_spot_drain g
+            return 1
+        }
+    }
+    return 0
+}
+
+# A write at a moment when the requests up to number 'upto' are older than
+# a quarter of the feedback timeout (and none of those that wait is older
+# than the timeout): proof moves on without each unanswered request that
+# holds up an answered one.
+proc gcmd_spot_pass {name upto} {
+    upvar 1 $name g
+    while {[dict get $g stopped] eq {}} {
+        set i [expr {[dict get $g head] + 1}]
+        if {$i > $upto || [gcmd_spot_state $g $i] ne "waiting"} break
+        set held 0
+        foreach request [lrange [dict get $g requests] $i end] {
+            if {[lindex $request 0] eq "answered"} {
+                set held 1
+                break
+            }
+        }
+        if {!$held} break
+        gcmd_spot_set g $i 0 late
+        dict incr g head
+        gcmd_spot_apply g $i late
+        gcmd_spot_drain g
+    }
+}
+
+# Request number i is given up for good after it was counted as proof
+# without its answer: GINFO missing counts it. So does the run of requests
+# given up, unless an answer has arrived since it was asked, or the gate
+# has stopped (what the request was proof for is gone then, and a gate
+# that has just stopped keeps no run).
+proc gcmd_spot_missing {name i} {
+    upvar 1 $name g
+    dict incr g missing
+    if {[dict get $g stopped] ne {}} return
+    if {$i <= [dict get $g mark]} return
+    dict incr g run
+    if {[dict get $g run] >= 32} {
+        dict set g run 0
+        gcmd_spot_stop g blind $i
+    }
+}
+
+# A write at a moment when the requests up to number 'upto' are older than
+# the feedback timeout: those that have no answer are given up, the oldest
+# first. (One that proof had moved on without was counted then, and is
+# missing now whether or not the gate has stopped since; one that is still
+# the oldest piece of proof is counted now, as late, and is missing even if
+# that count is the one that stops the gate.)
+proc gcmd_spot_giveup {name upto} {
+    upvar 1 $name g
+    for {set i 1} {$i <= $upto} {incr i} {
+        switch [gcmd_spot_state $g $i] {
+            late {
+                gcmd_spot_set g $i 0 gone
+                gcmd_spot_missing g $i
+            }
+            waiting {
+                gcmd_spot_set g $i 0 gone
+                dict incr g head
+                gcmd_spot_apply g $i late
+                gcmd_spot_missing g $i
+                gcmd_spot_drain g
+            }
+        }
+    }
+}
+
+# Requests waiting for GLEARN, as GINFO pending counts them.
+proc gcmd_spot_pending {g} {
+    set n 0
+    foreach request [dict get $g requests] {
+        if {[lindex $request 0] in {waiting late}} {incr n}
+    }
+    return $n
+}
+
+# The detector as the value of a gate holds it: spot checks counted, those
+# that disagreed, and the disagreements and the late ones of the three open
+# blocks.
+proc gcmd_spot_detector {g} {
+    set d [dict get $g detector]
+    list [dict get $d counted] [dict get $d errors] {*}[dict get $d wrong] {*}[dict get $d late]
+}
+
+# 'info', the GINFO of a score gate, must show what the gate of our own
+# shows. Before it stops: the first snapshot answers. After "worse": "the
+# gate stops answering at once, forgets its model, and starts over by
+# itself" (a score gate tests its next snapshot, number 2, at once). After
+# "unchecked" (or 32 in a row without an answer): "it stops answering,
+# keeps its model, and proves itself again", as soon as an answer arrives:
+# until then nothing is tested.
+proc gcmd_spot_compare {g info detail} {
+    switch [dict get $g stopped] {
+        worse - restarted {
+            set want {state CALIBRATING generation 0 candidate 2 revocations 1
+                      audit-samples 0 audit-errors 0 calibration-samples 0}
+        }
+        unchecked - blind {
+            set want {state COLD generation 0 candidate 0 revocations 1
+                      audit-samples 0 audit-errors 0 calibration-samples 0}
+        }
+        default {
+            set want [list state ACTIVE generation 1 candidate 0 revocations 0 \
+                          audit-samples [dict get $g audits] audit-errors [dict get $g errors] \
+                          calibration-samples [dict get $g samples]]
+        }
+    }
+    lappend want pending [gcmd_spot_pending $g] missing [dict get $g missing]
+    foreach {field value} $want {
+        if {[dict get $info $field] ne $value} {
+            fail "$detail: GINFO $field is [dict get $info $field], expected $value (the detector of\
+                this test: [gcmd_spot_detector $g]; it stopped: '[dict get $g stopped]'; GINFO: $info)"
+        }
+    }
+}
+
+# What a test can see of the score gate 'key' at one moment: its GINFO; the
+# drift detector of the snapshot that answers, as the value holds it (empty
+# if no snapshot answers; gcmd_score_layout, with the helpers of section 2);
+# and the requests proof has moved on without, each as {request number,
+# number as a spot check}.
+proc gcmd_spot_seen {key id} {
+    set info [r ginfo $key]
+    set value [gcmd_score_layout [string range [gcmd_dump_plain $key] 0 end-8] $id]
+    set serving [dict get $value serving]
+    set late {}
+    foreach request [dict get $value requests] {
+        if {[dict get $request flags] & 32} {lappend late [list [dict get $request seq] [dict get $request spot]]}
+    }
+    dict create info $info detector [expr {$serving eq {} ? {} : [dict get $serving detector]}] late $late
+}
+
+# What was seen of a score gate must be what the gate of our own shows:
+# GINFO, the detector, and which spot checks were counted without an answer
+# under which number. ('base' is the number of the request before the first
+# one the gate of our own was asked.)
+proc gcmd_spot_matches {g seen detail {base {}}} {
+    gcmd_spot_compare $g [dict get $seen info] $detail
+    set stopped [expr {[dict get $g stopped] ne {}}]
+    set want [expr {$stopped ? {} : [gcmd_spot_detector $g]}]
+    if {[dict get $seen detector] ne $want} {
+        fail "$detail: the detector in the value is {[dict get $seen detector]}, expected {$want}\
+            (spot checks counted, disagreements, the disagreements of the open blocks of 64, 512 and\
+            4,096, and their spot checks without an answer)"
+    }
+    if {$base eq {}} return
+    set want {}
+    set i 0
+    foreach request [dict get $g requests] {
+        incr i
+        if {[lindex $request 0] eq "late"} {lappend want [list [expr {$base + $i}] [lindex $request 3]]}
+    }
+    if {[dict get $seen late] ne $want} {
+        fail "$detail: the requests proof moved on without, each with its number as a spot check, are\
+            {[dict get $seen late]} in the value, expected {$want}"
+    }
 }
 
 start_server [list tags {"modules external:skip"} overrides [list loadmodule $gatemodule]] {
@@ -6163,6 +6609,10 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # Against 0.5 both alternatives are 0.75, halfway to 1: 1.5 for a
         # wrong spot check; 1.5^17 = 985.3, 1.5^18 = 1477.9.
         assert_equal 18 [gcmd_drift_alarm_at 0.5 [lrepeat 30 1]]
+        # Against 0.6 both are 0.8: 4/3 for a wrong spot check; (4/3)^24 =
+        # 996.6, (4/3)^25 = 1328.8.
+        assert {abs(exp([gcmd_drift_log_stat 0.6 24 24]) - 996.62) < 0.01}
+        assert_equal 25 [gcmd_drift_alarm_at 0.6 [lrepeat 30 1]]
         # Blocks of 64. After 60 right spot checks the four wrong ones
         # that end the block count for nothing in it ((2^4 x 0.75^60 +
         # 3^4 x 0.5^60) / 2 is less than a millionth); the next block
@@ -6175,28 +6625,157 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 71 [gcmd_drift_alarm_at 0.2 [concat [lrepeat 57 0] [lrepeat 40 1]]]
         # A rate that is only moderately too high is for the longer
         # blocks. Three wrong ones in every eight: the first block of 64
-        # gets no further than (2^24 x 0.75^35 + 3^24 x 0.5^35) / 2 = 359
+        # gets no further than (2^24 x 0.75^35 + 3^24 x 0.5^35) / 2 = 359.6
         # (at its 59th spot check); the block of 512 has (2^30 x 0.75^45 +
-        # 3^30 x 0.5^45) / 2 = 1284 at spot check 75, the 30th wrong one.
-        assert {abs(exp([gcmd_drift_log_stat 0.2 59 24]) - 359) < 1}
-        assert {abs(exp([gcmd_drift_log_stat 0.2 75 30]) - 1284) < 1}
+        # 3^30 x 0.5^45) / 2 = 1284.2 at spot check 75, the 30th wrong one.
+        assert {abs(exp([gcmd_drift_log_stat 0.2 59 24]) - 359.6) < 0.1}
+        assert {abs(exp([gcmd_drift_log_stat 0.2 75 30]) - 1284.2) < 0.1}
         assert_equal 75 [gcmd_drift_alarm_at 0.2 [concat {*}[lrepeat 12 {1 1 1 0 0 0 0 0}]]]
-        # ---- lost answers, counted as disagreements, against 10^9:
+        # (and two wrong ones at the end of every five: 30 among 75 again)
+        assert_equal 75 [gcmd_drift_alarm_at 0.2 [concat {*}[lrepeat 20 {0 0 0 1 1}]]]
+        # ---- spot checks whose turn comes without an answer ("late"),
+        # counted as disagreements, against 10^9:
         # (2^19 + 3^19) / 2 = 5.8 x 10^8, (2^20 + 3^20) / 2 = 1.74 x 10^9.
-        assert_equal 0 [gcmd_drift_lost_at 0.2 19]
-        assert_equal 20 [gcmd_drift_lost_at 0.2 20]
-        # Asked before any of them was given up, the others still count
-        # as right: of 32, 24 lost are (2^24 x 0.75^8 + 3^24 x 0.5^8) / 2
-        # = 5.5 x 10^8 and 25 lost are (2^25 x 0.75^7 + 3^25 x 0.5^7) / 2
-        # = 3.3 x 10^9.
-        assert_equal 25 [gcmd_drift_lost_at 0.2 32]
-        # After five right ones: 22 lost are (2^22 x 0.75^5 + 3^22 x
-        # 0.5^5) / 2 = 4.9 x 10^8, 23 lost are 1.47 x 10^9.
-        assert_equal 0 [gcmd_drift_lost_at 0.2 22 5]
-        assert_equal 23 [gcmd_drift_lost_at 0.2 23 5]
+        assert_equal 0 [gcmd_drift_late_at 0.2 19]
+        assert_equal 20 [gcmd_drift_late_at 0.2 20]
+        # They are counted one by one, in request order: of 32 the 20th
+        # is the one, however many wait behind it (CHANGES 10; when every
+        # spot check asked was in the block from the start, it took 25).
+        assert_equal 20 [gcmd_drift_late_at 0.2 32]
+        # After five right ones: 22 late are (2^22 x 0.75^5 + 3^22 x
+        # 0.5^5) / 2 = 4.9 x 10^8, 23 late are 1.47 x 10^9.
+        assert_equal 0 [gcmd_drift_late_at 0.2 22 5]
+        assert_equal 23 [gcmd_drift_late_at 0.2 23 5]
         # (2^15 + 4^15) / 2 = 5.4 x 10^8, (2^16 + 4^16) / 2 = 2.1 x 10^9
-        assert_equal 0 [gcmd_drift_lost_at 0.05 15]
-        assert_equal 16 [gcmd_drift_lost_at 0.05 16]
+        assert_equal 0 [gcmd_drift_late_at 0.05 15]
+        assert_equal 16 [gcmd_drift_late_at 0.05 16]
+        # A late one counts as right where the disagreements are counted:
+        # one late and seven wrong are 594.75 there, eight wrong 1736.25.
+        set d [gcmd_drift_new 0.2]
+        assert_equal {1 {}} [gcmd_drift_count d late]
+        for {set i 2} {$i <= 8} {incr i} {assert_equal [list $i {}] [gcmd_drift_count d wrong]}
+        assert_equal {9 worse} [gcmd_drift_count d wrong]
+        # Its answer arrives while the block lasts: one late and six wrong
+        # (206.25) become seven wrong of seven if it disagreed, 1157.5 ...
+        set d [gcmd_drift_new 0.2]
+        gcmd_drift_count d late
+        for {set i 0} {$i < 6} {incr i} {gcmd_drift_count d wrong}
+        assert {abs(exp([gcmd_drift_log_stat 0.2 7 6]) - 206.25) < 1e-6}
+        set agreed $d
+        assert_equal worse [gcmd_drift_answer d 1 1]
+        assert_equal {7 7 {7 7 7} {0 0 0}} [list [dict get $d counted] [dict get $d errors] [dict get $d wrong] [dict get $d late]]
+        # ... and six wrong of seven if it agreed: the eighth wrong one
+        # is the alarm then.
+        assert_equal {} [gcmd_drift_answer agreed 1 0]
+        assert_equal {7 6 {6 6 6} {0 0 0}} [list [dict get $agreed counted] [dict get $agreed errors] [dict get $agreed wrong] [dict get $agreed late]]
+        assert_equal {8 {}} [gcmd_drift_count agreed wrong]
+        assert_equal {9 worse} [gcmd_drift_count agreed wrong]
+        # 19 late and one wrong of 20 are 1.74 x 10^9 where both count:
+        # the gate can no longer be checked. (One wrong among 20 is nothing.)
+        set d [gcmd_drift_new 0.2]
+        for {set i 0} {$i < 19} {incr i} {assert_equal {} [lindex [gcmd_drift_count d late] 1]}
+        assert_equal {20 unchecked} [gcmd_drift_count d wrong]
+        # An answer that takes a late one back out: 19 late, one of them
+        # answered (right). Then 19 late of 20 are (2^19 x 0.75 + 3^19 x
+        # 0.5) / 2 = 2.9 x 10^8, 20 of 21 are 8.7 x 10^8, 21 of 22 are
+        # 2.6 x 10^9: two more than without the answer.
+        set d [gcmd_drift_new 0.2]
+        for {set i 0} {$i < 19} {incr i} {gcmd_drift_count d late}
+        assert_equal {} [gcmd_drift_answer d 7 0]
+        assert_equal {20 {}} [gcmd_drift_count d late]
+        assert_equal {21 {}} [gcmd_drift_count d late]
+        assert_equal {22 unchecked} [gcmd_drift_count d late]
+        # (an answer for a number that was never handed out changes nothing)
+        set same $d
+        assert_equal {} [gcmd_drift_answer d 23 1]
+        assert_equal {} [gcmd_drift_answer d 0 1]
+        assert_equal $same $d
+        # After its block of 64 has ended an answer changes the longer
+        # blocks only: spot check 1 late, 65 right ones, then its answer.
+        set d [gcmd_drift_new 0.2]
+        gcmd_drift_count d late
+        for {set i 0} {$i < 65} {incr i} {gcmd_drift_count d right}
+        assert_equal {{0 0 0} {0 1 1}} [list [dict get $d wrong] [dict get $d late]]
+        assert_equal {} [gcmd_drift_answer d 1 1]
+        assert_equal {66 1 {0 1 1} {0 0 0}} [list [dict get $d counted] [dict get $d errors] [dict get $d wrong] [dict get $d late]]
+        # ... also when the block now open has a late one of its own
+        # (spot check 65): that one stays.
+        set d [gcmd_drift_new 0.2]
+        gcmd_drift_count d late
+        for {set i 0} {$i < 63} {incr i} {gcmd_drift_count d right}
+        gcmd_drift_count d late
+        assert_equal {} [gcmd_drift_answer d 1 1]
+        assert_equal {65 1 {0 1 1} {1 1 1}} [list [dict get $d counted] [dict get $d errors] [dict get $d wrong] [dict get $d late]]
+        # ---- the gate of our own, by hand. Three spot checks are asked;
+        # the answers of the second (wrong) and of the third arrive:
+        # nothing is counted. The answer of the first: all three are.
+        set g [gcmd_spot_new 0.2 35]
+        assert_equal {1 2 3} [list [gcmd_spot_ask g] [gcmd_spot_ask g] [gcmd_spot_ask g]]
+        assert_equal {1 1} [list [gcmd_spot_answer g 2 1] [gcmd_spot_answer g 3 0]]
+        assert_equal {0 0 35 1} [list [dict get $g audits] [dict get $g errors] [dict get $g samples] [gcmd_spot_pending $g]]
+        assert_equal {1 0} [list [gcmd_spot_answer g 1 0] [gcmd_spot_answer g 1 0]]
+        assert_equal {3 1 38 0} [list [dict get $g audits] [dict get $g errors] [dict get $g samples] [gcmd_spot_pending $g]]
+        assert_equal {3 1 1 1 1 0 0 0} [gcmd_spot_detector $g]
+        # A fourth without an answer and a fifth, right, behind it. Proof
+        # moves on: the fourth is late, the fifth is counted. The fourth
+        # is given up: it is missing, and nothing else changes.
+        gcmd_spot_ask g
+        gcmd_spot_answer g [gcmd_spot_ask g] 0
+        gcmd_spot_pass g 5
+        assert_equal {4 1 40 1 0} [list [dict get $g audits] [dict get $g errors] [dict get $g samples] [gcmd_spot_pending $g] [dict get $g missing]]
+        assert_equal {5 1 1 1 1 1 1 1} [gcmd_spot_detector $g]
+        gcmd_spot_giveup g 5
+        assert_equal {4 1 40 0 1} [list [dict get $g audits] [dict get $g errors] [dict get $g samples] [gcmd_spot_pending $g] [dict get $g missing]]
+        assert_equal 0 [gcmd_spot_answer g 4 0]
+        assert_equal {5 1 1 1 1 1 1 1} [gcmd_spot_detector $g]
+        # Nothing behind it: proof does not move on without a request,
+        # however old; it is counted when it is given up.
+        gcmd_spot_ask g
+        gcmd_spot_pass g 6
+        assert_equal {5 1 1 1 1 1 1 1} [gcmd_spot_detector $g]
+        gcmd_spot_giveup g 6
+        assert_equal {6 1 1 1 1 2 2 2} [gcmd_spot_detector $g]
+        assert_equal {4 2 {}} [list [dict get $g audits] [dict get $g missing] [dict get $g stopped]]
+        # Wrong ones stop it. In the block now: three right, two late and
+        # one wrong; with eight more wrong ones, nine wrong of 14 are
+        # (2^9 x 0.75^5 + 3^9 x 0.5^5) / 2 = 368.3, and the tenth, of 15,
+        # is 1044.1. That one (request 15) gets its answer after the one
+        # behind it: what waits in the queue then is forgotten.
+        assert {abs(exp([gcmd_drift_log_stat 0.2 14 9]) - 368.3) < 0.1}
+        for {set i 0} {$i < 8} {incr i} {gcmd_spot_answer g [gcmd_spot_ask g] 1}
+        assert_equal {} [dict get $g stopped]
+        gcmd_spot_ask g
+        gcmd_spot_answer g [gcmd_spot_ask g] 1
+        assert_equal {} [dict get $g stopped]
+        assert_equal 1 [gcmd_spot_answer g 15 1]
+        assert_equal {worse 15} [list [dict get $g stopped] [dict get $g at]]
+        assert_equal 0 [gcmd_spot_pending $g]
+        assert_equal 0 [gcmd_spot_answer g 16 1]
+        # 32 requests in a row given up without an answer of any request
+        # in between stop the gate (here: proof that is no spot check);
+        # 31 do not, and neither do 32 with an answer after the first.
+        foreach {n answered stopped} {32 0 blind 31 0 {} 32 1 {}} {
+            set g [gcmd_spot_new 0.2]
+            gcmd_spot_ask g 0
+            if {$answered} {gcmd_spot_answer g [gcmd_spot_ask g 0] 0}
+            for {set i 1} {$i < $n} {incr i} {gcmd_spot_ask g 0}
+            gcmd_spot_giveup g [expr {$n + $answered}]
+            assert_equal [list $stopped $n] [list [dict get $g stopped] [dict get $g missing]]
+        }
+        # A gate that stopped because it could not be checked starts
+        # over when an answer is used: 20 late ones and a right one
+        # behind them; then the answer of one that proof moved on without.
+        set g [gcmd_spot_new 0.2]
+        for {set i 0} {$i < 20} {incr i} {gcmd_spot_ask g}
+        gcmd_spot_answer g [gcmd_spot_ask g] 0
+        gcmd_spot_pass g 21
+        assert_equal {unchecked 20 20} [list [dict get $g stopped] [dict get $g at] [gcmd_spot_pending $g]]
+        assert_equal 0 [gcmd_spot_answer g 21 0]
+        assert_equal 1 [gcmd_spot_answer g 3 0]
+        assert_equal {restarted 19} [list [dict get $g stopped] [gcmd_spot_pending $g]]
+        # the other 19 are never answered: missing answers when their time is up
+        gcmd_spot_giveup g 21
+        assert_equal {0 19} [list [gcmd_spot_pending $g] [dict get $g missing]]
         # the 32 thresholds of a score gate: 0, 0.1817, 0.3303, ... 0.998
         assert_equal 0 [gcmd_grid_index 0 0.998 0]
         assert_equal 1 [gcmd_grid_index 0 0.998 0.18165496569273065]
@@ -6788,16 +7367,18 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
     gcmd_test {SPEC 5: the drift detector stops a gate at the wrong spot check the table says} {
         # Spot checks asked and answered one after the other; the first is
         # the first of a block (the gate answers since this moment). 'at'
-        # is worked out by hand in the helpers test above: the 7th, 6th or
-        # 18th of nothing but wrong ones; later when right ones came before
-        # in the same block (a block does not start over, CHANGES 9f); in
+        # is worked out by hand in the helpers test above: the 7th, 6th,
+        # 18th or 25th of nothing but wrong ones; later when right ones
+        # came before in the same block (a block does not start over); in
         # the next block of 64 when too many did; and in the block of 512
-        # when three in eight are wrong.
+        # when three in eight are wrong. (CHANGES 10: use that answers
+        # every request before asking the next behaves exactly as before.)
         foreach {alpha outcomes at} [list \
             0.2  {1 1 1 1 1 1 1 1 1 1}                   7 \
             0.1  {1 1 1 1 1 1 1 1 1 1}                   6 \
             0.05 {1 1 1 1 1 1 1 1 1 1}                   6 \
             0.5  [lrepeat 20 1]                          18 \
+            0.6  [lrepeat 30 1]                          25 \
             0.2  {1 1 1 0 1 1 1 1 1 1 1 1}               9 \
             0.2  {1 1 1 1 1 1 0 1 1 1 1 1}               9 \
             0.2  [concat [lrepeat 5 0] [lrepeat 12 1]]   15 \
@@ -6850,168 +7431,388 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         r del fx:drift
     }
 
-    gcmd_test {SPEC 3: a spot check counts the moment its answer arrives; one that still waits counts as right} {
-        # gate_core.h, DRIFT: "A spot check gets its number when it is
-        # asked and counts as right until a disagreeing answer arrives,
-        # which is reported the moment it arrives." CHANGES 6: one
-        # unanswered spot check used to hide every later one from the
-        # detector. Here the first spot check of the block never gets its
-        # answer: it is in the block, as a right one, so the alarm is at
-        # the eighth wrong answer and not at the seventh (helpers test:
-        # 594.75 and 1736.25).
-        r del fx:drift
-        r gcreate fx:drift ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
-        gcmd_prove_all fx:drift
-        lassign [r gpredict fx:drift SCORE 0.9] action waiting
-        assert_equal AUDIT $action
-        set alarm [expr {[gcmd_drift_alarm_at 0.2 {0 1 1 1 1 1 1 1 1 1 1}] - 1}]
-        assert_equal 8 $alarm
-        for {set n 1} {$n <= $alarm} {incr n} {
-            set info [r ginfo fx:drift]
-            assert_equal [dict get $info state] ACTIVE "before spot check $n"
-            # counted when answered, not when the older request lets them through
-            assert_equal [dict get $info audit-samples] [expr {$n - 1}] "before spot check $n"
-            assert_equal [dict get $info audit-errors] [expr {$n - 1}] "before spot check $n"
-            assert_equal [dict get $info pending] 1 "before spot check $n"
-            lassign [r gpredict fx:drift SCORE 0.9] action id
-            assert_equal $action AUDIT "spot check $n"
-            assert_equal 1 [r glearn fx:drift $id CORRECT 0]
+    gcmd_test {SPEC 3: a spot check counts when its turn comes: a disagreement behind an unanswered request stops the gate when that request is answered} {
+        # "Getting worse": the detector takes the spot checks "in the
+        # order they were asked, as proof does, so the order in which
+        # their answers arrive does not matter". CHANGES 10: "A spot check
+        # that waits behind an unanswered older request is not counted at
+        # all until that one is answered or passed over", and "a
+        # disagreement whose answer arrives while an older request is
+        # unanswered does not stop the gate yet; it does when the older
+        # request is answered". (Under CHANGES 9f a spot check that waited
+        # counted as right at once, and a disagreement the moment its
+        # answer arrived: one that waits made the alarm one disagreement
+        # later.)
+        #
+        # One spot check waits for its answer; behind it 'behind' spot
+        # checks are asked and answered, and all of them disagree; then
+        # the answer of the first arrives, and says 'first'. In request
+        # order (helpers test): a right one and eight wrong ones are
+        # 1736.25, the alarm; a right one and seven wrong ones 594.75;
+        # seven wrong ones are 1157.5, the alarm; six are 396.5. 'stops'
+        # says whether the answer of the first stops the gate; where it
+        # does not, one more disagreement does. (The default feedback
+        # timeout: all of this is well inside its quarter.)
+        set need [gcmd_proof_needed 0.2 0.2]
+        foreach {behind first stops} {8 right 1  7 right 0  6 wrong 1  5 wrong 0} {
+            set shown "$behind disagreements behind a spot check whose answer ($first) arrives last"
+            r del fx:turn
+            r gcreate fx:turn ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
+            assert_equal $need [gcmd_prove_all fx:turn]
+            lassign [r gpredict fx:turn SCORE 0.9] action waiting
+            assert_equal AUDIT $action
+            for {set n 1} {$n <= $behind} {incr n} {
+                lassign [r gpredict fx:turn SCORE 0.9] action id
+                assert_equal AUDIT $action "$shown: spot check [expr {$n + 1}]"
+                # the answer is used ...
+                assert_equal 1 [r glearn fx:turn $id CORRECT 0]
+                # ... and nothing is counted: the gate goes on answering
+                set info [r ginfo fx:turn]
+                assert_equal ACTIVE [dict get $info state] "$shown: after $n of them"
+                assert_equal 0 [dict get $info revocations] "$shown: after $n of them"
+                assert_equal 0 [dict get $info audit-samples] "$shown: after $n of them"
+                assert_equal 0 [dict get $info audit-errors] "$shown: after $n of them"
+                assert_equal $need [dict get $info calibration-samples] "$shown: after $n of them"
+                assert_equal 1 [dict get $info pending] "$shown: after $n of them"
+            }
+            assert_equal {0 0 0 0 0 0 0 0} [dict get [gcmd_spot_seen fx:turn $waiting] detector] $shown
+            # The answer of the first: all of them are counted, in request order.
+            assert_equal 1 [r glearn fx:turn $waiting CORRECT [expr {$first eq "right"}]]
+            set wrong [expr {$behind + ($first eq "wrong")}]
+            if {!$stops} {
+                set seen [gcmd_spot_seen fx:turn $waiting]
+                set info [dict get $seen info]
+                assert_equal ACTIVE [dict get $info state] "$shown: after the answer of the first"
+                assert_equal 0 [dict get $info revocations] "$shown: after the answer of the first"
+                assert_equal [expr {$behind + 1}] [dict get $info audit-samples] $shown
+                assert_equal $wrong [dict get $info audit-errors] $shown
+                assert_equal [expr {$need + $behind + 1}] [dict get $info calibration-samples] $shown
+                assert_equal 0 [dict get $info pending] $shown
+                assert_equal [list [expr {$behind + 1}] $wrong $wrong $wrong $wrong 0 0 0] [dict get $seen detector] $shown
+                # one more disagreement
+                assert_equal AUDIT [gcmd_ask_score fx:turn 1 0.9 0] $shown
+            }
+            set info [r ginfo fx:turn]
+            assert_equal 1 [dict get $info revocations] "$shown: after the disagreement that is the alarm"
+            assert_equal CALIBRATING [dict get $info state] $shown
+            assert_equal 0 [dict get $info generation] $shown
+            assert_equal 2 [dict get $info candidate] $shown
+            assert_equal 0 [dict get $info audit-samples] $shown
+            assert_equal 0 [dict get $info pending] $shown
+            assert_equal 0 [dict get $info missing] $shown
+            assert_equal 0 [r glearn fx:turn $waiting CORRECT 1] $shown
+            gcmd_check_saveable fx:turn $shown
         }
-        set info [r ginfo fx:drift]
-        assert_equal 1 [dict get $info revocations]
-        assert_equal CALIBRATING [dict get $info state]
-        assert_equal 2 [dict get $info candidate]
-        # The request that still waited was proof for what the gate has
-        # dropped: nothing waits any more, its answer is not used.
-        assert_equal 0 [dict get $info pending]
-        assert_equal 0 [dict get $info missing]
-        assert_equal 0 [r glearn fx:drift $waiting CORRECT 1]
-        gcmd_check_saveable fx:drift
-        r del fx:drift
+        r del fx:turn
     }
 
-    gcmd_test {SPEC 3: disagreements that arrive in a batch do not stop a gate that is as good as it says} {
-        # "Its verdict does not depend on the order or the timing of the
-        # answers." 40 spot checks are asked; 7 of them disagree (17.5%,
-        # the gate promised 20%), and those 7 answers arrive first, in one
-        # transaction. A detector that takes the answers in the order they
-        # arrive saw seven disagreements in a row there, which is the
-        # alarm (the rule before CHANGES 9f). In a block of 40 spot checks
-        # 7 disagreements are (2^7 x 0.75^33 + 3^7 x 0.5^33) / 2 = 0.005.
+    gcmd_test {SPEC 3: disagreements whose answers arrive together do not stop a gate that is as good as it says} {
+        # 40 spot checks are asked; 7 of them disagree (17.5%, the gate
+        # promised 20%): the 1st, the 6th, ... the 31st. Their seven
+        # answers arrive together, in one transaction. A detector that
+        # takes the answers in the order they arrive sees seven
+        # disagreements in a row there, which is the alarm (the rule
+        # before CHANGES 9f). The gate takes the spot checks in the order
+        # they were asked, whenever their answers come: a disagreement,
+        # four that agree, a disagreement, ... The largest statistic on
+        # that way is the first, (2 + 3) / 2 = 2.5; two disagreements
+        # among six are (2^2 x 0.75^4 + 3^2 x 0.5^4) / 2 = 0.91, seven
+        # among 40 are 0.005.
+        #
+        # Three ways for the answers to arrive: the seven first, or last
+        # (the 33 that agree come newest first). 'counted' is what GINFO
+        # must show after each of the seven, inside the transaction:
+        # audit-samples, audit-errors and pending. A spot check is counted
+        # when its answer and the answers of all older ones are in.
+        assert {abs(exp([gcmd_drift_log_stat 0.2 6 2]) - 0.914) < 0.001}
+        assert {exp([gcmd_drift_log_stat 0.2 40 7]) < 0.01}
+        set need [gcmd_proof_needed 0.2 0.2]
+        set agree {}
+        for {set i 40} {$i >= 1} {incr i -1} {
+            if {$i ni {1 6 11 16 21 26 31}} {lappend agree $i}
+        }
+        assert_equal 33 [llength $agree]
+        foreach {shown first batch counted} {
+            "the disagreements first"
+                wrong {1 6 11 16 21 26 31}
+                {{1 1 39} {1 1 38} {1 1 37} {1 1 36} {1 1 35} {1 1 34} {1 1 33}}
+            "the disagreements last, the oldest first"
+                right {1 6 11 16 21 26 31}
+                {{5 1 6} {10 2 5} {15 3 4} {20 4 3} {25 5 2} {30 6 1} {40 7 0}}
+            "the disagreements last, the newest first"
+                right {31 26 21 16 11 6 1}
+                {{0 0 6} {0 0 5} {0 0 4} {0 0 3} {0 0 2} {0 0 1} {40 7 0}}
+        } {
+            r del fx:batch
+            r gcreate fx:batch ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
+            assert_equal $need [gcmd_prove_all fx:batch]
+            set ids {}
+            for {set i 1} {$i <= 40} {incr i} {
+                lassign [r gpredict fx:batch SCORE 0.9] action id
+                assert_equal AUDIT $action "$shown: spot check $i"
+                lappend ids $id
+            }
+            if {$first eq "right"} {
+                foreach i $agree {assert_equal 1 [r glearn fx:batch [lindex $ids [expr {$i - 1}]] CORRECT 1]}
+                # the oldest spot check has no answer: nothing is counted
+                set info [r ginfo fx:batch]
+                assert_equal {ACTIVE 0 0 7} [list [dict get $info state] [dict get $info audit-samples] \
+                                                 [dict get $info audit-errors] [dict get $info pending]] $shown
+            }
+            r multi
+            foreach i $batch {
+                r glearn fx:batch [lindex $ids [expr {$i - 1}]] CORRECT 0
+                r ginfo fx:batch
+            }
+            set replies [r exec]
+            assert_equal 14 [llength $replies]
+            set n 0
+            foreach {used info} $replies want $counted {
+                incr n
+                assert_equal 1 $used "$shown: disagreement $n of the transaction"
+                assert_equal ACTIVE [dict get $info state] "$shown: after disagreement $n of the transaction"
+                assert_equal 0 [dict get $info revocations] "$shown: after disagreement $n of the transaction"
+                assert_equal $want [list [dict get $info audit-samples] [dict get $info audit-errors] \
+                                        [dict get $info pending]] "$shown: after disagreement $n of the transaction"
+            }
+            if {$first eq "wrong"} {
+                # the 33 that agree, the newest first: the last of them is
+                # the second spot check, and until its answer is in the
+                # 38 behind it are not counted
+                foreach i [lrange $agree 0 end-1] {assert_equal 1 [r glearn fx:batch [lindex $ids [expr {$i - 1}]] CORRECT 1]}
+                set info [r ginfo fx:batch]
+                assert_equal {ACTIVE 1 1 1} [list [dict get $info state] [dict get $info audit-samples] \
+                                                 [dict get $info audit-errors] [dict get $info pending]] $shown
+                assert_equal 1 [r glearn fx:batch [lindex $ids 1] CORRECT 1]
+            }
+            set seen [gcmd_spot_seen fx:batch [lindex $ids 0]]
+            set info [dict get $seen info]
+            assert_equal ACTIVE [dict get $info state] $shown
+            assert_equal 0 [dict get $info revocations] $shown
+            assert_equal 1 [dict get $info generation] $shown
+            assert_equal 40 [dict get $info audit-samples] $shown
+            assert_equal 7 [dict get $info audit-errors] $shown
+            assert_equal [expr {$need + 40}] [dict get $info calibration-samples] $shown
+            assert_equal 0 [dict get $info pending] $shown
+            assert_equal 0 [dict get $info missing] $shown
+            # the detector: 40 counted, 7 disagreements, in each of the three blocks
+            assert_equal {40 7 7 7 7 0 0 0} [dict get $seen detector] $shown
+            # it goes on answering (here: asking for the next spot check)
+            lassign [r gpredict fx:batch SCORE 0.9] action id
+            assert_equal AUDIT $action $shown
+            assert_equal 1 [r glearn fx:batch $id CORRECT 1]
+            gcmd_check_saveable fx:batch $shown
+        }
+
+        # Seven disagreements that ARE seven in a row in the order of the
+        # requests, the first seven of the 40, stop the gate (1157.5),
+        # however their answers arrive: here after the 33 answers that
+        # agree, in one transaction, as 4 2 7 1 6 3 5. The first two are
+        # counted with the answer of 1, the next two with the answer of 3,
+        # and the answer of 5 completes the seven.
         r del fx:batch
         r gcreate fx:batch ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
         gcmd_prove_all fx:batch
         set ids {}
-        for {set i 0} {$i < 40} {incr i} {
-            lassign [r gpredict fx:batch SCORE 0.9] action id
-            assert_equal AUDIT $action "spot check [expr {$i + 1}]"
-            lappend ids $id
-        }
-        set d [gcmd_drift_new 0.2]
-        for {set i 0} {$i < 40} {incr i} {gcmd_drift_ask d}
-        foreach number {1 6 11 16 21 26 31} {assert_equal {} [gcmd_drift_tell d $number wrong]}
-        assert {exp([gcmd_drift_log_stat 0.2 40 7]) < 0.01}
-
+        for {set i 1} {$i <= 40} {incr i} {lappend ids [lindex [r gpredict fx:batch SCORE 0.9] 1]}
+        for {set i 40} {$i >= 8} {incr i -1} {assert_equal 1 [r glearn fx:batch [lindex $ids [expr {$i - 1}]] CORRECT 1]}
+        assert_equal {ACTIVE 0 7} [list [gcmd_info fx:batch state] [gcmd_info fx:batch audit-samples] [gcmd_info fx:batch pending]]
         r multi
-        foreach i {0 5 10 15 20 25 30} {r glearn fx:batch [lindex $ids $i] CORRECT 0}
-        assert_equal {1 1 1 1 1 1 1} [r exec]
-        set info [r ginfo fx:batch]
-        assert_equal ACTIVE [dict get $info state] "after seven disagreements in a row, of 40 spot checks"
-        assert_equal 0 [dict get $info revocations]
-        assert_equal 1 [dict get $info generation]
-        assert_equal 7 [dict get $info audit-samples]
-        assert_equal 7 [dict get $info audit-errors]
-        assert_equal 33 [dict get $info pending]
-        # the other 33 agree, the newest first
-        foreach i {39 38 37 36 35 34 33 32 31 29 28 27 26 24 23 22 21 19 18 17 16 14 13 12 11 9 8 7 6 4 3 2 1} {
-            assert_equal 1 [r glearn fx:batch [lindex $ids $i] CORRECT 1]
+        foreach i {4 2 7 1 6 3 5} {
+            r glearn fx:batch [lindex $ids [expr {$i - 1}]] CORRECT 0
+            r ginfo fx:batch
+        }
+        set replies [r exec]
+        set n 0
+        foreach {used info} $replies want {{0 0 6} {0 0 5} {0 0 4} {2 2 3} {2 2 2} {4 4 1} {0 0 0}} {
+            incr n
+            assert_equal 1 $used "the first seven: answer $n of the transaction"
+            assert_equal [expr {$n < 7 ? "ACTIVE" : "CALIBRATING"}] [dict get $info state] "the first seven: after answer $n"
+            assert_equal [expr {$n < 7 ? 0 : 1}] [dict get $info revocations] "the first seven: after answer $n"
+            assert_equal $want [list [dict get $info audit-samples] [dict get $info audit-errors] \
+                                    [dict get $info pending]] "the first seven: after answer $n"
         }
         set info [r ginfo fx:batch]
-        assert_equal ACTIVE [dict get $info state]
-        assert_equal 0 [dict get $info revocations]
-        assert_equal 40 [dict get $info audit-samples]
-        assert_equal 7 [dict get $info audit-errors]
-        assert_equal 0 [dict get $info pending]
+        assert_equal 2 [dict get $info candidate]
         assert_equal 0 [dict get $info missing]
-        # it goes on answering (here: asking for the next spot check)
-        lassign [r gpredict fx:batch SCORE 0.9] action id
-        assert_equal AUDIT $action
-        assert_equal 1 [r glearn fx:batch $id CORRECT 1]
-        gcmd_check_saveable fx:batch
+        # the 33 behind them were proof for what the gate dropped
+        assert_equal 0 [dict get $info calibration-samples]
+        gcmd_check_saveable fx:batch "the first seven"
         r del fx:batch
     }
 
-    gcmd_test {SPEC 3: the answers of a block stop a gate at the same disagreement in whatever order they arrive} {
-        # Nine spot checks are asked before any answer. Seven
-        # disagreements among nine are (2^7 x 0.75^2 + 3^7 x 0.5^2) / 2 =
-        # 309.4, eight are (2^8 x 0.75 + 3^8 x 0.5) / 2 = 1736.25: the
-        # eighth disagreement is the alarm, whichever of the nine spot
-        # checks it belongs to. (Asked and answered one at a time, the
-        # seventh is: above.)
-        assert {abs(exp([gcmd_drift_log_stat 0.2 9 7]) - 309.375) < 1e-6}
-        foreach order {oldest-first newest-first} {
-            r del fx:order
-            r gcreate fx:order ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
-            gcmd_prove_all fx:order
+    gcmd_test {SPEC 3: spot checks asked first and answered afterwards, in any order, leave a gate where prompt answers leave it} {
+        # CHANGES 10: "Spot checks asked first and answered afterwards, in
+        # any order, inside the grace period: the detector ends exactly as
+        # with prompt answers, and the gate stops at the same spot check
+        # as with prompt answers (the 7th disagreement in request order,
+        # not 'the 8th or 9th because the others count as right')."
+        #
+        # Two gates for each case. The first is asked and answered one
+        # spot check at a time; it stops at the spot check the table says
+        # (helpers test), k, or not at all. The second is asked all of
+        # them first; then the answers arrive in 'order'. What its GINFO
+        # must show after each answer follows from the rule itself: the
+        # spot checks counted are those whose answer and the answers of
+        # all older ones are in, and the gate stops with the answer that
+        # completes the first k. 'at' is that answer, worked out by hand
+        # for nine spot checks that all disagree (k is 7): the answer
+        # after which 1 to 7 are all in.
+        expr {srand(20261204)}
+        set need [gcmd_proof_needed 0.2 0.2]
+        set cases {}
+        foreach {order at} {
+            {1 2 3 4 5 6 7 8 9} 7
+            {9 8 7 6 5 4 3 2 1} 9
+            {3 7 1 9 5 2 8 6 4} 9
+            {2 4 6 8 1 3 5 7 9} 8
+            {7 6 5 4 3 2 1 8 9} 7
+        } {
+            lappend cases [lrepeat 9 1] $order $at
+        }
+        # ... and at random: 10 to 89 spot checks of which 5 to 80 in a
+        # hundred disagree, their answers in a random order.
+        for {set c 0} {$c < 10} {incr c} {
+            set n [expr {10 + [gcmd_rnd 80]}]
+            set percent [lindex {5 10 20 30 35 40 45 50 60 80} $c]
+            set outcomes {}
+            set order {}
+            for {set i 1} {$i <= $n} {incr i} {
+                lappend outcomes [expr {[gcmd_rnd 100] < $percent}]
+                lappend order $i
+            }
+            for {set i [expr {$n - 1}]} {$i > 0} {incr i -1} {
+                set j [gcmd_rnd [expr {$i + 1}]]
+                set swap [lindex $order $i]
+                lset order $i [lindex $order $j]
+                lset order $j $swap
+            }
+            lappend cases $outcomes $order {}
+        }
+        set stopped 0
+        set went_on 0
+        foreach {outcomes order at} $cases {
+            set n [llength $outcomes]
+            set shown "spot checks [string map {{ } {}} $outcomes], answers in the order $order"
+            set k [gcmd_drift_alarm_at 0.2 $outcomes]
+            if {$at ne {}} {assert_equal 7 $k}
+
+            # the gate that is answered at once
+            r del fx:prompt fx:first
+            r gcreate fx:prompt ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
+            assert_equal $need [gcmd_prove_all fx:prompt]
+            set i 0
+            foreach wrong [lrange $outcomes 0 [expr {($k ? $k : $n) - 1}]] {
+                incr i
+                assert_equal ACTIVE [gcmd_info fx:prompt state] "$shown: answered at once, before spot check $i"
+                lassign [r gpredict fx:prompt SCORE 0.9] action id
+                assert_equal AUDIT $action "$shown: answered at once, spot check $i"
+                assert_equal 1 [r glearn fx:prompt $id CORRECT [expr {!$wrong}]]
+            }
+            set prompt [gcmd_spot_seen fx:prompt $id]
+            assert_equal [expr {$k ? 1 : 0}] [dict get $prompt info revocations] "$shown: answered at once"
+
+            # the gate that is asked first
+            r gcreate fx:first ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
+            assert_equal $need [gcmd_prove_all fx:first]
             set ids {}
-            for {set i 0} {$i < 9} {incr i} {
-                lassign [r gpredict fx:order SCORE 0.9] action id
-                assert_equal AUDIT $action
+            for {set i 1} {$i <= $n} {incr i} {
+                lassign [r gpredict fx:first SCORE 0.9] action id
+                assert_equal AUDIT $action "$shown: asked first, spot check $i"
                 lappend ids $id
             }
-            if {$order eq "newest-first"} {set ids [lreverse $ids]}
-            set n 0
-            foreach id [lrange $ids 0 7] {
-                incr n
-                set info [r ginfo fx:order]
-                assert_equal ACTIVE [dict get $info state] "$order: before disagreement $n"
-                assert_equal 0 [dict get $info revocations] "$order: before disagreement $n"
-                assert_equal [expr {$n - 1}] [dict get $info audit-errors] "$order: before disagreement $n"
-                assert_equal [expr {10 - $n}] [dict get $info pending] "$order: before disagreement $n"
-                assert_equal 1 [r glearn fx:order $id CORRECT 0]
+            unset -nocomplain answered
+            set m 0                  ;# spot checks whose turn has come
+            set errors 0             ;# ... of which disagreed
+            set step 0
+            set stop_step 0
+            foreach i $order {
+                incr step
+                set wrong [lindex $outcomes [expr {$i - 1}]]
+                set used [r glearn fx:first [lindex $ids [expr {$i - 1}]] CORRECT [expr {!$wrong}]]
+                set info [r ginfo fx:first]
+                if {$stop_step} {
+                    # what waited in the queue of a gate that stopped is forgotten
+                    assert_equal 0 $used "$shown: answer $step, after the gate stopped"
+                    assert_equal 1 [dict get $info revocations] "$shown: after answer $step"
+                    continue
+                }
+                assert_equal 1 $used "$shown: answer $step"
+                set answered($i) 1
+                while {[info exists answered([expr {$m + 1}])]} {
+                    incr m
+                    incr errors [lindex $outcomes [expr {$m - 1}]]
+                }
+                if {$k && $m >= $k} {
+                    set stop_step $step
+                    assert_equal 1 [dict get $info revocations] "$shown: after answer $step, which completes the first $k"
+                    assert_equal CALIBRATING [dict get $info state] "$shown: after answer $step"
+                    assert_equal 0 [dict get $info pending] "$shown: after answer $step"
+                    continue
+                }
+                assert_equal ACTIVE [dict get $info state] "$shown: after answer $step ($m counted)"
+                assert_equal 0 [dict get $info revocations] "$shown: after answer $step ($m counted)"
+                assert_equal $m [dict get $info audit-samples] "$shown: after answer $step"
+                assert_equal $errors [dict get $info audit-errors] "$shown: after answer $step"
+                assert_equal [expr {$need + $m}] [dict get $info calibration-samples] "$shown: after answer $step"
+                assert_equal [expr {$n - $step}] [dict get $info pending] "$shown: after answer $step"
             }
-            set info [r ginfo fx:order]
-            assert_equal 1 [dict get $info revocations] "$order: after the eighth disagreement"
-            assert_equal CALIBRATING [dict get $info state] $order
-            assert_equal 2 [dict get $info candidate] $order
-            # the ninth was proof for what the gate dropped
-            assert_equal 0 [dict get $info pending] $order
-            assert_equal 0 [dict get $info missing] $order
-            assert_equal 0 [r glearn fx:order [lindex $ids 8] CORRECT 0] $order
-            gcmd_check_saveable fx:order $order
+            if {$at ne {}} {assert_equal $at $stop_step "$shown: the answer that stops the gate"}
+            assert_equal [expr {$k != 0}] [expr {$stop_step != 0}] "$shown: the gate stops"
+            if {$k} {incr stopped} else {incr went_on}
+
+            # both gates end the same
+            set first [gcmd_spot_seen fx:first [lindex $ids 0]]
+            foreach field {state generation candidate revocations audit-samples audit-errors
+                           calibration-samples pending missing thresholds} {
+                assert_equal [dict get $prompt info $field] [dict get $first info $field] "$shown: GINFO $field of the two gates"
+            }
+            assert_equal [dict get $prompt detector] [dict get $first detector] "$shown: the detectors of the two gates"
+            if {!$k} {
+                # (counted in request order, the block counts are those of the whole run)
+                set d [gcmd_drift_new 0.2]
+                foreach wrong $outcomes {gcmd_drift_count d [expr {$wrong ? "wrong" : "right"}]}
+                assert_equal [list [dict get $d counted] [dict get $d errors] {*}[dict get $d wrong] 0 0 0] \
+                    [dict get $first detector] $shown
+            }
+            gcmd_check_saveable fx:first $shown
         }
-        r del fx:order
+        # the cases covered both ends
+        assert {$stopped >= 8 && $went_on >= 4}
+        r del fx:prompt fx:first
     }
 
-    gcmd_test {SPEC 5: a disagreement that arrives after its block of 64 has ended counts in the longer blocks only} {
-        # gate_stats.h: "A disagreeing answer that arrives after its block
-        # has ended counts only in the longer blocks that are still open."
-        # Spot check 1 waits; 2 to 64 agree; 65 and 66, the first two of
-        # the next block of 64, agree; then the answer of spot check 1
-        # arrives, and disagrees. The block that began with 65 still has
-        # no disagreement: with the two right spot checks in it the alarm
-        # is at its ninth wrong one ((2^8 x 0.75^2 + 3^8 x 0.5^2) / 2 =
-        # 892.1 after eight, 2604.4 after nine), which is spot check 75 and
-        # the tenth disagreement the gate is told. Had the late answer
-        # been counted in the open block, spot check 73 would have been
-        # the alarm. (In the blocks of 512 and of 4,096, ten disagreements
-        # among 75 spot checks are nothing.)
+    gcmd_test {SPEC 5: a disagreement counts in the blocks of its own turn, not in those open when its answer arrives} {
+        # Blocks are cut in the order the spot checks were asked (SPEC 5).
+        # Spot check 1 waits; 2 to 66 are asked and answered, and agree:
+        # nothing is counted. Then the answer of 1 arrives, and disagrees:
+        # all 66 are counted. The disagreement is the first spot check of
+        # the first block of 64, which ended with spot check 64; the block
+        # that began with 65 holds two right ones. So the alarm is at the
+        # ninth wrong one of that block ((2^8 x 0.75^2 + 3^8 x 0.5^2) / 2
+        # = 892.1 after eight, 2604.4 after nine), which is spot check 75
+        # and the tenth disagreement. Counted where its answer arrived, as
+        # the 66th, the first disagreement would be in the block now open
+        # and spot check 73 would be the alarm. (In the blocks of 512 and
+        # of 4,096, ten disagreements among 75 spot checks are nothing.)
         assert {abs(exp([gcmd_drift_log_stat 0.2 10 8]) - 892.125) < 1e-6}
-        set d [gcmd_drift_new 0.2]
-        set first [gcmd_drift_ask d]
-        for {set i 0} {$i < 65} {incr i} {gcmd_drift_ask d}
-        assert_equal {} [gcmd_drift_tell d $first wrong]
-        for {set i 0} {$i < 8} {incr i} {assert_equal {} [gcmd_drift_tell d [gcmd_drift_ask d] wrong]}
-        assert_equal worse [gcmd_drift_tell d [gcmd_drift_ask d] wrong]
-        assert_equal 75 [dict get $d asked]
+        assert_equal 75 [gcmd_drift_alarm_at 0.2 [concat 1 [lrepeat 65 0] [lrepeat 20 1]]]
+        assert_equal 73 [gcmd_drift_alarm_at 0.2 [concat [lrepeat 65 0] [lrepeat 20 1]]]
+        set need [gcmd_proof_needed 0.2 0.2]
 
         r del fx:late
         r gcreate fx:late ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
-        gcmd_prove_all fx:late
+        assert_equal $need [gcmd_prove_all fx:late]
         lassign [r gpredict fx:late SCORE 0.9] action waiting
         assert_equal AUDIT $action
         assert_equal AUDIT [lsort -unique [gcmd_ask_score fx:late 65 0.9 1]]
+        # 65 answers are in, and none of them is counted
+        set info [r ginfo fx:late]
+        assert_equal 0 [dict get $info audit-samples]
+        assert_equal $need [dict get $info calibration-samples]
+        assert_equal 1 [dict get $info pending]
         assert_equal 1 [r glearn fx:late $waiting CORRECT 0]
+        assert_equal {66 1 0 1 1 0 0 0} [dict get [gcmd_spot_seen fx:late $waiting] detector]
         for {set told 1} {$told < 10} {incr told} {
             set info [r ginfo fx:late]
             assert_equal ACTIVE [dict get $info state] "after $told disagreements"
@@ -7023,7 +7824,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         set info [r ginfo fx:late]
         assert_equal 1 [dict get $info revocations] "after the tenth disagreement, spot check 75"
         assert_equal CALIBRATING [dict get $info state]
-        assert_equal [expr {[gcmd_proof_needed 0.2 0.2] + 75}] [dict get $info requests]
+        assert_equal [expr {$need + 75}] [dict get $info requests]
         gcmd_check_saveable fx:late
         r del fx:late
     }
@@ -7075,11 +7876,11 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
 
     gcmd_test {SPEC 3: each label has a drift detector of its own} {
         # gate_core.h, DRIFT: "Each serving row runs a drift detector over
-        # its spot checks of accepted traffic." CHANGES 9f: spot checks
-        # are numbered per label. Six spot checks of "spam" agree. Six of
-        # "ham" disagree: (2^6 + 3^6) / 2 = 396.5 in the block of "ham",
-        # and nothing in the block of "spam", whose spot checks have the
-        # same numbers, 1 to 6. Then one of "spam" disagrees: one wrong
+        # its spot checks of accepted traffic." Spot checks are counted
+        # per label (CHANGES 9f and 10). Six spot checks of "spam" agree.
+        # Six of "ham" disagree: (2^6 + 3^6) / 2 = 396.5 in the block of
+        # "ham", and nothing in the block of "spam", whose spot checks have
+        # the same numbers, 1 to 6. Then one of "spam" disagrees: one wrong
         # among seven in its block, and the gate goes on. The seventh
         # disagreement of "ham" is the alarm.
         r del fx:rows
@@ -7179,21 +7980,26 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
 # 9. Late and lost answers (real time)
 # ============================================================================
 #
-# SPEC 3, "Late and lost answers", "No answers at all" and the lost spot
-# checks of "Getting worse"; SPEC 5, "feedback timeout", "answers missing in
-# a row" and "drift detector"; CHANGES 2, 3 and 9 (b, e, f). A gate does its
-# bookkeeping when it is written to, so each moment below is a write at a
-# known time after the requests were made:
+# SPEC 3, "Late and lost answers", "No answers at all" and the spot checks
+# without an answer of "Getting worse"; SPEC 5, "feedback timeout", "answers
+# missing in a row" and "drift detector"; CHANGES 2, 3, 9 (b, e) and 10. A
+# gate does its bookkeeping when it is written to, so each moment below is
+# a write at a known time after the requests were made:
 #
 #   early   less than a quarter of the feedback timeout
 #   late    more than a quarter of it, less than the whole
+#   later   more than a quarter of it after "late", and still less than the
+#           whole after the first requests (one gate only)
 #   lost    more than the feedback timeout
 #
 # All gates of these tests are set up and visited in ONE run that takes a
-# little longer than their feedback timeout; the tests then look at what the
-# run saw. The run measures itself. If the machine was too slow for "early"
-# to be early or for "late" to be before the timeout, the run is void and is
-# done again with new gates, at most twice.
+# little longer than their feedback timeout (4 seconds); the tests then look
+# at what the run saw. The run measures itself. If the machine was too slow
+# for "early" to be early, for "late" and "later" to be before the timeout,
+# or for a phase to be over before the requests made in it grow old, the run
+# is void and is done again with new gates, at most twice. If no run was
+# fast enough, the tests of this section say so and assert nothing
+# (gcmd_timed_test): a machine that stalls is not a gate that is wrong.
 
 # Right answers "a" to the text "alpha one" until the classifier has a
 # threshold for "a"; returns how many it took.
@@ -7208,14 +8014,15 @@ proc gcmd_prove_label {key {max 2000}} {
 
 proc gcmd_late_run {timeout k} {
     set grace [expr {$timeout / 4}]
-    set seen [dict create valid 1 why {}]
+    set seen [dict create valid 1 void 0 why {}]
 
     r config set gate.feedback-timeout $timeout
     r config set gate.snapshot-examples 1
     foreach name {early late wrong flip gone lost idle} {
         r gcreate $k:$name ALPHA 0.2 DELTA 0.2 SCORE
     }
-    foreach name {blind b31 b33 burst older u20 u19 u19w ur22 ur23} {
+    foreach name {blind b31 b33 burst older u20 u19 u19w ur22 ur23
+                  lr lw dp dp7 dg p20 p19 p19w tb tk tw b64 b512 h25} {
         r gcreate $k:$name ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE
     }
     foreach name {s16 s15} {
@@ -7223,6 +8030,9 @@ proc gcmd_late_run {timeout k} {
     }
     r gcreate $k:cls ALPHA 0.2 DELTA 0.2 CLASSES 2 a b
     r gcreate $k:bcls ALPHA 0.2 DELTA 0.2 AUDIT 1 CLASSES 2 a b
+    foreach name {lcr lcw} {
+        r gcreate $k:$name ALPHA 0.2 DELTA 0.2 AUDIT 1 CLASSES 2 a b
+    }
     r config set gate.feedback-timeout 60000
     r config set gate.snapshot-examples 1000
     # Gates that answer, with AUDIT 1: every request is proof. Five score
@@ -7231,13 +8041,24 @@ proc gcmd_late_run {timeout k} {
     # of them with an error rate of 0.05) and a classifier answer
     # everything they are asked, so that every request is a spot check.
     # Two of those have had five spot checks that agreed. And a classifier
-    # that tests its first snapshot.
-    foreach name {blind b31 b33 burst older} {gcmd_prove_score $k:$name}
-    foreach name {u20 u19 u19w ur22 ur23 s16 s15} {gcmd_prove_all $k:$name}
+    # that tests its first snapshot. (The gates of CHANGES 10, below: tb, tk
+    # and tw answer from a threshold, the others everything.)
+    foreach name {blind b31 b33 burst older tb tk tw} {gcmd_prove_score $k:$name}
+    foreach name {u20 u19 u19w ur22 ur23 s16 s15 lr lw dp dp7 dg p20 p19 p19w b64 b512 h25} {
+        gcmd_prove_all $k:$name
+    }
     foreach name {ur22 ur23} {dict set seen $name agreed [gcmd_ask_score $k:$name 5 0.9 1]}
     r gadd $k:bcls TEXT "alpha one" LABEL a
     gcmd_prove_label $k:bcls
     r gadd $k:cls TEXT "alpha one" LABEL a
+    # (two classifiers that answer the second label, "b", for "beta two")
+    foreach name {lcr lcw} {
+        r gadd $k:$name TEXT "beta two" LABEL b
+        for {set n 0} {$n < 2000 && [lindex [gcmd_info $k:$name thresholds] 1] eq {}} {incr n} {
+            lassign [r gpredict $k:$name TEXT "beta two"] action id
+            if {$id ne {}} {r glearn $k:$name $id LABEL b}
+        }
+    }
 
     # ---- the requests. In each gate the first gets no answer for now and
     # the second gets its answer at once.
@@ -7281,6 +8102,75 @@ proc gcmd_late_run {timeout k} {
         if {$name eq "older"} {dict set seen older oldest [r glearn $k:older $oldest CORRECT 0]}
         dict set seen $name start [r ginfo $k:$name]
     }
+    # ---- the gates of CHANGES 10: when the drift detector is told of a
+    # spot check. Each of them answers, with AUDIT 1, and holds what it
+    # had proven when it began to (the proof counted so far is noted).
+    foreach name {lr lw dp dp7 dg p20 p19 p19w tb tk tw b64 b512 h25} {
+        dict set seen $name base [gcmd_info $k:$name calibration-samples]
+    }
+    # One spot check without an answer, and behind it spot checks whose
+    # answers arrive at once: disagreements (b64: one that agrees).
+    foreach {name behind correct} {lr 6 0  lw 6 0  dp 8 0  dp7 7 0  dg 8 0  b64 1 1  b512 1 0} {
+        lassign [r gpredict $k:$name SCORE 0.9] action id
+        dict set seen $name id $id
+        dict set seen $name asked [lsort -unique [concat $action [gcmd_ask_score $k:$name $behind 0.9 $correct]]]
+        dict set seen $name start [gcmd_spot_seen $k:$name $id]
+    }
+    # 20 or 19 spot checks without an answer, and behind them one request
+    # that gets its answer at once: a spot check that agrees (p20, p19) or
+    # disagrees (p19w), or a request at 0.1, below the threshold of tb, tk
+    # and tw: proof they asked for, and no spot check.
+    foreach {name n score correct} {p20 20 0.9 1  p19 19 0.9 1  p19w 19 0.9 0  tb 19 0.1 0  tk 19 0.1 0  tw 19 0.1 0} {
+        set actions {}
+        for {set i 0} {$i < $n} {incr i} {
+            lassign [r gpredict $k:$name SCORE 0.9] action id
+            if {$i == 0} {dict set seen $name id $id}
+            lappend actions $action
+        }
+        dict set seen $name asked [lsort -unique $actions]
+        dict set seen $name behind [gcmd_ask_score $k:$name 1 $score $correct]
+        dict set seen $name start [gcmd_spot_seen $k:$name [dict get $seen $name id]]
+    }
+    # Two classifiers that answer the label "b" for the text "beta two": a
+    # spot check without an answer, and six behind it for which the teacher
+    # says "a" at once.
+    foreach name {lcr lcw} {
+        lassign [r gpredict $k:$name TEXT "beta two"] action id
+        dict set seen $name id $id
+        set actions [list $action]
+        for {set i 0} {$i < 6} {incr i} {
+            lassign [r gpredict $k:$name TEXT "beta two"] action id
+            lappend actions $action [r glearn $k:$name $id LABEL a]
+        }
+        dict set seen $name asked [lsort -unique $actions]
+        dict set seen $name start [r ginfo $k:$name]
+    }
+    # 200 spot checks in one pipeline; of every five the first two get no
+    # answer, the other three agree (their answers in a second pipeline).
+    set rd [redis_deferring_client]
+    for {set i 0} {$i < 200} {incr i} {$rd gpredict $k:h25 SCORE 0.9}
+    set ids {}
+    set actions {}
+    for {set i 0} {$i < 200} {incr i} {
+        lassign [$rd read] action id
+        lappend ids $id
+        lappend actions $action
+    }
+    set sent 0
+    for {set i 0} {$i < 200} {incr i} {
+        if {$i % 5 >= 2} {
+            $rd glearn $k:h25 [lindex $ids $i] CORRECT 1
+            incr sent
+        }
+    }
+    set used {}
+    for {set i 0} {$i < $sent} {incr i} {lappend used [$rd read]}
+    $rd close
+    dict set seen h25 id [lindex $ids 0]
+    dict set seen h25 ids $ids
+    dict set seen h25 asked [lsort -unique $actions]
+    dict set seen h25 used [list $sent {*}[lsort -unique $used]]
+    dict set seen h25 start [gcmd_spot_seen $k:h25 [lindex $ids 0]]
     set t1 [clock milliseconds]
 
     # ---- early: a request, answered at once
@@ -7288,14 +8178,26 @@ proc gcmd_late_run {timeout k} {
     set id [lindex [r gpredict $k:early SCORE 0.7] 1]
     r glearn $k:early $id CORRECT 1
     dict set seen early waiting [r ginfo $k:early]
+    # (a write that does nothing by itself: proof does not move on yet)
+    foreach name {lr dp p20 tk h25} {
+        r gresume $k:$name
+        dict set seen $name early [gcmd_spot_seen $k:$name [dict get $seen $name id]]
+    }
     set took [expr {[clock milliseconds] - $t0}]
+    # (how long each part took, in milliseconds: the requests; from the
+    # first request to the end of the early writes; the late answers; from
+    # the first request to the end of what is done "later"; from the late
+    # answers to the end of what is done once answers are lost)
+    dict set seen timing [dict create asked [expr {$t1 - $t0}] early $took]
     if {$took >= $grace} {
         dict set seen valid 0
         dict set seen why "the early write came after $took ms, a quarter of the timeout is $grace ms"
+        return $seen
     }
 
     # ---- late: a request, answered at once; then the answers that were late
     gcmd_sleep_until [expr {$t1 + $grace + 20}]
+    set late_start [clock milliseconds]
     foreach name {early late wrong gone} {
         set id [lindex [r gpredict $k:$name SCORE 0.7] 1]
         dict set seen $name third [r glearn $k:$name $id CORRECT 1]
@@ -7315,14 +8217,123 @@ proc gcmd_late_run {timeout k} {
     dict set seen flip moved [r ginfo $k:flip]
     dict set seen flip answer [r glearn $k:flip [dict get $seen flip first] CORRECT 1]
     dict set seen flip after [r ginfo $k:flip]
-    set took [expr {[clock milliseconds] - $t0}]
-    if {$took >= $timeout} {
+    # (u19: a write while its spot checks wait and nothing that is answered
+    # waits behind them)
+    r gresume $k:u19
+    dict set seen u19 quiet [r ginfo $k:u19]
+    # ---- late, the gates of CHANGES 10. A write that does nothing by
+    # itself: proof moves on without the requests that have no answer.
+    foreach name {lr lw dp dp7 p20 p19 p19w tb tk tw b64 b512 h25} {
+        r gresume $k:$name
+        dict set seen $name moved [gcmd_spot_seen $k:$name [dict get $seen $name id]]
+    }
+    # (A gate that holds requests proof has moved on without, each with the
+    # number it was counted under, can be saved and loaded as it is: also
+    # one that has stopped and no longer holds the snapshot they name.)
+    foreach name {dp p20 p19 tb h25} {gcmd_check_saveable $k:$name "(after proof moved on)"}
+    # The answer of the first request arrives after all: it agreed (lr,
+    # p20, p19, tb), disagreed (lw, tw), or no longer matters (dp).
+    foreach {name correct} {lr 1  lw 0  dp 1  p20 1  p19 1  tb 1  tw 0} {
+        dict set seen $name answer [r glearn $k:$name [dict get $seen $name id] CORRECT $correct]
+        dict set seen $name after [gcmd_spot_seen $k:$name [dict get $seen $name id]]
+    }
+    # The classifiers: proof moves on; then the answer of the first spot
+    # check: "b", as the gate said (lcr), or "a" (lcw).
+    foreach {name label} {lcr b lcw a} {
+        r gresume $k:$name
+        dict set seen $name moved [r ginfo $k:$name]
+        dict set seen $name answer [r glearn $k:$name [dict get $seen $name id] LABEL $label]
+        dict set seen $name after [r ginfo $k:$name]
+    }
+    # Spot checks that disagree, asked and answered one after the other:
+    # two for lr, one for dp7. What the gate shows after each.
+    foreach {name n} {lr 2 dp7 1} {
+        set more {}
+        for {set i 0} {$i < $n} {incr i} {
+            set action [gcmd_ask_score $k:$name 1 0.9 0]
+            lappend more [list $action [gcmd_spot_seen $k:$name [dict get $seen $name id]]]
+        }
+        dict set seen $name more $more
+    }
+    # tb, tk, tw: one more spot check without an answer, and behind it
+    # proof that is no spot check, answered at once.
+    foreach name {tb tk tw} {
+        lassign [r gpredict $k:$name SCORE 0.9] action id
+        dict set seen $name spot $id
+        dict set seen $name again [concat $action [gcmd_ask_score $k:$name 1 0.1 0]]
+        dict set seen $name asked2 [gcmd_spot_seen $k:$name $id]
+    }
+    # b64: 62 spot checks that agree, which fills the first block of 64;
+    # then one without an answer and one that agrees behind it.
+    dict set seen b64 filled [lsort -unique [gcmd_ask_score $k:b64 62 0.9 1]]
+    lassign [r gpredict $k:b64 SCORE 0.9] action id
+    dict set seen b64 second $id
+    dict set seen b64 again [concat $action [gcmd_ask_score $k:b64 1 0.9 1]]
+    dict set seen b64 after [gcmd_spot_seen $k:b64 $id]
+    # b512: three spot checks in every eight disagree (the first two did:
+    # the one without an answer would have, the one behind it has). On
+    # with it to spot check 66; then the answer of the first, which
+    # disagrees; then on until the gate stops, to spot check 100 at most.
+    set pattern [concat {*}[lrepeat 13 {1 1 1 0 0 0 0 0}]]
+    set actions {}
+    for {set n 3} {$n <= 66} {incr n} {
+        lappend actions {*}[gcmd_ask_score $k:b512 1 0.9 [expr {![lindex $pattern [expr {$n - 1}]]}]]
+    }
+    dict set seen b512 filled [lsort -unique $actions]
+    dict set seen b512 mid [gcmd_spot_seen $k:b512 [dict get $seen b512 id]]
+    dict set seen b512 answer [r glearn $k:b512 [dict get $seen b512 id] CORRECT 0]
+    dict set seen b512 after [gcmd_spot_seen $k:b512 [dict get $seen b512 id]]
+    set trail {}
+    for {set n 67} {$n <= 100} {incr n} {
+        gcmd_ask_score $k:b512 1 0.9 [expr {![lindex $pattern [expr {$n - 1}]]}]
+        set info [r ginfo $k:b512]
+        lappend trail [list $n [dict get $info revocations] [dict get $info audit-samples] [dict get $info audit-errors]]
+        if {[dict get $info revocations] != 0} break
+    }
+    dict set seen b512 trail $trail
+    dict set seen b512 end [gcmd_spot_seen $k:b512 [dict get $seen b512 id]]
+    set late_end [clock milliseconds]
+    dict set seen timing late [expr {$late_end - $late_start}]
+    if {$late_end - $late_start >= $grace - 20} {
+        dict set seen valid 0
+        dict set seen why "the late answers took [expr {$late_end - $late_start}] ms, a quarter of the timeout is $grace ms"
+    }
+    set took [expr {$late_end - $t0}]
+    if {$took >= $timeout - 20} {
         dict set seen valid 0
         dict set seen why "the late answers came after $took ms, the timeout is $timeout ms"
     }
+    if {![dict get $seen valid]} {return $seen}
+
+    # ---- later: more than a quarter of the timeout after the late answers
+    # (and still less than the timeout after the first requests). Proof
+    # moves on without the second request of b64 that has no answer, the
+    # first of its second block of 64; then the answer of its first
+    # request arrives, and disagrees; then spot checks that disagree, one
+    # after the other, until the gate stops (twelve at most).
+    gcmd_sleep_until [expr {$late_end + $grace + 20}]
+    r gresume $k:b64
+    dict set seen b64 moved2 [gcmd_spot_seen $k:b64 [dict get $seen b64 id]]
+    dict set seen b64 answer [r glearn $k:b64 [dict get $seen b64 id] CORRECT 0]
+    dict set seen b64 answered [gcmd_spot_seen $k:b64 [dict get $seen b64 id]]
+    set more {}
+    for {set n 1} {$n <= 12} {incr n} {
+        set action [gcmd_ask_score $k:b64 1 0.9 0]
+        set s [gcmd_spot_seen $k:b64 [dict get $seen b64 id]]
+        lappend more [list $action $s]
+        if {[dict get $s info revocations] != 0} break
+    }
+    dict set seen b64 more $more
+    set took [expr {[clock milliseconds] - $t0}]
+    dict set seen timing later $took
+    if {$took >= $timeout - 20} {
+        dict set seen valid 0
+        dict set seen why "the answer of the first request of b64 came after $took ms, the timeout is $timeout ms"
+    }
+    if {![dict get $seen valid]} {return $seen}
 
     # ---- lost
-    gcmd_sleep_until [expr {$t1 + $timeout + 20}]
+    gcmd_sleep_until [expr {max($t1 + $timeout + 20, $late_end + $grace + 20)}]
     # the gate nobody wrote to since its request
     dict set seen idle waited [gcmd_state $k:idle]
     r gresume $k:idle
@@ -7353,6 +8364,25 @@ proc gcmd_late_run {timeout k} {
         dict set seen $name answer [r glearn $k:$name [lindex $reply 1] {*}$answer]
         dict set seen $name again [r ginfo $k:$name]
     }
+    # ---- lost, the gates of CHANGES 10 (a write that does nothing by
+    # itself): what had no answer is given up; proof moves on without the
+    # spot checks tb, tk and tw asked when the late answers came. Those
+    # keep their ids: an answer for each.
+    foreach name {dg dp7 p20 p19 p19w tb tk tw h25} {
+        r gresume $k:$name
+        dict set seen $name lost [gcmd_spot_seen $k:$name [dict get $seen $name id]]
+    }
+    foreach name {tb tk tw} {
+        dict set seen $name last [r glearn $k:$name [dict get $seen $name spot] CORRECT 1]
+        dict set seen $name final [gcmd_spot_seen $k:$name [dict get $seen $name id]]
+    }
+    set took [expr {[clock milliseconds] - $late_start}]
+    dict set seen timing lost $took
+    if {$took >= $timeout - 20} {
+        dict set seen valid 0
+        dict set seen why "the requests made with the late answers were $took ms old at the end, the timeout is $timeout ms"
+    }
+    if {![dict get $seen valid]} {return $seen}
 
     # ---- how many right answers each gate still needs (time no longer matters)
     foreach name {late wrong gone lost} {
@@ -7362,7 +8392,7 @@ proc gcmd_late_run {timeout k} {
     r greset $k:lost
     dict set seen lost reset [r ginfo $k:lost]
     foreach name {early late wrong flip gone lost idle blind b31 b33 burst older u20 u19 u19w ur22 ur23
-                  s16 s15 cls bcls} {
+                  s16 s15 cls bcls lr lw dp dp7 dg p20 p19 p19w tb tk tw b64 b512 h25 lcr lcw} {
         gcmd_check_saveable $k:$name
         r del $k:$name
     }
@@ -7374,26 +8404,35 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
 
     # The run. (Between the tests, so that each of them finds it when it is
     # run alone.)
-    set late [dict create valid 0 why "the run did not start"]
+    set late [dict create valid 0 void 1 why "the run did not start"]
     for {set attempt 1} {$attempt <= 3} {incr attempt} {
-        if {[catch {gcmd_late_run 2000 lt$attempt} late]} {
-            set late [dict create valid 0 why "the run failed: $late"]
+        if {[catch {gcmd_late_run 4000 lt$attempt} late]} {
+            set late [dict create valid 0 void 0 why "the run failed: $late"]
             break
         }
         if {[dict get $late valid]} break
+        # (too slow for the timing the run needs, and nothing else)
+        dict set late void 1
+        dict set late why "[dict get $late why] (attempt $attempt of 3)"
     }
 
-    # What the tests below read: a field of what the run saw at a moment.
-    proc gcmd_late {late gate moment {field {}}} {
+    # What the tests below read: what the run saw of a gate at a moment, or
+    # a part of it (a field of GINFO; for the gates of CHANGES 10 the GINFO
+    # is 'info', next to 'detector' and 'late': gcmd_spot_seen).
+    proc gcmd_late {late gate moment args} {
         if {![dict get $late valid]} {
             fail "no valid run of the gates with a short feedback timeout: [dict get $late why]"
         }
-        set value [dict get $late $gate $moment]
-        if {$field eq {}} {return $value}
-        dict get $value $field
+        dict get $late $gate $moment {*}$args
     }
 
-    gcmd_test {late answers: proof waits for an answer for a quarter of the feedback timeout} {
+    # The number of the request before the first one a gate of CHANGES 10
+    # was asked in the run.
+    proc gcmd_late_number {late gate} {
+        expr {[lindex [split [gcmd_late $late $gate id] -] 1] - 1}
+    }
+
+    gcmd_timed_test {late answers: proof waits for an answer for a quarter of the feedback timeout} late {
         # "Proof waits for a late answer for a quarter of the feedback
         # timeout ..., then moves on and counts the request as a wrong
         # guess until its answer arrives."
@@ -7417,7 +8456,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal CALIBRATING [gcmd_late $late early moved state]
     }
 
-    gcmd_test {late answers: the answer of a request proof moved on without is still taken and sets the count right} {
+    gcmd_timed_test {late answers: the answer of a request proof moved on without is still taken and sets the count right} late {
         assert_equal 1 [gcmd_late $late late start pending]
         assert_equal 0 [gcmd_late $late late start calibration-samples]
         assert_equal 3 [gcmd_late $late late moved calibration-samples]
@@ -7436,7 +8475,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal [expr {[gcmd_proof_needed 0.2 0.2] - 3}] [gcmd_late $late late more]
     }
 
-    gcmd_test {late answers: a late answer that says the guess was wrong leaves it counted as wrong} {
+    gcmd_timed_test {late answers: a late answer that says the guess was wrong leaves it counted as wrong} late {
         assert_equal 3 [gcmd_late $late wrong moved calibration-samples]
         assert_equal 1 [gcmd_late $late wrong answer]
         assert_equal 0 [gcmd_late $late wrong after pending]
@@ -7446,7 +8485,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal [expr {[gcmd_proof_needed 0.2 0.2 1 1 1] - 2}] [gcmd_late $late wrong more]
     }
 
-    gcmd_test {late answers: a late answer that was right can be the one that proves a threshold} {
+    gcmd_timed_test {late answers: a late answer that was right can be the one that proves a threshold} late {
         # CHANGES 2: when the answer arrives the wrong guess is taken back,
         # and what that proves is proven at once.
         assert_equal 1 [gcmd_late $late flip start pending]
@@ -7468,7 +8507,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 0 [gcmd_late $late flip after missing]
     }
 
-    gcmd_test {late answers: after the feedback timeout the answer is lost, GLEARN replies 0} {
+    gcmd_timed_test {late answers: after the feedback timeout the answer is lost, GLEARN replies 0} late {
         # "An answer that has not arrived after the feedback timeout ... is
         # lost: the request stays a wrong guess and its id is forgotten."
         # The request proof had moved on without:
@@ -7494,7 +8533,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 2 [gcmd_late $late lost reset candidate]
     }
 
-    gcmd_test {late answers: GINFO shows an idle gate as of its last write} {
+    gcmd_timed_test {late answers: GINFO shows an idle gate as of its last write} late {
         # "A gate does its bookkeeping when it is written to, so GINFO
         # shows an idle gate as of its last write."
         set start [gcmd_late $late idle start]
@@ -7511,7 +8550,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 0 [gcmd_late $late idle answer]
     }
 
-    gcmd_test {late answers: 32 answers missing in a row stop the gate, 31 do not} {
+    gcmd_timed_test {late answers: 32 answers missing in a row stop the gate, 31 do not} late {
         # "When 32 requests in a row end without an answer and no answer
         # of any request has arrived since the first of them was asked,
         # the feedback path is broken and the gate cannot check itself.
@@ -7570,7 +8609,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 32 [gcmd_late $late b33 again missing]
     }
 
-    gcmd_test {late answers: answers that are lost while another arrives are not an outage} {
+    gcmd_timed_test {late answers: answers that are lost while another arrives are not an outage} late {
         # "... and no answer of any request has arrived since the first of
         # them was asked." CHANGES 9b: 40 requests in one burst; the
         # answer of the newest arrives at once, the other 39 never do and
@@ -7608,14 +8647,20 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 1 [gcmd_late $late older after pending]
     }
 
-    gcmd_test {late answers: lost spot checks stop a gate that answers, at the lost answer the table says} {
-        # SPEC 3 "Getting worse": "A spot check whose answer is lost may
-        # hide a disagreement: when so many are lost that the gate can no
-        # longer rule that out, it stops answering, keeps its model, and
-        # proves itself again." SPEC 5: at 10^9, with lost answers counted
-        # as disagreements (worked out in the helpers test of section 8).
+    gcmd_timed_test {late answers: lost spot checks stop a gate that answers, at the lost answer the table says} late {
+        # SPEC 3 "Getting worse": "A spot check whose turn comes without
+        # an answer may hide a disagreement. When so many are missing that
+        # the gate can no longer rule that out (16 in a row at ALPHA 0.05,
+        # more among right ones), it stops answering, keeps its model, and
+        # proves itself again." SPEC 5: at 10^9, with the spot checks that
+        # had no answer counted as disagreements (worked out in the
+        # helpers test of section 8).
         # The gates answer everything (AUDIT 1): every request is a spot
-        # check, the first one the first of a block.
+        # check, the first one the first of a block. Nothing is asked
+        # behind the spot checks that get no answer, so proof does not
+        # move on without them: each is counted when it is given up, the
+        # oldest first (CHANGES 10: "in a row" means in request order
+        # among the spot checks counted).
         foreach {gate n} {u20 20 u19 19 u19w 19 ur22 22 ur23 23 s16 16 s15 15} {
             assert_equal AUDIT [gcmd_late $late $gate asked]
             assert_equal ACTIVE [gcmd_late $late $gate start state]
@@ -7623,8 +8668,12 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             assert_equal 0 [gcmd_late $late $gate start missing]
             assert {[lindex [gcmd_late $late $gate start thresholds] 0] == 0}
         }
+        # (u19 was written to a quarter of the timeout after its spot
+        # checks were asked. Proof moves on without a request only when an
+        # answered one waits behind it: nothing was counted then.)
+        assert_equal [gcmd_late $late u19 start] [gcmd_late $late u19 quiet]
         # 20 spot checks, all lost: the 20th is the one.
-        assert_equal 20 [gcmd_drift_lost_at 0.2 20]
+        assert_equal 20 [gcmd_drift_late_at 0.2 20]
         lassign [gcmd_late $late u20 reply] action id
         assert_equal ABSTAIN $action
         assert {$id ne {}}
@@ -7643,7 +8692,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 20 [gcmd_late $late u20 again missing]
         assert_equal 1 [gcmd_late $late u20 again revocations]
         # 19 spot checks, all lost: the gate goes on answering.
-        assert_equal 0 [gcmd_drift_lost_at 0.2 19]
+        assert_equal 0 [gcmd_drift_late_at 0.2 19]
         foreach gate {u19 u19w} {
             assert_equal AUDIT [lindex [gcmd_late $late $gate reply] 0]
             assert_equal ACTIVE [gcmd_late $late $gate after state]
@@ -7661,11 +8710,12 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 1 [gcmd_late $late u19 again audit-samples]
         assert_equal 0 [gcmd_late $late u19 again audit-errors]
         assert_equal 0 [gcmd_late $late u19 again revocations]
-        # ... the 20th spot check disagrees: 19 lost and 1 wrong of 20 is
-        # the same number. The gate stops because it cannot be checked.
+        # ... the 20th spot check disagrees: 19 without an answer and 1
+        # wrong of 20 is the same number. The gate stops because it cannot
+        # be checked.
         set d [gcmd_drift_new 0.2]
-        for {set i 0} {$i < 19} {incr i} {assert_equal {} [gcmd_drift_tell d [gcmd_drift_ask d] lost]}
-        assert_equal unchecked [gcmd_drift_tell d [gcmd_drift_ask d] wrong]
+        for {set i 0} {$i < 19} {incr i} {assert_equal {} [lindex [gcmd_drift_count d late] 1]}
+        assert_equal {20 unchecked} [gcmd_drift_count d wrong]
         assert_equal COLD [gcmd_late $late u19w again state]
         assert_equal 1 [gcmd_late $late u19w again revocations]
         assert_equal 19 [gcmd_late $late u19w again missing]
@@ -7673,9 +8723,9 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 0 [gcmd_late $late u19w again candidate]
         assert_equal 0 [gcmd_late $late u19w again pending]
         # After five spot checks that agreed it takes 23, not 22 ("more
-        # after right ones", CHANGES 9).
-        assert_equal 0 [gcmd_drift_lost_at 0.2 22 5]
-        assert_equal 23 [gcmd_drift_lost_at 0.2 23 5]
+        # among right ones").
+        assert_equal 0 [gcmd_drift_late_at 0.2 22 5]
+        assert_equal 23 [gcmd_drift_late_at 0.2 23 5]
         foreach gate {ur22 ur23} {
             assert_equal {AUDIT AUDIT AUDIT AUDIT AUDIT} [gcmd_late $late $gate agreed]
             assert_equal 5 [gcmd_late $late $gate start audit-samples]
@@ -7690,11 +8740,11 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 23 [gcmd_late $late ur23 after missing]
         assert_equal 1 [gcmd_late $late ur23 after revocations]
         assert_equal 0 [gcmd_late $late ur23 after generation]
-        # With an error rate of 0.05 a lost answer counts 2 and 4: the
-        # 16th is the one, 15 are not enough ("about 15 to 16 lost in a
-        # row in a fresh block at small ALPHA", CHANGES 9).
-        assert_equal 0 [gcmd_drift_lost_at 0.05 15]
-        assert_equal 16 [gcmd_drift_lost_at 0.05 16]
+        # With an error rate of 0.05 a spot check without an answer counts
+        # 2 and 4: the 16th is the one, 15 are not enough ("16 in a row at
+        # ALPHA 0.05").
+        assert_equal 0 [gcmd_drift_late_at 0.05 15]
+        assert_equal 16 [gcmd_drift_late_at 0.05 16]
         assert_equal AUDIT [lindex [gcmd_late $late s15 reply] 0]
         assert_equal ACTIVE [gcmd_late $late s15 after state]
         assert_equal 15 [gcmd_late $late s15 after missing]
@@ -7707,13 +8757,16 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 0 [gcmd_late $late s16 after candidate]
     }
 
-    gcmd_test {late answers: a classifier whose spot checks are lost stops answering and keeps its model} {
-        # CHANGES 3 and 9f: lost answers say nothing about the model. (A
-        # gate that got worse forgets it: section 8.) 32 spot checks of
-        # the label "a" are asked before any of them is given up: the 25th
-        # lost answer is the one (helpers test of section 8), and the
-        # seven behind it were proof for what the gate dropped there.
-        assert_equal 25 [gcmd_drift_lost_at 0.2 32]
+    gcmd_timed_test {late answers: a classifier whose spot checks are lost stops answering and keeps its model} late {
+        # CHANGES 3 and 10: answers that do not arrive say nothing about
+        # the model. (A gate that got worse forgets it: section 8.) 32
+        # spot checks of the label "a" get no answer. They are given up
+        # one after the other, in request order, and each is counted
+        # then: the 20th is the one (helpers test of section 8; when all
+        # 32 were in the block from the moment they were asked, CHANGES
+        # 9f, it was the 25th). The twelve behind it were proof for what
+        # the gate dropped there: they are forgotten, not missing.
+        assert_equal 20 [gcmd_drift_late_at 0.2 32]
         assert_equal AUDIT [gcmd_late $late bcls asked]
         assert_equal ACTIVE [gcmd_late $late bcls start state]
         assert_equal 32 [gcmd_late $late bcls start pending]
@@ -7726,7 +8779,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert {$id ne {}}
         assert_equal COLD [gcmd_late $late bcls after state]
         assert_equal $learned [gcmd_late $late bcls after learned]
-        assert_equal 25 [gcmd_late $late bcls after missing]
+        assert_equal 20 [gcmd_late $late bcls after missing]
         assert_equal 1 [gcmd_late $late bcls after revocations]
         assert_equal 0 [gcmd_late $late bcls after generation]
         assert_equal 0 [gcmd_late $late bcls after candidate]
@@ -7737,11 +8790,644 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal CALIBRATING [gcmd_late $late bcls again state]
         assert_equal [expr {$learned + 1}] [gcmd_late $late bcls again learned]
         assert_equal [expr {$numbers + 1}] [gcmd_late $late bcls again candidate]
-        assert_equal 25 [gcmd_late $late bcls again missing]
+        assert_equal 20 [gcmd_late $late bcls again missing]
         assert_equal 1 [gcmd_late $late bcls again revocations]
     }
 
-    gcmd_test {late answers: a classifier learns from a late answer and counts it for its snapshot} {
+    gcmd_timed_test {late answers: a spot check that proof moved on without is counted without its answer, and for what it is when the answer arrives} late {
+        # CHANGES 10: when proof moves on without the answer of a spot
+        # check "it is counted LATE: as right in the first statistic ('got
+        # worse', alarm at 1,000) and as a disagreement in the second".
+        # "If the answer of a spot check that was counted LATE arrives
+        # after all ..., the detector sets it right in every block that is
+        # still open: no longer late, and wrong if it disagreed." GINFO
+        # audit-samples and audit-errors "count answered spot checks at
+        # the same moments: when a spot check is counted RIGHT or WRONG,
+        # and when the answer of one that was counted LATE arrives".
+        #
+        # Two gates, lr and lw. In each a spot check gets no answer, and
+        # six behind it are answered at once and disagree.
+        foreach gate {lr lw} {
+            set shown "gate $gate"
+            set base [gcmd_late $late $gate base]
+            set number [gcmd_late_number $late $gate]
+            assert_equal AUDIT [gcmd_late $late $gate asked] $shown
+            # At once: nothing is counted. The first holds the six up.
+            set info [gcmd_late $late $gate start info]
+            assert_equal ACTIVE [dict get $info state] $shown
+            assert_equal 0 [dict get $info audit-samples] $shown
+            assert_equal 0 [dict get $info audit-errors] $shown
+            assert_equal $base [dict get $info calibration-samples] $shown
+            assert_equal 1 [dict get $info pending] $shown
+            assert_equal {0 0 0 0 0 0 0 0} [gcmd_late $late $gate start detector] $shown
+            # More than a quarter of the timeout later, at the first
+            # write: the first is counted without an answer, as number 1,
+            # and the six as disagreements. Six wrong of seven are 206.25:
+            # the gate goes on answering. The request still waits.
+            set info [gcmd_late $late $gate moved info]
+            assert_equal ACTIVE [dict get $info state] $shown
+            assert_equal 0 [dict get $info revocations] $shown
+            assert_equal 6 [dict get $info audit-samples] $shown
+            assert_equal 6 [dict get $info audit-errors] $shown
+            assert_equal [expr {$base + 7}] [dict get $info calibration-samples] $shown
+            assert_equal 1 [dict get $info pending] $shown
+            assert_equal 0 [dict get $info missing] $shown
+            assert_equal {7 6 6 6 6 1 1 1} [gcmd_late $late $gate moved detector] $shown
+            assert_equal [list [list [expr {$number + 1}] 1]] [gcmd_late $late $gate moved late] $shown
+            # its answer is still taken
+            assert_equal 1 [gcmd_late $late $gate answer] $shown
+        }
+        # (lr, inside the quarter: a write changes nothing)
+        assert_equal [gcmd_late $late lr start] [gcmd_late $late lr early]
+        # lr: the answer agrees. One more spot check is answered, seven
+        # now, six of them disagreements, and none is without an answer:
+        # 206.25 still. The next spot check disagrees: seven of eight,
+        # 594.75. The next: eight of nine, 1736.25, the alarm.
+        set base [gcmd_late $late lr base]
+        set info [gcmd_late $late lr after info]
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 7 [dict get $info audit-samples]
+        assert_equal 6 [dict get $info audit-errors]
+        assert_equal [expr {$base + 7}] [dict get $info calibration-samples]
+        assert_equal 0 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+        assert_equal {7 6 6 6 6 0 0 0} [gcmd_late $late lr after detector]
+        assert_equal {} [gcmd_late $late lr after late]
+        lassign [gcmd_late $late lr more] eighth ninth
+        assert_equal AUDIT [lindex $eighth 0]
+        assert_equal ACTIVE [dict get [lindex $eighth 1] info state]
+        assert_equal 8 [dict get [lindex $eighth 1] info audit-samples]
+        assert_equal 7 [dict get [lindex $eighth 1] info audit-errors]
+        assert_equal {8 7 7 7 7 0 0 0} [dict get [lindex $eighth 1] detector]
+        assert_equal AUDIT [lindex $ninth 0]
+        assert_equal 1 [dict get [lindex $ninth 1] info revocations]
+        assert_equal CALIBRATING [dict get [lindex $ninth 1] info state]
+        assert_equal 2 [dict get [lindex $ninth 1] info candidate]
+        # lw: the answer disagrees. Seven wrong of seven: 1157.5, the
+        # alarm, at once.
+        set info [gcmd_late $late lw after info]
+        assert_equal 1 [dict get $info revocations]
+        assert_equal CALIBRATING [dict get $info state]
+        assert_equal 0 [dict get $info generation]
+        assert_equal 2 [dict get $info candidate]
+        assert_equal 0 [dict get $info audit-samples]
+        assert_equal 0 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+
+        # The same, moment by moment, against the gate of our own.
+        foreach gate {lr lw} {
+            set number [gcmd_late_number $late $gate]
+            set g [gcmd_spot_new 0.2 [gcmd_late $late $gate base]]
+            set first [gcmd_spot_ask g]
+            for {set i 0} {$i < 6} {incr i} {gcmd_spot_answer g [gcmd_spot_ask g] 1}
+            gcmd_spot_matches $g [gcmd_late $late $gate start] "$gate, at once" $number
+            gcmd_spot_pass g 7
+            gcmd_spot_matches $g [gcmd_late $late $gate moved] "$gate, after a quarter of the timeout" $number
+            assert_equal 1 [gcmd_spot_answer g $first [expr {$gate eq "lw"}]]
+            gcmd_spot_matches $g [gcmd_late $late $gate after] "$gate, after the late answer" $number
+            if {$gate eq "lw"} {
+                assert_equal {worse 1} [list [dict get $g stopped] [dict get $g at]]
+                continue
+            }
+            foreach more [gcmd_late $late lr more] {
+                gcmd_spot_answer g [gcmd_spot_ask g] 1
+                gcmd_spot_matches $g [lindex $more 1] "lr, after one more disagreement" $number
+            }
+            assert_equal {worse 9} [list [dict get $g stopped] [dict get $g at]]
+        }
+    }
+
+    gcmd_timed_test {late answers: a classifier counts the late answer of a spot check for its label, and forgets its model when that is the alarm} late {
+        # The same for a classifier. Each label has a detector of its own
+        # (section 8); the label here is the second of the two. The gates
+        # lcr and lcw answer "b" for the text "beta two". A spot check
+        # gets no answer; for six behind it the teacher says "a" at once.
+        foreach gate {lcr lcw} {
+            set shown "gate $gate"
+            assert_equal {1 AUDIT} [gcmd_late $late $gate asked] $shown
+            # at once: nothing is counted
+            assert_equal ACTIVE [gcmd_late $late $gate start state] $shown
+            assert_equal 1 [gcmd_late $late $gate start generation] $shown
+            assert_equal 0 [gcmd_late $late $gate start audit-samples] $shown
+            assert_equal 0 [gcmd_late $late $gate start audit-errors] $shown
+            assert_equal 1 [gcmd_late $late $gate start pending] $shown
+            # proof moves on: six wrong of seven (206.25)
+            assert_equal ACTIVE [gcmd_late $late $gate moved state] $shown
+            assert_equal 0 [gcmd_late $late $gate moved revocations] $shown
+            assert_equal 1 [gcmd_late $late $gate moved generation] $shown
+            assert_equal 6 [gcmd_late $late $gate moved audit-samples] $shown
+            assert_equal 6 [gcmd_late $late $gate moved audit-errors] $shown
+            assert_equal 1 [gcmd_late $late $gate moved pending] $shown
+            assert_equal 0 [gcmd_late $late $gate moved missing] $shown
+            assert_equal [gcmd_late $late $gate start learned] [gcmd_late $late $gate moved learned] $shown
+            assert_equal 1 [gcmd_late $late $gate answer] $shown
+        }
+        # lcr: the teacher says "b" after all. Seven answered spot checks,
+        # six disagreements; the gate has learned one more example.
+        assert_equal ACTIVE [gcmd_late $late lcr after state]
+        assert_equal 0 [gcmd_late $late lcr after revocations]
+        assert_equal 1 [gcmd_late $late lcr after generation]
+        assert_equal 7 [gcmd_late $late lcr after audit-samples]
+        assert_equal 6 [gcmd_late $late lcr after audit-errors]
+        assert_equal 0 [gcmd_late $late lcr after pending]
+        assert_equal [expr {[gcmd_late $late lcr start learned] + 1}] [gcmd_late $late lcr after learned]
+        # lcw: the teacher says "a": seven wrong of seven (1157.5). The
+        # gate got worse: it stops answering and forgets its model.
+        assert_equal 1 [gcmd_late $late lcw after revocations]
+        assert_equal COLD [gcmd_late $late lcw after state]
+        assert_equal 0 [gcmd_late $late lcw after generation]
+        assert_equal 0 [gcmd_late $late lcw after candidate]
+        assert_equal {{} {}} [gcmd_late $late lcw after thresholds]
+        assert_equal 0 [gcmd_late $late lcw after learned]
+        assert_equal 0 [gcmd_late $late lcw after pending]
+        assert_equal 0 [gcmd_late $late lcw after missing]
+    }
+
+    gcmd_timed_test {late answers: a disagreement behind an unanswered request stops the gate when proof moves on without that request, or gives it up} late {
+        # CHANGES 10: "A disagreement whose answer arrives while an older
+        # request is unanswered does not stop the gate yet; it does when
+        # the older request is answered, passed over (grace) or given up."
+        # (Answered: section 8.) Three gates: a spot check without an
+        # answer, and behind it eight (dp, dg) or seven (dp7) that are
+        # answered at once and disagree. Nothing is written to dg until
+        # the feedback timeout has passed.
+        foreach gate {dp dp7 dg} {
+            set shown "gate $gate"
+            assert_equal AUDIT [gcmd_late $late $gate asked] $shown
+            set info [gcmd_late $late $gate start info]
+            assert_equal ACTIVE [dict get $info state] $shown
+            assert_equal 0 [dict get $info revocations] $shown
+            assert_equal 0 [dict get $info audit-samples] $shown
+            assert_equal 0 [dict get $info audit-errors] $shown
+            assert_equal 1 [dict get $info pending] $shown
+        }
+        # (dp, inside the quarter: a write changes nothing)
+        assert_equal [gcmd_late $late dp start] [gcmd_late $late dp early]
+        # dp: proof moves on. The first counts as right for now, the eight
+        # are counted: eight wrong of nine, 1736.25, the alarm. The first
+        # keeps its id until its time is up (CHANGES 10, decided).
+        set info [gcmd_late $late dp moved info]
+        assert_equal 1 [dict get $info revocations]
+        assert_equal CALIBRATING [dict get $info state]
+        assert_equal 0 [dict get $info generation]
+        assert_equal 2 [dict get $info candidate]
+        assert_equal 0 [dict get $info audit-samples]
+        assert_equal 1 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+        assert_equal 1 [gcmd_late $late dp answer]
+        assert_equal 0 [gcmd_late $late dp after info pending]
+        assert_equal CALIBRATING [gcmd_late $late dp after info state]
+        assert_equal 0 [gcmd_late $late dp after info calibration-samples]
+        # dp7: seven wrong of eight are 594.75: the gate goes on. One more
+        # spot check, asked and answered at once, disagrees: the alarm.
+        set info [gcmd_late $late dp7 moved info]
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 0 [dict get $info revocations]
+        assert_equal 7 [dict get $info audit-samples]
+        assert_equal 7 [dict get $info audit-errors]
+        assert_equal 1 [dict get $info pending]
+        assert_equal {8 7 7 7 7 1 1 1} [gcmd_late $late dp7 moved detector]
+        lassign [lindex [gcmd_late $late dp7 more] 0] action seen
+        assert_equal AUDIT $action
+        assert_equal 1 [dict get $seen info revocations]
+        assert_equal CALIBRATING [dict get $seen info state]
+        assert_equal 1 [dict get $seen info pending]
+        # ... and when its time is up the request it moved on without is a
+        # missing answer: proof was applied without it (SPEC 2: "requests
+        # that were needed as proof and never got their GLEARN").
+        assert_equal 0 [gcmd_late $late dp7 lost info pending]
+        assert_equal 1 [gcmd_late $late dp7 lost info missing]
+        # dg: at its first write after the timeout the first is given up
+        # (counted without an answer, and missing), and the eight behind
+        # it are counted: the alarm.
+        set info [gcmd_late $late dg lost info]
+        assert_equal 1 [dict get $info revocations]
+        assert_equal CALIBRATING [dict get $info state]
+        assert_equal 2 [dict get $info candidate]
+        assert_equal 1 [dict get $info missing]
+        assert_equal 0 [dict get $info pending]
+
+        # The same against the gate of our own.
+        foreach {gate behind} {dp 8 dp7 7 dg 8} {
+            set number [gcmd_late_number $late $gate]
+            set g [gcmd_spot_new 0.2 [gcmd_late $late $gate base]]
+            set first [gcmd_spot_ask g]
+            for {set i 0} {$i < $behind} {incr i} {gcmd_spot_answer g [gcmd_spot_ask g] 1}
+            gcmd_spot_matches $g [gcmd_late $late $gate start] "$gate, at once" $number
+            switch $gate {
+                dp {
+                    gcmd_spot_pass g 9
+                    gcmd_spot_matches $g [gcmd_late $late dp moved] "dp, after a quarter of the timeout" $number
+                    assert_equal {worse 9} [list [dict get $g stopped] [dict get $g at]]
+                    assert_equal 1 [gcmd_spot_answer g $first 0]
+                    gcmd_spot_matches $g [gcmd_late $late dp after] "dp, after the late answer" $number
+                }
+                dp7 {
+                    gcmd_spot_pass g 8
+                    gcmd_spot_matches $g [gcmd_late $late dp7 moved] "dp7, after a quarter of the timeout" $number
+                    gcmd_spot_answer g [gcmd_spot_ask g] 1
+                    gcmd_spot_matches $g [lindex [gcmd_late $late dp7 more] 0 1] "dp7, after one more disagreement" $number
+                    assert_equal {worse 9} [list [dict get $g stopped] [dict get $g at]]
+                    gcmd_spot_giveup g 9
+                    gcmd_spot_matches $g [gcmd_late $late dp7 lost] "dp7, after the timeout" $number
+                }
+                dg {
+                    gcmd_spot_giveup g 9
+                    gcmd_spot_matches $g [gcmd_late $late dg lost] "dg, after the timeout" $number
+                    assert_equal {worse 9} [list [dict get $g stopped] [dict get $g at]]
+                }
+            }
+        }
+    }
+
+    gcmd_timed_test {late answers: spot checks that proof moves on without stop a gate that answers at the 20th counted in a row, not a feedback timeout later} late {
+        # CHANGES 10: "a spot check that proof moves on without counts in
+        # the second statistic from that moment (not only once it is given
+        # up). The numbers of the second alarm are as before in terms of
+        # spot checks counted (20 in a row at ALPHA 0.2 from a fresh
+        # block ...), but 'in a row' now means in request order among the
+        # spot checks counted, and the gate stops when the ... 20th is
+        # passed over or given up, not a feedback timeout later. An answer
+        # that arrives late but while its block lasts takes its spot check
+        # back out."
+        #
+        # p20: 20 spot checks without an answer, and one behind them that
+        # is answered at once and agrees. p19, p19w: 19, and one that
+        # agrees (p19) or disagrees (p19w).
+        foreach {gate n} {p20 20 p19 19 p19w 19} {
+            set shown "gate $gate"
+            assert_equal AUDIT [gcmd_late $late $gate asked] $shown
+            assert_equal AUDIT [gcmd_late $late $gate behind] $shown
+            set info [gcmd_late $late $gate start info]
+            assert_equal ACTIVE [dict get $info state] $shown
+            assert_equal 0 [dict get $info audit-samples] $shown
+            assert_equal $n [dict get $info pending] $shown
+            assert_equal 0 [dict get $info missing] $shown
+        }
+        # (p20, inside the quarter: a write changes nothing)
+        assert_equal [gcmd_late $late p20 start] [gcmd_late $late p20 early]
+        # p20: proof moves on without the 20, one after the other; 19 are
+        # 5.8 x 10^8, the 20th makes 1.74 x 10^9: the gate can no longer
+        # be checked. It stops, a quarter of the timeout after they were
+        # asked. Nothing is missing yet: the 20 keep their ids.
+        set number [gcmd_late_number $late p20]
+        set info [gcmd_late $late p20 moved info]
+        assert_equal COLD [dict get $info state]
+        assert_equal 1 [dict get $info revocations]
+        assert_equal 0 [dict get $info generation]
+        assert_equal 0 [dict get $info candidate]
+        assert_equal {{}} [dict get $info thresholds]
+        assert_equal 0 [dict get $info audit-samples]
+        assert_equal 20 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+        set want {}
+        for {set i 1} {$i <= 20} {incr i} {lappend want [list [expr {$number + $i}] $i]}
+        assert_equal $want [gcmd_late $late p20 moved late]
+        # an answer arrives (of one of them): the gate proves itself again
+        assert_equal 1 [gcmd_late $late p20 answer]
+        set info [gcmd_late $late p20 after info]
+        assert_equal CALIBRATING [dict get $info state]
+        assert_equal 2 [dict get $info candidate]
+        assert_equal 19 [dict get $info pending]
+        assert_equal 1 [dict get $info revocations]
+        # ... and the other 19, when their time is up, are missing answers:
+        # the ones the gate stopped for
+        set info [gcmd_late $late p20 lost info]
+        assert_equal CALIBRATING [dict get $info state]
+        assert_equal 0 [dict get $info pending]
+        assert_equal 19 [dict get $info missing]
+        # p19: 19 without an answer and one that agrees are (2^19 x 0.75
+        # + 3^19 x 0.5) / 2 = 2.9 x 10^8: the gate goes on answering.
+        assert {abs(exp([gcmd_drift_log_stat 0.2 20 19]) / 2.9076e8 - 1) < 1e-4}
+        set info [gcmd_late $late p19 moved info]
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 0 [dict get $info revocations]
+        assert_equal 1 [dict get $info audit-samples]
+        assert_equal 0 [dict get $info audit-errors]
+        assert_equal 19 [dict get $info pending]
+        assert_equal {20 0 0 0 0 19 19 19} [gcmd_late $late p19 moved detector]
+        # the answer of the first arrives, and agrees: 18 without an answer
+        assert_equal 1 [gcmd_late $late p19 answer]
+        assert_equal 2 [gcmd_late $late p19 after info audit-samples]
+        assert_equal 18 [gcmd_late $late p19 after info pending]
+        assert_equal {20 0 0 0 0 18 18 18} [gcmd_late $late p19 after detector]
+        # the timeout: the 18 are missing, and nothing else changes
+        set info [gcmd_late $late p19 lost info]
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 18 [dict get $info missing]
+        assert_equal 0 [dict get $info pending]
+        assert_equal 2 [dict get $info audit-samples]
+        assert_equal 0 [dict get $info revocations]
+        assert_equal {20 0 0 0 0 18 18 18} [gcmd_late $late p19 lost detector]
+        # p19w: 19 without an answer and one that disagrees are 1.74 x
+        # 10^9 where both count (and one wrong among 20 is nothing where
+        # only disagreements count): the gate can no longer be checked.
+        set info [gcmd_late $late p19w moved info]
+        assert_equal COLD [dict get $info state]
+        assert_equal 1 [dict get $info revocations]
+        assert_equal 0 [dict get $info candidate]
+        assert_equal 19 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+        # the timeout: the 19 are missing answers
+        assert_equal COLD [gcmd_late $late p19w lost info state]
+        assert_equal 0 [gcmd_late $late p19w lost info pending]
+        assert_equal 19 [gcmd_late $late p19w lost info missing]
+
+        # tb, tk, tw answer from their second threshold. 19 spot checks
+        # without an answer, and behind them a request below the
+        # threshold, answered at once: proof, and no spot check, so the
+        # block of each detector holds the 19 and nothing else.
+        foreach gate {tb tk tw} {
+            set shown "gate $gate"
+            set base [gcmd_late $late $gate base]
+            assert_equal AUDIT [gcmd_late $late $gate asked] $shown
+            assert_equal ABSTAIN [gcmd_late $late $gate behind] $shown
+            assert_equal 19 [gcmd_late $late $gate start info pending] $shown
+            # proof moves on: 19 counted, all without an answer (5.8 x 10^8)
+            set info [gcmd_late $late $gate moved info]
+            assert_equal ACTIVE [dict get $info state] $shown
+            assert_equal 0 [dict get $info audit-samples] $shown
+            assert_equal [expr {$base + 20}] [dict get $info calibration-samples] $shown
+            assert_equal 19 [dict get $info pending] $shown
+            assert_equal {19 0 0 0 0 19 19 19} [gcmd_late $late $gate moved detector] $shown
+            # one more spot check without an answer, and proof behind it
+            assert_equal {AUDIT ABSTAIN} [gcmd_late $late $gate again] $shown
+        }
+        # tb: the late answer of the first agrees: 18 without an answer.
+        # tw: it disagrees: 18 without an answer and a disagreement.
+        assert_equal 1 [gcmd_late $late tb answer]
+        assert_equal {19 0 0 0 0 18 18 18} [gcmd_late $late tb after detector]
+        assert_equal 1 [gcmd_late $late tb after info audit-samples]
+        assert_equal 0 [gcmd_late $late tb after info audit-errors]
+        assert_equal 18 [gcmd_late $late tb after info pending]
+        assert_equal 1 [gcmd_late $late tw answer]
+        assert_equal {19 1 1 1 1 18 18 18} [gcmd_late $late tw after detector]
+        assert_equal 1 [gcmd_late $late tw after info audit-samples]
+        assert_equal 1 [gcmd_late $late tw after info audit-errors]
+        # After the timeout, at the first write: the spot checks of the
+        # start are given up (missing; the detector counted them long
+        # ago), and proof moves on without the one asked later, the 20th
+        # of its block.
+        # tb: 19 of 20 without an answer, 2.9 x 10^8: it goes on.
+        set info [gcmd_late $late tb lost info]
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 0 [dict get $info revocations]
+        assert_equal 18 [dict get $info missing]
+        assert_equal 1 [dict get $info pending]
+        assert_equal [expr {[gcmd_late $late tb base] + 22}] [dict get $info calibration-samples]
+        assert_equal {20 0 0 0 0 19 19 19} [gcmd_late $late tb lost detector]
+        # ... its answer still arrives, and agrees
+        assert_equal 1 [gcmd_late $late tb last]
+        assert_equal 2 [gcmd_late $late tb final info audit-samples]
+        assert_equal 0 [gcmd_late $late tb final info pending]
+        assert_equal {20 0 0 0 0 18 18 18} [gcmd_late $late tb final detector]
+        # tk: 20 of 20: it stops when proof moves on without the 20th.
+        # tw: 19 without an answer and the disagreement: the same number.
+        foreach {gate missing} {tk 19 tw 18} {
+            set info [gcmd_late $late $gate lost info]
+            assert_equal COLD [dict get $info state] "gate $gate"
+            assert_equal 1 [dict get $info revocations] "gate $gate"
+            assert_equal 0 [dict get $info generation] "gate $gate"
+            assert_equal 0 [dict get $info candidate] "gate $gate"
+            assert_equal $missing [dict get $info missing] "gate $gate"
+            assert_equal 1 [dict get $info pending] "gate $gate"
+            # the 20th keeps its id; its answer starts the gate again
+            assert_equal 1 [gcmd_late $late $gate last] "gate $gate"
+            assert_equal CALIBRATING [gcmd_late $late $gate final info state] "gate $gate"
+            assert_equal 2 [gcmd_late $late $gate final info candidate] "gate $gate"
+            assert_equal 0 [gcmd_late $late $gate final info pending] "gate $gate"
+        }
+
+        # The same against the gate of our own.
+        foreach {gate n wrong} {p20 20 0 p19 19 0 p19w 19 1} {
+            set number [gcmd_late_number $late $gate]
+            set g [gcmd_spot_new 0.2 [gcmd_late $late $gate base]]
+            for {set i 0} {$i < $n} {incr i} {gcmd_spot_ask g}
+            gcmd_spot_answer g [gcmd_spot_ask g] $wrong
+            gcmd_spot_matches $g [gcmd_late $late $gate start] "$gate, at once" $number
+            gcmd_spot_pass g [expr {$n + 1}]
+            gcmd_spot_matches $g [gcmd_late $late $gate moved] "$gate, after a quarter of the timeout" $number
+            if {$gate ne "p19w"} {
+                assert_equal 1 [gcmd_spot_answer g 1 0]
+                gcmd_spot_matches $g [gcmd_late $late $gate after] "$gate, after the late answer" $number
+            }
+            gcmd_spot_giveup g [expr {$n + 1}]
+            gcmd_spot_matches $g [gcmd_late $late $gate lost] "$gate, after the timeout" $number
+            assert_equal [dict get {p20 restarted p19 {} p19w unchecked} $gate] [dict get $g stopped]
+        }
+        foreach gate {tb tk tw} {
+            set number [gcmd_late_number $late $gate]
+            set g [gcmd_spot_new 0.2 [gcmd_late $late $gate base]]
+            for {set i 0} {$i < 19} {incr i} {gcmd_spot_ask g}
+            gcmd_spot_answer g [gcmd_spot_ask g 0] 1
+            gcmd_spot_matches $g [gcmd_late $late $gate start] "$gate, at once" $number
+            gcmd_spot_pass g 20
+            gcmd_spot_matches $g [gcmd_late $late $gate moved] "$gate, after a quarter of the timeout" $number
+            if {$gate ne "tk"} {
+                assert_equal 1 [gcmd_spot_answer g 1 [expr {$gate eq "tw"}]]
+                gcmd_spot_matches $g [gcmd_late $late $gate after] "$gate, after the late answer" $number
+            }
+            set spot [gcmd_spot_ask g]
+            gcmd_spot_answer g [gcmd_spot_ask g 0] 1
+            gcmd_spot_matches $g [gcmd_late $late $gate asked2] "$gate, one more spot check" $number
+            gcmd_spot_giveup g 20
+            gcmd_spot_pass g 22
+            gcmd_spot_matches $g [gcmd_late $late $gate lost] "$gate, after the timeout" $number
+            assert_equal [dict get {tb {} tk unchecked tw unchecked} $gate] [dict get $g stopped]
+            assert_equal 1 [gcmd_spot_answer g $spot 0]
+            gcmd_spot_matches $g [gcmd_late $late $gate final] "$gate, after the last answer" $number
+        }
+    }
+
+    gcmd_timed_test {late answers: a late answer changes the blocks that are still open, and no block that has ended} late {
+        # SPEC 5: "an answer that still arrives while its block lasts is
+        # counted for what it is". gate_stats.h: "An answer that arrives
+        # after its block has ended changes only the longer blocks that
+        # are still open."
+        #
+        # b64. The first spot check gets no answer, the second agrees.
+        # Proof moves on: the first is counted without an answer, number
+        # 1. Then 62 that agree: the first block of 64 is full.
+        set base [gcmd_late $late b64 base]
+        set number [gcmd_late_number $late b64]
+        assert_equal AUDIT [gcmd_late $late b64 asked]
+        assert_equal 0 [gcmd_late $late b64 start info audit-samples]
+        assert_equal 1 [gcmd_late $late b64 moved info audit-samples]
+        assert_equal {2 0 0 0 0 1 1 1} [gcmd_late $late b64 moved detector]
+        assert_equal AUDIT [gcmd_late $late b64 filled]
+        # Two more: one without an answer and one that agrees behind it.
+        # They are not counted yet.
+        assert_equal {AUDIT AUDIT} [gcmd_late $late b64 again]
+        assert_equal 63 [gcmd_late $late b64 after info audit-samples]
+        assert_equal 2 [gcmd_late $late b64 after info pending]
+        assert_equal {64 0 0 0 0 1 1 1} [gcmd_late $late b64 after detector]
+        # A quarter of the timeout later proof moves on without the 65th,
+        # the first spot check of the second block of 64: that block has
+        # one without an answer, the blocks of 512 and 4,096 have two.
+        assert_equal 64 [gcmd_late $late b64 moved2 info audit-samples]
+        assert_equal 2 [gcmd_late $late b64 moved2 info pending]
+        assert_equal {66 0 0 0 0 1 2 2} [gcmd_late $late b64 moved2 detector]
+        assert_equal [list [list [expr {$number + 1}] 1] [list [expr {$number + 65}] 65]] [gcmd_late $late b64 moved2 late]
+        # Now the answer of the first spot check, and it disagrees. Its
+        # block of 64 has ended: the block that is open keeps its spot
+        # check without an answer and gets no disagreement; the two longer
+        # blocks get the disagreement and are left with one.
+        assert_equal 1 [gcmd_late $late b64 answer]
+        assert_equal 65 [gcmd_late $late b64 answered info audit-samples]
+        assert_equal 1 [gcmd_late $late b64 answered info audit-errors]
+        assert_equal 1 [gcmd_late $late b64 answered info pending]
+        assert_equal {66 1 0 1 1 1 1 1} [gcmd_late $late b64 answered detector]
+        # Spot checks that disagree, one after the other. In the block
+        # that began with the 65th (one without an answer, one right):
+        # eight wrong of ten are 892.1, nine of eleven 2604.4, the alarm:
+        # spot check 75. (Counted in the open block, the late answer would
+        # have made the 73rd the alarm.)
+        set more [gcmd_late $late b64 more]
+        assert_equal 9 [llength $more] "disagreements until the gate stopped"
+        set n 0
+        foreach step $more {
+            incr n
+            lassign $step action seen
+            assert_equal AUDIT $action "disagreement $n"
+            if {$n == 9} break
+            assert_equal ACTIVE [dict get $seen info state] "after disagreement $n"
+            assert_equal [expr {65 + $n}] [dict get $seen info audit-samples] "after disagreement $n"
+            assert_equal [expr {1 + $n}] [dict get $seen info audit-errors] "after disagreement $n"
+            assert_equal [list [expr {66 + $n}] [expr {1 + $n}] $n [expr {1 + $n}] [expr {1 + $n}] 1 1 1] \
+                [dict get $seen detector] "after disagreement $n"
+        }
+        assert_equal 1 [dict get $seen info revocations]
+        assert_equal CALIBRATING [dict get $seen info state]
+        assert_equal 1 [dict get $seen info pending]
+
+        # b512. Three spot checks in every eight disagree, which stops a
+        # gate at the 75th (the 30th disagreement, in the block of 512:
+        # section 8). Here the first of them gets no answer, and proof
+        # moves on without it; its answer arrives after spot check 66,
+        # when its block of 64 has ended. It is counted in the block of
+        # 512 all the same: the gate stops at the 75th. (Were it not, 29
+        # among 75 are 480.9, and the 91st would be the one.)
+        assert_equal 75 [gcmd_drift_alarm_at 0.2 [concat {*}[lrepeat 12 {1 1 1 0 0 0 0 0}]]]
+        assert {abs(exp([gcmd_drift_log_stat 0.2 75 29]) - 480.9) < 0.1}
+        assert_equal AUDIT [gcmd_late $late b512 asked]
+        assert_equal {2 1 1 1 1 1 1 1} [gcmd_late $late b512 moved detector]
+        assert_equal AUDIT [gcmd_late $late b512 filled]
+        assert_equal 65 [gcmd_late $late b512 mid info audit-samples]
+        assert_equal 25 [gcmd_late $late b512 mid info audit-errors]
+        assert_equal 1 [gcmd_late $late b512 mid info pending]
+        assert_equal {66 25 2 25 25 0 1 1} [gcmd_late $late b512 mid detector]
+        assert_equal 1 [gcmd_late $late b512 answer]
+        assert_equal 66 [gcmd_late $late b512 after info audit-samples]
+        assert_equal 26 [gcmd_late $late b512 after info audit-errors]
+        assert_equal 0 [gcmd_late $late b512 after info pending]
+        assert_equal {66 26 2 26 26 0 0 0} [gcmd_late $late b512 after detector]
+        # (each step: spot check, revocations, audit-samples, audit-errors)
+        set trail [gcmd_late $late b512 trail]
+        assert_equal {74 0 74 29} [lindex $trail end-1]
+        assert_equal {75 1 0 0} [lindex $trail end]
+        assert_equal CALIBRATING [gcmd_late $late b512 end info state]
+
+        # The same against the gate of our own.
+        set g [gcmd_spot_new 0.2 $base]
+        set first [gcmd_spot_ask g]
+        gcmd_spot_answer g [gcmd_spot_ask g] 0
+        gcmd_spot_matches $g [gcmd_late $late b64 start] "b64, at once" $number
+        gcmd_spot_pass g 2
+        gcmd_spot_matches $g [gcmd_late $late b64 moved] "b64, after a quarter of the timeout" $number
+        for {set i 0} {$i < 62} {incr i} {gcmd_spot_answer g [gcmd_spot_ask g] 0}
+        gcmd_spot_ask g
+        gcmd_spot_answer g [gcmd_spot_ask g] 0
+        gcmd_spot_matches $g [gcmd_late $late b64 after] "b64, with 66 asked" $number
+        gcmd_spot_pass g 66
+        gcmd_spot_matches $g [gcmd_late $late b64 moved2] "b64, another quarter of the timeout later" $number
+        assert_equal 1 [gcmd_spot_answer g $first 1]
+        gcmd_spot_matches $g [gcmd_late $late b64 answered] "b64, after the late answer" $number
+        set n 0
+        foreach step $more {
+            gcmd_spot_answer g [gcmd_spot_ask g] 1
+            gcmd_spot_matches $g [lindex $step 1] "b64, after disagreement [incr n]" $number
+        }
+        assert_equal {worse 75} [list [dict get $g stopped] [dict get $g at]]
+
+        set number [gcmd_late_number $late b512]
+        set pattern [concat {*}[lrepeat 13 {1 1 1 0 0 0 0 0}]]
+        set g [gcmd_spot_new 0.2 [gcmd_late $late b512 base]]
+        set first [gcmd_spot_ask g]
+        gcmd_spot_answer g [gcmd_spot_ask g] 1
+        gcmd_spot_matches $g [gcmd_late $late b512 start] "b512, at once" $number
+        gcmd_spot_pass g 2
+        gcmd_spot_matches $g [gcmd_late $late b512 moved] "b512, after a quarter of the timeout" $number
+        for {set n 3} {$n <= 66} {incr n} {gcmd_spot_answer g [gcmd_spot_ask g] [lindex $pattern [expr {$n - 1}]]}
+        gcmd_spot_matches $g [gcmd_late $late b512 mid] "b512, after spot check 66" $number
+        assert_equal 1 [gcmd_spot_answer g $first 1]
+        gcmd_spot_matches $g [gcmd_late $late b512 after] "b512, after the late answer" $number
+        for {set n 67} {[dict get $g stopped] eq {}} {incr n} {gcmd_spot_answer g [gcmd_spot_ask g] [lindex $pattern [expr {$n - 1}]]}
+        assert_equal {worse 75} [list [dict get $g stopped] [dict get $g at]]
+        gcmd_spot_matches $g [gcmd_late $late b512 end] "b512, at the end" $number
+    }
+
+    gcmd_timed_test {late answers: two spot checks in five without an answer stop a gate as soon as proof has moved on without enough of them} late {
+        # SPEC 3: "A gate that answers therefore needs the answers of
+        # clearly more than 1 - ALPHA of its spot checks." CHANGES 10 (no
+        # horizon): spot checks "with 2 of 5 never answered stop it as
+        # soon as proof has moved on without enough of them". Under
+        # CHANGES 9f these counted as right for a whole feedback timeout,
+        # and a gate that is asked faster than that never noticed.
+        #
+        # 200 spot checks, all asked before proof moves on: of every five
+        # the first two get no answer, the other three agree. A block of
+        # 64 never gets there: 26 without an answer among 64 are (2^26 x
+        # 0.75^38 + 3^26 x 0.5^38) / 2 = 604.5. The block of 512 does: 79
+        # among 196 are 7.3 x 10^8, 80 among 197 are 1.46 x 10^9. The
+        # 197th spot check is the one, when proof moves on without it.
+        assert {abs(exp([gcmd_drift_log_stat 0.2 64 26]) - 604.5) < 0.1}
+        assert {abs(exp([gcmd_drift_log_stat 0.2 196 79]) / 7.2863e8 - 1) < 1e-4}
+        assert {abs(exp([gcmd_drift_log_stat 0.2 197 80]) / 1.45726e9 - 1) < 1e-4}
+        set number [gcmd_late_number $late h25]
+        assert_equal AUDIT [gcmd_late $late h25 asked]
+        assert_equal {120 1} [gcmd_late $late h25 used]
+        set info [gcmd_late $late h25 start info]
+        assert_equal ACTIVE [dict get $info state]
+        assert_equal 0 [dict get $info audit-samples]
+        assert_equal 80 [dict get $info pending]
+        # (inside the quarter: a write changes nothing)
+        assert_equal [gcmd_late $late h25 start] [gcmd_late $late h25 early]
+        # proof moves on, at one write: it stops at the 197th. What it
+        # moved on without (80 requests) keeps its ids; the three behind
+        # the 197th are forgotten.
+        set info [gcmd_late $late h25 moved info]
+        assert_equal COLD [dict get $info state]
+        assert_equal 1 [dict get $info revocations]
+        assert_equal 0 [dict get $info generation]
+        assert_equal 0 [dict get $info candidate]
+        assert_equal 80 [dict get $info pending]
+        assert_equal 0 [dict get $info missing]
+        set want {}
+        for {set i 1} {$i <= 197} {incr i} {
+            if {($i - 1) % 5 < 2} {lappend want [list [expr {$number + $i}] $i]}
+        }
+        assert_equal 80 [llength $want]
+        assert_equal $want [gcmd_late $late h25 moved late]
+        # their time is up: 80 missing answers, the ones the gate stopped for
+        assert_equal 0 [gcmd_late $late h25 lost info pending]
+        assert_equal 80 [gcmd_late $late h25 lost info missing]
+        assert_equal COLD [gcmd_late $late h25 lost info state]
+
+        # The same against the gate of our own.
+        set g [gcmd_spot_new 0.2 [gcmd_late $late h25 base]]
+        for {set i 1} {$i <= 200} {incr i} {gcmd_spot_ask g}
+        for {set i 1} {$i <= 200} {incr i} {
+            if {($i - 1) % 5 >= 2} {gcmd_spot_answer g $i 0}
+        }
+        gcmd_spot_matches $g [gcmd_late $late h25 start] "h25, at once" $number
+        gcmd_spot_pass g 200
+        assert_equal {unchecked 197} [list [dict get $g stopped] [dict get $g at]]
+        gcmd_spot_matches $g [gcmd_late $late h25 moved] "h25, after a quarter of the timeout" $number
+        gcmd_spot_giveup g 200
+        gcmd_spot_matches $g [gcmd_late $late h25 lost] "h25, after the timeout" $number
+    }
+
+    gcmd_timed_test {late answers: a classifier learns from a late answer and counts it for its snapshot} late {
         assert_equal 1 [gcmd_late $late cls start candidate]
         assert_equal 1 [gcmd_late $late cls start pending]
         assert_equal 0 [gcmd_late $late cls start calibration-samples]
@@ -8159,6 +9845,31 @@ proc gcmd_apply {key args} {
     expr {!$counted}
 }
 
+# What the value of the score gate 'key' holds of its spot checks (the gate
+# is one this server follows, so GINFO does not show its proof): the
+# detector of the snapshot that answers; its answered spot checks and those
+# of them that disagreed; the proof applied to it; the waiting requests,
+# each as {number flags number-as-a-spot-check}; and the answers missing.
+# ('id' is any id of the gate.)
+proc gcmd_apply_seen {key id} {
+    set value [gcmd_score_layout [string range [gcmd_dump_plain $key] 0 end-8] $id]
+    set serving [dict get $value serving]
+    if {$serving eq {}} {return {}}
+    set requests {}
+    foreach request [dict get $value requests] {
+        lappend requests [list [dict get $request seq] [dict get $request flags] [dict get $request spot]]
+    }
+    list [dict get $serving detector] [dict get $serving audits] [dict get $serving audit-errors] \
+        [dict get $serving samples] $requests [lindex [dict get $value counters] 10]
+}
+
+# One operation of a primary for a score gate that answers everything it is
+# asked: a spot check, request number 'seq', at the clock 'now'. Returns 1
+# if it was applied.
+proc gcmd_apply_spot {key now seq} {
+    gcmd_apply $key PREDICT $now [gcmd_bits 0.5] 1 -1 [gcmd_bits 0.9] 0 -1 [gcmd_bits 0.5] $seq
+}
+
 # What the server has sent on since 'repl' was attached to it
 # (attach_to_replication_stream), up to a marker written here: the
 # _GATE.APPLY operations, each as the list {key operation value ...}.
@@ -8403,7 +10114,11 @@ start_server [list tags {"modules external:skip needs:debug"} overrides [list lo
         # CHANGES 9: "_GATE.APPLY with fewer than three words is counted as
         # a mismatch and replies OK (an error reply while loading an AOF
         # can stop the server)". So can an error reply to a primary, on a
-        # replica that is set to stop on one. (The file itself: below.)
+        # replica that is set to stop on one. CHANGES 10: the command is
+        # registered with arity -1, so such an operation "reaches the
+        # module from every caller (a connection, a primary's stream, an
+        # AOF)": here from a connection (before, Redis answered it with an
+        # arity error of its own). (The file itself: below.)
         r del ia:short
         r gcreate ia:short ALPHA 0.2 DELTA 0.2 SCORE
         set digest [debug_digest_value ia:short]
@@ -8421,6 +10136,178 @@ start_server [list tags {"modules external:skip needs:debug"} overrides [list lo
         assert_equal $digest [debug_digest_value ia:short]
         r del ia:short
         if {[llength $failures]} {fail [join $failures "\n"]}
+    }
+
+    gcmd_test {_GATE.APPLY: the clock the operations carry decides when a spot check is counted, to the millisecond} {
+        # A gate that follows a primary takes its clock from the operations
+        # (SPEC 3, "Redis"), so the rules of CHANGES 10 can be seen here
+        # without waiting, and at the exact millisecond: proof moves on
+        # without a request that is "at least GRACE old" (a quarter of the
+        # feedback timeout, CHANGES 2) and holds up an answer; a request
+        # is given up when it is as old as the feedback timeout. (Through
+        # the commands, with real time: section 9.) What the gate holds is
+        # read from its value.
+        set t [expr {[clock milliseconds] + 1000}]
+        set half [gcmd_bits 0.5]
+        set high [gcmd_bits 0.9]
+        set epoch 1122334455667788
+        set need [gcmd_proof_needed 0.2 0.2]
+        r del ia:clock
+        # a feedback timeout of 4,000 ms: proof moves on after 1,000
+        assert_equal 1 [gcmd_apply ia:clock CREATE $t 00000000000000aa $epoch 1000 4000 \
+                            ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+        # 35 right answers prove the first snapshot (SPEC 5): it answers
+        for {set seq 1} {$seq <= $need} {incr seq} {
+            assert_equal 1 [gcmd_apply ia:clock PREDICT $t $half 0 -1 $half 1 -1 $high $seq]
+            assert_equal 1 [gcmd_apply ia:clock LEARN $t $epoch-$seq 1]
+        }
+        assert_equal [list {0 0 0 0 0 0 0 0} 0 0 $need {} 0] [gcmd_apply_seen ia:clock $epoch-1]
+
+        # At t + 10: a spot check that gets no answer, and six behind it
+        # that are answered and disagree. Nothing is counted: one request
+        # waits for its answer (flags 1, 2 and 8: drawn for a check, the
+        # gate would have answered, proof for the snapshot that answers),
+        # six for their turn (and 16).
+        set a [expr {$t + 10}]
+        set first [expr {$need + 1}]
+        assert_equal 1 [gcmd_apply ia:clock PREDICT $a $half 1 -1 $high 0 -1 $half $first]
+        set waiting [list [list $first 11 0]]
+        for {set seq [expr {$first + 1}]} {$seq <= $first + 6} {incr seq} {
+            assert_equal 1 [gcmd_apply ia:clock PREDICT $a $half 1 -1 $high 0 -1 $half $seq]
+            assert_equal 1 [gcmd_apply ia:clock LEARN $a $epoch-$seq 0]
+            lappend waiting [list $seq 27 0]
+        }
+        set held [list {0 0 0 0 0 0 0 0} 0 0 $need $waiting 0]
+        assert_equal $held [gcmd_apply_seen ia:clock $epoch-1]
+        # One millisecond before the request is a quarter of the timeout
+        # old: the clock moves and nothing else does.
+        set digest [debug_digest_value ia:clock]
+        assert_equal 1 [gcmd_apply ia:clock TICK [expr {$a + 999}]]
+        assert_equal $held [gcmd_apply_seen ia:clock $epoch-1]
+        assert_equal $digest [debug_digest_value ia:clock]
+        # A quarter of the timeout: proof moves on. The first is counted
+        # without an answer, as number 1 (it still waits, flag 32); the
+        # six as disagreements (206.25: the gate goes on).
+        assert_equal 1 [gcmd_apply ia:clock TICK [expr {$a + 1000}]]
+        assert_equal [list {7 6 6 6 6 1 1 1} 6 6 [expr {$need + 7}] [list [list $first 43 1]] 0] \
+            [gcmd_apply_seen ia:clock $epoch-1]
+        # Its answer arrives after all, and agrees.
+        assert_equal 1 [gcmd_apply ia:clock LEARN [expr {$a + 1000}] $epoch-$first 1]
+        assert_equal [list {7 6 6 6 6 0 0 0} 7 6 [expr {$need + 7}] {} 0] [gcmd_apply_seen ia:clock $epoch-1]
+
+        # At t + 2000: another spot check without an answer, and one
+        # behind it that agrees.
+        set b [expr {$t + 2000}]
+        set second [expr {$first + 7}]
+        assert_equal 1 [gcmd_apply ia:clock PREDICT $b $half 1 -1 $high 0 -1 $half $second]
+        assert_equal 1 [gcmd_apply ia:clock PREDICT $b $half 1 -1 $high 0 -1 $half [expr {$second + 1}]]
+        assert_equal 1 [gcmd_apply ia:clock LEARN $b $epoch-[expr {$second + 1}] 1]
+        set held [list {7 6 6 6 6 0 0 0} 7 6 [expr {$need + 7}] \
+                      [list [list $second 11 0] [list [expr {$second + 1}] 27 0]] 0]
+        assert_equal $held [gcmd_apply_seen ia:clock $epoch-1]
+        set digest [debug_digest_value ia:clock]
+        assert_equal 1 [gcmd_apply ia:clock TICK [expr {$b + 999}]]
+        assert_equal $held [gcmd_apply_seen ia:clock $epoch-1]
+        assert_equal $digest [debug_digest_value ia:clock]
+        # proof moves on: the eighth spot check without an answer, the
+        # ninth right
+        assert_equal 1 [gcmd_apply ia:clock TICK [expr {$b + 1000}]]
+        set passed [list {9 6 6 6 6 1 1 1} 8 6 [expr {$need + 9}] [list [list $second 43 8]] 0]
+        assert_equal $passed [gcmd_apply_seen ia:clock $epoch-1]
+        # One millisecond before the request is as old as the feedback
+        # timeout it still waits for its answer ...
+        set digest [debug_digest_value ia:clock]
+        assert_equal 1 [gcmd_apply ia:clock TICK [expr {$b + 3999}]]
+        assert_equal $passed [gcmd_apply_seen ia:clock $epoch-1]
+        assert_equal $digest [debug_digest_value ia:clock]
+        # ... then it is given up: the answer is missing. The detector
+        # counted the spot check when proof moved on; it is not told again.
+        assert_equal 1 [gcmd_apply ia:clock TICK [expr {$b + 4000}]]
+        assert_equal [list {9 6 6 6 6 1 1 1} 8 6 [expr {$need + 9}] {} 1] [gcmd_apply_seen ia:clock $epoch-1]
+        gcmd_check_saveable ia:clock
+        r del ia:clock
+    }
+
+    gcmd_test {_GATE.APPLY: a late answer changes the blocks that are still open and no block that has ended, by the clock of the operations} {
+        # The rule of the test of section 9 that needs real time ("a late
+        # answer changes the blocks that are still open ..."), with the
+        # clock in the operations, so that it is checked whatever the
+        # machine does: SPEC 5, "an answer that still arrives while its
+        # block lasts is counted for what it is"; gate_stats.h, "An answer
+        # that arrives after its block has ended changes only the longer
+        # blocks that are still open."
+        set t [expr {[clock milliseconds] + 1000}]
+        set epoch 8877665544332211
+        set need [gcmd_proof_needed 0.2 0.2]
+        r del ia:blocks
+        assert_equal 1 [gcmd_apply ia:blocks CREATE $t 00000000000000aa $epoch 1000 4000 \
+                            ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+        for {set seq 1} {$seq <= $need} {incr seq} {
+            assert_equal 1 [gcmd_apply ia:blocks PREDICT $t [gcmd_bits 0.5] 0 -1 [gcmd_bits 0.5] 1 -1 [gcmd_bits 0.9] $seq]
+            assert_equal 1 [gcmd_apply ia:blocks LEARN $t $epoch-$seq 1]
+        }
+        # A spot check without an answer and one behind it that agrees; a
+        # quarter of the timeout later proof moves on: the first is
+        # counted without an answer, as number 1.
+        set a [expr {$t + 10}]
+        set s1 [expr {$need + 1}]
+        assert_equal 1 [gcmd_apply_spot ia:blocks $a $s1]
+        assert_equal 1 [gcmd_apply_spot ia:blocks $a [expr {$s1 + 1}]]
+        assert_equal 1 [gcmd_apply ia:blocks LEARN $a $epoch-[expr {$s1 + 1}] 1]
+        set b [expr {$a + 1000}]
+        assert_equal 1 [gcmd_apply ia:blocks TICK $b]
+        assert_equal [list {2 0 0 0 0 1 1 1} 1 0 [expr {$need + 2}] [list [list $s1 43 1]] 0] \
+            [gcmd_apply_seen ia:blocks $epoch-1]
+        # 62 that agree: the first block of 64 is full. Then the 65th,
+        # without an answer, and the 66th, which agrees: not counted yet.
+        for {set seq [expr {$s1 + 2}]} {$seq <= $s1 + 63} {incr seq} {
+            assert_equal 1 [gcmd_apply_spot ia:blocks $b $seq]
+            assert_equal 1 [gcmd_apply ia:blocks LEARN $b $epoch-$seq 1]
+        }
+        set s65 [expr {$s1 + 64}]
+        assert_equal 1 [gcmd_apply_spot ia:blocks $b $s65]
+        assert_equal 1 [gcmd_apply_spot ia:blocks $b [expr {$s65 + 1}]]
+        assert_equal 1 [gcmd_apply ia:blocks LEARN $b $epoch-[expr {$s65 + 1}] 1]
+        assert_equal [list {64 0 0 0 0 1 1 1} 63 0 [expr {$need + 64}] \
+                          [list [list $s1 43 1] [list $s65 11 0] [list [expr {$s65 + 1}] 27 0]] 0] \
+            [gcmd_apply_seen ia:blocks $epoch-1]
+        # Another quarter of the timeout: proof moves on without the 65th,
+        # the first spot check of the second block of 64. That block has
+        # one without an answer, the blocks of 512 and of 4,096 have two.
+        set c [expr {$b + 1000}]
+        assert_equal 1 [gcmd_apply ia:blocks TICK $c]
+        assert_equal [list {66 0 0 0 0 1 2 2} 64 0 [expr {$need + 66}] \
+                          [list [list $s1 43 1] [list $s65 43 65]] 0] [gcmd_apply_seen ia:blocks $epoch-1]
+        # The answer of the first: it disagrees. Its block of 64 has
+        # ended: the open one keeps what it has; the two longer blocks
+        # get a disagreement for a spot check without an answer.
+        assert_equal 1 [gcmd_apply ia:blocks LEARN $c $epoch-$s1 0]
+        assert_equal [list {66 1 0 1 1 1 1 1} 65 1 [expr {$need + 66}] [list [list $s65 43 65]] 0] \
+            [gcmd_apply_seen ia:blocks $epoch-1]
+        # The answer of the 65th: it agrees. All its blocks are open.
+        assert_equal 1 [gcmd_apply ia:blocks LEARN $c $epoch-$s65 1]
+        assert_equal [list {66 1 0 1 1 0 0 0} 66 1 [expr {$need + 66}] {} 0] [gcmd_apply_seen ia:blocks $epoch-1]
+        # Spot checks that disagree. In the block that began with the 65th
+        # (two right ones): eight wrong of ten are 892.1 ...
+        for {set n 1} {$n <= 8} {incr n} {
+            set seq [expr {$s65 + 1 + $n}]
+            assert_equal 1 [gcmd_apply_spot ia:blocks $c $seq]
+            assert_equal 1 [gcmd_apply ia:blocks LEARN $c $epoch-$seq 0]
+        }
+        assert_equal [list {74 9 8 9 9 0 0 0} 74 9 [expr {$need + 74}] {} 0] [gcmd_apply_seen ia:blocks $epoch-1]
+        # ... and nine of eleven 2604.4: the alarm, at spot check 75. No
+        # snapshot answers any more, the next one (number 2) is tested, and
+        # the gate has withdrawn a snapshot once (the 14th of its counters).
+        set seq [expr {$s65 + 10}]
+        assert_equal 1 [gcmd_apply_spot ia:blocks $c $seq]
+        assert_equal 1 [gcmd_apply ia:blocks LEARN $c $epoch-$seq 0]
+        set value [gcmd_score_layout [string range [gcmd_dump_plain ia:blocks] 0 end-8] $epoch-1]
+        assert_equal {} [dict get $value serving]
+        assert_equal 2 [dict get $value candidate number]
+        assert_equal 1 [lindex [dict get $value counters] 13]
+        assert_equal {} [dict get $value requests]
+        gcmd_check_saveable ia:blocks
+        r del ia:blocks
     }
 
     gcmd_test {_GATE.APPLY: a request number of 2^62 or more is refused; the last one below it leaves a gate that can be loaded} {

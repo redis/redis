@@ -725,6 +725,7 @@ static void gateMissing(gate *g, const gateObs *o) {
      * arrives at all. A request that has seen an answer arrive since it
      * was asked (of a newer request, or of any other) is a lost answer,
      * whenever it is given up. */
+    if (g->blind) return; /* stopped by this very request: no run to keep */
     if (o->seq >= g->answer_mark && ++g->missing_run >= GATE_MISSING_RUN) gateBlindAlarm(g);
 }
 
@@ -860,11 +861,14 @@ void gateMaintain(gate *g, int64_t now_ms) {
     if (now_ms > g->now_ms) g->now_ms = now_ms;
     while ((o = g->oldest) != NULL && gateAge(o, g->now_ms) >= g->cfg.feedback_timeout_ms) {
         if (o->flags & GATE_OBS_PROVISIONAL) {
-            /* Already counted as an error: now it is one for good. */
+            /* Already counted as an error: now it is one for good. Proof
+             * was applied without its answer, so it is a missing answer
+             * whether or not its snapshot is still there; only a live one
+             * can add to the run that stops the gate. */
             int live = gateObsLive(g, o);
 
             gateObsUnlink(g, o);
-            if (live) gateMissing(g, o); else g->stats.dropped++;
+            if (live) gateMissing(g, o); else g->stats.missing++;
             gateObsRelease(o);
             gateDrain(g); /* an alarm may have left dead requests in the queue */
         } else if (o->flags & GATE_OBS_EVIDENCE) {

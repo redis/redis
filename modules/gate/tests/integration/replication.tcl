@@ -19,14 +19,22 @@
 #     what happened: with the operation of that command or, when the command
 #     replicates nothing by itself (an ACCEPT), as an operation of its own
 #     (TICK), and only then.
-#   * What a gate knows of its spot checks (the number each got when it was
-#     asked, the disagreements and the lost answers of the blocks its drift
-#     detector has open), how a newer snapshot compares with the answering
-#     one, and what a snapshot left to the teacher is state like any other:
-#     a replica holds it as its primary does, however it came by the gate
-#     (the stream, a full synchronization, its AOF, a file), so that the
-#     answer that stops the gate, or lets a snapshot take over, does so on
-#     every node.
+#   * The drift detector takes the spot checks in the order they were asked,
+#     each when proof gets to it (CHANGES.md, section 10): right or wrong if
+#     its answer is in, late if proof moves on without it or its time is up
+#     while it is next, and an answer that arrives after all sets a late one
+#     right. So the order in which answers arrive decides nothing: a gate
+#     stops at the same spot check whatever that order was, and on every
+#     node, each of which is told the answers in the order they arrived.
+#   * What a gate knows of its spot checks (the answers that wait for their
+#     turn, how many spot checks each detector has counted, the disagreements
+#     and the late ones of the blocks it has open, the number a spot check
+#     was counted under when proof moved on without it), how a newer
+#     snapshot compares with the answering one, and what a snapshot left to
+#     the teacher is state like any other: a replica holds it as its primary
+#     does, however it came by the gate (the stream, a full synchronization,
+#     its AOF, a file), so that the answer that stops the gate, or lets a
+#     snapshot take over, does so on every node.
 #   * After a failover Redis cannot show that nothing was lost, so a gate
 #     keeps its model, drops its proof and its waiting requests, and proves
 #     itself again by itself.
@@ -45,7 +53,10 @@
 # 4000 ms). What they assert either holds however long each step took, or is
 # asserted only after the test has checked its own clock: a step that was
 # meant to happen before a deadline and did not (a stalled machine) makes the
-# test start over with fresh gates, a few times at most.
+# test start over with fresh gates, a few times at most. (One part of a
+# longer story is left out instead, and the test says so on its output.)
+# Tests that must stay inside the grace period, a quarter of the feedback
+# timeout, use a feedback timeout of ten minutes.
 #
 # Every test ends by checking that the replicas are alive, that they sent no
 # error to their primary, and that none of them met an operation that "did
@@ -60,6 +71,11 @@
 # gate:edge)
 
 set gatemodule [file normalize modules/gate/gate.so]
+# Another build of the module (a mutant, a fix to be shown): the suite as it
+# is, against that one.
+if {[info exists ::env(GATE_TEST_MODULE)] && $::env(GATE_TEST_MODULE) ne {}} {
+    set gatemodule [file normalize $::env(GATE_TEST_MODULE)]
+}
 
 # ------------------------------------------------------------------ helpers
 
@@ -625,6 +641,13 @@ proc gr_in_time {since age} {
     expr {[clock milliseconds] - $since < $age - 5}
 }
 
+# A test in which deadlines matter could not tell, three times in a row, on
+# which side of them its commands fell. It says so and leaves it at that: a
+# machine that stalls says nothing about the gates.
+proc gr_stalled {what} {
+    puts "\[note\] the test machine stalled three times in a row: '$what' could not tell on which side of a deadline its commands fell, and was left out"
+}
+
 # SPEC.md section 5: the wealth of a threshold starts at 1 and is multiplied
 # by 1 + c alpha / (1 - alpha) for a right guess and by 1 - c for a wrong
 # one; the average over c = 0.1, 0.25, 0.5, 0.9 is what counts, and the
@@ -1057,11 +1080,13 @@ proc gr_unanswered {client key count {score 0.9}} {
 #
 # SPEC.md, section 5: "likelihood ratios for 2x and 4x the error rate (at
 # most halfway to 1), averaged, over blocks of 64, 512 and 4,096 spot checks
-# in the order they were asked; a spot check counts as right until its
-# answer says otherwise; alarm at 1,000, and at 10^9 with lost answers
-# counted as disagreements". A disagreement or a lost answer whose block has
-# ended counts only in the longer blocks that are still open (gate_stats.h,
-# CHANGES.md 9f).
+# taken in the order they were asked, each when proof gets to it; alarm at
+# 1,000, and at 10^9 with the spot checks that had no answer then counted as
+# disagreements (an answer that still arrives while its block lasts is
+# counted for what it is)". A spot check that has no answer when its turn
+# comes counts as right in the first statistic, and an answer that arrives
+# after its block has ended changes only the longer blocks that are still
+# open (gate_stats.h; CHANGES.md, section 10).
 #
 # A replica runs the code of its primary, so that the two agree says nothing
 # about whether either is right. The tests therefore keep a detector of their
@@ -1069,80 +1094,119 @@ proc gr_unanswered {client key count {score 0.9}} {
 
 set ::gr_drift_blocks {64 512 4096}
 
-# The statistic of a block, as a natural logarithm: 'asked' spot checks were
-# asked in it so far and 'against' of them count against the gate.
-proc gr_drift_stat {alpha asked against} {
+# The statistic of a block, as a natural logarithm: 'counted' spot checks
+# were counted in it so far and 'against' of them count against the gate.
+proc gr_drift_stat {alpha counted against} {
     set terms {}
     foreach times {2 4} {
         set p [expr {min($times * $alpha, (1 + $alpha) / 2.0)}]
-        lappend terms [expr {$against * log($p / $alpha) + ($asked - $against) * log((1 - $p) / (1 - $alpha))}]
+        lappend terms [expr {$against * log($p / $alpha) + ($counted - $against) * log((1 - $p) / (1 - $alpha))}]
     }
     lassign $terms a b
     set top [expr {max($a, $b)}]
     expr {$top + log((exp($a - $top) + exp($b - $top)) / 2)}
 }
 
-# 1 if that statistic has reached 'level' (1000, or 1e9 with lost answers).
-proc gr_drift_reached {alpha asked against level} {
-    set stat [gr_drift_stat $alpha $asked $against]
+# 1 if that statistic has reached 'level' (1000, or 1e9 with the spot checks
+# that had no answer).
+proc gr_drift_reached {alpha counted against level} {
+    set stat [gr_drift_stat $alpha $counted $against]
     set bar [expr {log($level)}]
     if {abs($stat - $bar) < 1e-9} {
-        fail "a block of $asked spot checks with $against against the gate (alpha $alpha) sits on the alarm level $level: this test cannot tell on which side"
+        fail "a block of $counted spot checks with $against against the gate (alpha $alpha) sits on the alarm level $level: this test cannot tell on which side"
     }
     expr {$stat >= $bar}
 }
 
-# A detector: the spot checks asked and, for each block length, the
-# disagreements and the lost answers of the block now open.
+# A detector: the spot checks counted and, for each block length, the
+# disagreements and the late ones (no answer when their turn came) of the
+# block now open.
 proc gr_detector {alpha} {
-    dict create alpha $alpha asked 0 wrong {0 0 0} lost {0 0 0}
+    dict create alpha $alpha counted 0 wrong {0 0 0} late {0 0 0}
 }
 
-# A spot check is asked. Returns its number.
-proc gr_detector_ask {var} {
-    upvar 1 $var d
-    set asked [dict get $d asked]
-    set scale 0
-    foreach length $::gr_drift_blocks {
-        if {$asked % $length == 0} {
-            # The first spot check of a block opens it.
-            foreach what {wrong lost} {
-                dict set d $what [lreplace [dict get $d $what] $scale $scale 0]
-            }
-        }
-        incr scale
-    }
-    dict incr d asked
-    return [dict get $d asked]
-}
-
-# The answer of spot check 'number' disagreed ('what' is wrong) or was given
-# up ('what' is lost). Returns quiet, worse (the disagreements of a block
-# have reached 1,000) or unchecked (only together with its lost answers:
-# 10^9).
-proc gr_detector_count {var number what} {
-    upvar 1 $var d
+# What the blocks now open say: worse (the disagreements of a block have
+# reached 1,000), unchecked (only together with its late spot checks: 10^9)
+# or quiet. Whether it got worse is asked when a disagreement was added:
+# nothing else makes that statistic grow.
+proc gr_detector_verdict {d disagreement} {
     set alpha [dict get $d alpha]
-    set asked [dict get $d asked]
+    set counted [dict get $d counted]
     set verdict quiet
     set scale -1
     foreach length $::gr_drift_blocks {
         incr scale
-        if {($number - 1) / $length != ($asked - 1) / $length} continue  ;# its block has ended
-        set counts [dict get $d $what]
-        lset counts $scale [expr {[lindex $counts $scale] + 1}]
-        dict set d $what $counts
-        set open [expr {($asked - 1) % $length + 1}]
+        set open [expr {($counted - 1) % $length + 1}]
         set wrong [lindex [dict get $d wrong] $scale]
-        set lost [lindex [dict get $d lost] $scale]
-        if {$what eq "wrong" && [gr_drift_reached $alpha $open $wrong 1000]} {
-            set verdict worse
+        set late [lindex [dict get $d late] $scale]
+        if {$wrong < 0 || $late < 0 || $wrong + $late > $open} {
+            fail "the detector of this file lost count: $d"
         }
-        if {$verdict ne "worse" && [gr_drift_reached $alpha $open [expr {$wrong + $lost}] 1e9]} {
+        if {$disagreement && [gr_drift_reached $alpha $open $wrong 1000]} {
+            return worse
+        }
+        if {[gr_drift_reached $alpha $open [expr {$wrong + $late}] 1e9]} {
             set verdict unchecked
         }
     }
     return $verdict
+}
+
+# The turn of the next spot check has come, in the order they were asked:
+# 'what' is right, wrong or late (no answer). Returns its number (1, 2, 3,
+# ...) and the verdict.
+proc gr_detector_count {var what} {
+    upvar 1 $var d
+    set counted [dict get $d counted]
+    set scale -1
+    foreach length $::gr_drift_blocks {
+        incr scale
+        if {$counted % $length == 0} {
+            # The first spot check of a block opens it.
+            foreach kind {wrong late} {
+                dict set d $kind [lreplace [dict get $d $kind] $scale $scale 0]
+            }
+        }
+    }
+    dict incr d counted
+    set number [dict get $d counted]
+    if {$what eq "right"} {
+        return [list $number quiet]
+    }
+    set counts {}
+    foreach count [dict get $d $what] {
+        lappend counts [expr {$count + 1}]
+    }
+    dict set d $what $counts
+    return [list $number [gr_detector_verdict $d [expr {$what eq "wrong"}]]]
+}
+
+# The answer of spot check 'number', which was counted late, has arrived
+# after all: in every block that is still open it becomes what it is.
+# Returns the verdict.
+proc gr_detector_answer {var number wrong} {
+    upvar 1 $var d
+    set counted [dict get $d counted]
+    if {$number < 1 || $number > $counted} {
+        fail "the detector of this file never counted a spot check number $number: $d"
+    }
+    set scale -1
+    foreach length $::gr_drift_blocks {
+        incr scale
+        if {($number - 1) / $length != ($counted - 1) / $length} continue  ;# its block has ended
+        set late [dict get $d late]
+        lset late $scale [expr {[lindex $late $scale] - 1}]
+        dict set d late $late
+        if {$wrong} {
+            set disagreements [dict get $d wrong]
+            lset disagreements $scale [expr {[lindex $disagreements $scale] + 1}]
+            dict set d wrong $disagreements
+        }
+    }
+    if {!$wrong} {
+        return quiet
+    }
+    return [gr_detector_verdict $d 1]
 }
 
 # --------------------------------- a score gate the test knows all about
@@ -1152,25 +1216,50 @@ proc gr_detector_count {var number what} {
 # tell what the dice were: ACCEPT is a request that was not drawn as a spot
 # check, AUDIT one that was (while paused: ABSTAIN without and with an id).
 # So a test can know everything GINFO shows of such a gate, whatever the
-# dice, from SPEC.md alone:
+# dice, from SPEC.md and CHANGES.md section 10 alone:
 #
-#   * a spot check gets its number in the detector when it is asked, and is
-#     reported there the moment its answer arrives: audit-samples counts the
-#     answers, audit-errors the disagreements;
-#   * proof is counted in request order (calibration-samples): an answer
-#     waits for the answers of older requests;
+#   * spot checks are counted in the order they were asked, as proof is. One
+#     whose answer is in waits for its turn behind every older one that has
+#     none. When its turn comes it is proof (calibration-samples), an
+#     answered spot check (audit-samples, audit-errors) and the next spot
+#     check of the detector, right or wrong;
+#   * a spot check without an answer that is older than the grace period (a
+#     quarter of the feedback timeout) and holds up an answer is passed
+#     over at the next write: it is proof (a wrong guess for now) and the
+#     next spot check of the detector, late. It keeps its id. If its answer
+#     arrives after all it is an answered spot check then, and the detector
+#     sets it right;
+#   * when the feedback timeout is over, the next write gives up what still
+#     waits, oldest first. A spot check whose turn had not come is counted
+#     late at that moment. Either way its answer is missing, and one that
+#     has seen no answer arrive since it was asked counts towards the 32 in
+#     a row that stop a gate;
 #   * the gate stops when the detector says so. If it got worse, a new
-#     snapshot is tested at once. If it can no longer be checked (lost
-#     answers), or 32 requests in a row ended without an answer while no
+#     snapshot is tested at once. If it can no longer be checked (late spot
+#     checks), or 32 requests in a row ended without an answer while no
 #     answer arrived at all, it takes no snapshot until an answer arrives.
-#     Either way it forgets the requests that waited.
+#     Either way it forgets the requests whose turn had not come. Those
+#     that were passed over keep their ids until they are answered or their
+#     time is up, and an answer to one of them is an answer: a gate that
+#     waited for one takes its next snapshot.
+#
+# Time does not pass in the model by itself. A test that has let the grace
+# period pass says so (gr_exact_age) and makes a write (gr_exact_write); one
+# that has let the feedback timeout pass calls gr_exact_give_up. Each of them
+# checks its own clock first: the model is right only if every step fell on
+# the side of the deadlines the test meant it to.
 #
 # The model is a dict: generation (0: it does not answer), top (the last
-# snapshot number handed out), waiting (id -> spot check number), queue (ids
-# in the order asked whose proof is not counted yet), done (answered ones
-# among them), and what GINFO counts.
+# snapshot number handed out), queue (ids in the order asked whose turn has
+# not come), correct (the answers that are in, among those), old (those
+# that are older than the grace period), passed (id -> the number the
+# detector counted it under, late), kept (ids that had been passed over when
+# the gate stopped), and what GINFO counts.
 
-array set ::gr_exact {worse 0 unchecked 0 blind 0 late 0 multi 0 script 0 unknown 0 refused 0 paused 0 reset 0}
+array set ::gr_exact {
+    worse 0 unchecked 0 blind 0 late 0 newest 0 multi 0 script 0 unknown 0 refused 0
+    paused 0 reset 0 passed 0 righted 0 kept 0
+}
 
 # The model of the score gate 'key', created just now: it tests its first
 # snapshot.
@@ -1178,8 +1267,14 @@ proc gr_exact_new {key alpha {delta 0.2}} {
     dict create key $key alpha $alpha delta $delta \
         generation 0 top 1 blind 0 paused 0 \
         samples 0 audits 0 errors 0 missing 0 revocations 0 \
-        detector [gr_detector $alpha] waiting {} queue {} done {} \
+        detector [gr_detector $alpha] queue {} correct {} old {} passed {} kept {} \
         topseq 0 mark 1 run 0
+}
+
+# The requests of the gate that wait for an answer.
+proc gr_exact_pending {m} {
+    expr {[llength [dict get $m queue]] - [dict size [dict get $m correct]] +
+          [dict size [dict get $m passed]] + [dict size [dict get $m kept]]}
 }
 
 # GINFO shows what the model says.
@@ -1200,7 +1295,7 @@ proc gr_exact_check {client var {where ""}} {
         state $state generation $generation \
         candidate [expr {$generation != 0 || $blind ? 0 : [dict get $m top]}] \
         revocations [dict get $m revocations] missing [dict get $m missing] \
-        pending [dict size [dict get $m waiting]] \
+        pending [gr_exact_pending $m] \
         audit-samples [dict get $m audits] audit-errors [dict get $m errors] \
         calibration-samples [dict get $m samples]] $where
 }
@@ -1244,37 +1339,14 @@ proc gr_exact_prove {client var} {
     dict set m audits 0
     dict set m errors 0
     dict set m detector [gr_detector [dict get $m alpha]]
-    dict set m waiting {}
-    dict set m queue {}
-    dict set m done {}
+    foreach field {queue correct old passed} {
+        dict set m $field {}
+    }
     dict set m topseq [gr_id_number $id]
     dict set m mark [expr {[dict get $m topseq] + 1}]
     dict set m run 0
     gr_exact_check $client m "after the $need right answers snapshot $top needs"
     assert_equal 0 [lindex [gr_field $client $key thresholds] 0] "the threshold of $key, proven with right answers only"
-}
-
-# One request to the gate while it answers. Returns its id if it was drawn
-# as a spot check, else an empty string.
-proc gr_exact_ask {client var score} {
-    upvar 1 $var m
-    set key [dict get $m key]
-    if {[dict get $m generation] == 0} {
-        fail "gr_exact_ask: $key does not answer"
-    }
-    set paused [dict get $m paused]
-    lassign [$client gpredict $key SCORE $score] action id
-    if {$id eq {}} {
-        assert_equal [expr {$paused ? "ABSTAIN" : "ACCEPT"}] $action "GPREDICT $key SCORE $score, without an id"
-        return {}
-    }
-    assert_equal [expr {$paused ? "ABSTAIN" : "AUDIT"}] $action "GPREDICT $key SCORE $score, with an id"
-    set d [dict get $m detector]
-    dict set m waiting $id [gr_detector_ask d]
-    dict set m detector $d
-    dict lappend m queue $id
-    dict set m topseq [gr_id_number $id]
-    return $id
 }
 
 # The gate stops answering.
@@ -1286,10 +1358,16 @@ proc gr_exact_stop {var verdict} {
     dict set m samples 0
     dict set m audits 0
     dict set m errors 0
-    # The requests that waited were proof for a snapshot that is gone.
-    dict set m waiting {}
-    dict set m queue {}
-    dict set m done {}
+    # The requests whose turn had not come were proof for a snapshot that is
+    # gone: forgotten. Those that were passed over keep their ids.
+    foreach field {queue correct old} {
+        dict set m $field {}
+    }
+    foreach id [dict keys [dict get $m passed]] {
+        dict set m kept $id 1
+        incr ::gr_exact(kept)
+    }
+    dict set m passed {}
     dict set m run 0
     if {$verdict eq "worse"} {
         dict incr m top
@@ -1306,7 +1384,7 @@ proc gr_exact_reset {var} {
     foreach field {generation samples audits errors missing revocations blind run} {
         dict set m $field 0
     }
-    foreach field {waiting queue done} {
+    foreach field {queue correct old passed kept} {
         dict set m $field {}
     }
     dict incr m top
@@ -1322,51 +1400,147 @@ proc gr_exact_recover {var} {
     foreach field {generation samples audits errors blind run} {
         dict set m $field 0
     }
-    foreach field {waiting queue done} {
+    foreach field {queue correct old passed kept} {
         dict set m $field {}
     }
     dict incr m top
 }
 
-# What the answer of request 'id' does. Returns what GLEARN must reply (1 if
-# the answer is used) and the verdict of the detector.
-proc gr_exact_settle {var id correct} {
+# The turn of the next spot check has come: 'what' is right, wrong or late.
+# Returns its number in the detector and the verdict.
+proc gr_exact_count {var what} {
     upvar 1 $var m
-    if {![dict exists $m waiting $id]} {
-        return {0 quiet}
+    set d [dict get $m detector]
+    set counted [gr_detector_count d $what]
+    dict set m detector $d
+    return $counted
+}
+
+# What the gate does at the end of every write, and at the beginning: the
+# spot checks whose answers are in are counted as far as their turn has
+# come, and (unless 'pass' is 0) one without an answer that is older than
+# the grace period and holds up an answer is passed over. Returns the verdict
+# of the detector; if it is not quiet the gate has stopped.
+proc gr_exact_settle {var {pass 1}} {
+    upvar 1 $var m
+    while 1 {
+        set queue [dict get $m queue]
+        if {[llength $queue] == 0} {
+            return quiet
+        }
+        set id [lindex $queue 0]
+        if {[dict exists $m correct $id]} {
+            set correct [dict get $m correct $id]
+            dict unset m correct $id
+            dict incr m audits
+            if {!$correct} {
+                dict incr m errors
+            }
+            set what [expr {$correct ? "right" : "wrong"}]
+        } elseif {$pass && [dict exists $m old $id] && [dict size [dict get $m correct]] > 0} {
+            set what late
+            incr ::gr_exact(passed)
+        } else {
+            return quiet
+        }
+        dict set m queue [lrange $queue 1 end]
+        dict unset m old $id
+        dict incr m samples
+        lassign [gr_exact_count m $what] number verdict
+        if {$what eq "late"} {
+            dict set m passed $id $number
+        }
+        if {$verdict ne "quiet"} {
+            gr_exact_stop m $verdict
+            return $verdict
+        }
     }
-    set number [dict get $m waiting $id]
-    dict unset m waiting $id
-    # An answer has arrived: every request asked so far has seen one.
+}
+
+# An answer was used: every request asked so far has seen one arrive, and a
+# gate that waited for an answer takes its next snapshot.
+proc gr_exact_heard {var} {
+    upvar 1 $var m
     dict set m mark [expr {[dict get $m topseq] + 1}]
     dict set m run 0
-    dict incr m audits
-    set verdict quiet
-    if {!$correct} {
-        dict incr m errors
+    if {[dict get $m blind]} {
+        dict set m blind 0
+        dict incr m top
+    }
+}
+
+# What the answer of request 'id' does. Returns what GLEARN must reply (1 if
+# the answer is used) and the verdict of the detector.
+proc gr_exact_learn {var id correct} {
+    upvar 1 $var m
+    # Every write begins with what is due.
+    set due [gr_exact_settle m]
+    if {[dict exists $m kept $id]} {
+        # The gate stopped after proof had moved on without this request.
+        # Nothing is left to set right, but it is an answer.
+        dict unset m kept $id
+        gr_exact_heard m
+        return [list 1 $due]
+    }
+    if {[dict exists $m passed $id]} {
+        # Proof moved on without it: it is an answered spot check now, and
+        # the detector sets it right.
+        set number [dict get $m passed $id]
+        dict unset m passed $id
+        gr_exact_heard m
+        dict incr m audits
+        if {!$correct} {
+            dict incr m errors
+        }
+        incr ::gr_exact(righted)
         set d [dict get $m detector]
-        set verdict [gr_detector_count d $number wrong]
+        set verdict [gr_detector_answer d $number [expr {!$correct}]]
         dict set m detector $d
+        if {$verdict ne "quiet"} {
+            gr_exact_stop m $verdict
+            return [list 1 $verdict]
+        }
+        return [list 1 [gr_exact_settle m]]
     }
-    if {$verdict ne "quiet"} {
-        gr_exact_stop m $verdict
-        return [list 1 $verdict]
+    if {[lsearch -exact [dict get $m queue] $id] >= 0 && ![dict exists $m correct $id]} {
+        # It waits for its turn.
+        dict set m correct $id $correct
+        gr_exact_heard m
+        return [list 1 [gr_exact_settle m]]
     }
-    dict set m done $id 1
-    set queue [dict get $m queue]
-    while {[llength $queue] > 0 && [dict exists $m done [lindex $queue 0]]} {
-        dict unset m done [lindex $queue 0]
-        set queue [lrange $queue 1 end]
-        dict incr m samples
+    return [list 0 $due]
+}
+
+# One request to the gate while it answers. Returns its id if it was drawn
+# as a spot check, else an empty string.
+proc gr_exact_ask {client var score} {
+    upvar 1 $var m
+    set key [dict get $m key]
+    if {[dict get $m generation] == 0} {
+        fail "gr_exact_ask: $key does not answer"
     }
-    dict set m queue $queue
-    return {1 quiet}
+    # Every write begins with what is due. (If that stops the gate, a write
+    # that asks nothing finds it instead.)
+    if {[gr_exact_settle m] ne "quiet"} {
+        assert_equal OK [$client [expr {[dict get $m paused] ? "gpause" : "gresume"}] $key]
+        return {}
+    }
+    set paused [dict get $m paused]
+    lassign [$client gpredict $key SCORE $score] action id
+    if {$id eq {}} {
+        assert_equal [expr {$paused ? "ABSTAIN" : "ACCEPT"}] $action "GPREDICT $key SCORE $score, without an id"
+        return {}
+    }
+    assert_equal [expr {$paused ? "ABSTAIN" : "AUDIT"}] $action "GPREDICT $key SCORE $score, with an id"
+    dict lappend m queue $id
+    dict set m topseq [gr_id_number $id]
+    return $id
 }
 
 # Send the answer of request 'id'. Returns the verdict of the detector.
 proc gr_exact_answer {client var id correct} {
     upvar 1 $var m
-    lassign [gr_exact_settle m $id $correct] used verdict
+    lassign [gr_exact_learn m $id $correct] used verdict
     assert_equal $used [$client glearn [dict get $m key] $id CORRECT $correct] "GLEARN [dict get $m key] $id CORRECT $correct"
     return $verdict
 }
@@ -1380,12 +1554,8 @@ set ::gr_answers_script {
 }
 
 # Send several answers ({id correct ...}) at once: in one transaction ('how'
-# is multi) or in one script. Returns the verdicts. With 'late' set, proof
-# may have moved on without some of these answers: a gate that stops in the
-# middle of them forgets the requests that still waited for their turn, but
-# not those its proof had moved on without (they keep a valid id until their
-# time is up), so what it replies to the rest is not known here.
-proc gr_exact_batch {client var answers how {late 0}} {
+# is multi) or in one script. Returns the verdicts.
+proc gr_exact_batch {client var answers how} {
     upvar 1 $var m
     set key [dict get $m key]
     if {$how eq "script"} {
@@ -1400,13 +1570,7 @@ proc gr_exact_batch {client var answers how {late 0}} {
     set expected {}
     set verdicts {}
     foreach {id correct} $answers {
-        if {$late && [dict get $m generation] == 0} {
-            set used [lindex $replies [llength $expected]]
-            assert {$used in {0 1}}
-            lappend expected $used
-            continue
-        }
-        lassign [gr_exact_settle m $id $correct] used verdict
+        lassign [gr_exact_learn m $id $correct] used verdict
         lappend expected $used
         lappend verdicts $verdict
     }
@@ -1414,60 +1578,123 @@ proc gr_exact_batch {client var answers how {late 0}} {
     return $verdicts
 }
 
+# Time has passed (the caller has waited): every request that waits is older
+# than the grace period now. Nothing happens before the next write.
+proc gr_exact_age {var} {
+    upvar 1 $var m
+    foreach id [dict get $m queue] {
+        dict set m old $id 1
+    }
+}
+
+# A write that asks nothing and answers nothing (GRESUME): it finds what is
+# due. Returns the verdict of the detector.
+proc gr_exact_write {client var} {
+    upvar 1 $var m
+    assert_equal OK [$client gresume [dict get $m key]]
+    dict set m paused 0
+    return [gr_exact_settle m]
+}
+
+# A request that was proof is given up for good: its answer is missing. One
+# that has seen no answer arrive since it was asked counts towards the 32 in
+# a row that stop a gate, unless the gate has just stopped because it can no
+# longer be checked (a blind gate keeps no run). Returns quiet or blind.
+proc gr_exact_missing {var number} {
+    upvar 1 $var m
+    dict incr m missing
+    if {[dict get $m blind]} {
+        return quiet
+    }
+    if {$number < [dict get $m mark]} {
+        return quiet
+    }
+    dict incr m run
+    if {[dict get $m run] < 32} {
+        return quiet
+    }
+    if {[dict get $m generation] != 0} {
+        gr_exact_stop m blind
+    } else {
+        dict set m blind 1
+        dict set m run 0
+    }
+    return blind
+}
+
 # Every request that still waits has waited longer than the feedback timeout
-# of the gate, and no write found out yet. This one does (GRESUME): the
-# requests are given up, oldest first. Each is missing, and a lost spot
-# check is reported to the detector; one that has seen no answer arrive
-# since it was asked also counts towards the 32 in a row that stop a gate.
-# Returns quiet, unchecked or blind.
+# of the gate, and no write found out yet. This one does (GRESUME): they are
+# given up, oldest first. A spot check whose turn had not come is counted
+# late now, and its answer is missing; so is that of one that had been
+# passed over, whether or not the snapshot it was asked of still answers
+# (only if it does can the request add to the 32 in a row). Returns the
+# first verdict that is not quiet: unchecked, blind or (an answer that got
+# its turn) worse.
 proc gr_exact_give_up {client var} {
     upvar 1 $var m
     assert_equal OK [$client gresume [dict get $m key]]
     dict set m paused 0
-    set verdict quiet
-    foreach id [dict get $m queue] {
-        dict incr m samples
-        if {[dict exists $m done $id]} continue  ;# answered: counted in its turn
-        set number [dict get $m waiting $id]
-        dict unset m waiting $id
-        dict incr m missing
-        if {[gr_id_number $id] >= [dict get $m mark]} {
-            dict incr m run
-            if {[dict get $m run] >= 32} {
-                set verdict blind
-                break
+    set waiting {}
+    foreach id [concat [dict get $m queue] [dict keys [dict get $m passed]] [dict keys [dict get $m kept]]] {
+        lappend waiting [list [gr_id_number $id] $id]
+    }
+    set first quiet
+    foreach entry [lsort -integer -index 0 $waiting] {
+        lassign $entry number id
+        set verdict quiet
+        if {[dict exists $m kept $id]} {
+            # No longer proof for anything, but it was counted as proof
+            # without its answer: a missing answer, and no part of a run.
+            dict unset m kept $id
+            dict incr m missing
+        } elseif {[dict exists $m passed $id]} {
+            dict unset m passed $id
+            set verdict [gr_exact_missing m $number]
+        } elseif {[lindex [dict get $m queue] 0] eq $id && ![dict exists $m correct $id]} {
+            dict set m queue [lrange [dict get $m queue] 1 end]
+            dict unset m old $id
+            dict incr m samples
+            lassign [gr_exact_count m late] spot verdict
+            if {$verdict ne "quiet"} {
+                gr_exact_stop m $verdict
+            }
+            set missed [gr_exact_missing m $number]
+            if {$verdict eq "quiet"} {
+                set verdict $missed
             }
         }
-        set d [dict get $m detector]
-        set verdict [gr_detector_count d $number lost]
-        dict set m detector $d
-        if {$verdict ne "quiet"} break
+        # (An answered one is counted when its turn comes, just below, or
+        # was forgotten with the snapshot it was proof for.)
+        if {$verdict eq "quiet"} {
+            set verdict [gr_exact_settle m 0]
+        }
+        if {$first eq "quiet"} {
+            set first $verdict
+        }
     }
-    if {$verdict ne "quiet"} {
-        # What still waited is forgotten, not missed.
-        gr_exact_stop m $verdict
-    } else {
-        dict set m queue {}
-        dict set m done {}
-    }
-    return $verdict
+    return $first
 }
 
 # One phase of a workload on such a gate, 'nops' steps. The teacher
 # disagrees with 'wrong' percent of the spot checks. It answers some at
 # once and holds the others back ('heldvar': {id correct ...}), to send them
-# later one by one, or several in one transaction or one script, in no
-# order. When the gate stops, what the teacher still holds is for requests
-# the gate has forgotten; then the gate is proven again.
+# later one by one, several in one transaction or one script, in no order,
+# or all of them newest first. When the gate stops, what the teacher still
+# holds is sent all the same, and then the gate is proven again.
 proc gr_exact_workload {client var heldvar nops wrong} {
     upvar 1 $var m $heldvar held
     set key [dict get $m key]
     for {set op 0} {$op < $nops} {incr op} {
         if {[dict get $m generation] == 0} {
             gr_exact_check $client m "after the gate stopped"
+            # For requests the gate has forgotten, unless they had been
+            # passed over: the model knows which.
             foreach {id correct} $held {
-                assert_equal 0 [$client glearn $key $id CORRECT $correct] "GLEARN $key $id, for a request the gate has forgotten"
-                incr ::gr_exact(refused)
+                lassign [gr_exact_learn m $id $correct] used verdict
+                assert_equal $used [$client glearn $key $id CORRECT $correct] "GLEARN $key $id, for a request of a gate that has stopped"
+                if {!$used} {
+                    incr ::gr_exact(refused)
+                }
             }
             set held {}
             gr_exact_prove $client m
@@ -1475,7 +1702,7 @@ proc gr_exact_workload {client var heldvar nops wrong} {
         }
         set dice [gr_rand 100]
         set waiting [expr {[llength $held] / 2}]
-        if {$dice < 58} {
+        if {$dice < 56} {
             set id [gr_exact_ask $client m [expr {[gr_rand 101] / 100.0}]]
             if {$id eq {}} continue
             set correct [expr {[gr_rand 100] >= $wrong}]
@@ -1484,26 +1711,36 @@ proc gr_exact_workload {client var heldvar nops wrong} {
             } else {
                 lappend held $id $correct
             }
-        } elseif {$dice < 72} {
+        } elseif {$dice < 66} {
             # One of the answers the teacher held back, any of them. (It
             # keeps a few to itself for a while.)
-            if {$waiting == 0 || ($waiting < 8 && [gr_rand 3] != 0)} continue
+            if {$waiting == 0 || ($waiting < 6 && [gr_rand 3] != 0)} continue
             set i [expr {2 * [gr_rand $waiting]}]
             lassign [lrange $held $i [expr {$i + 1}]] id correct
             set held [lreplace $held $i [expr {$i + 1}]]
             gr_exact_answer $client m $id $correct
             incr ::gr_exact(late)
-        } elseif {$dice < 84} {
-            # Several of them at once, in no order.
-            if {$waiting < 8} continue
-            set answers {}
-            for {set n [expr {2 + [gr_rand 6]}]} {$n > 0 && [llength $held] > 0} {incr n -1} {
-                set i [expr {2 * [gr_rand [expr {[llength $held] / 2}]]}]
-                lappend answers {*}[lrange $held $i [expr {$i + 1}]]
-                set held [lreplace $held $i [expr {$i + 1}]]
+        } elseif {$dice < 80} {
+            # Several of them at once, in no order (in one transaction or
+            # in one script); or all of them one after the other, newest
+            # first: each waits for the one before it, and the oldest lets
+            # them all through.
+            if {$waiting < 3} continue
+            set how [lindex {multi script newest} [gr_rand 3]]
+            if {$how eq "newest"} {
+                foreach {correct id} [lreverse $held] {
+                    gr_exact_answer $client m $id $correct
+                }
+                set held {}
+            } else {
+                set answers {}
+                for {set n [expr {2 + [gr_rand 4]}]} {$n > 0 && [llength $held] > 0} {incr n -1} {
+                    set i [expr {2 * [gr_rand [expr {[llength $held] / 2}]]}]
+                    lappend answers {*}[lrange $held $i [expr {$i + 1}]]
+                    set held [lreplace $held $i [expr {$i + 1}]]
+                }
+                gr_exact_batch $client m $answers $how
             }
-            set how [lindex {multi script} [gr_rand 2]]
-            gr_exact_batch $client m $answers $how
             incr ::gr_exact($how)
         } elseif {$dice < 89} {
             # An answer for a request that never was, or was another gate's.
@@ -1609,20 +1846,74 @@ proc gr_defer_requests {client key from count} {
 # ------------------------------------- one story for every way to get a gate
 #
 # Gates in the middle of something that only comes out right if a node holds
-# all of their state, and that comes out the same whatever the dice:
+# all of their state, and that comes out the same whatever the dice. The
+# numbers are those of SPEC.md section 5 (worked out in exact arithmetic,
+# and again by the detector of this file where the story is told):
 #
-#   worse   40 spot checks asked in the first block; 10 agreed and 3
-#           disagreed. Then the last 8 of them disagree, and 8 of the others
-#           in no order: nothing, there is no restart inside a block and 19
-#           of 40 make 901. The 20th disagreement stops the gate (3,325).
-#   block   72 spot checks asked: the first block of 64 has ended. Its
-#           spot checks 1 to 6 disagree, then 65 to 71: nothing, the first
-#           six count in the longer blocks only and 7 of the 8 in the open
-#           block make 594.75. The 72nd makes 8 of 8: 3,408.5.
-#   lost    12 spot checks in a row given up. Then 8 more: the 20th lost
-#           spot check of the block stops the gate (19 make 0.58 x 10^9, 20
-#           make 1.74 x 10^9), which keeps what it learned and waits for an
-#           answer.
+#   order   40 spot checks asked in the first block. The first 13 are
+#           answered as they were asked: 10 agree, 3 disagree. The teacher
+#           also disagrees with the next ten (14 to 23) and agrees with the
+#           last 17, and its answers arrive newest first: 40 down to 24,
+#           then 22 down to 15. In the middle all of them wait for the 14th,
+#           and none is counted. Then the 14th arrives: nine spot checks get
+#           their turn, and 12 disagreements among 22 make 374.8. The 23rd
+#           is the 13th disagreement in the order asked: 1,009.1, the gate
+#           stops and forgets the 17 answers that waited behind it. (Counted
+#           as they arrived, or with every spot check asked counted as right
+#           until its answer said otherwise, the 13 disagreements would be
+#           13 among 40: 1.7.)
+#   block   72 spot checks asked. 1 to 6 disagree (396.5), 7 to 58 agree, 59
+#           to 64 disagree: the first block of 64 ends with 12 disagreements
+#           and nothing has happened. 65 to 68 disagree: in the middle the
+#           second block is open with 4 of 4 (48.5). Then the answer of the
+#           70th, which waits for the 69th; the 69th (6 of 6 in the open
+#           block: 396.5; 18 of 70 in the block of 512: 0.04); and the 71st
+#           stops the gate, 7 of 7: 1,157.5. Twelve disagreements in a row
+#           (59 to 70) stopped nothing, because a block ended among them.
+#   late    19 spot checks without an answer, a 20th that is answered at
+#           once, three more without. A quarter of the feedback timeout
+#           later proof moves on without the 19 (they hold up an answer),
+#           and the detector counts them as late: 0.58 x 10^9, one short of
+#           the alarm. The three wait: they hold up nothing. In the middle
+#           19 requests have been passed over and still wait for their
+#           answers. Then two of those arrive after all, the 19th (right)
+#           and the first (wrong): each is taken back out, 17 late and one
+#           disagreement are left. A 24th spot check is answered at once:
+#           now the three hold up an answer, and proof moves on without
+#           them. The 21st and the 22nd make 0.15 and 0.44 x 10^9, the 23rd
+#           1.31 x 10^9: the gate can no longer be checked and stops, at
+#           that moment and not a feedback timeout later. (Had the two late
+#           answers not been taken out, the 22nd would have stopped it; had
+#           the late ones been forgotten, nothing would.) It keeps what it
+#           learned and waits for an answer; the 20 requests its proof had
+#           moved on without keep their ids, and the answer of one of them
+#           is that answer.
+#   tardy   10 spot checks without an answer and an 11th that is answered at
+#           once; proof moves on without the ten. Then their answers arrive
+#           after all, and disagree. Each is set right in the block, which
+#           is still open: 8 disagreements among 11 make 464.1, the 9th
+#           2,604.4. The gate got worse and starts over. The tenth request
+#           still waits, and its answer is used: nothing is left to set
+#           right.
+#   ended   8 spot checks without an answer, 57 that are answered at once
+#           (and agree), 2 more without. Proof moves on without the eight:
+#           in the middle the first block of 64 has ended, with 8 late
+#           spot checks in it, and the second holds one. Then a 68th is
+#           answered at once, and disagrees: proof moves on without the
+#           two before it. The answers of the eight arrive after all, and
+#           disagree: their block has ended, so they count in the longer
+#           blocks only (9 disagreements among 68: nothing), and the open
+#           block still holds a disagreement and 2 late ones among 4. Five
+#           more disagreements: 6 among 9 make 59.1, and the gate goes on.
+#           (Had the eight been set right in the block that is open, the
+#           last of the five would have stopped it: 8 among 9.) Then the
+#           answers of the two arrive, and disagree: their block is open.
+#           The first makes 7 among 9 (309.4), the second 8: 1,736.25, and
+#           the gate stops.
+#   lost    12 spot checks in a row given up, each counted as late when its
+#           time was up. Then 8 more: the 20th late spot check of the block
+#           stops the gate (19 make 0.58 x 10^9, 20 make 1.74 x 10^9), which
+#           keeps what it learned and waits for an answer.
 #   run     20 requests in a row given up while no answer arrived. Then 12
 #           more: the 32nd stops the gate.
 #   mark    20 requests without an answer, one that is answered, 12 without:
@@ -1636,8 +1927,8 @@ proc gr_defer_requests {client key from count} {
 #           answer more: it is dropped after 880 pieces of proof, not one
 #           earlier (10 x 44 x 2 labels: SPEC.md section 5). Then the
 #           teacher calls 'spam' whatever the answering snapshot takes for
-#           'ham'. Each label has a detector of its own, and 439 spot
-#           checks of 'ham' were asked so far: 55 of them have opened a
+#           'ham'. Each label has a detector of its own, and that of 'ham'
+#           has counted 439 spot checks so far: 55 of them have opened a
 #           block of 64, in which the 9 disagreements that still fit stop
 #           nothing. The next block is stopped by its 7th: the 16th
 #           disagreement in all. The classifier forgets what it learned.
@@ -1659,23 +1950,41 @@ proc gr_defer_requests {client key from count} {
 # gr_story_begin takes the gates to the middle, gr_story_end from there to
 # the end: on a primary whose replicas were there all along, reloaded
 # meanwhile, attached in between, or promoted.
+#
+# 'order' and 'block' have a feedback timeout of ten minutes: everything
+# happens inside the grace period. 'late', 'tardy' and 'ended' have one of
+# four seconds: proof moves on after one second, and their part of the end
+# must be over before the four have passed. The story checks its own clock: on a
+# machine that stalled for seconds that part is left out, and the test says
+# so on its output.
 
 proc gr_story_keys {p} {
     set keys {}
-    foreach name {worse block lost run mark clear keep swap defer} {
+    foreach name {order block late tardy ended lost run mark clear keep swap defer} {
         lappend keys $p:$name
     }
     return $keys
 }
 
+# The part of a story about spot checks that proof has moved on without was
+# left out.
+proc gr_story_left_out {p where} {
+    puts "\[note\] the test machine stalled for seconds ($where): the late answers of the story '$p' are left out"
+}
+
 proc gr_story_begin {client p} {
     set timeout 300
+    set patience 4000
     set need [gr_right_answers 0.2 0.2 1 1]
-    set story [dict create p $p timeout $timeout]
+    set story [dict create p $p timeout $timeout patience $patience]
 
     $client config set gate.feedback-timeout 600000
-    assert_equal OK [$client gcreate $p:worse ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+    assert_equal OK [$client gcreate $p:order ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
     assert_equal OK [$client gcreate $p:block ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+    $client config set gate.feedback-timeout $patience
+    assert_equal OK [$client gcreate $p:late ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+    assert_equal OK [$client gcreate $p:tardy ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+    assert_equal OK [$client gcreate $p:ended ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
     $client config set gate.feedback-timeout $timeout
     assert_equal OK [$client gcreate $p:lost ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
     assert_equal OK [$client gcreate $p:run ALPHA 0.2 DELTA 0.2 SCORE]
@@ -1683,22 +1992,51 @@ proc gr_story_begin {client p} {
     assert_equal OK [$client gcreate $p:clear ALPHA 0.2 DELTA 0.2 SCORE]
     $client config set gate.feedback-timeout 600000
 
-    gr_right_requests $client $p:worse $need
-    set spots [gr_spot_checks $client $p:worse 40]
+    # order: 1 to 13 as they were asked, then 40 down to 24 and 22 down to
+    # 15. The 14th and the 23rd have no answer yet.
+    gr_right_requests $client $p:order $need
+    set spots [gr_spot_checks $client $p:order 40]
     foreach id [lrange $spots 0 9] {
-        assert_equal 1 [$client glearn $p:worse $id CORRECT 1]
+        assert_equal 1 [$client glearn $p:order $id CORRECT 1]
     }
     foreach id [lrange $spots 10 12] {
-        assert_equal 1 [$client glearn $p:worse $id CORRECT 0]
+        assert_equal 1 [$client glearn $p:order $id CORRECT 0]
     }
-    dict set story worse [lrange $spots 13 end]
+    foreach id [lreverse [lrange $spots 23 39]] {
+        assert_equal 1 [$client glearn $p:order $id CORRECT 1]
+    }
+    foreach id [lreverse [lrange $spots 14 21]] {
+        assert_equal 1 [$client glearn $p:order $id CORRECT 0]
+    }
+    dict set story order [list [lindex $spots 13] [lindex $spots 22] [lindex $spots 39]]
 
+    # block: 1 to 68 as they were asked. 69 to 72 have no answer yet.
     gr_right_requests $client $p:block $need
     set spots [gr_spot_checks $client $p:block 72]
-    foreach id [lrange $spots 0 5] {
-        assert_equal 1 [$client glearn $p:block $id CORRECT 0]
+    set n 0
+    foreach id [lrange $spots 0 67] {
+        incr n
+        assert_equal 1 [$client glearn $p:block $id CORRECT [expr {$n > 6 && $n < 59}]]
     }
-    dict set story block [lrange $spots 64 end]
+    dict set story block [lrange $spots 68 end]
+
+    # late, tardy and ended: the spot checks that proof will move on
+    # without.
+    gr_right_requests $client $p:late $need
+    gr_right_requests $client $p:tardy $need
+    gr_right_requests $client $p:ended $need
+    dict set story late_t0 [clock milliseconds]
+    set passed [gr_spot_checks $client $p:late 19]
+    assert_equal 1 [$client glearn $p:late [lindex [gr_spot_checks $client $p:late 1] 0] CORRECT 1]
+    dict set story late [list $passed [gr_spot_checks $client $p:late 3]]
+    dict set story tardy [gr_spot_checks $client $p:tardy 10]
+    assert_equal 1 [$client glearn $p:tardy [lindex [gr_spot_checks $client $p:tardy 1] 0] CORRECT 1]
+    set passed [gr_spot_checks $client $p:ended 8]
+    for {set n 0} {$n < 57} {incr n} {
+        assert_equal 1 [$client glearn $p:ended [lindex [gr_spot_checks $client $p:ended 1] 0] CORRECT 1]
+    }
+    dict set story ended [list $passed [gr_spot_checks $client $p:ended 2]]
+    set late_t1 [clock milliseconds]
 
     # The requests that will have been given up by the time this returns.
     gr_right_requests $client $p:lost $need
@@ -1736,14 +2074,32 @@ proc gr_story_begin {client p} {
     assert_equal OK [$client gresume $p:run]
     assert_equal OK [$client gresume $p:clear]
     gr_right_requests $client $p:clear 1
+
+    # A quarter of their feedback timeout after the spot checks of late,
+    # tardy and ended were asked, a write finds that proof has to move on.
+    gr_wait_age $late_t1 [expr {$patience / 4}]
+    assert_equal OK [$client gresume $p:late]
+    assert_equal OK [$client gresume $p:tardy]
+    assert_equal OK [$client gresume $p:ended]
+    dict set story late_ok [gr_in_time [dict get $story late_t0] $patience]
+    if {![dict get $story late_ok]} {
+        gr_story_left_out $p "before proof moved on"
+    }
     return $story
 }
 
 # What every node must show of the gates of a story in the middle.
 proc gr_story_middle {primary replicas story} {
     set p [dict get $story p]
-    gr_expect $primary $replicas $p:worse {state ACTIVE generation 1 audit-samples 13 audit-errors 3 pending 27 calibration-samples 48} "$p in the middle"
-    gr_expect $primary $replicas $p:block {state ACTIVE generation 1 audit-samples 6 audit-errors 6 pending 66} "$p in the middle"
+    gr_expect $primary $replicas $p:order {state ACTIVE generation 1 audit-samples 13 audit-errors 3 pending 2 calibration-samples 48 revocations 0} "$p in the middle"
+    gr_expect $primary $replicas $p:block {state ACTIVE generation 1 audit-samples 68 audit-errors 16 pending 4 calibration-samples 103 revocations 0} "$p in the middle"
+    if {[dict get $story late_ok]} {
+        # 19 passed over and one right; three wait for their turn.
+        gr_expect $primary $replicas $p:late {state ACTIVE generation 1 audit-samples 1 audit-errors 0 pending 22 missing 0 calibration-samples 55 revocations 0} "$p in the middle"
+        gr_expect $primary $replicas $p:tardy {state ACTIVE generation 1 audit-samples 1 audit-errors 0 pending 10 missing 0 calibration-samples 46 revocations 0} "$p in the middle"
+        # 8 passed over and 57 right: the first block of 64 has ended.
+        gr_expect $primary $replicas $p:ended {state ACTIVE generation 1 audit-samples 57 audit-errors 0 pending 10 missing 0 calibration-samples 100 revocations 0} "$p in the middle"
+    }
     gr_expect $primary $replicas $p:lost {state ACTIVE generation 1 missing 12 pending 0 revocations 0} "$p in the middle"
     gr_expect $primary $replicas $p:run {state CALIBRATING candidate 1 missing 20 pending 0 calibration-samples 20} "$p in the middle"
     gr_expect $primary $replicas $p:clear {state CALIBRATING candidate 1 missing 31 pending 0 calibration-samples 32} "$p in the middle"
@@ -1755,9 +2111,136 @@ proc gr_story_middle {primary replicas story} {
     gr_phase $primary $replicas [gr_story_keys $p] "$p in the middle"
 }
 
+# The end of late and tardy: answers that arrive after proof has moved on
+# without them.
+proc gr_story_late_answers {primary replicas story} {
+    set p [dict get $story p]
+    lassign [dict get $story late] passed waiting
+    # The detector of this file tells the story as the comment above does.
+    set detector [gr_detector 0.2]
+    for {set n 1} {$n <= 19} {incr n} {
+        assert_equal [list $n quiet] [gr_detector_count detector late]
+    }
+    assert_equal {20 quiet} [gr_detector_count detector right]
+    assert_equal quiet [gr_detector_answer detector 19 0]
+    assert_equal quiet [gr_detector_answer detector 1 1]
+    assert_equal {21 quiet} [gr_detector_count detector late]
+    assert_equal {22 quiet} [gr_detector_count detector late]
+    assert_equal {23 unchecked} [gr_detector_count detector late]
+
+    assert_equal 1 [$primary glearn $p:late [lindex $passed 18] CORRECT 1] "GLEARN $p:late, the 19th spot check, after proof had moved on without it"
+    assert_equal 1 [$primary glearn $p:late [lindex $passed 0] CORRECT 0] "GLEARN $p:late, the first spot check, after proof had moved on without it"
+    gr_expect $primary $replicas $p:late {state ACTIVE generation 1 audit-samples 3 audit-errors 1 pending 20 missing 0 calibration-samples 55 revocations 0} \
+        "two late answers, one of them a disagreement"
+    # The 24th: once its answer is in, the three before it hold up an answer.
+    set last [lindex [gr_spot_checks $primary $p:late 1] 0]
+    gr_expect $primary $replicas $p:late {state ACTIVE generation 1 audit-samples 3 audit-errors 1 pending 21 missing 0 calibration-samples 55 revocations 0} \
+        "a spot check behind three older ones that have no answer"
+    assert_equal 1 [$primary glearn $p:late $last CORRECT 1]
+    # Nothing was given up: the gate stops the moment proof moves on.
+    gr_expect $primary $replicas $p:late {state COLD generation 0 candidate 0 audit-samples 0 audit-errors 0 pending 20 missing 0 calibration-samples 0 revocations 1} \
+        "the 23rd spot check: 17 late, a disagreement, and the third of three more that proof moved on without"
+    assert_equal 0 [$primary glearn $p:late $last CORRECT 1] "GLEARN $p:late, an answer that was used already"
+    # A request that was passed over keeps its id. Its answer is used, and
+    # the gate, which waited for an answer, is tested again.
+    assert_equal 1 [$primary glearn $p:late [lindex $passed 1] CORRECT 0] "GLEARN $p:late, a request its proof had moved on without, after the gate has stopped"
+    gr_expect $primary $replicas $p:late {state CALIBRATING generation 0 candidate 2 pending 19 missing 0 revocations 1} \
+        "an answer for a gate that had stopped"
+
+    # tardy: the answers of the ten arrive after all, in no order, and
+    # disagree. (The ten are the spot checks 1 to 10 of the detector.)
+    set ids [dict get $story tardy]
+    set detector [gr_detector 0.2]
+    for {set n 1} {$n <= 10} {incr n} {
+        assert_equal [list $n quiet] [gr_detector_count detector late]
+    }
+    assert_equal {11 quiet} [gr_detector_count detector right]
+    set order [gr_shuffle {0 1 2 3 4 5 6 7 8 9}]
+    foreach i [lrange $order 0 7] {
+        assert_equal quiet [gr_detector_answer detector [expr {$i + 1}] 1]
+        assert_equal 1 [$primary glearn $p:tardy [lindex $ids $i] CORRECT 0] "GLEARN $p:tardy, a spot check its proof had moved on without"
+    }
+    gr_expect $primary $replicas $p:tardy {state ACTIVE generation 1 audit-samples 9 audit-errors 8 pending 2 missing 0 calibration-samples 46 revocations 0} \
+        "8 late answers that disagree, among 11 spot checks"
+    set i [lindex $order 8]
+    assert_equal worse [gr_detector_answer detector [expr {$i + 1}] 1]
+    assert_equal 1 [$primary glearn $p:tardy [lindex $ids $i] CORRECT 0]
+    gr_expect $primary $replicas $p:tardy {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 1 missing 0 revocations 1} \
+        "the 9th late answer that disagrees"
+    assert_equal 1 [$primary glearn $p:tardy [lindex $ids [lindex $order 9]] CORRECT 0] "GLEARN $p:tardy, a request its proof had moved on without, after the gate has stopped"
+    gr_expect $primary $replicas $p:tardy {state CALIBRATING generation 0 candidate 2 pending 0 missing 0 revocations 1} \
+        "the tenth late answer, for a snapshot that is gone"
+
+    # ended: answers that arrive after the block of their spot checks has
+    # ended, and answers that arrive while it lasts.
+    lassign [dict get $story ended] passed waiting
+    set detector [gr_detector 0.2]
+    for {set n 1} {$n <= 67} {incr n} {
+        assert_equal [list $n quiet] [gr_detector_count detector [expr {$n <= 8 || $n > 65 ? "late" : "right"}]]
+    }
+    assert_equal {68 quiet} [gr_detector_count detector wrong]
+    for {set n 1} {$n <= 8} {incr n} {
+        assert_equal quiet [gr_detector_answer detector $n 1]
+    }
+    for {set n 69} {$n <= 73} {incr n} {
+        assert_equal [list $n quiet] [gr_detector_count detector wrong]
+    }
+    assert_equal quiet [gr_detector_answer detector 66 1]
+    assert_equal worse [gr_detector_answer detector 67 1]
+
+    lassign [$primary gpredict $p:ended SCORE 0.9] action id
+    assert_equal AUDIT $action
+    assert_equal 1 [$primary glearn $p:ended $id CORRECT 0]
+    gr_expect $primary $replicas $p:ended {state ACTIVE generation 1 audit-samples 58 audit-errors 1 pending 10 missing 0 calibration-samples 103 revocations 0} \
+        "a disagreement behind two spot checks that proof moves on without"
+    foreach id [gr_shuffle $passed] {
+        assert_equal 1 [$primary glearn $p:ended $id CORRECT 0] "GLEARN $p:ended, a spot check of a block that has ended"
+    }
+    gr_expect $primary $replicas $p:ended {state ACTIVE generation 1 audit-samples 66 audit-errors 9 pending 2 missing 0 calibration-samples 103 revocations 0} \
+        "8 late answers that disagree, for spot checks of a block that has ended"
+    for {set n 0} {$n < 5} {incr n} {
+        lassign [$primary gpredict $p:ended SCORE 0.9] action id
+        assert_equal AUDIT $action "GPREDICT $p:ended after [expr {$n + 1}] disagreements in the open block"
+        assert_equal 1 [$primary glearn $p:ended $id CORRECT 0]
+    }
+    gr_expect $primary $replicas $p:ended {state ACTIVE generation 1 audit-samples 71 audit-errors 14 pending 2 missing 0 calibration-samples 108 revocations 0} \
+        "6 disagreements and 2 late spot checks among the 9 of the open block"
+    assert_equal 1 [$primary glearn $p:ended [lindex $waiting 0] CORRECT 0] "GLEARN $p:ended, a late spot check of the open block"
+    gr_expect $primary $replicas $p:ended {state ACTIVE generation 1 audit-samples 72 audit-errors 15 pending 1 missing 0 calibration-samples 108 revocations 0} \
+        "7 disagreements among the 9 spot checks of the open block"
+    assert_equal 1 [$primary glearn $p:ended [lindex $waiting 1] CORRECT 0] "GLEARN $p:ended, a late spot check of the open block"
+    gr_expect $primary $replicas $p:ended {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 0 missing 0 revocations 1} \
+        "8 disagreements among the 9 spot checks of the open block"
+}
+
+# That part of the end, if the story is in time for it. Returns 1 if it was
+# told, 0 if it was left out.
+proc gr_story_late {primary replicas story} {
+    if {![dict get $story late_ok]} {
+        return 0
+    }
+    set failed [catch {gr_story_late_answers $primary $replicas $story} err]
+    if {![gr_in_time [dict get $story late_t0] [dict get $story patience]]} {
+        # A request may have been given up before its answer was sent:
+        # whatever happened, it says nothing.
+        gr_story_left_out [dict get $story p] "before the late answers had arrived"
+        return 0
+    }
+    if {$failed} {
+        error $err
+    }
+    return 1
+}
+
+# Returns 1 if the whole story was told, 0 if the part about the spot checks
+# that proof moves on without was left out.
 proc gr_story_end {primary replicas story} {
     set p [dict get $story p]
     set timeout [dict get $story timeout]
+
+    # late, tardy and ended come first: their spot checks do not wait for
+    # ever.
+    set told [gr_story_late $primary $replicas $story]
 
     # The requests that will be given up at the end.
     gr_spot_checks $primary $p:lost 8
@@ -1765,40 +2248,40 @@ proc gr_story_end {primary replicas story} {
     gr_unanswered $primary $p:clear 31
     set asked [clock milliseconds]
 
-    # worse: spot checks 14 to 40 wait.
-    set waiting [dict get $story worse]
-    assert_equal 27 [llength $waiting]
-    assert {![gr_drift_reached 0.2 40 19 1000] && [gr_drift_reached 0.2 40 20 1000]}
-    foreach id [lrange $waiting end-7 end] {
-        assert_equal 1 [$primary glearn $p:worse $id CORRECT 0]
+    # order: the 14th and the 23rd spot check have no answer; the answers
+    # of 15 to 22 and of 24 to 40 wait.
+    lassign [dict get $story order] fourteenth twentythird fortieth
+    set detector [gr_detector 0.2]
+    for {set n 1} {$n <= 23} {incr n} {
+        assert_equal [list $n [expr {$n < 23 ? "quiet" : "worse"}]] [gr_detector_count detector [expr {$n <= 10 ? "right" : "wrong"}]] \
+            "spot check $n of 'order', by the detector of this file"
     }
-    gr_expect $primary $replicas $p:worse {state ACTIVE generation 1 audit-samples 21 audit-errors 11 pending 19 revocations 0} \
-        "8 disagreements in a row at the end of 40 spot checks"
-    set order [gr_shuffle [lrange $waiting 0 end-8]]
-    foreach id [lrange $order 0 7] {
-        assert_equal 1 [$primary glearn $p:worse $id CORRECT 0]
-    }
-    gr_expect $primary $replicas $p:worse {state ACTIVE generation 1 audit-samples 29 audit-errors 19 pending 11 revocations 0} \
-        "19 disagreements among the 40 spot checks of a block"
-    assert_equal 1 [$primary glearn $p:worse [lindex $order 8] CORRECT 0]
-    gr_expect $primary $replicas $p:worse {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 0 revocations 1} \
-        "the 20th disagreement among the 40 spot checks of a block"
-    foreach id [lrange $order 9 end] {
-        assert_equal 0 [$primary glearn $p:worse $id CORRECT 1] "GLEARN $p:worse $id, a spot check of a snapshot that was withdrawn"
-    }
+    assert {![gr_drift_reached 0.2 40 13 1000]}
+    assert_equal 1 [$primary glearn $p:order $fourteenth CORRECT 0]
+    gr_expect $primary $replicas $p:order {state ACTIVE generation 1 audit-samples 22 audit-errors 12 pending 1 calibration-samples 57 revocations 0} \
+        "the answer of the 14th spot check lets 15 to 22 through: 12 disagreements among 22"
+    assert_equal 1 [$primary glearn $p:order $twentythird CORRECT 0]
+    gr_expect $primary $replicas $p:order {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 0 calibration-samples 0 revocations 1} \
+        "the answer of the 23rd spot check, the 13th disagreement in the order asked"
+    assert_equal 0 [$primary glearn $p:order $fortieth CORRECT 1] "GLEARN $p:order, an answer that was used already"
 
-    # block: spot checks 65 to 72 are those of the open block.
-    set open [dict get $story block]
-    assert_equal 8 [llength $open]
-    assert {![gr_drift_reached 0.2 8 7 1000] && [gr_drift_reached 0.2 8 8 1000]}
-    foreach id [lrange $open 0 6] {
-        assert_equal 1 [$primary glearn $p:block $id CORRECT 0]
+    # block: 68 spot checks counted, 69 to 72 have no answer.
+    lassign [dict get $story block] s69 s70 s71 s72
+    set detector [gr_detector 0.2]
+    for {set n 1} {$n <= 71} {incr n} {
+        assert_equal [list $n [expr {$n < 71 ? "quiet" : "worse"}]] [gr_detector_count detector [expr {$n > 6 && $n < 59 ? "right" : "wrong"}]] \
+            "spot check $n of 'block', by the detector of this file"
     }
-    gr_expect $primary $replicas $p:block {state ACTIVE generation 1 audit-samples 13 audit-errors 13 pending 59 revocations 0} \
-        "6 disagreements in a block that has ended and 7 among the 8 spot checks of the open one"
-    assert_equal 1 [$primary glearn $p:block [lindex $open 7] CORRECT 0]
-    gr_expect $primary $replicas $p:block {state CALIBRATING generation 0 candidate 2 pending 0 revocations 1} \
-        "the 8th disagreement among the 8 spot checks of the open block"
+    assert_equal 1 [$primary glearn $p:block $s70 CORRECT 0]
+    gr_expect $primary $replicas $p:block {state ACTIVE generation 1 audit-samples 68 audit-errors 16 pending 3 calibration-samples 103 revocations 0} \
+        "the answer of the 70th spot check, which waits for the 69th"
+    assert_equal 1 [$primary glearn $p:block $s69 CORRECT 0]
+    gr_expect $primary $replicas $p:block {state ACTIVE generation 1 audit-samples 70 audit-errors 18 pending 2 calibration-samples 105 revocations 0} \
+        "12 disagreements in a row: the last 6 spot checks of a block and the first 6 of the next"
+    assert_equal 1 [$primary glearn $p:block $s71 CORRECT 0]
+    gr_expect $primary $replicas $p:block {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 0 revocations 1} \
+        "the 7th disagreement among the 7 spot checks of the open block"
+    assert_equal 0 [$primary glearn $p:block $s72 CORRECT 0] "GLEARN $p:block, a spot check of a snapshot that was withdrawn"
 
     # mark: asked in the first half, given up only now.
     gr_wait_age [dict get $story asked] $timeout
@@ -1825,16 +2308,17 @@ proc gr_story_end {primary replicas story} {
     gr_expect $primary $replicas $p:keep {state ACTIVE generation 1 candidate 2 revocations 0} \
         "[expr {$budget - 1}] pieces of proof for a snapshot that cannot answer more"
     gr_takeover_known $primary $p:keep [expr {$budget - 1}] 1
-    # Every request but one was a spot check, and the answering snapshot
-    # agreed with the teacher on each: it took every text for what it was.
+    # Every request but one was a spot check, answered before the next was
+    # asked, and the answering snapshot agreed with the teacher on each: it
+    # took every text for what it was.
     gr_expect $primary $replicas $p:keep [dict create state ACTIVE generation 1 candidate 3 revocations 0 \
         audit-samples [expr {$budget - 1}] audit-errors 0] "$budget pieces of proof for a snapshot that cannot answer more"
-    # So its detector for 'ham' has numbered every request of that label
-    # but the one that was no spot check. From now on the teacher calls
-    # them 'spam'.
+    # So its detector for 'ham' has counted every request of that label but
+    # the one that was no spot check, as right. From now on the teacher
+    # calls them 'spam'.
     set detector [gr_detector 0.2]
     for {set n 0} {$n < $budget / 2 - 1} {incr n} {
-        gr_detector_ask detector
+        gr_detector_count detector right
     }
     set verdict quiet
     set wrong 0
@@ -1842,7 +2326,7 @@ proc gr_story_end {primary replicas story} {
         incr wrong
         lassign [$primary gpredict $p:keep TEXT [gr_text ham [expr {$budget + $wrong}]]] action id
         assert_equal AUDIT $action "GPREDICT $p:keep, a text the answering snapshot knows"
-        set verdict [gr_detector_count detector [gr_detector_ask detector] wrong]
+        set verdict [lindex [gr_detector_count detector wrong] 1]
         if {$verdict ne "quiet"} {
             gr_expect $primary $replicas $p:keep [dict create state ACTIVE generation 1 revocations 0 audit-errors [expr {$wrong - 1}]] \
                 "[expr {$wrong - 1}] disagreements about 'ham'"
@@ -1901,7 +2385,7 @@ proc gr_story_end {primary replicas story} {
     gr_expect $primary $replicas $p:clear {state CALIBRATING generation 0 candidate 1 missing 62 pending 0 calibration-samples 63 revocations 0} \
         "31 requests in a row without an answer, an answer, and 31 more"
     gr_expect $primary $replicas $p:lost {state COLD generation 0 candidate 0 missing 20 pending 0 revocations 1} \
-        "the 20th lost spot check of a block"
+        "the 20th spot check of a block that was given up"
     gr_expect $primary $replicas $p:run {state COLD generation 0 candidate 0 missing 32 pending 0 revocations 0} \
         "the 32nd request in a row without an answer"
     foreach key [list $p:lost $p:run] {
@@ -1911,7 +2395,9 @@ proc gr_story_end {primary replicas story} {
         gr_expect $primary $replicas $key {state CALIBRATING generation 0 candidate 2} "an answer for a gate that had stopped"
     }
     gr_phase $primary $replicas [gr_story_keys $p] "$p at the end"
+    return $told
 }
+
 # ---------------------------------------------- a replica attached at birth
 #
 # Three servers in a chain: primary -> replica -> sub-replica. Both replicas
@@ -3542,25 +4028,37 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         #   out:mixed  31, one that is answered at once, and 31 more. An
         #              answer has arrived since the first 31 were asked:
         #              they are lost answers, not an outage (CHANGES.md 9b).
-        #   out:spots  24 spot checks. Lost spot checks may hide
-        #              disagreements, and count as such in a second
-        #              statistic that stops the gate at 10^9 (SPEC.md,
-        #              "Getting worse"): here with the 22nd of the 24,
-        #              (2^22 0.75^2 + 3^22 0.5^2) / 2 = 3.9 x 10^9, after
-        #              0.65 x 10^9 with 21. What still waits then is not
-        #              needed any more: forgotten, not missed.
+        #   out:spots  24 spot checks. A spot check whose turn comes without
+        #              an answer may hide a disagreement, and counts as one
+        #              in a second statistic that stops the gate at 10^9
+        #              (SPEC.md, "Getting worse"). The 24 are given up
+        #              oldest first, and each is counted then, in the order
+        #              asked: the 20th stops the gate,
+        #              (2^20 + 3^20) / 2 = 1.74 x 10^9, after 0.58 x 10^9
+        #              with 19. The four that still wait then are not
+        #              needed any more: forgotten, not missed. (They were
+        #              asked, but their turn never came: 24 asked do not
+        #              water the 20 down.)
         #   out:fewer  19 spot checks: (2^19 + 3^19) / 2 = 0.58 x 10^9.
         #   out:ended  30 spot checks in a row, numbers 45 to 74 of 94 whose
         #              others all get their answers. A block is 64 spot
-        #              checks: the first 20 are of a block that has ended
-        #              by the time they are given up, and count only in the
-        #              longer blocks, where 30 lost among 94 are nothing.
-        #              The open block has lost 10 of its 30: nothing either.
-        #              (All 30 in one block of 30 would make 10^14.)
+        #              checks: 20 of the 30 end the first block, in which 44
+        #              right ones came before them (1.7), and 10 open the
+        #              second (30,036.5). In the block of 512 they are 30
+        #              among 74 (1,714). Nothing is near 10^9. (All 30 in
+        #              one block of 30 would make 10^14.)
         #   out:text   32, of both labels: no label loses 20 spot checks.
-        assert {![gr_drift_reached 0.2 24 21 1e9] && [gr_drift_reached 0.2 24 22 1e9]}
-        assert {![gr_drift_reached 0.2 19 19 1e9] && [gr_drift_reached 0.2 20 20 1e9]}
-        assert {![gr_drift_reached 0.2 30 10 1e9] && ![gr_drift_reached 0.2 94 30 1e9] && [gr_drift_reached 0.2 30 30 1e9]}
+        set detector [gr_detector 0.2]
+        for {set n 1} {$n <= 20} {incr n} {
+            assert_equal [list $n [expr {$n < 20 ? "quiet" : "unchecked"}]] [gr_detector_count detector late] \
+                "spot check $n in a row without an answer, by the detector of this file"
+        }
+        set detector [gr_detector 0.2]
+        for {set n 1} {$n <= 94} {incr n} {
+            assert_equal [list $n quiet] [gr_detector_count detector [expr {$n > 44 && $n <= 74 ? "late" : "right"}]] \
+                "spot check $n of out:ended, by the detector of this file"
+        }
+        assert {![gr_drift_reached 0.2 64 20 1e9] && ![gr_drift_reached 0.2 10 10 1e9] && ![gr_drift_reached 0.2 74 30 1e9] && [gr_drift_reached 0.2 30 30 1e9]}
         set lost [dict create]
         foreach {key count} {out:calib 34 out:short 31 out:mixed 31 out:spots 24 out:fewer 19} {
             dict set lost $key [gr_unanswered $primary $key $count]
@@ -3610,7 +4108,7 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             assert {[lindex $reply 1] ne {}}
         }
         foreach node $nodes {
-            foreach {key missing} {out:calib 32 out:spots 22 out:text 32} {
+            foreach {key missing} {out:calib 32 out:spots 20 out:text 32} {
                 set info [gr_info $node $key]
                 assert_equal COLD [dict get $info state] "state of $key"
                 assert {[gr_not_answering $info]}
@@ -3637,7 +4135,7 @@ start_server [list overrides [list loadmodule $gatemodule]] {
                 "19 lost spot checks"
             gr_expect_fields $node out:ended [dict create state ACTIVE generation 1 missing 30 revocations 0 pending 0 \
                 audit-samples 64 audit-errors 0 calibration-samples [expr {$flawless + 94}]] \
-                "30 lost spot checks in a row, 20 of them in a block that had ended"
+                "30 lost spot checks in a row, 20 at the end of a block and 10 at the start of the next"
         }
         dict for {key ids} $lost {
             set id [lindex $ids end]
@@ -5653,8 +6151,11 @@ start_server [list overrides [list loadmodule $gatemodule]] {
 
 # ------------------- the drift detector and the comparison of two snapshots
 #
-# CHANGES.md, section 9. A spot check gets its number when it is asked, the
-# detector counts the disagreements and the lost answers of blocks of spot
+# CHANGES.md, sections 9 and 10. The detector takes the spot checks in the
+# order they were asked, each when proof gets to it: an answer waits for its
+# turn, a spot check that proof moves on without is counted as late under a
+# number it keeps, and its answer sets it right if it arrives after all. The
+# detector counts the disagreements and the late ones of blocks of spot
 # checks, a newer snapshot is compared with the answering one request by
 # request, and a snapshot that left too much to the teacher is dropped. All
 # of that is state a replica must hold exactly as its primary does: the next
@@ -5711,10 +6212,10 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             # The detector of this file gives the count worked out above.
             set detector [gr_detector $alpha]
             for {set n 0} {$n < $right} {incr n} {
-                gr_detector_ask detector
+                gr_detector_count detector right
             }
             for {set n 1} {$n <= $alarm} {incr n} {
-                assert_equal [expr {$n < $alarm ? "quiet" : "worse"}] [gr_detector_count detector [gr_detector_ask detector] wrong] \
+                assert_equal [expr {$n < $alarm ? "quiet" : "worse"}] [lindex [gr_detector_count detector wrong] 1] \
                     "disagreement $n after $right agreements at ALPHA $alpha, by the detector of this file"
             }
 
@@ -5741,14 +6242,223 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         gr_phase $primary $replicas {dd:fresh dd:strict dd:after} "after the alarms"
     }
 
-    gr_test {Gate drift: a replica that loads its AOF and one that reloads keep what open blocks, lost answers and comparisons need} {
+    gr_test {Gate drift: spot checks are counted in the order they were asked, whatever the order of their answers, on every node} {
+        # CHANGES.md, section 10. The gates check every request they could
+        # answer (AUDIT 1) and have a feedback timeout of ten minutes: all of
+        # this happens inside the grace period.
+        #
+        #   first   9 spot checks; the teacher disagrees with the first 7.
+        #           Its answers arrive newest first. While the oldest is out
+        #           nothing is counted: not the two agreements, not the six
+        #           disagreements that have arrived. The oldest answer lets
+        #           them through in the order asked, and the 7th
+        #           disagreement stops the gate, (2^7 + 3^7) / 2 = 1,157.5,
+        #           as if each answer had come before the next request.
+        #           (Counted in the order of arrival, or with every spot
+        #           check asked counted as right until its answer says
+        #           otherwise, they are 7 disagreements among 9: 309.4.)
+        #   spread  32 spot checks; the teacher disagrees with every fourth,
+        #           from the second on. Its 8 disagreements arrive first, in
+        #           one transaction, then its agreements, newest first. In
+        #           the order asked the statistic never passes 1.5: the gate
+        #           goes on. (Counted as they arrived, the 7th disagreement
+        #           would have stopped it.)
+        #   many    a spot check that gets no answer, and 16,384 behind it
+        #           that are answered at once: as many answers as a gate
+        #           lets wait, however young the oldest request is. Nothing
+        #           is counted. With one more, proof moves on without the
+        #           oldest: it is late for the detector (2.5 in a block of
+        #           one), and the 16,385 get their turn. By then every block
+        #           the late one was counted in has ended, the longest four
+        #           times over: its answer, a disagreement, is an answered
+        #           spot check and changes no block.
+        set need [gr_right_answers 0.2 0.2 1 1]
+        set detector [gr_detector 0.2]
+        for {set n 1} {$n <= 7} {incr n} {
+            assert_equal [list $n [expr {$n < 7 ? "quiet" : "worse"}]] [gr_detector_count detector wrong] \
+                "disagreement $n in a row, by the detector of this file"
+        }
+        assert {![gr_drift_reached 0.2 9 7 1000]}
+        set detector [gr_detector 0.2]
+        for {set n 1} {$n <= 32} {incr n} {
+            assert_equal [list $n quiet] [gr_detector_count detector [expr {$n % 4 == 2 ? "wrong" : "right"}]] \
+                "spot check $n of do:spread, by the detector of this file"
+        }
+        set detector [gr_detector 0.2]
+        assert_equal {1 quiet} [gr_detector_count detector late]
+        for {set n 2} {$n <= 16386} {incr n} {
+            gr_detector_count detector right
+        }
+        assert_equal quiet [gr_detector_answer detector 1 1]
+        assert_equal {0 0 0} [dict get $detector wrong] "disagreements in the open blocks, by the detector of this file"
+        foreach key {do:first do:spread do:many} {
+            assert_equal OK [$primary gcreate $key ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+            gr_right_requests $primary $key $need
+        }
+
+        set spots [gr_spot_checks $primary do:first 9]
+        for {set n 9} {$n >= 2} {incr n -1} {
+            assert_equal 1 [$primary glearn do:first [lindex $spots [expr {$n - 1}]] CORRECT [expr {$n > 7}]]
+        }
+        gr_expect $primary $replicas do:first [dict create state ACTIVE generation 1 audit-samples 0 audit-errors 0 pending 1 \
+            calibration-samples $need revocations 0] "8 answers, 6 of them disagreements, that wait for the oldest spot check"
+        gr_phase $primary $replicas do:first "answers that wait for their turn"
+        assert_equal 1 [$primary glearn do:first [lindex $spots 0] CORRECT 0]
+        gr_expect $primary $replicas do:first {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 0 revocations 1} \
+            "the oldest answer: the 7th disagreement in the order asked"
+        foreach id [lrange $spots 7 8] {
+            assert_equal 0 [$primary glearn do:first $id CORRECT 1] "GLEARN do:first $id, an answer that was used already"
+        }
+
+        set spots [gr_spot_checks $primary do:spread 32]
+        $primary multi
+        for {set n 2} {$n <= 32} {incr n 4} {
+            $primary glearn do:spread [lindex $spots [expr {$n - 1}]] CORRECT 0
+        }
+        assert_equal {1 1 1 1 1 1 1 1} [$primary exec]
+        gr_expect $primary $replicas do:spread [dict create state ACTIVE generation 1 audit-samples 0 audit-errors 0 pending 24 \
+            calibration-samples $need revocations 0] "8 disagreements that arrived together, ahead of every agreement"
+        for {set n 32} {$n >= 2} {incr n -1} {
+            if {$n % 4 != 2} {
+                assert_equal 1 [$primary glearn do:spread [lindex $spots [expr {$n - 1}]] CORRECT 1]
+            }
+        }
+        gr_expect $primary $replicas do:spread [dict create state ACTIVE generation 1 audit-samples 0 audit-errors 0 pending 1 \
+            calibration-samples $need revocations 0] "31 answers that wait for the oldest spot check"
+        gr_phase $primary $replicas do:spread "answers that wait for their turn"
+        assert_equal 1 [$primary glearn do:spread [lindex $spots 0] CORRECT 1]
+        gr_expect $primary $replicas do:spread [dict create state ACTIVE generation 1 audit-samples 32 audit-errors 8 pending 0 \
+            calibration-samples [expr {$need + 32}] revocations 0] "32 spot checks in the order asked, every fourth a disagreement"
+
+        set oldest [lindex [gr_spot_checks $primary do:many 1] 0]
+        assert_equal 16384 [$primary eval $::gr_answered_requests 1 do:many 16384]
+        gr_expect $primary $replicas do:many [dict create state ACTIVE generation 1 audit-samples 0 audit-errors 0 pending 1 \
+            missing 0 calibration-samples $need revocations 0] "16,384 answers that wait for the oldest spot check"
+        assert_equal 1 [$primary eval $::gr_answered_requests 1 do:many 1]
+        gr_expect $primary $replicas do:many [dict create state ACTIVE generation 1 audit-samples 16385 audit-errors 0 pending 1 \
+            missing 0 calibration-samples [expr {$need + 16386}] revocations 0] "one answer more than a gate lets wait"
+        gr_phase $primary $replicas do:many "proof has moved on without the oldest spot check"
+        assert_equal 1 [$primary glearn do:many $oldest CORRECT 0]
+        gr_expect $primary $replicas do:many [dict create state ACTIVE generation 1 audit-samples 16386 audit-errors 1 pending 0 \
+            missing 0 calibration-samples [expr {$need + 16386}] revocations 0] "the oldest answer after all, for a spot check whose blocks have ended"
+        # The blocks that are open hold two spot checks, both right, and no
+        # disagreement: 8 disagreements make 892, the 9th 2,604.4. (With
+        # the late disagreement counted in them, the 8th would stop the
+        # gate.)
+        for {set n 1} {$n <= 9} {incr n} {
+            assert_equal [expr {$n < 9 ? "quiet" : "worse"}] [lindex [gr_detector_count detector wrong] 1] \
+                "disagreement $n after 16,386 spot checks, by the detector of this file"
+        }
+        for {set n 1} {$n <= 8} {incr n} {
+            lassign [$primary gpredict do:many SCORE 0.9] action id
+            assert_equal AUDIT $action "GPREDICT do:many after [expr {$n - 1}] disagreements in the open blocks"
+            assert_equal 1 [$primary glearn do:many $id CORRECT 0]
+        }
+        gr_expect $primary $replicas do:many [dict create state ACTIVE generation 1 audit-samples 16394 audit-errors 9 pending 0 revocations 0] \
+            "8 disagreements in the open blocks"
+        lassign [$primary gpredict do:many SCORE 0.9] action id
+        assert_equal 1 [$primary glearn do:many $id CORRECT 0]
+        gr_expect $primary $replicas do:many {state CALIBRATING generation 0 candidate 2 pending 0 revocations 1} \
+            "the 9th disagreement in the open blocks"
+        gr_phase $primary $replicas {do:first do:spread do:many} "at the end"
+    }
+
+    gr_test {Gate drift: disagreements behind a spot check that has no answer stop the gate when proof moves on without it or gives it up, on every node} {
+        # CHANGES.md, section 10: "A disagreement whose answer arrives while
+        # an older request is unanswered does not stop the gate yet; it does
+        # when the older request is answered, passed over (grace) or given
+        # up." Nine spot checks. The first gets no answer; the teacher
+        # disagrees with the other eight and says so at once, newest first.
+        # When its turn comes without an answer the first counts as right
+        # for now: 7 disagreements behind it make 594.75, the 8th 1,736.25.
+        #
+        #   grace  (feedback timeout 1,200 ms) 300 ms later a write finds
+        #          that proof has to move on. The first is passed over, the
+        #          eight get their turn, the gate stops. The first request
+        #          keeps its id, and its answer is still used.
+        #   given  (feedback timeout 600 ms) no write comes until the
+        #          timeout is over. The first is given up, the eight get
+        #          their turn, the gate stops. The first is missing.
+        set detector [gr_detector 0.2]
+        assert_equal {1 quiet} [gr_detector_count detector late]
+        for {set n 2} {$n <= 9} {incr n} {
+            assert_equal [list $n [expr {$n < 9 ? "quiet" : "worse"}]] [gr_detector_count detector wrong] \
+                "spot check $n, behind one without an answer, by the detector of this file"
+        }
+        set need [gr_right_answers 0.2 0.2 1 1]
+        set done 0
+        for {set attempt 1} {$attempt <= 3 && !$done} {incr attempt} {
+            set kgrace db:grace:$attempt
+            set kgiven db:given:$attempt
+            set keys [list $kgrace $kgiven]
+            $primary config set gate.feedback-timeout 1200
+            assert_equal OK [$primary gcreate $kgrace ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+            $primary config set gate.feedback-timeout 600
+            assert_equal OK [$primary gcreate $kgiven ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
+            $primary config set gate.feedback-timeout 600000
+            foreach key $keys {
+                gr_right_requests $primary $key $need
+            }
+            set t0 [clock milliseconds]
+            set first [dict create]
+            set replies {}
+            foreach key $keys {
+                set spots [gr_spot_checks $primary $key 9]
+                dict set first $key [lindex $spots 0]
+                foreach id [lreverse [lrange $spots 1 end]] {
+                    lappend replies [$primary glearn $key $id CORRECT 0]
+                }
+            }
+            set t1 [clock milliseconds]
+            # Every answer came inside the grace period of its gate (150 ms
+            # for the shorter one), or this attempt cannot tell.
+            if {![gr_in_time $t0 150]} continue
+            assert_equal [lrepeat 16 1] $replies
+            foreach key $keys {
+                gr_expect $primary $replicas $key [dict create state ACTIVE generation 1 audit-samples 0 audit-errors 0 pending 1 \
+                    missing 0 calibration-samples $need revocations 0] "8 disagreements behind a spot check that has no answer"
+            }
+            gr_phase $primary $replicas $keys "disagreements that wait for their turn"
+
+            gr_wait_age $t1 300
+            set failed [catch {
+                assert_equal OK [$primary gresume $kgrace]
+                gr_expect $primary $replicas $kgrace {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 1 missing 0 revocations 1} \
+                    "proof has moved on without the oldest spot check: the 8th disagreement behind it"
+                assert_equal 1 [$primary glearn $kgrace [dict get $first $kgrace] CORRECT 1] \
+                    "GLEARN $kgrace, a request its proof had moved on without, after the gate has stopped"
+                gr_expect $primary $replicas $kgrace {state CALIBRATING generation 0 candidate 2 pending 0 missing 0 revocations 1} \
+                    "the answer of the oldest spot check after all"
+            } err]
+            # (Given up instead, if all this took a second.)
+            if {![gr_in_time $t0 1200]} continue
+            if {$failed} {
+                error $err
+            }
+
+            gr_wait_age $t1 600
+            assert_equal OK [$primary gresume $kgiven]
+            gr_expect $primary $replicas $kgiven {state CALIBRATING generation 0 candidate 2 audit-samples 0 audit-errors 0 pending 0 missing 1 revocations 1} \
+                "the oldest spot check was given up: the 8th disagreement behind it"
+            assert_equal 0 [$primary glearn $kgiven [dict get $first $kgiven] CORRECT 1] "GLEARN $kgiven, a request that was given up"
+            gr_phase $primary $replicas $keys "at the end"
+            set done 1
+        }
+        if {!$done} {
+            gr_stalled "disagreements behind a spot check that has no answer"
+        }
+    }
+
+    gr_test {Gate drift: a replica that loads its AOF and one that reloads keep what open blocks, answers that wait, late spot checks and comparisons need} {
         set story [gr_story_begin $primary st]
         gr_story_middle $primary $replicas $story
         set keys [gr_story_keys st]
 
         # Everything the replica holds came through the stream and is in its
         # AOF, operation by operation. Replayed, it must give the gates as
-        # they are, in the middle of their blocks and comparisons.
+        # they are, in the middle of their blocks and comparisons: with the
+        # answers that wait for their turn, and the spot checks that proof
+        # has moved on without, each under the number it was counted as.
         assert_equal OK [$replica debug loadaof]
         gr_story_middle $primary $replicas $story
         # A rewritten AOF holds each gate whole (as a command, then inside
@@ -5765,7 +6475,27 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         gr_story_middle $primary $replicas $story
 
         # From the middle to the end, on gates each replica has loaded.
-        gr_story_end $primary $replicas $story
+        set told [gr_story_end $primary $replicas $story]
+
+        # What is left at the end is state as well. st:late was stopped and
+        # is tested again, under its second snapshot; 19 requests that the
+        # proof of the first had moved on without still wait for their
+        # answers, each with the number a detector that is gone counted it
+        # under. Loaded from a file or from an AOF they are the same
+        # requests, and an answer to one of them is used on every node.
+        assert_equal OK [$subreplica debug reload]
+        assert_equal OK [$replica debug loadaof]
+        gr_phase $primary $replicas $keys "after the story and the reloads"
+        set used [$primary glearn st:late [lindex [dict get $story late] 0 2] CORRECT 1]
+        set in_time [gr_in_time [dict get $story late_t0] [dict get $story patience]]
+        gr_phase $primary $replicas $keys "an answer for a request of a snapshot that is gone, after the reloads"
+        if {$told && $in_time} {
+            assert_equal 1 $used "GLEARN st:late, a request its proof had moved on without, loaded by the replicas since"
+            gr_expect $primary $replicas st:late {state CALIBRATING generation 0 candidate 2 pending 18 missing 0 revocations 1} \
+                "an answer for a request of a snapshot that is gone, after the reloads"
+        } elseif {$told} {
+            gr_story_left_out st "before the last late answer"
+        }
     }
 
     gr_test {Gate drift: lost spot checks and then disagreements stop the gate, which keeps what it has learned} {
@@ -5775,7 +6505,17 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         # fourth (2^20 + 3^20) / 2 = 1.7 x 10^9 reaches 10^9. Four
         # disagreements among 20 spot checks are nowhere near 1,000: the
         # gate is not known to be worse, it can no longer be checked. It
-        # stops, keeps its model, and waits for an answer.
+        # stops, keeps its model, and waits for an answer. (The sixteen are
+        # counted, as late, when they are given up: each is next in line
+        # then.)
+        set detector [gr_detector 0.2]
+        for {set n 1} {$n <= 16} {incr n} {
+            assert_equal [list $n quiet] [gr_detector_count detector late]
+        }
+        for {set n 17} {$n <= 20} {incr n} {
+            assert_equal [list $n [expr {$n < 20 ? "quiet" : "unchecked"}]] [gr_detector_count detector wrong] \
+                "disagreement [expr {$n - 16}] after 16 spot checks without an answer, by the detector of this file"
+        }
         set timeout 300
         $primary config set gate.feedback-timeout $timeout
         assert_equal OK [$primary gcreate du:score ALPHA 0.2 DELTA 0.2 AUDIT 1 SCORE]
@@ -5858,9 +6598,11 @@ start_server [list overrides [list loadmodule $gatemodule]] {
     gr_test {Gate drift: disagreeing answers that arrive late, in batches and out of order stop the gate when the specification says so, on every node} {
         # The dice decide which requests are spot checks (AUDIT 0.4), the
         # teacher which of them it disagrees with, when it says so and in
-        # what company. The detector of this file follows every spot check
-        # and says when the gate must stop: not one answer earlier, not one
-        # later.
+        # what company: at once, later, several in one transaction or one
+        # script, or all it has held back, newest first. An answer waits for
+        # its turn, and the detector of this file takes the spot checks in
+        # the order they were asked: it says when the gate must stop, not
+        # one answer earlier, not one later.
         assert_equal OK [$primary gcreate dx:rand ALPHA 0.2 DELTA 0.2 AUDIT 0.4 SCORE]
         set m [gr_exact_new dx:rand 0.2]
         gr_exact_prove $primary m
@@ -5881,42 +6623,90 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             }
         }
         # In the end the teacher disagrees with every spot check, and says
-        # so at once: the gate stops for certain.
+        # so at once, except for one answer that it holds back. While that
+        # one is out the disagreements wait for their turn behind it, and
+        # the gate goes on answering, however many they are (CHANGES.md,
+        # section 10: "A disagreement whose answer arrives while an older
+        # request is unanswered does not stop the gate yet"). Seventy in a
+        # row stop any gate at ALPHA 0.2 once their turn comes: 63 can end
+        # a block, and the 7th of a new one makes 1,157.5. Then the old
+        # answer arrives, and the gate stops at the spot check the
+        # detector of this file names, on every node.
+        foreach {id correct} $held {
+            gr_exact_answer $primary m $id $correct
+        }
+        set held {}
         if {[dict get $m generation] == 0} {
             gr_exact_workload $primary m held 1 0
         }
+        gr_exact_write $primary m
+        set oldest {}
+        for {set n 0} {$n < 1000 && $oldest eq {}} {incr n} {
+            set oldest [gr_exact_ask $primary m 0.9]
+        }
+        assert {$oldest ne {}}
+        set before [gr_info $primary dx:rand]
         set worse $::gr_exact(worse)
-        for {set n 0} {$n < 1000 && [dict get $m generation] != 0} {incr n} {
+        set waiting 0
+        for {set n 0} {$n < 5000 && $waiting < 70} {incr n} {
             set id [gr_exact_ask $primary m 0.9]
             if {$id ne {}} {
-                gr_exact_answer $primary m $id 0
+                assert_equal quiet [gr_exact_answer $primary m $id 0] "a disagreement that waits for an older answer"
+                incr waiting
             }
         }
-        assert_equal [expr {$worse + 1}] $::gr_exact(worse) "times the gate stopped while every spot check disagreed"
-        gr_exact_check $primary m "after the last alarm"
-        foreach {id correct} $held {
-            assert_equal 0 [$primary glearn dx:rand $id CORRECT $correct] "GLEARN dx:rand $id, for a request the gate has forgotten"
+        assert_equal 70 $waiting
+        assert_equal $worse $::gr_exact(worse)
+        gr_sync $primary $replicas
+        foreach node $nodes {
+            gr_exact_check $node m "70 disagreements that wait for an older answer"
+            # Not one of them was counted.
+            gr_expect_fields $node dx:rand [dict create state ACTIVE pending 1 audit-samples [dict get $before audit-samples] \
+                audit-errors [dict get $before audit-errors] calibration-samples [dict get $before calibration-samples]] \
+                "70 disagreements that wait for an older answer"
+        }
+        gr_phase $primary $replicas dx:rand "disagreements that wait for an older answer"
+        assert_equal worse [gr_exact_answer $primary m $oldest 1] "the older answer, with 70 disagreements behind it"
+        assert_equal [expr {$worse + 1}] $::gr_exact(worse) "times the gate stopped when the turn of the disagreements came"
+        gr_sync $primary $replicas
+        foreach node $nodes {
+            gr_exact_check $node m "after the last alarm"
         }
         gr_phase $primary $replicas dx:rand "at the end"
-        # The workload went through answers that came late, in transactions
-        # and in scripts.
-        foreach what {late multi script paused} {
+        # The workload went through answers that came after newer ones,
+        # newest first, in transactions and in scripts, and the gate got
+        # worse more than once.
+        foreach what {late newest multi script paused refused} {
             if {$::gr_exact($what) == 0} {
                 fail "the workload never met '$what': [array get ::gr_exact]"
             }
         }
+        assert {$::gr_exact(worse) >= 2}
+        # Every answer came inside the grace period (ten minutes): proof
+        # moved on without none, and no spot check was late.
+        assert_equal 0 $::gr_exact(passed)
         assert_equal 0 $::gr_exact(unchecked)
         assert_equal 0 $::gr_exact(blind)
     }
 
-    gr_test {Gate drift: answers that arrive after their proof has moved on are reported to the detector all the same} {
+    gr_test {Gate drift: spot checks that proof moves on without are late for the detector, and set right when their answers arrive after all, on every node} {
         # A quarter of the feedback timeout after a request, proof moves on
-        # without its answer and counts it as a wrong guess for now. The
-        # detector is not concerned: a spot check counts as right until its
-        # answer says otherwise, whenever that is.
+        # without its answer if it holds up an answer. If the request is a
+        # spot check, the detector counts it as late, under a number the
+        # request keeps. An answer that arrives after all is an answered
+        # spot check then (GINFO audit-samples), and takes the late one
+        # back out of every block that is still open, as right or wrong.
+        # The dice decide which requests are spot checks, the teacher which
+        # answers it holds back and which of them disagree. The model of
+        # this file (gr_exact_*) follows every request, and every node must
+        # show what it says after every step: also a replica that loads its
+        # AOF, and one that reloads, while requests wait that proof has
+        # moved on without.
         set timeout 1200
         set grace 300
         set done 0
+        set passed $::gr_exact(passed)
+        set righted $::gr_exact(righted)
         for {set attempt 1} {$attempt <= 3 && !$done} {incr attempt} {
             set key dt:late:$attempt
             $primary config set gate.feedback-timeout $timeout
@@ -5924,44 +6714,66 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             $primary config set gate.feedback-timeout 600000
             set m [gr_exact_new $key 0.2]
             set stalled 0
-            set late 0
-            set moved 0
             foreach {round wrong} {1 10 2 60 3 15 4 70} {
                 if {[dict get $m generation] == 0} {
                     gr_exact_prove $primary m
                 }
                 # Requests. A third of the spot checks is answered at once,
-                # the answers of the others are on their way.
+                # and waits for its turn behind those that are not.
                 set t0 [clock milliseconds]
                 set held {}
-                for {set n 0} {$n < 60 && [dict get $m generation] != 0} {incr n} {
-                    set id [gr_exact_ask $primary m [expr {[gr_rand 101] / 100.0}]]
-                    if {$id eq {}} continue
-                    set correct [expr {[gr_rand 100] >= $wrong}]
-                    if {[gr_rand 100] < 35} {
-                        gr_exact_answer $primary m $id $correct
-                    } else {
-                        lappend held $id $correct
+                set failed [catch {
+                    for {set n 0} {$n < 60 && [dict get $m generation] != 0} {incr n} {
+                        set id [gr_exact_ask $primary m [expr {[gr_rand 101] / 100.0}]]
+                        if {$id eq {}} continue
+                        set correct [expr {[gr_rand 100] >= $wrong}]
+                        if {[gr_rand 100] < 35} {
+                            gr_exact_answer $primary m $id $correct
+                        } else {
+                            lappend held $id $correct
+                        }
                     }
-                }
+                } err]
                 set t1 [clock milliseconds]
-                gr_phase $primary $replicas $key "round $round, answers on their way"
-                gr_wait_age $t1 $grace
-                if {![gr_in_time $t0 [expr {$timeout - 300}]]} {
+                # All of that inside the grace period of the first request,
+                # or proof may have moved on already: this attempt cannot
+                # tell.
+                if {![gr_in_time $t0 $grace]} {
                     set stalled 1
                     break
                 }
-                # Proof has moved on without the answers of requests that
-                # had answered requests behind them: the gate has counted
-                # more proof than the answers that came in order account for.
-                assert_equal OK [$primary gresume $key]
-                if {[dict get $m generation] != 0} {
-                    set ahead [expr {[gr_field $primary $key calibration-samples] - [dict get $m samples]}]
-                    assert {$ahead >= 0}
-                    incr moved $ahead
+                if {$failed} {
+                    error $err
                 }
-                # The answers arrive, in no order, a few at a time.
+                gr_exact_check $primary m "round $round, answers on their way"
+                gr_phase $primary $replicas $key "round $round, answers on their way"
+
+                # A quarter of the feedback timeout after the last request,
+                # a write finds that proof has to move on without the spot
+                # checks that hold up an answer.
+                gr_wait_age $t1 $grace
                 set failed [catch {
+                    gr_exact_age m
+                    gr_exact_write $primary m
+                    gr_sync $primary $replicas
+                    foreach node $nodes {
+                        gr_exact_check $node m "round $round, proof has moved on"
+                    }
+                    gr_phase $primary $replicas $key "round $round, proof has moved on"
+                    # Requests that were passed over are state like any
+                    # other: in the AOF of the replica, and in what the
+                    # sub-replica would save.
+                    switch $round {
+                        2 {
+                            assert_equal OK [$replica debug loadaof]
+                            gr_phase $primary $replicas $key "round $round, after DEBUG LOADAOF on the replica"
+                        }
+                        3 {
+                            assert_equal OK [$subreplica debug reload]
+                            gr_phase $primary $replicas $key "round $round, after DEBUG RELOAD on the sub-replica"
+                        }
+                    }
+                    # The answers arrive, in no order, a few at a time.
                     while {[llength $held] > 0} {
                         set answers {}
                         for {set n [expr {1 + [gr_rand 4]}]} {$n > 0 && [llength $held] > 0} {incr n -1} {
@@ -5969,27 +6781,20 @@ start_server [list overrides [list loadmodule $gatemodule]] {
                             lappend answers {*}[lrange $held $i [expr {$i + 1}]]
                             set held [lreplace $held $i [expr {$i + 1}]]
                         }
-                        if {[dict get $m generation] == 0} {
-                            # The gate has stopped. It still takes the
-                            # answer of a request its proof had moved on
-                            # without, and has forgotten the others.
-                            foreach {id correct} $answers {
-                                assert {[$primary glearn $key $id CORRECT $correct] in {0 1}}
-                            }
-                        } else {
-                            incr late [expr {[llength $answers] / 2}]
-                            gr_exact_batch $primary m $answers multi 1
-                        }
+                        gr_exact_batch $primary m $answers multi
                     }
-                    gr_exact_check $primary m "round $round, every answer has arrived"
+                    gr_sync $primary $replicas
+                    foreach node $nodes {
+                        gr_exact_check $node m "round $round, every answer has arrived"
+                    }
                 } err]
+                # (An answer may have come after its request was given up,
+                # if all of this took a second: this attempt cannot tell.)
+                if {![gr_in_time $t0 $timeout]} {
+                    set stalled 1
+                    break
+                }
                 if {$failed} {
-                    if {![gr_in_time $t0 [expr {$timeout - 20}]]} {
-                        # An answer may have come after its request was
-                        # given up: this attempt cannot tell.
-                        set stalled 1
-                        break
-                    }
                     error $err
                 }
                 gr_phase $primary $replicas $key "round $round, every answer has arrived"
@@ -5999,12 +6804,14 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             }
         }
         if {!$done} {
-            fail "the test machine stalled three times in a row: this test could not tell on which side of a deadline its commands fell"
+            gr_stalled "spot checks that proof moves on without"
+            return
         }
-        assert {$late > 10}
-        assert {$moved > 0}
-        assert_equal 0 $::gr_exact(unchecked)
-        assert_equal 0 $::gr_exact(blind)
+        # Proof moved on without dozens of spot checks, and the answers of
+        # most of them arrived while the snapshot they were asked of still
+        # answered.
+        assert {$::gr_exact(passed) - $passed > 20}
+        assert {$::gr_exact(righted) - $righted > 10}
     }
 
     gr_test {Gate drift: a gate that loses exactly the spot checks its teacher disagrees with stops on every node, and keeps what it has learned} {
@@ -6012,9 +6819,13 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         # answers that matter. No disagreement ever arrives; the agreeing
         # answers arrive at once, so this is no outage either. The gate
         # must stop all the same once it can no longer rule out that it got
-        # worse: when the lost answers of a block, counted as disagreements,
-        # reach 10^9.
+        # worse: when the spot checks of a block whose turn came without an
+        # answer, counted as disagreements, reach 10^9. Their turn comes
+        # when proof moves on without them, a quarter of the feedback
+        # timeout after they were asked (every other round a write finds
+        # that out), or else when they are given up.
         set timeout 400
+        set grace 100
         set done 0
         for {set attempt 1} {$attempt <= 3 && !$done} {incr attempt} {
             set key dl:score:$attempt
@@ -6036,6 +6847,9 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             set stalled 0
             set stops 0
             set tstops 0
+            # Spot checks of the classifier that got no answer since it
+            # last started to answer.
+            set tlost 0
             for {set round 1} {$round <= 12 && !$stalled && ($stops == 0 || $tstops == 0)} {incr round} {
                 # The teacher disagrees with a third of the spot checks at
                 # first, then with most of them.
@@ -6044,39 +6858,78 @@ start_server [list overrides [list loadmodule $gatemodule]] {
                     gr_exact_prove $primary m
                 }
                 set t0 [clock milliseconds]
-                for {set n 0} {$n < 60} {incr n} {
-                    set id [gr_exact_ask $primary m [expr {[gr_rand 101] / 100.0}]]
-                    if {$id ne {} && [gr_rand 100] >= $wrong} {
-                        gr_exact_answer $primary m $id 1
+                set failed [catch {
+                    for {set n 0} {$n < 60} {incr n} {
+                        set id [gr_exact_ask $primary m [expr {[gr_rand 101] / 100.0}]]
+                        if {$id ne {} && [gr_rand 100] >= $wrong} {
+                            gr_exact_answer $primary m $id 1
+                        }
+                        # The classifier: texts it takes for 'spam', and right.
+                        lassign [$primary gpredict $tkey TEXT [gr_text spam [gr_rand 1000]]] action id
+                        if {$action eq "AUDIT" && [gr_rand 100] < $wrong} {
+                            incr tlost
+                            continue
+                        }
+                        if {$action ne "ACCEPT" && $id ne {}} {
+                            assert_equal 1 [$primary glearn $tkey $id LABEL spam]
+                        }
                     }
-                    # The classifier: texts it takes for 'spam', and right.
-                    lassign [$primary gpredict $tkey TEXT [gr_text spam [gr_rand 1000]]] action id
-                    if {$action eq "AUDIT" && [gr_rand 100] < $wrong} continue
-                    if {$action ne "ACCEPT" && $id ne {}} {
-                        assert_equal 1 [$primary glearn $tkey $id LABEL spam]
-                    }
-                }
-                if {![gr_in_time $t0 [expr {$timeout - 50}]]} {
+                } err]
+                set t1 [clock milliseconds]
+                # All of that inside the grace period of the first request,
+                # or proof may have moved on already: this attempt cannot
+                # tell.
+                if {![gr_in_time $t0 $grace]} {
                     set stalled 1
                     break
                 }
-                set t1 [clock milliseconds]
+                if {$failed} {
+                    error $err
+                }
+                # The agreeing answers wait for their turn behind the spot
+                # checks that have none: nothing was counted since the last
+                # spot check that had an answer and nothing older without.
+                gr_exact_check $primary m "round $round, the spot checks the teacher disagrees with wait"
                 gr_phase $primary $replicas [list $key $tkey] "round $round, the spot checks the teacher disagrees with wait"
+                set verdict quiet
                 if {$round % 2 == 0} {
                     # A quarter of the feedback timeout later a write finds
-                    # that proof has to move on without their answers. They
-                    # are given up later as any other request would be.
-                    gr_wait_age $t1 [expr {$timeout / 4}]
-                    assert_equal OK [$primary gresume $key]
-                    assert_equal OK [$primary gresume $tkey]
+                    # that proof has to move on without their answers. The
+                    # detector counts them as late at that moment, and the
+                    # gate stops then if that is one too many. They are
+                    # given up later, as any other request would be.
+                    gr_wait_age $t1 $grace
+                    set failed [catch {
+                        gr_exact_age m
+                        set verdict [gr_exact_write $primary m]
+                        assert_equal OK [$primary gresume $tkey]
+                        gr_sync $primary $replicas
+                        foreach node $nodes {
+                            gr_exact_check $node m "round $round, proof has moved on without the spot checks the teacher disagrees with"
+                        }
+                    } err]
+                    if {![gr_in_time $t0 $timeout]} {
+                        set stalled 1
+                        break
+                    }
+                    if {$failed} {
+                        error $err
+                    }
                     gr_phase $primary $replicas [list $key $tkey] "round $round, proof has moved on without the spot checks the teacher disagrees with"
                 }
                 # No answer comes for them. Once the feedback timeout is
-                # over, the next write gives them up.
+                # over, the next write gives them up; those whose turn has
+                # not come yet are late for the detector now.
                 gr_wait_age $t1 $timeout
-                set verdict [gr_exact_give_up $primary m]
-                gr_exact_check $primary m "round $round, after the feedback timeout"
+                set given [gr_exact_give_up $primary m]
+                if {$verdict eq "quiet"} {
+                    set verdict $given
+                }
                 assert_equal OK [$primary gresume $tkey]
+                gr_sync $primary $replicas
+                foreach node $nodes {
+                    gr_exact_check $node m "round $round, after the feedback timeout"
+                }
                 gr_phase $primary $replicas [list $key $tkey] "round $round, the spot checks the teacher disagrees with were given up"
                 # (Stopped by 32 requests in a row without an answer only
                 # if the dice made nearly every request of a round a spot
@@ -6093,8 +6946,10 @@ start_server [list overrides [list loadmodule $gatemodule]] {
                     assert_equal COLD [dict get $info state]
                     assert_equal 0 [dict get $info candidate]
                     assert {[gr_not_answering $info]}
-                    # At ALPHA 0.2 it takes 20 lost spot checks at the least.
-                    assert {[dict get $info missing] - [dict get $before missing] >= 20}
+                    # At ALPHA 0.2 it takes 20 spot checks without an answer
+                    # at the least.
+                    assert {$tlost >= 20}
+                    set tlost 0
                     # Answers arrive again, and the classifier is tested again.
                     set numbered [dict get $before generation]
                     gr_text_until_active $primary $tkey {spam ham}
@@ -6106,13 +6961,14 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             }
             if {$stalled} continue
             if {$stops == 0 || $tstops == 0} {
-                fail "after 12 rounds of lost spot checks a gate was never stopped by its detector: [gr_describe $primary $key] / [gr_describe $primary $tkey]"
+                fail "after 12 rounds of spot checks without an answer a gate was never stopped by its detector: [gr_describe $primary $key] / [gr_describe $primary $tkey]"
             }
             gr_phase $primary $replicas [list $key $tkey] "at the end"
             set done 1
         }
         if {!$done} {
-            fail "the test machine stalled three times in a row: this test could not tell on which side of a deadline its commands fell"
+            gr_stalled "a gate that loses the spot checks its teacher disagrees with"
+            return
         }
         assert {$::gr_exact(unchecked) > 0}
     }
@@ -6188,7 +7044,7 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         gr_phase $primary $replicas $keys "at the end of the comparisons"
     }
 
-    gr_test {Gate drift: a replica promoted in the middle of open blocks and comparisons starts its gates over} {
+    gr_test {Gate drift: a replica promoted in the middle of open blocks, answers that wait, late spot checks and comparisons starts its gates over} {
         set story [gr_story_begin $primary fo]
         gr_story_middle $primary $replicas $story
         set keys [gr_story_keys fo]
@@ -6202,20 +7058,34 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         assert_equal master [lindex [$replica role] 0]
         gr_watch -2
         # Nothing shows that the new primary was sent everything: at their
-        # first write its gates drop their proof, the blocks of their
-        # detectors and their comparisons with it, and GINFO says so now.
+        # first write its gates drop their proof, the answers that waited
+        # for their turn, the blocks of their detectors and their
+        # comparisons with it, and GINFO says so now.
         foreach key $keys {
             set info [gr_info $replica $key]
             assert {[gr_not_answering $info]}
             assert_equal 0 [dict get $info pending]
+            assert_equal 0 [dict get $info audit-samples]
         }
-        foreach id [dict get $story worse] {
-            assert_equal 0 [$replica glearn fo:worse $id CORRECT 0] "GLEARN fo:worse $id, a spot check of the old primary"
+        # The answers the old primary still waited for arrive on the new
+        # one: the two that 25 answers of fo:order waited for, those of
+        # fo:block, and those of the spot checks that the proof of fo:late
+        # and of fo:tardy had moved on without, a moment before the
+        # promotion. They are for requests of the old primary: not one is
+        # used, and no detector is told.
+        foreach id [lrange [dict get $story order] 0 1] {
+            assert_equal 0 [$replica glearn fo:order $id CORRECT 0] "GLEARN fo:order $id, a spot check of the old primary"
         }
         foreach id [dict get $story block] {
             assert_equal 0 [$replica glearn fo:block $id CORRECT 0] "GLEARN fo:block $id, a spot check of the old primary"
         }
-        foreach key {fo:lost fo:run fo:mark fo:clear} {
+        foreach id [concat {*}[dict get $story late]] {
+            assert_equal 0 [$replica glearn fo:late $id CORRECT 0] "GLEARN fo:late $id, a spot check of the old primary"
+        }
+        foreach id [dict get $story tardy] {
+            assert_equal 0 [$replica glearn fo:tardy $id CORRECT 0] "GLEARN fo:tardy $id, a spot check the proof of the old primary had moved on without"
+        }
+        foreach key {fo:ended fo:lost fo:run fo:mark fo:clear} {
             assert_equal OK [$replica gresume $key]
         }
         foreach key {fo:keep fo:swap fo:defer} {
@@ -6230,26 +7100,30 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             # never used: the detector of that snapshot is new.
             assert_equal CALIBRATING [dict get $info state] "state of $key"
             assert_equal [expr {[dict get $numbered $key] + 1}] [dict get $info candidate] "candidate of $key"
+            assert_equal 0 [dict get $info revocations] "revocations of $key"
         }
 
-        # fo:worse had met 3 disagreements, fo:lost had lost 12 spot checks.
-        # None of that counts against the snapshots that answer now: it
-        # takes 7 disagreements again, and 12 lost spot checks stop nothing.
+        # fo:order had met 3 disagreements and held 8 more that waited for
+        # their turn, fo:lost had lost 12 spot checks. None of that counts
+        # against the snapshots that answer now: it takes 7 disagreements
+        # again, and 12 lost spot checks stop nothing. (What the spot checks
+        # that proof moves on without do to a snapshot of the new primary,
+        # the story tells from its start further down.)
         set again [gr_right_answers 0.2 0.2 1 2]
-        gr_right_requests $replica fo:worse $again
+        gr_right_requests $replica fo:order $again
         gr_right_requests $replica fo:lost $again
         gr_spot_checks $replica fo:lost 12
         set asked [clock milliseconds]
         for {set n 1} {$n <= 6} {incr n} {
-            lassign [$replica gpredict fo:worse SCORE 0.9] action id
+            lassign [$replica gpredict fo:order SCORE 0.9] action id
             assert_equal AUDIT $action
-            assert_equal 1 [$replica glearn fo:worse $id CORRECT 0]
+            assert_equal 1 [$replica glearn fo:order $id CORRECT 0]
         }
-        gr_expect $replica $subreplica fo:worse {state ACTIVE generation 2 audit-samples 6 audit-errors 6 revocations 0} \
+        gr_expect $replica $subreplica fo:order {state ACTIVE generation 2 audit-samples 6 audit-errors 6 revocations 0} \
             "6 disagreements on the promoted replica"
-        lassign [$replica gpredict fo:worse SCORE 0.9] action id
-        assert_equal 1 [$replica glearn fo:worse $id CORRECT 0]
-        gr_expect $replica $subreplica fo:worse {state CALIBRATING generation 0 candidate 3 revocations 1} \
+        lassign [$replica gpredict fo:order SCORE 0.9] action id
+        assert_equal 1 [$replica glearn fo:order $id CORRECT 0]
+        gr_expect $replica $subreplica fo:order {state CALIBRATING generation 0 candidate 3 revocations 1} \
             "the 7th disagreement on the promoted replica"
 
         # The old primary gives up and follows.
@@ -6273,7 +7147,7 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         gr_assert_same_dataset $replica $followers "at the end"
     }
 
-    gr_test {Gate drift: FAILOVER back in the middle of open blocks and comparisons} {
+    gr_test {Gate drift: FAILOVER back in the middle of open blocks, answers that wait, late spot checks and comparisons} {
         set followers [list $primary $subreplica]
         set story [gr_story_begin $replica f3]
         gr_story_middle $replica $followers $story
@@ -6303,17 +7177,26 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         }
         gr_watch -1 -2
         # It was sent these gates as a replica: at their first write they
-        # drop their proof, the blocks of their detectors and their
-        # comparisons.
+        # drop their proof, the answers that waited for their turn, the
+        # blocks of their detectors and their comparisons.
         foreach key $keys {
             set info [gr_info $primary $key]
             assert {[gr_not_answering $info]}
             assert_equal 0 [dict get $info pending]
         }
-        foreach id [dict get $story worse] {
-            assert_equal 0 [$primary glearn f3:worse $id CORRECT 0] "GLEARN f3:worse $id, a spot check from before the FAILOVER"
+        # The oldest answer of f3:order, which 25 others waited for, and
+        # the answers of spot checks that proof had moved on without, arrive
+        # on the returning primary: they are from before the FAILOVER.
+        foreach id [lrange [dict get $story order] 0 1] {
+            assert_equal 0 [$primary glearn f3:order $id CORRECT 0] "GLEARN f3:order $id, a spot check from before the FAILOVER"
         }
-        foreach key {f3:block f3:lost f3:run f3:mark f3:clear} {
+        foreach id [lindex [dict get $story late] 0] {
+            assert_equal 0 [$primary glearn f3:late $id CORRECT 1] "GLEARN f3:late $id, a spot check from before the FAILOVER"
+        }
+        foreach id [dict get $story tardy] {
+            assert_equal 0 [$primary glearn f3:tardy $id CORRECT 0] "GLEARN f3:tardy $id, a spot check from before the FAILOVER"
+        }
+        foreach key {f3:block f3:ended f3:lost f3:run f3:mark f3:clear} {
             assert_equal OK [$primary gresume $key]
         }
         foreach key {f3:keep f3:swap f3:defer} {
@@ -6329,19 +7212,21 @@ start_server [list overrides [list loadmodule $gatemodule]] {
             }
         }
         # The snapshot that is tested now starts from a new detector: the 3
-        # disagreements f3:worse had met do not count against it.
-        gr_right_requests $primary f3:worse [gr_right_answers 0.2 0.2 1 2]
-        for {set n 1} {$n <= 6} {incr n} {
-            lassign [$primary gpredict f3:worse SCORE 0.9] action id
-            assert_equal AUDIT $action
-            assert_equal 1 [$primary glearn f3:worse $id CORRECT 0]
+        # disagreements f3:order had met, and the 8 that waited for their
+        # turn, do not count against it. Seven spot checks, asked first and
+        # answered afterwards, newest first: the oldest answer lets them
+        # through, and the 7th disagreement in the order asked stops the
+        # gate on every node.
+        gr_right_requests $primary f3:order [gr_right_answers 0.2 0.2 1 2]
+        set spots [gr_spot_checks $primary f3:order 7]
+        foreach id [lreverse [lrange $spots 1 end]] {
+            assert_equal 1 [$primary glearn f3:order $id CORRECT 0]
         }
-        gr_expect $primary $replicas f3:worse {state ACTIVE generation 2 audit-samples 6 audit-errors 6 revocations 0} \
-            "6 disagreements after FAILOVER"
-        lassign [$primary gpredict f3:worse SCORE 0.9] action id
-        assert_equal 1 [$primary glearn f3:worse $id CORRECT 0]
-        gr_expect $primary $replicas f3:worse {state CALIBRATING generation 0 candidate 3 revocations 1} \
-            "the 7th disagreement after FAILOVER"
+        gr_expect $primary $replicas f3:order {state ACTIVE generation 2 audit-samples 0 audit-errors 0 pending 1 revocations 0} \
+            "6 disagreements that wait for an older answer, after FAILOVER"
+        assert_equal 1 [$primary glearn f3:order [lindex $spots 0] CORRECT 0]
+        gr_expect $primary $replicas f3:order {state CALIBRATING generation 0 candidate 3 pending 0 revocations 1} \
+            "the 7th disagreement in the order asked, after FAILOVER"
 
         # The workload goes on, on the returning primary. Every answer that
         # was out is for a request of the other primary: none is used.
@@ -6372,8 +7257,10 @@ start_server [list overrides [list loadmodule $gatemodule]] {
 # The story and the workload again, on a primary that has no replica yet.
 # Then a replica is attached, and a replica to that: they get the gates
 # whole, through a full synchronization, with spot checks that wait for
-# their answers, blocks of the detector that are open, lost answers that
-# were counted and a newer snapshot half way through its comparison. The
+# their answers, answers that wait for their turn, blocks of the detector
+# that are open, spot checks that were counted late and wait for an answer
+# that may still set them right, and a newer snapshot half way through its
+# comparison. The
 # replica is sent a file and loads it; the sub-replica is sent the dataset
 # straight from the memory of the replica and loads it from the socket.
 
@@ -6391,7 +7278,7 @@ start_server [list overrides [list loadmodule $gatemodule]] {
     set nodes [list $primary $replica $subreplica]
     gr_watch
 
-    gr_test {Gate drift: a primary that has no replica yet, in the middle of open blocks, lost answers and comparisons} {
+    gr_test {Gate drift: a primary that has no replica yet, in the middle of open blocks, answers that wait, late spot checks and comparisons} {
         $primary config set gate.test-seed 0
         $primary config set gate.snapshot-examples 20
         $primary config set gate.feedback-timeout 600000
@@ -6419,7 +7306,7 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         gr_exact_check $primary m "before the replicas are attached"
     }
 
-    gr_test {Gate drift: replicas attached in the middle take open blocks, lost answers and comparisons whole} {
+    gr_test {Gate drift: replicas attached in the middle take open blocks, answers that wait, late spot checks and comparisons whole} {
         set everything [concat [gr_story_keys sy] sy:rand]
         set digests [$primary debug digest-value {*}$everything]
         $primary config set repl-diskless-sync no
@@ -6444,16 +7331,22 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         gr_story_end $primary $replicas $story
 
         # The answers that were out when the replicas were attached are for
-        # spot checks they received with the gate, each under its number.
-        # They arrive in no order; the gate stops when the detector of this
-        # file says so, on every node.
-        set order {}
-        foreach {id correct} $held {
-            lappend order [list $id $correct]
-        }
+        # spot checks they received with the gate, in the order they were
+        # asked. They arrive newest first: each waits for the one before
+        # it, and the oldest lets them through in the order asked. The gate
+        # stops at the spot check the detector of this file names, on every
+        # node, and forgets the answers that waited behind that one.
+        set newest [lreverse $held]
         set held {}
-        foreach answer [gr_shuffle $order] {
-            gr_exact_answer $primary m {*}$answer
+        set n 0
+        foreach {correct id} $newest {
+            gr_exact_answer $primary m $id $correct
+            if {[incr n] == [llength $newest] / 2 - 1} {
+                gr_sync $primary $replicas
+                foreach node $nodes {
+                    gr_exact_check $node m "every answer but the oldest that was out during the full synchronization"
+                }
+            }
         }
         gr_sync $primary $replicas
         foreach node $nodes {
@@ -6478,7 +7371,9 @@ start_server [list overrides [list loadmodule $gatemodule]] {
 # A replica applies what its primary sends. An operation that does not fit
 # the gate it is sent to must not stop replication: it is skipped, counted
 # (gate_apply_mismatches) and passed on as it came, so that the replicas
-# behind see what this one saw (gate.c; CHANGES.md, sections 8 and 9).
+# behind see what this one saw (gate.c; CHANGES.md, sections 8, 9 and 10).
+# An operation of fewer than three words is one of them: it reaches the
+# module from a connection and from the stream of a primary alike.
 #
 # No primary sends such operations. A connection marked as internal (DEBUG
 # MARK-INTERNAL-CLIENT) can: here it sends them to the head of a chain, as
@@ -6536,6 +7431,10 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         $subreplica replicaof $replica_host $replica_port
         wait_for_sync $replica
         wait_for_sync $subreplica
+        # The sub-replica keeps an AOF from here on: what the stream brings
+        # it, operations that do not fit included, is what it will load.
+        $subreplica config set appendonly yes
+        waitForBgrewriteaof $subreplica
         set internal [redis_client]
         $internal debug mark-internal-client
 
@@ -6574,6 +7473,24 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         assert_equal $digests [$primary debug digest-value {*}$gates]
         foreach node $replicas {
             assert_equal [dict get $seen $node] [gr_info $node fx:calib] "GINFO fx:calib on a replica, before and after a request number at the end of the range"
+        }
+        # An operation of one word, and one of two (CHANGES.md, section 10):
+        # they do not fit, and say so with OK, not with an error that Redis
+        # makes up for want of arguments. Each node down the chain counts
+        # them when the stream of its primary brings them, sends no error
+        # back, and goes on with what follows.
+        assert_equal OK [$internal _gate.apply]
+        gr_misfit_check $primary $replicas $gates expected 1 "an operation of one word"
+        assert_equal OK [$internal _gate.apply fx:calib]
+        gr_misfit_check $primary $replicas $gates expected 1 "an operation of two words"
+        assert_equal OK [$internal _gate.apply fx:nokey]
+        gr_misfit_check $primary $replicas $gates expected 1 "an operation of two words for a key that does not exist"
+        assert_equal $digests [$primary debug digest-value {*}$gates]
+        foreach node $nodes {
+            assert_equal 0 [$node exists fx:nokey]
+        }
+        foreach node $replicas {
+            assert_equal [dict get $seen $node] [gr_info $node fx:calib] "GINFO fx:calib on a replica, before and after operations of fewer than three words"
         }
         # A number further on than the next one is the number the primary
         # gave the request: it is recorded under it.
@@ -6647,10 +7564,21 @@ start_server [list overrides [list loadmodule $gatemodule]] {
         assert_equal OK [$primary gresume fx:new]
         gr_assert_same $primary $replicas $gates "at the end"
 
+        # The AOF of the sub-replica holds every one of these operations as
+        # it came. Loading it meets them again: counted again, not an error
+        # (an error reply can stop a server that loads its AOF), and the
+        # gates come out as they were.
+        assert_equal $expected [gr_mismatches $subreplica]
+        assert_equal OK [$subreplica debug loadaof]
+        assert_equal [expr {2 * $expected}] [gr_mismatches $subreplica] "gate_apply_mismatches on the sub-replica after it loaded its AOF"
+        assert_equal 0 [status $subreplica unexpected_error_replies]
+        gr_assert_same $primary $replicas $gates "after DEBUG LOADAOF on the sub-replica, of operations that do not fit"
+
         $internal close
-        assert_equal 8 $expected
+        assert_equal 11 $expected
+        # (The log names the first ten.)
         foreach level {0 -1 -2} {
-            assert_equal $expected [count_message_lines [srv $level stdout] "did not fit its gate"] "operations the server at level $level logged as not fitting"
+            assert_equal 10 [count_message_lines [srv $level stdout] "did not fit its gate"] "operations the server at level $level logged as not fitting"
         }
         gr_assert_same_dataset $primary $replicas "at the end"
     }

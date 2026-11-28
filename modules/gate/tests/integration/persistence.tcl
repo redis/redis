@@ -23,20 +23,38 @@
 #
 # The final round of the core (CHANGES.md section 9) added to what a gate
 # holds, and with it to what must come back: the spot checks of an
-# answering snapshot, numbered in the order they were asked and counted in
-# blocks, with the disagreements and the lost answers of the blocks that are
-# open; for a snapshot that is tested behind another, how many of its proof
-# requests the other one would answer (what a takeover is decided on) and
-# how many it left to the teacher for nothing; and the request number at the
-# last answer, which tells an outage from answers lost one by one. It also
-# says that a gate that loads can be saved and loaded for good, whatever
-# happens to it, even if it was restored with a counter or its clock at the
-# end of its range. A client's first write makes a gate that came back
-# start over; an AOF, or a primary, goes on from the gate as it is. The
-# tests take that way too, with operations appended to the AOF file or sent
-# by a connection that is marked internal. Where a test needs to see a field
-# of a serialized gate it reads the layout stated in gate_codec.c
-# (gp_blob_fields), which a test of its own holds against live gates.
+# answering snapshot, counted in blocks, with the disagreements and the
+# missing answers of the blocks that are open; for a snapshot that is tested
+# behind another, how many of its proof requests the other one would answer
+# (what a takeover is decided on) and how many it left to the teacher for
+# nothing; and the request number at the last answer, which tells an outage
+# from answers lost one by one. It also says that a gate that loads can be
+# saved and loaded for good, whatever happens to it, even if it was restored
+# with a counter or its clock at the end of its range. A client's first
+# write makes a gate that came back start over; an AOF, or a primary, goes
+# on from the gate as it is. The tests take that way too, with operations
+# appended to the AOF file or sent by a connection that is marked internal.
+# Where a test needs to see a field of a serialized gate it reads the layout
+# stated in gate_codec.c (gp_blob_fields), which a test of its own holds
+# against live gates.
+#
+# Round 4 (CHANGES.md section 10) changed WHEN a spot check is counted: no
+# longer when it is asked or when its answer arrives, but when proof gets to
+# it, so in the order the requests were asked. It is counted as right or
+# wrong if its answer is in, and as "late" (without an answer) if proof
+# moves on without it, after a quarter of the feedback timeout or when its
+# time is up. Only a spot check that was counted late has a number, the one
+# it was counted under, and keeps it until its answer arrives after all (it
+# is then set right in the blocks that are still open) or its time is up.
+# So a gate can now rest in states it could not rest in before, and they
+# must come back like any other: spot checks whose answers wait behind an
+# older request and are not counted yet; spot checks that proof moved on
+# without, with their numbers, some of them answered since, in a block that
+# is open or in one that has ended; and a gate that stopped because too many
+# spot checks were counted without an answer, before any answer was lost.
+# What such a gate does next follows from the counts it holds, so the tests
+# save it, load it, and hold what it does next against a model of the
+# detector written from the contract (gp_det_*).
 #
 # Proof needs many requests at realistic settings, so the gates here use
 # ALPHA 0.2 DELTA 0.2 (a threshold is proven after a few dozen right
@@ -56,8 +74,17 @@
 #   ::gp_mid    between the two: proof moves on after the first sleep, the
 #               answer is lost after a second one (::gp_wait2).
 #
-# What must not happen is a pause of the whole machine of more than about
-# 0.6 seconds at the wrong moment; the scenarios notice that and say so.
+# What must not happen is a pause of the whole machine at the wrong moment:
+# of more than about 0.6 seconds while the answers of a gate with ::gp_mid
+# or ::gp_late are still wanted, or of a sixth of a second between a spot
+# check of a gate with ::gp_lost and an answer that is meant to wait behind
+# it. A scenario cannot keep that from happening, but it knows when it did:
+# it notes the time before the first request that has such a deadline
+# (gp_mark) and looks at the clock again where the deadline matters
+# (gp_in_time). If too much time has passed it says so, deletes its gates
+# and starts again (gp_timed), rather than hold a gate against numbers that
+# were not meant for what the machine made of it. Where time must pass, the
+# sleep is longer than what it has to outlast, whatever the machine does.
 #
 # Each test builds the gates it needs. The exceptions are the tests around a
 # restart and those that follow one set of gates through several ways of
@@ -106,6 +133,59 @@ proc gp_begin {seed} {
     r config set gate.test-seed 0
     r config set gate.test-seed $seed
     set ::gp_n 0
+}
+
+# Deadlines (see TIME above). gp_mark notes the time before the first
+# request of a gate, or of a group of requests, that must be dealt with
+# inside some limit.
+proc gp_mark {name} {
+    set ::gp_marks($name) [clock milliseconds]
+}
+
+# Call when the replies are in that had to be given inside $limit
+# milliseconds of the mark: every request made since the mark was younger
+# than that when the gate looked at it. If more time has passed, the gate
+# may or may not have done what the scenario means it to do: the scenario
+# is given up ("gp:stall", which gp_timed catches).
+proc gp_in_time {name limit what} {
+    set elapsed [expr {[clock milliseconds] - $::gp_marks($name)}]
+    if {$elapsed >= $limit} {
+        error "gp:stall: $what took $elapsed ms, and had to take less than $limit"
+    }
+}
+
+# The same as a question, for a step a test can do without: 1 if in time.
+# Says so if not.
+proc gp_still_in_time {name limit what} {
+    set elapsed [expr {[clock milliseconds] - $::gp_marks($name)}]
+    if {$elapsed < $limit} { return 1 }
+    puts "\[note\]: $what took $elapsed ms, and had to take less than $limit: this machine stalled, the step is left out"
+    return 0
+}
+
+# Run a scenario that has deadlines: seed the test sequence and evaluate
+# $body. If the machine stalled where it matters (gp_in_time), say so,
+# delete the gates of the scenario (every key that matches one of the
+# patterns in $pattern) and run it again from the start, up to three times
+# in all. A scenario that is
+# run again repeats exactly: same seed, same ids. (::gp_attempt says which
+# attempt it is, for a scenario that wants other keys the next time: the
+# AOF does not forget what was done to a key that is deleted.)
+proc gp_timed {seed pattern body} {
+    for {set attempt 1} {1} {incr attempt} {
+        set ::gp_attempt $attempt
+        gp_begin $seed
+        if {![catch {uplevel 1 $body} result options]} { return $result }
+        if {![string match "gp:stall:*" $result]} { return -options $options $result }
+        if {$attempt >= 3} {
+            fail "the machine stalled at a moment that matters in three attempts out of three: nothing is known about the gates. The last time: $result"
+        }
+        puts "\[note\]: attempt $attempt of a scenario is given up and started again, because this machine stalled: [string range $result 10 end]"
+        foreach one $pattern {
+            set keys [r keys $one]
+            if {[llength $keys]} { r del {*}$keys }
+        }
+    }
 }
 
 # GINFO as a dict, or one field of it.
@@ -202,15 +282,14 @@ proc gp_grid_index {classes threshold} {
     fail "gp_grid_index: $threshold is none of the 32 thresholds"
 }
 
-# The drift detector (SPEC.md section 5). The spot checks of a label are cut
-# into blocks in the order they were asked. The statistic of a block is the
-# average of two likelihood ratios, for an error rate of 2 and of 4 times
-# ALPHA (at most halfway from ALPHA to 1): every spot check asked in the
-# block so far multiplies a ratio by (1 - p) / (1 - ALPHA), or by p / ALPHA
-# if it counts against the gate. $asked spot checks were asked, $against of
-# them count against the gate. (The tests ask fewer than 64 spot checks of
-# any label of a snapshot, so all of them are in its first block of each
-# length.)
+# The drift detector (SPEC.md section 5). The spot checks of a label are
+# taken in the order they were asked, each when proof gets to it, and cut
+# into blocks of 64, 512 and 4,096. The statistic of a block is the average
+# of two likelihood ratios, for an error rate of 2 and of 4 times ALPHA (at
+# most halfway from ALPHA to 1): every spot check counted in the block so
+# far multiplies a ratio by (1 - p) / (1 - ALPHA), or by p / ALPHA if it
+# counts against the gate. $asked spot checks were counted, $against of
+# them count against the gate.
 proc gp_block {asked against {alpha 0.2}} {
     set sum 0.0
     foreach times {2 4} {
@@ -222,9 +301,9 @@ proc gp_block {asked against {alpha 0.2}} {
 
 # 1 if a block with these counts makes the gate stop. Counting the
 # disagreements the level is 1,000 (the gate got worse: it forgets its model
-# and starts over); counting the lost answers as well it is 10^9 (the gate
-# can no longer be checked: it stops, keeps its model, and waits for an
-# answer).
+# and starts over); counting the spot checks that had no answer when their
+# turn came as well it is 10^9 (the gate can no longer be checked: it stops,
+# keeps its model, and waits for an answer).
 proc gp_block_stops {asked against level {alpha 0.2}} {
     set stat [gp_block $asked $against $alpha]
     # The tests assert the outcome exactly: it must not hang on the last
@@ -235,14 +314,218 @@ proc gp_block_stops {asked against level {alpha 0.2}} {
     expr {$stat >= $level}
 }
 
-# Of $asked spot checks asked in a block, $wrong of which were answered and
-# disagreed, how many lost answers make the gate stop: the smallest number,
-# or 0 if losing all the others does not.
-proc gp_lost_stop {asked {wrong 0} {alpha 0.2}} {
-    for {set lost 1} {$wrong + $lost <= $asked} {incr lost} {
-        if {[gp_block_stops $asked [expr {$wrong + $lost}] 1e9 $alpha]} { return $lost }
+# The detector of one label as the contract states it (gate_stats.h and
+# CHANGES.md section 10), for the tests to hold a gate against: a dict of
+#
+#   counted   spot checks counted so far;
+#   errors    those known to have disagreed;
+#   wrong     for the block of 64, of 512 and of 4,096 that is open, the
+#             disagreements in it;
+#   late      and the spot checks in it that were counted without an answer.
+#
+# A spot check is counted when proof gets to it (gp_det_count): right or
+# wrong if its answer is in, late if it is not; the count is its number. The
+# first spot check of a block opens it. If the answer of one that was
+# counted late arrives after all (gp_det_answer, by its number), it becomes
+# what it is in every block that is still open, and nothing changes in a
+# block that has ended. Both return what the detector says: "worse" if the
+# disagreements of a block reach 1,000, else "unchecked" if disagreements
+# and late ones together reach 10^9, else "quiet"; a spot check that is
+# right says "quiet".
+proc gp_det_new {{alpha 0.2}} {
+    dict create alpha $alpha counted 0 errors 0 wrong {0 0 0} late {0 0 0}
+}
+
+# Spot checks counted so far in the block of each length that is open.
+proc gp_det_open {d} {
+    set counted [dict get $d counted]
+    set open {}
+    foreach length {64 512 4096} {
+        lappend open [expr {$counted == 0 ? 0 : ($counted - 1) % $length + 1}]
+    }
+    return $open
+}
+
+proc gp_det_says {d worse} {
+    set alpha [dict get $d alpha]
+    set says quiet
+    foreach open [gp_det_open $d] wrong [dict get $d wrong] late [dict get $d late] {
+        if {$worse && [gp_block_stops $open $wrong 1000 $alpha]} { return worse }
+        if {[gp_block_stops $open [expr {$wrong + $late}] 1e9 $alpha]} { set says unchecked }
+    }
+    return $says
+}
+
+# Count the next spot check: $outcome is right, wrong or late. Its number is
+# the new value of "counted".
+proc gp_det_count {dvar outcome} {
+    upvar 1 $dvar d
+    set wrong {}
+    set late {}
+    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d late] {
+        if {[dict get $d counted] % $length == 0} { set w 0; set l 0 }
+        if {$outcome eq "wrong"} { incr w }
+        if {$outcome eq "late"} { incr l }
+        lappend wrong $w
+        lappend late $l
+    }
+    dict incr d counted
+    if {$outcome eq "wrong"} { dict incr d errors }
+    dict set d wrong $wrong
+    dict set d late $late
+    switch $outcome {
+        right { return quiet }
+        wrong { return [gp_det_says $d 1] }
+        late { return [gp_det_says $d 0] }
+    }
+    fail "gp_det_count: no outcome $outcome"
+}
+
+# The answer of spot check number $number, which was counted late, has
+# arrived; $disagrees says what it is.
+proc gp_det_answer {dvar number disagrees} {
+    upvar 1 $dvar d
+    set counted [dict get $d counted]
+    if {$number < 1 || $number > $counted} { fail "gp_det_answer: no spot check number $number among $counted" }
+    set wrong {}
+    set late {}
+    foreach length {64 512 4096} w [dict get $d wrong] l [dict get $d late] {
+        if {($number - 1) / $length == ($counted - 1) / $length} {
+            if {$l == 0} { fail "gp_det_answer: spot check $number was not counted late" }
+            incr l -1
+            if {$disagrees} { incr w }
+        }
+        lappend wrong $w
+        lappend late $l
+    }
+    if {$disagrees} { dict incr d errors }
+    dict set d wrong $wrong
+    dict set d late $late
+    expr {$disagrees ? [gp_det_says $d 1] : "quiet"}
+}
+
+# What a serialized gate holds of the detector of a label of the snapshot
+# $g (serv or cand), in the form of gp_det_new: to hold against a model.
+proc gp_det_stored {opened g row {alpha 0.2}} {
+    set d [gp_det_new $alpha]
+    dict set d counted [gp_payload_get $opened $g.drift.$row.counted]
+    dict set d errors [gp_payload_get $opened $g.drift.$row.errors]
+    foreach name {wrong late} {
+        set counts {}
+        foreach scale {0 1 2} { lappend counts [gp_payload_get $opened $g.drift.$row.$name$scale] }
+        dict set d $name $counts
+    }
+    return $d
+}
+
+# How many spot checks in a row, counted without an answer from the first
+# of a block on, make the gate stop. (20 at ALPHA 0.2: the average of 2^20
+# and 3^20 is the first to reach 10^9.)
+proc gp_late_stop {{alpha 0.2}} {
+    set d [gp_det_new $alpha]
+    for {set n 1} {$n <= 64} {incr n} {
+        if {[gp_det_count d late] eq "unchecked"} { return $n }
     }
     return 0
+}
+
+# What a serialized gate must hold of the spot checks of the snapshot that
+# answers, given what became of each request the test asked that snapshot
+# (the requests of $dumped: meta old), in the order they were asked. $fates
+# has a word for each:
+#
+#   right, wrong   its turn came with its answer in: counted, and gone;
+#   lost           its time was up when its turn came: counted late, gone;
+#   late           proof moved on without it: counted late, and it waits
+#                  for its answer, with the number it was counted under
+#                  (flags 1, 2, 8 and 32);
+#   late-right, late-wrong
+#                  the same, and its answer has arrived since: set right in
+#                  the blocks that were still open, and gone;
+#   waits          its turn has not come and it has no answer (flags 1, 2
+#                  and 8): not counted, no number;
+#   waits-right, waits-wrong
+#                  its turn has not come and its answer waits with it (16
+#                  more): not counted either;
+#   plain, plain-answered
+#                  a request the gate would not have answered, so no spot
+#                  check, that waits (flags 1 and 8, and 16);
+#   plain-late     and one that proof has moved on without (32 more);
+#   plain-gone     and one whose turn has come;
+#   kept           a request whose snapshot went away before its turn came,
+#                  kept for the model to learn from (flags 1 and 2);
+#   dropped        the same, of a request that needed no keeping.
+#
+# The detector of each label is held against the model (gp_det_*), and the
+# requests that wait against what the words say: flags, number as a spot
+# check, answer, label, and the snapshots they are proof for. Returns what
+# the model said whenever it was not "quiet", as {position word} pairs:
+# where the gate stopped, if it did.
+proc gp_assert_spots {what o dumped fates} {
+    set classes [dict get $dumped info classes]
+    set old [dict get $dumped meta old]
+    assert_equal [llength $fates] [llength $old] "$what: requests asked, and what the test says became of them"
+    set rows [expr {max(1, [llength $classes])}]
+    for {set row 0} {$row < $rows} {incr row} { set d($row) [gp_det_new] }
+    set waiting {}
+    set answers {}
+    set alarms {}
+    set at 0
+    foreach spot $old fate $fates {
+        # The label of a spot check is the one its snapshot guessed, which
+        # is the teacher's; for a score gate there is one, and no label.
+        set right [expr {$rows == 1 ? 1 : [lsearch -exact $classes [lindex $spot 1 1]]}]
+        set other [expr {$rows == 1 ? 0 : [lsearch -exact $classes [lindex $spot 2 1]]}]
+        set row [expr {$rows == 1 ? 0 : $right}]
+        set label [expr {$rows == 1 ? -1 : $row}]
+        set says quiet
+        switch $fate {
+            right - wrong { set says [gp_det_count d($row) $fate] }
+            lost { set says [gp_det_count d($row) late] }
+            late - late-right - late-wrong {
+                set says [gp_det_count d($row) late]
+                set number [dict get $d($row) counted]
+                if {$fate eq "late"} {
+                    lappend waiting [list 43 $number -1 $label]
+                } else {
+                    lappend answers $row $number [expr {$fate eq "late-wrong"}]
+                }
+            }
+            waits { lappend waiting [list 11 0 -1 $label] }
+            waits-right { lappend waiting [list 27 0 $right $label] }
+            waits-wrong { lappend waiting [list 27 0 $other $label] }
+            plain { lappend waiting [list 9 0 -1 $label] }
+            plain-answered { lappend waiting [list 25 0 [lindex $spot 1 1] $label] }
+            plain-late { lappend waiting [list 41 0 -1 $label] }
+            kept { lappend waiting [list 3 0 -1 $label] }
+            plain-gone - dropped {}
+            default { fail "gp_assert_spots: no such word: $fate" }
+        }
+        if {$says ne "quiet"} { lappend alarms [list $at $says] }
+        incr at
+    }
+    # The answers that arrived late, after everything above.
+    foreach {row number disagrees} $answers {
+        set says [gp_det_answer d($row) $number $disagrees]
+        if {$says ne "quiet"} { lappend alarms [list answer $says] }
+    }
+    assert_equal [llength $waiting] [gp_payload_get $o count] "requests $what holds"
+    set i 0
+    foreach request $waiting {
+        lassign $request flags number result label
+        assert_equal [list $flags $number $result $label [dict get $dumped meta used] 0] \
+            [list [gp_payload_get $o req.$i.flags] [gp_payload_get $o req.$i.spot] [gp_payload_get $o req.$i.result] \
+                  [gp_payload_get $o req.$i.serv_label] [gp_payload_get $o req.$i.serv_gen] [gp_payload_get $o req.$i.cand_gen]] \
+            "request $i of $what: flags, its number as a spot check, answer, label, and the snapshots it is proof for"
+        incr i
+    }
+    if {[gp_payload_get $o serv]} {
+        for {set row 0} {$row < $rows} {incr row} {
+            assert_equal $d($row) [gp_det_stored $o serv $row] \
+                "spot checks of label $row of $what: counted, disagreed, and for the open block of each length those that disagreed and those without an answer"
+        }
+    }
+    return $alarms
 }
 
 # Request number $n of the synthetic traffic, as the arguments of GPREDICT,
@@ -732,8 +1015,8 @@ proc gp_dump_damage {base damaged version from} {
 #   generation  u64 gen, i64 frozen, i64 promoted, u64 samples, errors,
 #               missed, audits, audit_errors, budget, a model (classifier),
 #               R x 32 x region (4 x f64 log wealth, u64 n, errors, proven
-#               at), R x 32 x u64 paired, R x drift detector (u64 asked,
-#               u64 errors, 3 x u32 wrong, 3 x u32 lost)
+#               at), R x 32 x u64 paired, R x drift detector (u64 counted,
+#               u64 errors, 3 x u32 wrong, 3 x u32 late)
 #   request     u64 seq, i64 created, u32 flags, i32 candidate label,
 #               i32 serving label, f64 candidate score, f64 serving score,
 #               u64 candidate generation, u64 serving generation,
@@ -746,8 +1029,8 @@ proc gp_dump_damage {base damaged version from} {
 # (labels: label.0 ...; classalpha.0 ...; defer.0 ...; snapshot, timeout),
 # the ledger and "next" and "count"; trainer.updates; cand.gen ...
 # cand.budget, cand.updates, cand.region.<row>.<threshold>.<logw0..3 | n |
-# errors | proven>, cand.paired.<row>.<threshold>, cand.drift.<row>.<asked |
-# errors | wrong0..2 | lost0..2>, and the same with serv; req.<i>.<seq |
+# errors | proven>, cand.paired.<row>.<threshold>, cand.drift.<row>.<counted
+# | errors | wrong0..2 | late0..2>, and the same with serv; req.<i>.<seq |
 # created | flags | cand_label | serv_label | cand_score | serv_score |
 # cand_gen | serv_gen | result | spot | clues>; stats.<counter>.
 
@@ -840,7 +1123,7 @@ proc gp_blob_fields {blob} {
             for {set t 0} {$t < 32} {incr t} { gp_take $g.paired.$row.$t w }
         }
         for {set row 0} {$row < $rows} {incr row} {
-            foreach {name type} {asked w errors w wrong0 i wrong1 i wrong2 i lost0 i lost1 i lost2 i} {
+            foreach {name type} {counted w errors w wrong0 i wrong1 i wrong2 i late0 i late1 i late2 i} {
                 gp_take $g.drift.$row.$name $type
             }
         }
@@ -1279,14 +1562,22 @@ proc gp_deferring_ask {key count} {
 # guess until its answer arrives. After the feedback timeout the answer is
 # lost. When 32 requests in a row end without an answer and no answer of any
 # request has arrived since the first of them was asked, the gate stops
-# answering and testing until an answer arrives again. An answering gate
-# numbers its spot checks in the order they are asked and counts, for the
-# blocks they fall in, those that disagreed and those whose answer was lost.
+# answering and testing until an answer arrives again.
 #
-# gp_states builds twenty-three small gates in the states this leads to,
+# The spot checks of an answering gate go the same way (CHANGES.md section
+# 10): the drift detector of a label counts a spot check when proof gets to
+# it, as right or wrong if its answer is in, and as "late" if proof moves on
+# without it or its time is up. A spot check that was counted late keeps the
+# number it was counted under while it waits, and is set right in the blocks
+# that are still open if its answer arrives after all. Too many of them (20
+# in a row at ALPHA 0.2) and the gate can no longer be checked: it stops, as
+# for want of answers, without waiting for an answer to be lost.
+#
+# gp_states builds twenty-eight small gates in the states this leads to,
 # for score gates and classifiers, being tested and answering, and paused:
 #
-#   wait    two answers wait behind an unanswered request;
+#   wait    two answers wait behind an unanswered request (for the gate that
+#           answers, wait:a, they are spot checks, not counted yet);
 #   prov    proof has moved on without a request: it counts as a wrong guess
 #           and still waits for its answer;
 #   lost    five answers were lost: not enough for the gate to stop;
@@ -1297,9 +1588,24 @@ proc gp_deferring_ask {key count} {
 #   res     the first answer after that has arrived: the gate has just
 #           resumed, with the next snapshot number, and requests that were
 #           asked while it had stopped still wait;
-#   spot    an answering gate and ten spot checks of it (AUDIT 1): two
-#           disagreed, four were lost, two were answered and wait behind
-#           one that was not;
+#   spot    an answering gate and ten spot checks of it (AUDIT 1): four had
+#           no answer when their time was up, one was counted as a
+#           disagreement and one as right, and of the last four two are
+#           answered and wait behind one that is not: not counted yet;
+#   late    an answering gate and six spot checks of it. Proof has moved on
+#           without the first four, which were counted late; since then the
+#           second was answered and agreed, the third was answered and
+#           disagreed; the first and the fourth still wait, with their
+#           numbers. The fifth was counted as right, the sixth waits;
+#   ended   the same across the end of a block: of 67 spot checks the 63rd
+#           to the 66th were counted late, two as the last of the first
+#           block of 64 and two in the second. Since then the 63rd was
+#           answered and disagreed, the 65th was answered and agreed; the
+#           64th and the 66th still wait;
+#   unch    proof has moved on without 20 spot checks of a label in a row:
+#           the gate can no longer be checked and has stopped. No answer
+#           was lost: the spot checks still wait for theirs, with their
+#           numbers, proof for a snapshot that is gone;
 #   behind  a snapshot that is tested behind the one that answers, the
 #           takeover undecided (gp_behind), three of its proof requests
 #           waiting;
@@ -1314,10 +1620,14 @@ proc gp_deferring_ask {key count} {
 #           a third element: an answer that disagrees). Whatever became of
 #           them, none may be used once the gate has come back;
 #   late    (prov) the request proof moved on without;
+#   spots   (spot) the four spot checks asked last;
 #   behind  (behind) the count gp_behind keeps.
 #
 # The two halves are for a caller that has more to do before and after the
-# one sleep this takes.
+# one sleep this takes. The gates whose answers are wanted in time, those of
+# prov, late, ended and unch, are asked last ($part "tight"; the others are
+# "early"), so that a caller can ask them last of all. Callers run this
+# inside gp_timed.
 
 # Send requests until $count wait for feedback, and answer those at the
 # positions $answered at once, out of order: the others stay unanswered.
@@ -1362,36 +1672,53 @@ proc gp_disagree {key spot} {
     r glearn $key [lindex $spot 0] {*}[lindex $spot 2]
 }
 
-proc gp_states_ask {p} {
+proc gp_states_ask {p {part all}} {
     # Name, kind, whether it answers already, whether it is paused, and its
     # feedback timeout. With AUDIT 1 a gate that answers sends every request
     # to the teacher: all of them are proof, and those it would have
     # answered by itself are spot checks.
-    set plan [list \
-        wait:s   score      0 0 60000 \
-        wait:c   classifier 0 0 60000 \
-        wait:a   score      1 0 60000 \
-        wait:p   score      0 1 60000 \
-        prov:s   score      0 0 $::gp_late \
-        prov:c   classifier 0 0 $::gp_late \
-        prov:a   score      1 0 $::gp_late \
-        prov:p   score      0 1 $::gp_late \
-        lost:s   score      0 0 $::gp_lost \
-        mark:s   score      0 0 $::gp_lost \
-        blind:s  score      0 0 $::gp_lost \
-        blind:c  classifier 0 0 $::gp_lost \
-        blind:a  score      1 0 $::gp_lost \
-        blind:ca classifier 1 0 $::gp_lost \
-        blind:p  score      1 1 $::gp_lost \
-        res:s    score      0 0 $::gp_lost \
-        res:c    classifier 0 0 $::gp_lost \
-        res:p    score      0 1 $::gp_lost \
-        spot:a   score      1 0 $::gp_lost \
-        spot:c   classifier 1 0 $::gp_lost \
-        spot:p   score      1 1 $::gp_lost]
+    set plan {}
+    if {$part ne "tight"} {
+        lappend plan {*}[list \
+            wait:s   score      0 0 60000 \
+            wait:c   classifier 0 0 60000 \
+            wait:a   score      1 0 60000 \
+            wait:p   score      0 1 60000 \
+            lost:s   score      0 0 $::gp_lost \
+            mark:s   score      0 0 $::gp_lost \
+            blind:s  score      0 0 $::gp_lost \
+            blind:c  classifier 0 0 $::gp_lost \
+            blind:a  score      1 0 $::gp_lost \
+            blind:ca classifier 1 0 $::gp_lost \
+            blind:p  score      1 1 $::gp_lost \
+            res:s    score      0 0 $::gp_lost \
+            res:c    classifier 0 0 $::gp_lost \
+            res:p    score      0 1 $::gp_lost \
+            spot:a   score      1 0 $::gp_lost \
+            spot:c   classifier 1 0 $::gp_lost \
+            spot:p   score      1 1 $::gp_lost]
+    }
+    if {$part ne "early"} {
+        lappend plan {*}[list \
+            prov:s   score      0 0 $::gp_late \
+            prov:c   classifier 0 0 $::gp_late \
+            prov:a   score      1 0 $::gp_late \
+            prov:p   score      0 1 $::gp_late \
+            late:a   score      1 0 $::gp_late \
+            late:c   classifier 1 0 $::gp_late \
+            ended:a  score      1 0 $::gp_late \
+            unch:a   score      1 0 $::gp_late \
+            unch:c   classifier 1 0 $::gp_late]
+    }
     set z {}
     foreach {name kind answering paused timeout} $plan {
         set key $p:$name
+        if {$timeout == $::gp_late && ![info exists marked]} {
+            # From here on the clock matters: what these gates are asked
+            # must be dealt with before its time is up.
+            gp_mark states
+            set marked 1
+        }
         if {$kind eq "score"} {
             gp_score $key [expr {$answering ? 1 : 0.2}] $timeout
         } else {
@@ -1403,6 +1730,14 @@ proc gp_states_ask {p} {
         if {$answering} { gp_prove $key }
         set before [gp_info $key]
         assert_equal [expr {$paused ? "PAUSED" : $answering ? "ACTIVE" : "CALIBRATING"}] [dict get $before state] "state of $key"
+        if {$answering} {
+            # No spot check so far, and no snapshot behind the one that
+            # answers.
+            assert_equal 0 [dict get $before audit-samples] "audit-samples of $key"
+            assert_equal 0 [dict get $before candidate] "candidate of $key"
+        }
+        set samples [dict get $before calibration-samples]
+        gp_mark ask
         switch -glob $name {
             wait:* { set asked [gp_some_answered $key 5 {1 3}] }
             prov:* { set asked [gp_some_answered $key 3 {1}] }
@@ -1414,16 +1749,41 @@ proc gp_states_ask {p} {
             }
             spot:* {
                 # Six spot checks. The second is answered and disagrees, the
-                # fourth is answered and agrees: the detector hears of an
-                # answer the moment it arrives.
-                assert_equal 0 [dict get $before candidate] "candidate of $key"
+                # fourth is answered and agrees. Neither is counted: the
+                # detector takes the spot checks in the order they were
+                # asked, and the first has no answer. (Proof moves on
+                # without it after a quarter of this gate's feedback
+                # timeout, which is short: if the machine took that long
+                # over these eight commands, the scenario starts again.)
+                gp_mark spot
                 set asked [gp_spots $key 6]
-                assert_equal 1 [gp_disagree $key [lindex $asked 1]] "feedback for a fresh id on $key"
-                assert_equal 1 [gp_answer $key [lindex $asked 3]] "feedback for a fresh id on $key"
+                set used [list [gp_disagree $key [lindex $asked 1]] [gp_answer $key [lindex $asked 3]]]
                 set info [gp_info $key]
-                assert_equal 2 [dict get $info audit-samples] "audit-samples of $key"
-                assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
+                gp_in_time spot [expr {$::gp_lost / 4}] "six spot checks of $key and two answers"
+                assert_equal {1 1} $used "feedback for fresh ids on $key"
+                assert_equal 0 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 0 [dict get $info audit-errors] "audit-errors of $key"
                 assert_equal 4 [dict get $info pending] "pending of $key"
+            }
+            late:* { set asked [gp_spots $key 6] }
+            ended:* {
+                # 67 spot checks. The first 62 are answered in the order
+                # they were asked, and agree: each is counted when its
+                # answer arrives, for nothing older waits.
+                set asked [gp_spots $key 67]
+                for {set i 0} {$i < 62} {incr i} {
+                    assert_equal 1 [gp_answer $key [lindex $asked $i]] "feedback for a fresh id on $key"
+                }
+                set info [gp_info $key]
+                assert_equal 62 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 0 [dict get $info audit-errors] "audit-errors of $key"
+                assert_equal 5 [dict get $info pending] "pending of $key"
+                incr samples 62
+            }
+            unch:* {
+                # 21 spot checks of each label: one more than can be counted
+                # without an answer.
+                set asked [gp_spots $key [expr {$kind eq "score" ? 21 : 42}]]
             }
             blind:a - blind:p {
                 # Requests below the threshold these gates answer at: proof
@@ -1434,24 +1794,31 @@ proc gp_states_ask {p} {
             default { set asked [gp_collect $key 32] }
         }
         # An answer does not overtake the answer of an older request:
-        # nothing was counted yet.
-        assert_equal [dict get $before calibration-samples] [gp_info $key calibration-samples] "proof of $key"
+        # nothing else was counted yet. (Unless the machine took a quarter
+        # of the feedback timeout of this gate over its requests: then
+        # proof may have moved on already.)
+        set proof [gp_info $key calibration-samples]
+        gp_in_time ask [expr {$timeout / 4}] "the requests of $key and their answers"
+        assert_equal $samples $proof "proof of $key"
         dict set z $key [dict create state [lindex [split $name :] 0] kind $kind answering $answering \
-            used [gp_max_number $key] old $asked samples [dict get $before calibration-samples]]
+            used [gp_max_number $key] old $asked samples $samples learned [gp_info $key learned]]
     }
-    # A snapshot tested behind the one that answers, the takeover undecided.
-    set key $p:behind:c
-    set b [gp_behind_undecided $key]
-    dict set z $key [dict create state behind kind classifier answering 1 used 2 old [dict get $b old] behind $b]
-    # A snapshot that leaves everything to the teacher: ten such requests
-    # were answered, two wait.
-    set key $p:defer:c
-    gp_deferring $key
-    set asked [gp_deferring_ask $key 12]
-    for {set i 0} {$i < 10} {incr i} {
-        assert_equal 1 [gp_answer $key [lindex $asked $i]] "feedback for a fresh id on $key"
+    if {$part ne "tight"} {
+        # A snapshot tested behind the one that answers, the takeover
+        # undecided.
+        set key $p:behind:c
+        set b [gp_behind_undecided $key]
+        dict set z $key [dict create state behind kind classifier answering 1 used 2 old [dict get $b old] behind $b]
+        # A snapshot that leaves everything to the teacher: ten such
+        # requests were answered, two wait.
+        set key $p:defer:c
+        gp_deferring $key
+        set asked [gp_deferring_ask $key 12]
+        for {set i 0} {$i < 10} {incr i} {
+            assert_equal 1 [gp_answer $key [lindex $asked $i]] "feedback for a fresh id on $key"
+        }
+        dict set z $key [dict create state defer kind classifier answering 0 used 1 old $asked]
     }
-    dict set z $key [dict create state defer kind classifier answering 0 used 1 old $asked]
     return $z
 }
 
@@ -1470,11 +1837,11 @@ proc gp_states_settle {z} {
                 # The answer of the youngest request arrives. The oldest is
                 # still unanswered and a quarter of the feedback timeout has
                 # passed: proof moves on without it.
-                assert_equal 1 [gp_answer $key [lindex $old 2]] "feedback for $key"
+                set used [gp_answer $key [lindex $old 2]]
                 set info [gp_info $key]
-                if {[dict get $info missing] != 0} {
-                    fail "$key: the machine stood still for seconds, this test cannot work: $info"
-                }
+                gp_in_time states $::gp_late "the requests of $key, a sleep and an answer"
+                assert_equal 1 $used "feedback for $key"
+                assert_equal 0 [dict get $info missing] "missing of $key"
                 assert_equal 1 [dict get $info pending] "pending of $key"
                 assert_equal [expr {[dict get $meta samples] + 3}] [dict get $info calibration-samples] "proof of $key"
                 dict set z $key late [lindex $old 0]
@@ -1506,6 +1873,10 @@ proc gp_states_settle {z} {
             blind - res {
                 assert_equal 0 [gp_answer $key [lindex $old 0]] "late feedback for $key"
                 set info [gp_info $key]
+                # (The classifier that answers lost the answers of 16 spot
+                # checks of each label: fewer than the 20 in a row that
+                # stop a gate before its answers are lost. It stops with
+                # the 32nd answer lost in a row, like the others.)
                 assert_equal 32 [dict get $info missing] "missing of $key"
                 assert_equal 0 [dict get $info pending] "pending of $key"
                 # It has stopped: no snapshot answers and none is tested.
@@ -1517,32 +1888,128 @@ proc gp_states_settle {z} {
             }
             spot {
                 # Four more spot checks. The first of them finds that the
-                # four that were not answered are lost: each is a wrong
-                # guess for good, and the two answers that waited behind
-                # them are counted.
+                # time of the six is up, and they are dealt with in the
+                # order they were asked. The first, the third, the fifth and
+                # the sixth have no answer: each is counted without one, is
+                # a wrong guess for good, and its answer is lost. The second
+                # is counted as a disagreement and the fourth as right, now
+                # that their turn has come.
+                gp_mark spot
                 set more [gp_spots $key 4]
                 set info [gp_info $key]
                 assert_equal 4 [dict get $info missing] "missing of $key"
                 assert_equal 4 [dict get $info pending] "pending of $key"
                 assert_equal [expr {[dict get $meta samples] + 6}] [dict get $info calibration-samples] "proof of $key"
-                # The second disagrees, the third agrees; they wait for the
-                # first.
-                assert_equal 1 [gp_disagree $key [lindex $more 1]] "feedback for a fresh id on $key"
-                assert_equal 1 [gp_answer $key [lindex $more 2]] "feedback for a fresh id on $key"
+                assert_equal 2 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
+                # Of the four, the second disagrees and the third agrees;
+                # they wait for the first, and are not counted.
+                set used [list [gp_disagree $key [lindex $more 1]] [gp_answer $key [lindex $more 2]]]
                 set info [gp_info $key]
-                assert_equal 4 [dict get $info audit-samples] "audit-samples of $key"
-                assert_equal 2 [dict get $info audit-errors] "audit-errors of $key"
+                gp_in_time spot [expr {$::gp_lost / 4}] "four spot checks of $key and two answers"
+                assert_equal {1 1} $used "feedback for fresh ids on $key"
+                assert_equal 2 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
                 assert_equal 4 [dict get $info missing] "missing of $key"
                 assert_equal 2 [dict get $info pending] "pending of $key"
                 assert_equal [expr {[dict get $meta samples] + 6}] [dict get $info calibration-samples] "proof of $key"
-                # Two disagreements and four lost answers among ten spot
-                # checks (five of each label for the classifier) are far
-                # from what stops a gate.
+                # One disagreement and four spot checks without an answer
+                # among six (three of each label for the classifier) are
+                # far from what stops a gate.
                 assert_equal 0 [dict get $info revocations] "revocations of $key"
                 assert_equal [dict get $meta used] [dict get $info generation] "generation of $key"
                 assert_equal 0 [dict get $info candidate] "candidate of $key"
                 dict set z $key old [concat $old $more]
                 dict set z $key spots $more
+            }
+            late {
+                # The answer of the fifth spot check arrives. A quarter of
+                # the feedback timeout has passed: proof moves on without
+                # the first four. Each is counted without an answer, under
+                # its number, and is a wrong guess until its answer
+                # arrives. The fifth is counted as right; the sixth waits.
+                set used [gp_answer $key [lindex $old 4]]
+                set info [gp_info $key]
+                gp_in_time states $::gp_late "the spot checks of $key, a sleep and an answer"
+                assert_equal 1 $used "feedback for $key"
+                assert_equal 0 [dict get $info missing] "missing of $key"
+                assert_equal 5 [dict get $info pending] "pending of $key"
+                assert_equal 1 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 0 [dict get $info audit-errors] "audit-errors of $key"
+                assert_equal [expr {[dict get $meta samples] + 5}] [dict get $info calibration-samples] "proof of $key"
+                # The answers of the second, which agrees, and of the third,
+                # which disagrees, arrive after all: they are answered spot
+                # checks now.
+                set used [list [gp_answer $key [lindex $old 1]] [gp_disagree $key [lindex $old 2]]]
+                set info [gp_info $key]
+                gp_in_time states $::gp_late "the spot checks of $key, a sleep and three answers"
+                assert_equal {1 1} $used "late feedback for $key"
+                assert_equal 3 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
+                assert_equal 0 [dict get $info missing] "missing of $key"
+                assert_equal 3 [dict get $info pending] "pending of $key"
+                assert_equal [expr {[dict get $meta samples] + 5}] [dict get $info calibration-samples] "proof of $key"
+                assert_equal ACTIVE [dict get $info state] "state of $key"
+                assert_equal 0 [dict get $info revocations] "revocations of $key"
+                assert_equal [dict get $meta used] [dict get $info generation] "generation of $key"
+                assert_equal 0 [dict get $info candidate] "candidate of $key"
+            }
+            ended {
+                # The answer of the 67th arrives: proof moves on without the
+                # 63rd to the 66th. Two of them are the last of the first
+                # block of 64, two are in the second, which the 65th opens.
+                set used [gp_answer $key [lindex $old 66]]
+                set info [gp_info $key]
+                gp_in_time states $::gp_late "the spot checks of $key, a sleep and an answer"
+                assert_equal 1 $used "feedback for $key"
+                assert_equal 0 [dict get $info missing] "missing of $key"
+                assert_equal 4 [dict get $info pending] "pending of $key"
+                assert_equal 63 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 0 [dict get $info audit-errors] "audit-errors of $key"
+                assert_equal [expr {[dict get $meta samples] + 5}] [dict get $info calibration-samples] "proof of $key"
+                # The answer of the 63rd arrives and disagrees, when its
+                # block of 64 has ended; that of the 65th agrees, in the
+                # block that is open.
+                set used [list [gp_disagree $key [lindex $old 62]] [gp_answer $key [lindex $old 64]]]
+                set info [gp_info $key]
+                gp_in_time states $::gp_late "the spot checks of $key, a sleep and three answers"
+                assert_equal {1 1} $used "late feedback for $key"
+                assert_equal 65 [dict get $info audit-samples] "audit-samples of $key"
+                assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
+                assert_equal 0 [dict get $info missing] "missing of $key"
+                assert_equal 2 [dict get $info pending] "pending of $key"
+                assert_equal ACTIVE [dict get $info state] "state of $key"
+                assert_equal 0 [dict get $info revocations] "revocations of $key"
+                assert_equal [dict get $meta used] [dict get $info generation] "generation of $key"
+            }
+            unch {
+                # The answer of the spot check asked last arrives; proof
+                # moves on without the others, one after the other. With
+                # the 20th of a label that is counted without an answer the
+                # gate can no longer be checked, and stops: at the 20th
+                # request for the score gate, at the 39th for the
+                # classifier, whose two labels take turns. Nothing was
+                # lost: the spot checks still wait for their answers. (The
+                # classifier also keeps the two requests behind the 39th,
+                # to learn from, and has learned from the answer.)
+                assert_equal 20 [gp_late_stop] "spot checks in a row without an answer that stop a gate"
+                set used [gp_answer $key [lindex $old end]]
+                set info [gp_info $key]
+                gp_in_time states $::gp_late "the spot checks of $key, a sleep and an answer"
+                assert_equal 1 $used "feedback for $key"
+                assert_equal COLD [dict get $info state] "state of $key"
+                assert_equal 0 [dict get $info generation] "generation of $key"
+                assert_equal 0 [dict get $info candidate] "candidate of $key"
+                foreach threshold [dict get $info thresholds] { assert_equal {} $threshold }
+                assert_equal 1 [dict get $info revocations] "revocations of $key"
+                assert_equal 0 [dict get $info missing] "missing of $key"
+                if {[dict get $meta kind] eq "score"} {
+                    assert_equal 20 [dict get $info pending] "pending of $key"
+                } else {
+                    assert_equal 41 [dict get $info pending] "pending of $key"
+                    # What stopped it says nothing about the model: kept.
+                    assert_equal [expr {[dict get $meta learned] + 1}] [dict get $info learned] "learned of $key"
+                }
             }
             behind {
                 set b [dict get $meta behind]
@@ -1567,10 +2034,14 @@ proc gp_states_settle {z} {
         if {$state eq "res"} {
             # While it has stopped every request gets an id, and the first
             # answer starts the next snapshot.
+            gp_mark res
             set asked [gp_collect $key 3]
-            assert_equal 0 [gp_info $key candidate]
-            assert_equal 1 [gp_answer $key [lindex $asked 1]] "feedback for $key"
+            set candidate [gp_info $key candidate]
+            set used [gp_answer $key [lindex $asked 1]]
             set info [gp_info $key]
+            gp_in_time res $::gp_lost "three requests of $key and an answer"
+            assert_equal 0 $candidate "candidate of $key"
+            assert_equal 1 $used "feedback for $key"
             assert_equal [expr {[dict get $meta used] + 1}] [dict get $info candidate] "candidate of $key"
             assert_equal 0 [dict get $info generation] "generation of $key"
             assert_equal 2 [dict get $info pending] "pending of $key"
@@ -1627,7 +2098,7 @@ proc gp_recovers {key meta} {
 
 # ----------------------- A story in which the clock matters ----------------
 #
-# Sixteen gates and what late answers, lost answers and an outage do to
+# Eighteen gates and what late answers, lost answers and an outage do to
 # them, told in four parts so that the caller can put the two sleeps, and a
 # rewrite of the AOF, between them:
 #
@@ -1635,27 +2106,42 @@ proc gp_recovers {key meta} {
 #   gp_story_late     (::gp_wait later) answers arrive that find proof has
 #                     moved on without an older request, and feedback that
 #                     finds its request is lost; two gates have lost the
-#                     answers of their spot checks and stop;
+#                     answers of their spot checks and stop, a third stops
+#                     with all its spot checks still waiting;
 #   gp_story_answers  the late answers arrive after all, right and wrong;
 #                     the gates that stopped get an answer and resume;
-#   gp_story_lost     (::gp_wait2 later) what is still unanswered is lost.
+#   gp_story_lost     (::gp_wait2 later) what is still unanswered is lost,
+#                     or proof moves on without it.
 #
-# Six of the gates are there for what the final round of the core made a
-# gate hold. What each of them does in the second half of the story follows
-# from a count it holds at the end of the first, where a rewrite of the AOF
-# may come in between: the spot checks of a block and how many of them
-# disagreed (drift:s) or were lost (unch:s), and where one block ends and
-# the next begins (block:s); the proof requests of a snapshot that the
-# snapshot before it answers (behind:c); the requests a snapshot left to
-# the teacher for nothing (defer:c); and the request number at the last
-# answer (mark:s). A file that lost one of these counts gives another gate
-# than the server holds.
+# Eight of the gates are there for what the last two rounds of the core
+# made a gate hold. What each of them does in the second half of the story
+# follows from a count it holds at the end of the first, where a rewrite of
+# the AOF may come in between:
+#
+#   drift:s   the spot checks counted in a block and how many of them
+#             disagreed, with two disagreements that wait for the answer
+#             of an older spot check and are not counted yet;
+#   block:s   where one block ends and the next begins, with one spot check
+#             that was counted late on either side, whose answers arrive
+#             when the first of the two blocks has ended;
+#   late:s    19 spot checks that were counted late, whose numbers say
+#             which of them a late answer takes back out;
+#   stop:s    a gate that stopped because proof moved on without 20 spot
+#             checks in a row, which still wait for their answers;
+#   unch:s    twelve spot checks whose answers were lost;
+#   behind:c  the proof requests of a snapshot that the snapshot before it
+#             answers;
+#   defer:c   the requests a snapshot left to the teacher for nothing;
+#   mark:s    the request number at the last answer.
+#
+# A file that lost one of these counts gives another gate than the server
+# holds.
 #
 # The score gates are only asked requests their cheap answer is right for,
 # at one score, so the story can say exactly when each is proven.
 #
 # The story is a dict: the prefix of the keys, and for each key the ids (or
-# {id answer} pairs) of its requests.
+# {id answer} pairs) of its requests. Callers run it inside gp_timed.
 
 # Ask a score gate $count requests. Returns their ids.
 proc gp_right {key count {score 0.9}} {
@@ -1693,7 +2179,7 @@ proc gp_proven_by {key need {given 0}} {
 proc gp_story_keys {story} {
     set keys {}
     foreach name {flip:s wrong:s flip:c lost:s lost:c wait:s run:s out:s out:c tick:s
-                  drift:s block:s unch:s behind:c defer:c mark:s} {
+                  drift:s block:s late:s stop:s unch:s behind:c defer:c mark:s} {
         lappend keys [dict get $story prefix]:$name
     }
     return $keys
@@ -1721,8 +2207,11 @@ proc gp_story_ask {p} {
     # A snapshot that is tested behind the one that answers.
     dict set story $p:behind:c [gp_behind_undecided $p:behind:c]
     # A gate that answers and gets worse (AUDIT 1: every request it would
-    # answer is a spot check). Of twelve spot checks the first five agree,
-    # the next four disagree, and three are not answered yet.
+    # answer is a spot check). Of twelve spot checks the first five agree
+    # and the next four disagree: each is counted as its answer arrives,
+    # for nothing older waits. The last two are answered too, and disagree,
+    # but the tenth is not: they wait for it, and are not counted. (This
+    # gate waits a quarter of a minute before proof moves on.)
     set key $p:drift:s
     gp_score $key 1
     gp_proven_by $key [gp_need 1]
@@ -1732,18 +2221,13 @@ proc gp_story_ask {p} {
     assert_equal ACTIVE [gp_info $key state] "state of $key"
     assert_equal 9 [gp_info $key audit-samples] "audit-samples of $key"
     assert_equal 4 [gp_info $key audit-errors] "audit-errors of $key"
-    dict set story $key [lrange $spots 9 end]
-    # A gate whose spot checks fill a block of 64: 58 agree, five disagree,
-    # and the last is not answered yet.
-    set key $p:block:s
-    gp_score $key 1
-    gp_proven_by $key [gp_need 1]
-    set spots [gp_spots $key 64]
-    for {set i 0} {$i < 58} {incr i} { assert_equal 1 [gp_answer $key [lindex $spots $i]] }
-    for {set i 58} {$i < 63} {incr i} { assert_equal 1 [gp_disagree $key [lindex $spots $i]] }
-    assert {![gp_block_stops 64 5 1000]}
+    assert_equal 1 [gp_disagree $key [lindex $spots 11]]
+    assert_equal 1 [gp_disagree $key [lindex $spots 10]]
     assert_equal ACTIVE [gp_info $key state] "state of $key"
-    dict set story $key [lindex $spots 63]
+    assert_equal 9 [gp_info $key audit-samples] "audit-samples of $key, with two answers that wait"
+    assert_equal 4 [gp_info $key audit-errors] "audit-errors of $key, with two disagreements that wait"
+    assert_equal 1 [gp_info $key pending] "pending of $key"
+    dict set story $key [lindex $spots 9]
     # A gate that answers and whose spot checks nobody answers: twelve.
     set key $p:unch:s
     gp_score $key 1 $::gp_lost
@@ -1778,36 +2262,71 @@ proc gp_story_ask {p} {
     set ids [gp_right $key 32]
     assert_equal 1 [r glearn $key [lindex $ids 31] CORRECT 1]
     dict set story $key [concat $ids [gp_right $key 1]]
-    # Four requests each, the second answered: it waits for the first. The
-    # gates whose clock is the tightest come last (and first after the
-    # sleep): those with the feedback timeout in the middle.
-    foreach {name timeout} [list flip:s $::gp_late wrong:s $::gp_late lost:s $::gp_mid] {
+    # From here on the clock matters: the gates whose answers are wanted in
+    # time. Those with the tightest clock come last (and first after the
+    # sleep): the ones with the feedback timeout in the middle.
+    gp_mark story:late
+    # A gate whose spot checks fill a block of 64 and open the next: 58
+    # agree, five disagree (each counted as its answer arrives), and the
+    # 64th, the 65th and the 66th are not answered yet.
+    set key $p:block:s
+    gp_score $key 1 $::gp_late
+    gp_proven_by $key [gp_need 1]
+    set spots [gp_spots $key 66]
+    for {set i 0} {$i < 58} {incr i} { assert_equal 1 [gp_answer $key [lindex $spots $i]] }
+    for {set i 58} {$i < 63} {incr i} { assert_equal 1 [gp_disagree $key [lindex $spots $i]] }
+    assert {![gp_block_stops 63 5 1000]}
+    assert_equal ACTIVE [gp_info $key state] "state of $key"
+    assert_equal 63 [gp_info $key audit-samples] "audit-samples of $key"
+    assert_equal 5 [gp_info $key audit-errors] "audit-errors of $key"
+    dict set story $key [lrange $spots 63 65]
+    # Two gates that answer, and their spot checks, which nobody answers
+    # for now: twenty of one, twenty-one of the other.
+    foreach {name count} {late:s 20 stop:s 21} {
+        set key $p:$name
+        gp_score $key 1 $::gp_late
+        gp_proven_by $key [gp_need 1]
+        dict set story $key [gp_spots $key $count]
+    }
+    # Four requests each, the second answered: it waits for the first.
+    foreach {name timeout} [list flip:s $::gp_late wrong:s $::gp_late] {
         gp_score $p:$name 0.2 $timeout
         set ids [gp_right $p:$name 4]
         assert_equal 1 [r glearn $p:$name [lindex $ids 1] CORRECT 1]
         dict set story $p:$name $ids
     }
-    foreach {name timeout} [list flip:c $::gp_late lost:c $::gp_mid] {
-        gp_classifier $p:$name 20 0.2 $timeout
-        gp_teach $p:$name 20
-        dict set story $p:$name [gp_some_answered $p:$name 4 {1}]
-    }
+    gp_classifier $p:flip:c 20 0.2 $::gp_late
+    gp_teach $p:flip:c 20
+    dict set story $p:flip:c [gp_some_answered $p:flip:c 4 {1}]
+    gp_classifier $p:lost:c 20 0.2 $::gp_mid
+    gp_teach $p:lost:c 20
+    gp_mark story:mid
+    dict set story $p:lost:c [gp_some_answered $p:lost:c 4 {1}]
+    gp_score $p:lost:s 0.2 $::gp_mid
+    set ids [gp_right $p:lost:s 4]
+    assert_equal 1 [r glearn $p:lost:s [lindex $ids 1] CORRECT 1]
+    dict set story $p:lost:s $ids
     # A gate that answers nearly everything by itself (one request in a
     # billion is a spot check) while requests from before still wait: 45
     # were asked, the proof took the answers of the first 35.
     assert_equal OK [r config set gate.feedback-timeout $::gp_mid]
     assert_equal OK [r gcreate $p:tick:s ALPHA 0.2 DELTA 0.2 AUDIT 0.000000001 SCORE]
     gp_defaults
+    gp_mark tick
     set ids [gp_right $p:tick:s 45]
     for {set i 0} {$i < [gp_need 1]} {incr i} {
         assert_equal CALIBRATING [gp_info $p:tick:s state]
         assert_equal 1 [r glearn $p:tick:s [lindex $ids $i] CORRECT 1]
     }
     assert_equal ACTIVE [gp_info $p:tick:s state]
-    # The third of the ten that still wait is answered: it waits for two.
-    assert_equal 1 [r glearn $p:tick:s [lindex $ids 37] CORRECT 1]
-    assert_equal 9 [gp_info $p:tick:s pending]
-    assert_equal 35 [gp_info $p:tick:s calibration-samples]
+    # The third of the ten that still wait is answered: it waits for two
+    # (as long as they are younger than a quarter of the feedback timeout).
+    set used [r glearn $p:tick:s [lindex $ids 37] CORRECT 1]
+    set info [gp_info $p:tick:s]
+    gp_in_time tick [expr {$::gp_mid / 4}] "the requests of $p:tick:s and their answers"
+    assert_equal 1 $used
+    assert_equal 9 [dict get $info pending]
+    assert_equal 35 [dict get $info calibration-samples]
     dict set story $p:tick:s $ids
     return $story
 }
@@ -1817,11 +2336,11 @@ proc gp_story_late {story} {
     # This gate answers by itself, which writes nothing about the request;
     # but proof moves on without the two requests that hold up an answer.
     set key $p:tick:s
-    assert_equal {ACCEPT {}} [r gpredict $key SCORE 0.9]
+    set reply [r gpredict $key SCORE 0.9]
     set info [gp_info $key]
-    if {[dict get $info missing] != 0} {
-        fail "$key: the machine stood still for a second, this test cannot work: $info"
-    }
+    gp_in_time story:mid $::gp_mid "the requests of $key, a sleep and a request"
+    assert_equal {ACCEPT {}} $reply
+    assert_equal 0 [dict get $info missing] "missing of $key"
     assert_equal 9 [dict get $info pending] "pending of $key"
     assert_equal 38 [dict get $info calibration-samples] "proof of $key"
     assert_equal ACTIVE [dict get $info state] "state of $key"
@@ -1832,17 +2351,68 @@ proc gp_story_late {story} {
         set key $p:$name
         set third [lindex [dict get $story $key] 2]
         if {[gp_info $key kind] eq "score"} {
-            assert_equal 1 [r glearn $key $third CORRECT 1] "feedback for $key"
+            set used [r glearn $key $third CORRECT 1]
         } else {
-            assert_equal 1 [gp_answer $key $third] "feedback for $key"
+            set used [gp_answer $key $third]
         }
         set info [gp_info $key]
-        if {[dict get $info missing] != 0} {
-            fail "$key: the machine stood still for seconds, this test cannot work: $info"
+        if {[string match lost:* $name]} {
+            gp_in_time story:mid $::gp_mid "the requests of $key, a sleep and an answer"
+        } else {
+            gp_in_time story:late $::gp_late "the requests of $key, a sleep and an answer"
         }
+        assert_equal 1 $used "feedback for $key"
+        assert_equal 0 [dict get $info missing] "missing of $key"
         assert_equal 2 [dict get $info pending] "pending of $key"
         assert_equal 3 [dict get $info calibration-samples] "proof of $key"
     }
+    # The gate whose spot checks filled a block: the answer of the 66th
+    # arrives, and agrees. Proof moves on without the 64th, which is counted
+    # late as the last of the first block of 64, and without the 65th, the
+    # first of the second block.
+    set key $p:block:s
+    set used [gp_answer $key [lindex [dict get $story $key] 2]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the spot checks of $key, a sleep and an answer"
+    assert_equal 1 $used "feedback for $key"
+    assert_equal 0 [dict get $info missing] "missing of $key"
+    assert_equal 2 [dict get $info pending] "pending of $key"
+    assert_equal 64 [dict get $info audit-samples] "audit-samples of $key"
+    assert_equal 5 [dict get $info audit-errors] "audit-errors of $key"
+    assert_equal ACTIVE [dict get $info state] "state of $key"
+    # The answer of the 20th spot check arrives: proof moves on without the
+    # other 19, one short of what stops a gate. Four more spot checks,
+    # which nobody answers for now.
+    assert_equal 20 [gp_late_stop] "spot checks in a row without an answer that stop a gate"
+    set key $p:late:s
+    set spots [dict get $story $key]
+    set used [gp_answer $key [lindex $spots 19]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the spot checks of $key, a sleep and an answer"
+    assert_equal 1 $used "feedback for $key"
+    assert_equal ACTIVE [dict get $info state] "state of $key"
+    assert_equal 0 [dict get $info missing] "missing of $key"
+    assert_equal 19 [dict get $info pending] "pending of $key"
+    assert_equal 1 [dict get $info audit-samples] "audit-samples of $key"
+    assert_equal 0 [dict get $info revocations] "revocations of $key"
+    gp_mark late:more
+    dict set story $key [concat $spots [gp_spots $key 4]]
+    assert_equal 23 [gp_info $key pending] "pending of $key"
+    # Here the answer of the 21st arrives, and proof moves on without 20:
+    # with the 20th the gate can no longer be checked, and stops, having
+    # lost no answer. It keeps nothing to test and waits for an answer; the
+    # 20 spot checks still wait for theirs.
+    set key $p:stop:s
+    set used [gp_answer $key [lindex [dict get $story $key] 20]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the spot checks of $key, a sleep and an answer"
+    assert_equal 1 $used "feedback for $key"
+    assert_equal COLD [dict get $info state] "state of $key"
+    assert_equal 0 [dict get $info generation] "generation of $key"
+    assert_equal 0 [dict get $info candidate] "candidate of $key"
+    assert_equal 0 [dict get $info missing] "missing of $key"
+    assert_equal 1 [dict get $info revocations] "revocations of $key"
+    assert_equal 20 [dict get $info pending] "pending of $key"
     assert_equal 0 [gp_info $p:wait:s calibration-samples]
     # Feedback for the first of the twenty comes too late, and so it would
     # for the others. The gate is still being tested; twelve more requests
@@ -1854,16 +2424,16 @@ proc gp_story_late {story} {
     assert_equal 1 [gp_info $key candidate]
     dict set story $key [gp_right $key 12]
     assert_equal 12 [gp_info $key pending]
-    # The next request finds that the 32 spot checks were lost, and the
-    # gate stops. The score gate, whose spot checks all fall in one block,
-    # stops with the 25th: so many lost answers among 32 spot checks could
-    # hide that it got worse, and the seven that are left are proof for
-    # nothing any more (not missed). The classifier has 16 spot checks for
-    # each label, too few for that: it stops with the 32nd lost answer in a
-    # row. Either gate still wants feedback, so that it can start again.
-    assert_equal 25 [gp_lost_stop 32] "lost answers that stop a gate with 32 spot checks in a block"
-    assert_equal 0 [gp_lost_stop 16] "lost answers that stop a gate with 16 spot checks in a block"
-    foreach {name missing} {out:s 25 out:c 32} {
+    # The next request finds that the time of the 32 spot checks is up.
+    # They are given up in the order they were asked, each counted without
+    # an answer. The score gate, whose spot checks are all of one label,
+    # stops with the 20th: so many in a row could hide that it got worse.
+    # Twenty answers are lost; the twelve spot checks that are left are
+    # proof for nothing any more (not missed). The classifier has 16 spot
+    # checks of each label, too few for that: it stops with the 32nd lost
+    # answer in a row. Either gate still wants feedback, so that it can
+    # start again.
+    foreach {name missing} {out:s 20 out:c 32} {
         set key $p:$name
         set learned [gp_info $key learned]
         if {$name eq "out:s"} {
@@ -1885,8 +2455,8 @@ proc gp_story_late {story} {
         dict set story $key:stopped $id
         dict set story $key:missing $missing
     }
-    # Twelve lost spot checks, all there are in their block, do not stop a
-    # gate. Thirteen more that nobody will answer.
+    # Twelve spot checks without an answer, all there are in their block,
+    # do not stop a gate. Thirteen more that nobody will answer.
     set key $p:unch:s
     assert {![gp_block_stops 12 12 1e9]}
     assert_equal 0 [gp_answer $key [lindex [dict get $story $key] 0]] "late feedback for $key"
@@ -1906,10 +2476,12 @@ proc gp_story_answers {story} {
     # the gate is proven after the 35 right answers snapshot 1 needs.
     set key $p:flip:s
     set ids [dict get $story $key]
-    assert_equal 1 [r glearn $key [lindex $ids 0] CORRECT 1] "late feedback for $key"
-    assert_equal 1 [r glearn $key [lindex $ids 3] CORRECT 1]
-    assert_equal 0 [gp_info $key pending]
-    assert_equal 4 [gp_info $key calibration-samples]
+    set used [list [r glearn $key [lindex $ids 0] CORRECT 1] [r glearn $key [lindex $ids 3] CORRECT 1]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the requests of $key, a sleep, an answer and two late ones"
+    assert_equal {1 1} $used "late feedback for $key"
+    assert_equal 0 [dict get $info pending]
+    assert_equal 4 [dict get $info calibration-samples]
     gp_proven_by $key [gp_need 1] 4
     assert_equal ACTIVE [gp_info $key state] "state of $key"
     assert_equal [gp_need 1] [gp_info $key calibration-samples] "proof of $key"
@@ -1917,8 +2489,9 @@ proc gp_story_answers {story} {
     # stays, and it takes more right answers to make up for it.
     set key $p:wrong:s
     set ids [dict get $story $key]
-    assert_equal 1 [r glearn $key [lindex $ids 0] CORRECT 0] "late feedback for $key"
-    assert_equal 1 [r glearn $key [lindex $ids 3] CORRECT 1]
+    set used [list [r glearn $key [lindex $ids 0] CORRECT 0] [r glearn $key [lindex $ids 3] CORRECT 1]]
+    gp_in_time story:late $::gp_late "the requests of $key, a sleep, an answer and two late ones"
+    assert_equal {1 1} $used "late feedback for $key"
     assert {[gp_need 1 1 1] > [gp_need 1]}
     gp_proven_by $key [gp_need 1 1 1] 3
     assert_equal ACTIVE [gp_info $key state] "state of $key"
@@ -1926,10 +2499,92 @@ proc gp_story_answers {story} {
     # The same for a classifier: late, and used.
     set key $p:flip:c
     set asked [dict get $story $key]
-    assert_equal 1 [gp_answer $key [lindex $asked 0]] "late feedback for $key"
-    assert_equal 1 [gp_answer $key [lindex $asked 3]]
-    assert_equal 0 [gp_info $key pending]
-    assert_equal 24 [gp_info $key learned]
+    set used [list [gp_answer $key [lindex $asked 0]] [gp_answer $key [lindex $asked 3]]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the requests of $key, a sleep, an answer and two late ones"
+    assert_equal {1 1} $used "late feedback for $key"
+    assert_equal 0 [dict get $info pending]
+    assert_equal 24 [dict get $info learned]
+    # The gate whose spot checks filled a block. What its detector holds
+    # (gp_det_*): 58 spot checks that agreed and five that disagreed, the
+    # 64th and the 65th counted late, the 66th right.
+    set key $p:block:s
+    set d [gp_det_new]
+    foreach {outcome times} {right 58 wrong 5 late 2 right 1} {
+        for {set i 0} {$i < $times} {incr i} { assert_equal quiet [gp_det_count d $outcome] }
+    }
+    # The answers of the 64th and of the 65th arrive after all. That of the
+    # 64th disagrees, when its block of 64 has ended: it counts in the
+    # blocks of 512 and of 4,096 alone, where six disagreements among 66
+    # spot checks are nothing, and changes nothing in the block of 64 that
+    # is open. That of the 65th agrees: the open block has two spot checks
+    # that agreed, and none without an answer.
+    lassign [dict get $story $key] spot64 spot65
+    set used [list [gp_disagree $key $spot64] [gp_answer $key $spot65]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the spot checks of $key, a sleep, an answer and two late ones"
+    assert_equal {1 1} $used "late feedback for $key"
+    assert_equal quiet [gp_det_answer d 64 1]
+    assert_equal quiet [gp_det_answer d 65 0]
+    assert_equal [dict create alpha 0.2 counted 66 errors 6 wrong {0 6 6} late {0 0 0}] $d \
+        "the detector of $key by the model: the open block of 64 has no disagreement, the longer blocks have six"
+    assert_equal ACTIVE [dict get $info state] "state of $key"
+    assert_equal 66 [dict get $info audit-samples] "audit-samples of $key"
+    assert_equal 6 [dict get $info audit-errors] "audit-errors of $key"
+    assert_equal 0 [dict get $info pending] "pending of $key"
+    # From here on every spot check is answered at once and disagrees. The
+    # gate stops with the ninth disagreement of the open block, its
+    # eleventh spot check, the 75th in all: as it would in a first block
+    # after two spot checks that agreed. Not two sooner, as it would if
+    # the late disagreement of the block that ended had been counted here
+    # in place of the spot check that agreed.
+    while {1} {
+        if {[dict get $d counted] >= 100} { fail "$key: no number of disagreements stops the gate" }
+        set spot [lindex [gp_spots $key 1] 0]
+        assert_equal 1 [gp_disagree $key $spot] "feedback for $key"
+        if {[gp_det_count d wrong] eq "worse"} break
+        assert_equal ACTIVE [gp_info $key state] "state of $key after [dict get $d errors] disagreements among [dict get $d counted] spot checks"
+    }
+    assert_equal {75 15} [list [dict get $d counted] [dict get $d errors]] "spot checks and disagreements that stop a gate in its second block of 64"
+    assert {[gp_block_stops 11 9 1000] && ![gp_block_stops 10 8 1000] && [gp_block_stops 9 8 1000]}
+    set info [gp_info $key]
+    assert_equal 1 [dict get $info revocations] "revocations of $key after 15 disagreements among 75 spot checks"
+    # A score gate starts over at once.
+    assert_equal CALIBRATING [dict get $info state] "state of $key"
+    assert_equal 2 [dict get $info candidate] "candidate of $key"
+    # The gate that proof moved on without 19 spot checks of. The answer of
+    # the first arrives after all and agrees, that of the second disagrees:
+    # two spot checks less that might hide something, one of them a
+    # disagreement the gate now knows of.
+    set key $p:late:s
+    set spots [dict get $story $key]
+    set used [list [gp_answer $key [lindex $spots 0]] [gp_disagree $key [lindex $spots 1]]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the spot checks of $key, a sleep, an answer and two late ones"
+    assert_equal {1 1} $used "late feedback for $key"
+    assert_equal ACTIVE [dict get $info state] "state of $key"
+    assert_equal 3 [dict get $info audit-samples] "audit-samples of $key"
+    assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
+    assert_equal 21 [dict get $info pending] "pending of $key"
+    # The gate that stopped with its spot checks waiting: the answer of the
+    # first of them is still wanted. It is proof for nothing any more, but
+    # it is an answer: the gate takes its next snapshot, and proves itself
+    # again, which for snapshot 2 takes more than it took for snapshot 1.
+    set key $p:stop:s
+    set used [gp_answer $key [lindex [dict get $story $key] 0]]
+    set info [gp_info $key]
+    gp_in_time story:late $::gp_late "the spot checks of $key, a sleep, an answer and a late one"
+    assert_equal 1 $used "late feedback for $key"
+    assert_equal CALIBRATING [dict get $info state] "state of $key"
+    assert_equal 2 [dict get $info candidate] "candidate of $key"
+    assert_equal 19 [dict get $info pending] "pending of $key"
+    assert_equal 0 [dict get $info calibration-samples] "proof of $key"
+    gp_proven_by $key [gp_need 2]
+    set info [gp_info $key]
+    assert_equal ACTIVE [dict get $info state] "state of $key"
+    assert_equal 2 [dict get $info generation] "generation of $key"
+    assert_equal 1 [dict get $info revocations] "revocations of $key"
+    assert_equal 0 [dict get $info missing] "missing of $key"
     # The answer everything waited for.
     set key $p:wait:s
     set ids [dict get $story $key]
@@ -1939,8 +2594,7 @@ proc gp_story_answers {story} {
     assert_equal 1 [r glearn $key [lindex $ids 3] CORRECT 1]
     assert_equal 4 [gp_info $key calibration-samples]
     # The feedback path works again: the first answer makes the gate take
-    # its next snapshot, and it proves itself again, which for snapshot 2
-    # takes more than it took for snapshot 1.
+    # its next snapshot, and it proves itself again.
     set key $p:out:s
     lassign [r gpredict $key SCORE 0.9] action id
     assert_equal ABSTAIN $action
@@ -1962,77 +2616,41 @@ proc gp_story_answers {story} {
     assert_equal ACTIVE [gp_info $key state]
     assert {[gp_info $key generation] > [dict get $story $key:used]}
     assert_equal 1 [gp_info $key revocations]
-    # The gate that gets worse. Its three spot checks from before disagree
-    # too, and so does every one from now on. A block counts a spot check
-    # as right until its answer says otherwise, and the gate stops with the
-    # disagreement that takes the block to 1,000: after five spot checks
-    # that agreed that is the tenth, not the seventh.
+    # The gate that gets worse. Its detector has counted nine spot checks,
+    # four of which disagreed. The answer of the tenth arrives and
+    # disagrees: now its turn has come, and that of the two disagreements
+    # that waited behind it. Seven disagreements among twelve spot checks
+    # do not stop the gate.
     set key $p:drift:s
-    set asked 12
-    set wrong 4
-    foreach spot [dict get $story $key] {
-        assert_equal 1 [gp_disagree $key $spot] "feedback for $key"
-        incr wrong
-        assert {![gp_block_stops $asked $wrong 1000]}
-        assert_equal ACTIVE [gp_info $key state] "state of $key after $wrong disagreements among $asked spot checks"
+    set d [gp_det_new]
+    foreach {outcome times} {right 5 wrong 4} {
+        for {set i 0} {$i < $times} {incr i} { assert_equal quiet [gp_det_count d $outcome] }
     }
+    assert_equal 1 [gp_disagree $key [dict get $story $key]] "feedback for $key"
+    for {set i 0} {$i < 3} {incr i} { assert_equal quiet [gp_det_count d wrong] }
+    set info [gp_info $key]
+    assert_equal ACTIVE [dict get $info state] "state of $key after 7 disagreements among 12 spot checks"
+    assert_equal 12 [dict get $info audit-samples] "audit-samples of $key"
+    assert_equal 7 [dict get $info audit-errors] "audit-errors of $key"
+    assert_equal 0 [dict get $info pending] "pending of $key"
+    # Every spot check from now on is answered at once and disagrees. The
+    # gate stops with the disagreement that takes the block to 1,000: after
+    # five spot checks that agreed that is the tenth, not the seventh, the
+    # 15th spot check in the order they were asked. That three of the
+    # answers came out of order made no difference.
     while {1} {
+        if {[dict get $d counted] >= 60} { fail "$key: no number of disagreements stops the gate" }
         set spot [lindex [gp_spots $key 1] 0]
-        incr asked
         assert_equal 1 [gp_disagree $key $spot] "feedback for $key"
-        incr wrong
-        if {[gp_block_stops $asked $wrong 1000]} break
-        assert_equal ACTIVE [gp_info $key state] "state of $key after $wrong disagreements among $asked spot checks"
-        if {$asked >= 60} { fail "$key: no number of disagreements stops the gate" }
+        if {[gp_det_count d wrong] eq "worse"} break
+        assert_equal ACTIVE [gp_info $key state] "state of $key after [dict get $d errors] disagreements among [dict get $d counted] spot checks"
     }
-    assert_equal 10 $wrong "disagreements that stop a gate after five spot checks that agreed"
+    assert_equal {15 10} [list [dict get $d counted] [dict get $d errors]] "spot checks and disagreements that stop a gate after five spot checks that agreed"
+    assert {[gp_block_stops 15 10 1000] && ![gp_block_stops 14 9 1000]}
     assert {[gp_block_stops 7 7 1000] && ![gp_block_stops 6 6 1000]}
     set info [gp_info $key]
-    assert_equal 1 [dict get $info revocations] "revocations of $key after $wrong disagreements among $asked spot checks"
+    assert_equal 1 [dict get $info revocations] "revocations of $key after 10 disagreements among 15 spot checks"
     assert_equal 0 [dict get $info generation] "generation of $key"
-    # A score gate starts over at once.
-    assert_equal CALIBRATING [dict get $info state] "state of $key"
-    assert_equal 2 [dict get $info candidate] "candidate of $key"
-    # The gate whose spot checks filled a block of 64. Two more open the
-    # next block. Then the answer of the last spot check of the first
-    # block arrives and disagrees: its block has ended, so it counts in the
-    # blocks of 512 and of 4,096 alone, where six disagreements among 66
-    # spot checks are nothing. The first spot check of the new block
-    # agrees; from there on every answer disagrees. The gate stops with
-    # the eighth disagreement of the new block, the 73rd spot check, as it
-    # would in a first block after one spot check that agreed: not sooner
-    # (the disagreements of the block that ended, and the late one, are
-    # not counted here), and not at once.
-    set key $p:block:s
-    set spots [gp_spots $key 2]
-    assert_equal 1 [gp_disagree $key [dict get $story $key]] "late feedback for $key"
-    assert_equal ACTIVE [gp_info $key state] "state of $key"
-    set spots [lassign $spots agrees]
-    assert_equal 1 [gp_answer $key $agrees] "feedback for $key"
-    set asked 66
-    set wrong 6
-    set stopped 0
-    while {!$stopped} {
-        if {$asked >= 100} { fail "$key: no number of disagreements stops the gate" }
-        if {[llength $spots]} {
-            set spots [lassign $spots spot]
-        } else {
-            set spot [lindex [gp_spots $key 1] 0]
-            incr asked
-        }
-        assert_equal 1 [gp_disagree $key $spot] "feedback for $key"
-        incr wrong
-        # The block of 64 that is open holds the spot checks after the
-        # 64th, and all the disagreements but six.
-        set stopped [expr {[gp_block_stops [expr {$asked - 64}] [expr {$wrong - 6}] 1000] ||
-                           [gp_block_stops $asked $wrong 1000]}]
-        if {!$stopped} {
-            assert_equal ACTIVE [gp_info $key state] "state of $key after $wrong disagreements among $asked spot checks"
-        }
-    }
-    assert_equal {73 14} [list $asked $wrong] "spot checks and disagreements that stop a gate in its second block of 64"
-    set info [gp_info $key]
-    assert_equal 1 [dict get $info revocations] "revocations of $key after $wrong disagreements among $asked spot checks"
     assert_equal CALIBRATING [dict get $info state] "state of $key"
     assert_equal 2 [dict get $info candidate] "candidate of $key"
     # The snapshot behind another. The three answers arrive: now it has
@@ -2112,21 +2730,54 @@ proc gp_story_lost {story} {
         assert_equal [dict get $story $key:missing] [gp_info $key missing] "missing of $key"
         assert_equal ACTIVE [gp_info $key state] "state of $key"
     }
-    # The thirteen spot checks are lost one after the other. With the tenth
-    # of them 22 of the 25 spot checks of the block are lost: the gate can
-    # no longer be checked and stops. It keeps nothing to test, and waits
-    # for an answer. The three that are left were proof for nothing any
-    # more: not missed.
+    # The thirteen spot checks are given up one after the other, each
+    # counted without an answer like the twelve before them. With the
+    # eighth, 20 in a row have gone that way: the gate can no longer be
+    # checked and stops. It keeps nothing to test, and waits for an answer.
+    # The five that are left were proof for nothing any more: not missed.
     set key $p:unch:s
-    assert_equal 22 [gp_lost_stop 25] "lost answers that stop a gate with 25 spot checks in a block"
+    set d [gp_det_new]
+    for {set i 0} {$i < 19} {incr i} { assert_equal quiet [gp_det_count d late] }
+    assert_equal unchecked [gp_det_count d late]
     assert_equal 0 [gp_answer $key [lindex [dict get $story $key] 0]] "late feedback for $key"
     set info [gp_info $key]
     assert_equal COLD [dict get $info state] "state of $key"
     assert_equal 0 [dict get $info generation] "generation of $key"
     assert_equal 0 [dict get $info candidate] "candidate of $key"
-    assert_equal 22 [dict get $info missing] "missing of $key"
+    assert_equal 20 [dict get $info missing] "missing of $key"
     assert_equal 1 [dict get $info revocations] "revocations of $key"
     assert_equal 0 [dict get $info pending] "pending of $key"
+    # The gate that proof moved on without 19 spot checks of. Since then
+    # the first was answered and agreed, the second was answered and
+    # disagreed: 17 are left without an answer, and one disagreement. The
+    # answer of the 24th spot check arrives, and proof moves on without the
+    # 21st, the 22nd and the 23rd. With the third of them 21 of 23 spot
+    # checks count against the gate, and it stops: one spot check later
+    # than if the answer of the first had not been taken back out.
+    set key $p:late:s
+    set d [gp_det_new]
+    for {set i 0} {$i < 19} {incr i} { assert_equal quiet [gp_det_count d late] }
+    assert_equal quiet [gp_det_count d right]
+    assert_equal quiet [gp_det_answer d 1 0]
+    assert_equal quiet [gp_det_answer d 2 1]
+    assert_equal {quiet quiet unchecked} [list [gp_det_count d late] [gp_det_count d late] [gp_det_count d late]]
+    assert {[gp_block_stops 23 21 1e9] && ![gp_block_stops 22 20 1e9] && [gp_block_stops 22 21 1e9]}
+    set used [gp_answer $key [lindex [dict get $story $key] 23]]
+    set info [gp_info $key]
+    gp_in_time late:more $::gp_late "four spot checks of $key, a rewrite, a sleep and an answer"
+    assert_equal 1 $used "feedback for $key"
+    assert_equal COLD [dict get $info state] "state of $key"
+    assert_equal 0 [dict get $info generation] "generation of $key"
+    assert_equal 0 [dict get $info candidate] "candidate of $key"
+    assert_equal 1 [dict get $info revocations] "revocations of $key"
+    # The 17 that were asked first and the three of just now still wait for
+    # their answers, unless the time of the 17 is up by now: then they are
+    # lost.
+    assert_equal 20 [expr {[dict get $info pending] + [dict get $info missing]}] "spot checks of $key that wait or are lost"
+    assert {[dict get $info missing] <= 17}
+    if {[clock milliseconds] - $::gp_marks(story:late) < $::gp_late} {
+        assert_equal 0 [dict get $info missing] "missing of $key"
+    }
     # 32 lost answers, and no outage: an answer had arrived after 31 of the
     # requests were asked. Only the last one starts a run. The gate is
     # still being tested.
@@ -2161,15 +2812,16 @@ proc gp_story_lost {story} {
 #
 # gp_limits restores five such gates. Each is a score gate that answers
 # (AUDIT 1) and holds four spot checks, the second answered and
-# disagreeing, the third answered and agreeing, with something at its
-# limit:
+# disagreeing, the third answered and agreeing (they wait for the first,
+# so none of the four is counted), with something at its limit:
 #
 #   all    the clock and every time the gate holds at the last moment there
 #          is; every count of its snapshot (proof, the takeover count, the
-#          spot checks and their blocks, each as full as a block gets), the
-#          number of every waiting spot check and every counter of the gate
-#          at 2^62; the run of missing answers one short of what stops a
-#          gate. All but what the four other gates have:
+#          spot checks and their blocks, each as full as a block gets) and
+#          every counter of the gate at 2^62; the fourth spot check one
+#          that proof has moved on without, counted late as the 2^62th of
+#          its detector; the run of missing answers one short of what stops
+#          a gate. All but what the four other gates have:
 #   snap   2^62 snapshots were taken, and the last of them answers;
 #   next   one request number is left, the last there is;
 #   count  2^62 requests were asked, and all but four of them left to the
@@ -2185,14 +2837,28 @@ proc gp_limits {p {timeout 60000}} {
     set compression [lindex [r config get rdbcompression] 1]
     r config set rdbcompression no
     set key $p:template
-    gp_score $key 1 $timeout
-    gp_proven_by $key [gp_need 1]
-    set spots [gp_spots $key 4]
-    assert_equal 1 [gp_disagree $key [lindex $spots 1]]
-    assert_equal 1 [gp_answer $key [lindex $spots 2]]
-    set o [gp_payload_open [r dump $key]]
-    assert_equal 1 [r del $key]
+    for {set attempt 1} {1} {incr attempt} {
+        gp_score $key 1 $timeout
+        gp_proven_by $key [gp_need 1]
+        gp_mark limits
+        set spots [gp_spots $key 4]
+        set used [list [gp_disagree $key [lindex $spots 1]] [gp_answer $key [lindex $spots 2]]]
+        set o [gp_payload_open [r dump $key]]
+        assert_equal 1 [r del $key]
+        # The two answers must find the first spot check younger than a
+        # quarter of the feedback timeout, or proof moves on without it.
+        if {[clock milliseconds] - $::gp_marks(limits) < $timeout / 4} break
+        if {$attempt >= 3} { fail "gp_limits: the machine stalled between four spot checks and two answers, three times out of three" }
+        puts "\[note\]: gp_limits starts again: this machine stalled between four spot checks and two answers"
+    }
     r config set rdbcompression $compression
+    assert_equal {1 1} $used "feedback for fresh ids on $key"
+    # Four spot checks wait, two of them answered (flags 1, 2 and 8, and 16
+    # once answered); none has a number, and none is counted.
+    set held {}
+    for {set i 0} {$i < 4} {incr i} { lappend held [gp_payload_get $o req.$i.flags] [gp_payload_get $o req.$i.spot] }
+    assert_equal {11 0 27 0 27 0 11 0} $held "flags and numbers of the four spot checks of $key"
+    assert_equal {0 0} [list [gp_payload_get $o serv.drift.0.counted] [gp_payload_get $o serv.audits]] "spot checks of $key counted so far"
     set ids {}
     foreach spot $spots { lappend ids [lindex $spot 0] }
     set max $::gp_count_max
@@ -2204,12 +2870,15 @@ proc gp_limits {p {timeout 60000}} {
         lappend all serv.region.0.$t.n $max serv.region.0.$t.errors $max serv.paired.0.$t $max
         if {[gp_payload_get $o serv.region.0.$t.proven] != 0} { lappend all serv.region.0.$t.proven $max }
     }
-    lappend all serv.drift.0.asked $max serv.drift.0.errors $max
+    lappend all serv.drift.0.counted $max serv.drift.0.errors $max
     # The 2^62th spot check is the last of a block of each length.
     foreach scale {0 1 2} length {64 512 4096} {
-        lappend all serv.drift.0.wrong$scale [expr {$length - 4}] serv.drift.0.lost$scale 4
+        lappend all serv.drift.0.wrong$scale [expr {$length - 4}] serv.drift.0.late$scale 4
     }
-    for {set i 0} {$i < 4} {incr i} { lappend all req.$i.created $last req.$i.spot $max }
+    for {set i 0} {$i < 4} {incr i} { lappend all req.$i.created $last }
+    # Only a spot check that proof has moved on without (flag 32) has a
+    # number: here the fourth, counted late as the last its detector counts.
+    lappend all req.3.flags 43 req.3.spot $max
     foreach name {full observations learned ignored missing dropped promotions revocations retired} {
         lappend all stats.$name $max
     }
@@ -2343,6 +3012,284 @@ proc gp_use_for_good {key what} {
     set when "at the end"
     eval $check
     return $problems
+}
+
+# ------------- The second half of a story, for a gate that came back -------
+#
+# A client's first write makes a gate that came back (from an RDB file, the
+# AOF or a DUMP payload) drop its proof and start over. An AOF, or a
+# primary, goes on from the gate as it is, with the operations a server
+# writes for what happens to a gate. A test connection may send those too,
+# once it is marked internal, and with them the clock: each operation says
+# what time it is. So what a gate of gp_states does next can be held
+# against what it was saved with, to the spot check, without a sleep.
+
+# Send a gate operations as an AOF or a primary would: each is the words
+# that follow "_GATE.APPLY key". Every one must be answered with OK.
+proc gp_apply {key ops} {
+    assert_equal OK [r debug mark-internal-client]
+    set replies {}
+    foreach op $ops {
+        if {[catch {r _gate.apply $key {*}$op} reply]} { set reply "error: $reply" }
+        lappend replies $reply
+    }
+    r debug mark-internal-client unmark
+    foreach op $ops reply $replies {
+        if {$reply ne "OK"} { fail "_GATE.APPLY $key $op was answered with '$reply'" }
+    }
+}
+
+# The steps of the second half of a story (gp_second_half) for the gate at
+# $key: after the operations of each step, what the gate holds, as its DUMP
+# shows it, must be what the step says (det.<label> stands for the detector
+# of a label of the snapshot that answers, in the form of gp_det_new).
+# Returns the DUMP of the gate at the end.
+proc gp_goes_on {key steps} {
+    foreach step $steps {
+        lassign $step what ops expect
+        gp_apply $key $ops
+        set w [gp_payload_open [gp_dump_plain $key]]
+        foreach {name value} $expect {
+            if {[string match det.* $name]} {
+                set stored [gp_det_stored $w serv [lindex [split $name .] 1]]
+            } else {
+                set stored [gp_payload_get $w $name]
+            }
+            assert_equal $value $stored "$key after $what: $name"
+        }
+    }
+    gp_dump_plain $key
+}
+
+# The second half of the story of a gate of gp_states, as steps for
+# gp_goes_on. $dumped is a dict with the payload the gate was saved as
+# (DUMP without RDB compression) and meta, what gp_states returned for it.
+# $which says which gate and which way its story goes on:
+#
+#   late-worse      (late:a) the answers of the two spot checks that were
+#                   counted late arrive, one agreeing and one disagreeing,
+#                   and so does that of the one that waited for its turn;
+#                   from then on every spot check disagrees. The gate stops
+#                   when the disagreements of its block reach 1,000: with
+#                   the sixth new spot check, the twelfth it has counted.
+#                   One sooner if a count of what agreed was lost on the
+#                   way, later if a disagreement or a number was;
+#   late-unchecked  (late:a) twenty more spot checks, and nobody answers
+#                   any more until every answer is lost. The gate stops
+#                   when the spot checks without an answer and the one
+#                   disagreement of its block reach 10^9: with the 17th of
+#                   the twenty, 21 of 23. Later if a count of what was
+#                   late was lost on the way;
+#   ended           (ended:a) the answer of the spot check that was counted
+#                   late in the block of 64 that has ended agrees, that of
+#                   the one in the open block disagrees; from then on every
+#                   spot check disagrees. The gate stops with the eighth:
+#                   the ninth disagreement among eleven spot checks of the
+#                   open block;
+#   unch            (unch:a) the answers of two of the spot checks the gate
+#                   stopped for arrive: it takes its second snapshot, proves
+#                   it with the 41 right answers that takes, and when their
+#                   time is up the 18 spot checks that are left are given
+#                   up as proof for nothing;
+#   wait            (wait:a) the answers that were missing arrive, oldest
+#                   first: each request has its turn, and those that are
+#                   spot checks are counted;
+#   late-labels     (late:c) the answers of the two spot checks that were
+#                   counted late arrive, one disagreeing and one agreeing,
+#                   each set right in the detector of its label;
+#   spot            (spot:a) one more answer arrives and waits with the two
+#                   that wait already, behind a spot check nobody answers.
+#                   When its time is up it is given up, counted late, and
+#                   the three have their turn: two disagreements and a spot
+#                   check that agreed.
+proc gp_second_half {which dumped} {
+    set o [gp_payload_open [dict get $dumped payload]]
+    set old [dict get $dumped meta old]
+    set clock [gp_payload_get $o clock]
+    set later [expr {$clock + [gp_payload_get $o timeout] + 1}]
+    set epoch [format %016x [gp_payload_get $o epoch]]
+    set next [gp_payload_get $o next]
+    set missing [gp_payload_get $o stats.missing]
+    set dropped [gp_payload_get $o stats.dropped]
+    set learned [gp_payload_get $o stats.learned]
+    # A request of a score gate as the server writes it: the clock, the
+    # draw (0.5), what the snapshot that answers made of it (no label,
+    # score 0.9) or that there is none, the same for the snapshot that is
+    # tested, and the number of the request. With AUDIT 1 a request the
+    # gate would answer is a spot check.
+    set spot [list PREDICT $clock 3fe0000000000000 1 -1 3feccccccccccccd 0 -1 0000000000000000]
+    set tested [list PREDICT $clock 3fe0000000000000 0 -1 0000000000000000 1 -1 3feccccccccccccd]
+    set answer {{old i result clock} { list LEARN $clock [lindex $old $i 0] $result }}
+    set steps {}
+    switch $which {
+        late-worse {
+            # The model: what the gate was saved with ...
+            set d [gp_det_new]
+            foreach outcome {late late late late right} { gp_det_count d $outcome }
+            gp_det_answer d 2 0
+            gp_det_answer d 3 1
+            assert_equal $d [gp_det_stored $o serv 0] "the detector the gate was saved with"
+            # ... and the three answers.
+            assert_equal {quiet quiet quiet} [list [gp_det_answer d 4 0] [gp_det_answer d 1 1] [gp_det_count d wrong]]
+            lappend steps [list "the late answers of the fourth and the first spot check, and the answer of the sixth" \
+                [list [apply $answer $old 3 1 $clock] [apply $answer $old 0 0 $clock] [apply $answer $old 5 0 $clock]] \
+                [list serv 1 count 0 det.0 $d serv.audits 6 serv.audit_errors 3 stats.revocations 0]]
+            # Spot checks that disagree, as long as the model keeps quiet.
+            set ops {}
+            for {set n 0} {$n < 40} {incr n} {
+                set one [list [concat $spot [expr {$next + $n}]] [list LEARN $clock $epoch-[expr {$next + $n}] 0]]
+                set before $d
+                if {[gp_det_count d wrong] eq "worse"} break
+                lappend ops {*}$one
+            }
+            assert_equal 5 $n "spot checks that disagree and do not stop the gate yet"
+            assert_equal {12 9} [list [dict get $d counted] [dict get $d errors]] "spot checks and disagreements that stop the gate"
+            lappend steps [list "five more spot checks that disagree" $ops \
+                [list serv 1 count 0 det.0 $before serv.audits 11 serv.audit_errors 8 stats.revocations 0]]
+            lappend steps [list "the sixth spot check that disagrees" $one \
+                [list serv 0 cand 1 cand.gen 2 generations 2 blind 0 count 0 stats.revocations 1 stats.missing $missing]]
+        }
+        late-unchecked {
+            set d [gp_det_new]
+            foreach outcome {late late late late right} { gp_det_count d $outcome }
+            gp_det_answer d 2 0
+            gp_det_answer d 3 1
+            # Twenty more spot checks. When time is up, the two that were
+            # counted late are given up (nothing new to the detector), then
+            # the sixth and the new ones, each counted late in its turn.
+            set ops {}
+            for {set n 0} {$n < 20} {incr n} { lappend ops [concat $spot [expr {$next + $n}]] }
+            assert_equal quiet [gp_det_count d late]
+            for {set n 1} {$n <= 20} {incr n} {
+                if {[gp_det_count d late] eq "unchecked"} break
+            }
+            assert_equal 17 $n "spot checks that go without an answer before the gate stops"
+            assert {[gp_block_stops 23 21 1e9] && ![gp_block_stops 22 20 1e9]}
+            lappend steps [list "twenty more spot checks" $ops \
+                [list serv 1 count 23 det.0 [gp_det_stored $o serv 0] stats.missing $missing]]
+            # The spot checks that were proof when they were given up are
+            # missed: two, the sixth, and seventeen. The last three were
+            # proof for nothing any more.
+            lappend steps [list "the time it takes to lose every answer" [list [list TICK $later]] \
+                [list serv 0 cand 0 blind 1 count 0 stats.revocations 1 \
+                      stats.missing [expr {$missing + 20}] stats.dropped [expr {$dropped + 3}]]]
+        }
+        ended {
+            set d [gp_det_new]
+            foreach {outcome times} {right 62 late 4 right 1} {
+                for {set i 0} {$i < $times} {incr i} { gp_det_count d $outcome }
+            }
+            gp_det_answer d 63 1
+            gp_det_answer d 65 0
+            assert_equal $d [gp_det_stored $o serv 0] "the detector the gate was saved with"
+            assert_equal {quiet quiet} [list [gp_det_answer d 64 0] [gp_det_answer d 66 1]]
+            assert_equal [dict create alpha 0.2 counted 67 errors 2 wrong {1 2 2} late {0 0 0}] $d
+            lappend steps [list "the late answers of the 64th and the 66th spot check" \
+                [list [apply $answer $old 63 1 $clock] [apply $answer $old 65 0 $clock]] \
+                [list serv 1 count 0 det.0 $d serv.audits 67 serv.audit_errors 2 stats.revocations 0]]
+            set ops {}
+            for {set n 0} {$n < 40} {incr n} {
+                set one [list [concat $spot [expr {$next + $n}]] [list LEARN $clock $epoch-[expr {$next + $n}] 0]]
+                set before $d
+                if {[gp_det_count d wrong] eq "worse"} break
+                lappend ops {*}$one
+            }
+            assert_equal 7 $n "spot checks that disagree and do not stop the gate yet"
+            assert_equal {75 10 9} [list [dict get $d counted] [dict get $d errors] [lindex [dict get $d wrong] 0]] \
+                "spot checks and disagreements that stop the gate, and the disagreements of the open block of 64"
+            lappend steps [list "seven more spot checks that disagree" $ops \
+                [list serv 1 count 0 det.0 $before serv.audit_errors 9 stats.revocations 0]]
+            lappend steps [list "the eighth spot check that disagrees" $one \
+                [list serv 0 cand 1 cand.gen 2 generations 2 blind 0 count 0 stats.revocations 1 stats.missing $missing]]
+        }
+        unch {
+            lappend steps [list "the late answers of the first two spot checks it stopped for" \
+                [list [apply $answer $old 0 1 $clock] [apply $answer $old 1 0 $clock]] \
+                [list blind 0 serv 0 cand 1 cand.gen 2 cand.samples 0 generations 2 count 18 \
+                      stats.learned [expr {$learned + 2}] stats.revocations 1 stats.missing $missing]]
+            set need [gp_need 2]
+            assert_equal 41 $need
+            set ops {}
+            for {set n 0} {$n < $need - 1} {incr n} {
+                lappend ops [concat $tested [expr {$next + $n}]] [list LEARN $clock $epoch-[expr {$next + $n}] 1]
+            }
+            lappend steps [list "40 right answers for its second snapshot" $ops \
+                [list serv 0 cand 1 cand.samples 40 cand.errors 0 count 18]]
+            lappend steps [list "the 41st right answer" \
+                [list [concat $tested [expr {$next + $n}]] [list LEARN $clock $epoch-[expr {$next + $n}] 1]] \
+                [list serv 1 serv.gen 2 serv.samples 41 cand 0 count 18 stats.promotions [expr {[gp_payload_get $o stats.promotions] + 1}]]]
+            # The other 18 it stopped for are never answered: missing
+            # answers (proof was applied without them), though the snapshot
+            # they were proof for is gone and they start no run.
+            lappend steps [list "the time it takes to lose every answer" [list [list TICK $later]] \
+                [list serv 1 serv.gen 2 count 0 stats.missing [expr {$missing + 18}] stats.dropped $dropped blind 0 missing_run 0]]
+        }
+        wait {
+            # The requests whose cheap answer is right are spot checks, and
+            # the answers say what is true.
+            set d [gp_det_new]
+            set spots {}
+            foreach pair $old {
+                if {[lindex $pair 1] eq {CORRECT 1}} { gp_det_count d right }
+                lappend spots [dict get $d counted]
+            }
+            set result {{pair} { lindex $pair 1 1 }}
+            lappend steps [list "the answer of the first request" \
+                [list [apply $answer $old 0 [apply $result [lindex $old 0]] $clock]] \
+                [list serv 1 count 3 serv.drift.0.counted [lindex $spots 1] serv.audits [lindex $spots 1] serv.drift.0.errors 0]]
+            lappend steps [list "the answers of the third and the fifth" \
+                [list [apply $answer $old 2 [apply $result [lindex $old 2]] $clock] [apply $answer $old 4 [apply $result [lindex $old 4]] $clock]] \
+                [list serv 1 count 0 det.0 $d serv.audits [dict get $d counted] serv.audit_errors 0 stats.revocations 0 stats.missing $missing]]
+        }
+        late-labels {
+            # The labels of the six spot checks, as the gate numbers them.
+            set classes [dict get $dumped info classes]
+            set label {}
+            foreach one $old { lappend label [lsearch -exact $classes [lindex $one 1 1]] }
+            foreach row {0 1} { set d($row) [gp_det_new] }
+            set number {}
+            foreach row $label outcome {late late late late right waits} {
+                if {$outcome ne "waits"} { gp_det_count d($row) $outcome }
+                lappend number [dict get $d($row) counted]
+            }
+            gp_det_answer d([lindex $label 1]) [lindex $number 1] 0
+            gp_det_answer d([lindex $label 2]) [lindex $number 2] 1
+            foreach row {0 1} { assert_equal $d($row) [gp_det_stored $o serv $row] "the detector of label $row the gate was saved with" }
+            # The first disagrees (the teacher says the other label), the
+            # fourth agrees; then the sixth has its turn, and agrees.
+            assert_equal quiet [gp_det_answer d([lindex $label 0]) [lindex $number 0] 1]
+            assert_equal quiet [gp_det_answer d([lindex $label 3]) [lindex $number 3] 0]
+            assert_equal quiet [gp_det_count d([lindex $label 5]) right]
+            lappend steps [list "the late answers of the first and the fourth spot check, and the answer of the sixth" \
+                [list [apply $answer $old 0 [expr {1 - [lindex $label 0]}] $clock] [apply $answer $old 3 [lindex $label 3] $clock] \
+                      [apply $answer $old 5 [lindex $label 5] $clock]] \
+                [list serv 1 count 0 det.0 $d(0) det.1 $d(1) serv.audits 6 serv.audit_errors 2 stats.revocations 0]]
+            lappend steps [list "the time it takes to lose every answer" [list [list TICK $later]] \
+                [list serv 1 count 0 det.0 $d(0) det.1 $d(1) stats.missing $missing]]
+        }
+        spot {
+            # What the gate was saved with: six spot checks, counted when
+            # their time was up.
+            set d [gp_det_new]
+            foreach outcome {late wrong late right late late} { gp_det_count d $outcome }
+            assert_equal $d [gp_det_stored $o serv 0] "the detector the gate was saved with"
+            # The answer of the tenth arrives and disagrees: it waits, like
+            # the two before it, behind the seventh.
+            lappend steps [list "the answer of the tenth spot check" [list [apply $answer $old 9 0 $clock]] \
+                [list serv 1 count 4 det.0 $d serv.audits 2 serv.audit_errors 1 stats.missing $missing]]
+            # When time is up the seventh is given up: counted late, and
+            # its answer is lost. Now the three behind it have their turn:
+            # a disagreement, a spot check that agreed, a disagreement.
+            assert_equal {quiet quiet quiet quiet} \
+                [list [gp_det_count d late] [gp_det_count d wrong] [gp_det_count d right] [gp_det_count d wrong]]
+            assert_equal [dict create alpha 0.2 counted 10 errors 3 wrong {3 3 3} late {5 5 5}] $d
+            lappend steps [list "the time it takes to lose every answer" [list [list TICK $later]] \
+                [list serv 1 count 0 det.0 $d serv.audits 5 serv.audit_errors 3 stats.missing [expr {$missing + 1}] \
+                      stats.revocations 0]]
+        }
+        default { fail "gp_second_half: no story called $which" }
+    }
+    return $steps
 }
 
 # ============================ RDB: DEBUG RELOAD =============================
@@ -2768,13 +3715,94 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal PONG [r ping]
     }
 
+    gp_test {DEBUG RELOAD keeps the digest: a gate that answers, whose proof moved on without a spot check because 16,384 answers waited behind it; the spot check was counted late, 16,385 others in their turn, and its late answer changes no block that has ended} {
+        gp_begin 119
+        # A gate that answers (AUDIT 1: every request it would answer is a
+        # spot check). Its first spot check gets no answer; 16,384 more are
+        # answered and wait for it, as many as a gate lets wait (CHANGES.md
+        # section 2). None of them is counted: their turn has not come.
+        gp_score s:waits 1
+        gp_proven_by s:waits [gp_need 1]
+        gp_mark waits
+        set first [lindex [gp_spots s:waits 1] 0]
+        set rd [redis_deferring_client]
+        fconfigure [$rd channel] -buffersize 1000000
+        for {set batch 0} {$batch < 8} {incr batch} {
+            for {set i 0} {$i < 2048} {incr i} { $rd gpredict s:waits SCORE 0.9 }
+            set ids {}
+            for {set i 0} {$i < 2048} {incr i} {
+                lassign [$rd read] action id
+                if {$action ne "AUDIT" || $id eq {}} { fail "request $i of batch $batch: $action $id" }
+                lappend ids $id
+            }
+            foreach id $ids { $rd glearn s:waits $id CORRECT 1 }
+            set used 0
+            foreach id $ids { incr used [$rd read] }
+            assert_equal 2048 $used "answers used in batch $batch"
+        }
+        $rd close
+        set info [gp_info s:waits]
+        # (Proof also moves on after a quarter of the feedback timeout,
+        # which is a quarter of a minute here.)
+        if {[gp_still_in_time waits 15000 "16,385 spot checks of s:waits and 16,384 answers"]} {
+            assert_equal 1 [dict get $info pending] "pending of s:waits"
+            assert_equal 0 [dict get $info audit-samples] "audit-samples of s:waits while 16,384 answers wait"
+            assert_equal [gp_need 1] [dict get $info calibration-samples] "proof of s:waits while 16,384 answers wait"
+        }
+        # One more spot check, answered at once: more answers wait now than
+        # a gate lets wait. Proof moves on without the first spot check,
+        # which is counted late, as the first of its detector; then the
+        # 16,385 answers have their turn.
+        set last [lindex [gp_spots s:waits 1] 0]
+        assert_equal 1 [gp_answer s:waits $last] "feedback for a fresh id on s:waits"
+        set info [gp_info s:waits]
+        assert_equal 16385 [dict get $info audit-samples] "audit-samples of s:waits"
+        assert_equal 0 [dict get $info audit-errors] "audit-errors of s:waits"
+        assert_equal 1 [dict get $info pending] "pending of s:waits"
+        assert_equal [expr {[gp_need 1] + 16386}] [dict get $info calibration-samples] "proof of s:waits"
+        assert_equal 0 [dict get $info missing] "missing of s:waits"
+        assert_equal ACTIVE [dict get $info state] "state of s:waits"
+        # What its detector holds: 16,386 spot checks counted. 16,384 is a
+        # multiple of 64, of 512 and of 4,096, so the 16,385th opened a
+        # block of each length: the spot check without an answer is in
+        # blocks that have ended.
+        set d [gp_det_new]
+        assert_equal quiet [gp_det_count d late]
+        for {set i 0} {$i < 16385} {incr i} { gp_det_count d right }
+        assert_equal {2 2 2} [gp_det_open $d]
+        assert_equal [dict create alpha 0.2 counted 16386 errors 0 wrong {0 0 0} late {0 0 0}] $d
+        set payload [gp_dump_plain s:waits]
+        set o [gp_payload_open $payload]
+        assert_equal $d [gp_det_stored $o serv 0] "the detector of s:waits"
+        assert_equal {1 43 1 -1} [list [gp_payload_get $o count] [gp_payload_get $o req.0.flags] [gp_payload_get $o req.0.spot] \
+                                       [gp_payload_get $o req.0.result]] \
+            "the request s:waits holds: flags, its number as a spot check, its answer"
+        # Through DUMP and RESTORE, and through an RDB file.
+        assert_equal OK [r restore s:waits:copy 0 $payload]
+        assert_equal [debug_digest_value s:waits] [debug_digest_value s:waits:copy]
+        gp_reload_check {s:waits s:waits:copy}
+        # The copy goes on as an AOF or a primary would have it: the answer
+        # of the first spot check arrives after all, and disagrees. It is
+        # an answered spot check that disagreed; in the blocks, which have
+        # all ended since it was counted, nothing changes.
+        assert_equal quiet [gp_det_answer d 1 1]
+        assert_equal [dict create alpha 0.2 counted 16386 errors 1 wrong {0 0 0} late {0 0 0}] $d
+        gp_goes_on s:waits:copy [list [list "the late answer of the first spot check" \
+            [list [list LEARN [gp_payload_get $o clock] [lindex $first 0] 0]] \
+            [list serv 1 count 0 det.0 $d serv.audits 16386 serv.audit_errors 1 stats.revocations 0 stats.missing 0]]]
+        assert_equal {} [gp_unloadable s:waits:copy]
+        # The gate itself starts over at a client's first write.
+        assert_equal 0 [gp_disagree s:waits $first] "feedback for a request s:waits was asked before it came back"
+        assert_equal 2 [r unlink s:waits s:waits:copy]
+        wait_lazyfree_done r
+    }
+
     # ---------------------- Late and lost answers --------------------------
 
-    gp_test {DEBUG RELOAD keeps the digest: answers that wait, proof that moved on, lost answers, gates that stopped for want of answers and gates that resumed, spot checks that disagreed or were lost, a takeover undecided, paused or not} {
-        gp_begin 116
-        set ::gp_z1 [gp_states n]
+    gp_test {DEBUG RELOAD keeps the digest: answers that wait, proof that moved on, lost answers, gates that stopped for want of answers and gates that resumed, spot checks that disagreed, were lost or were counted late, a gate that can no longer be checked, a takeover undecided, paused or not} {
+        set ::gp_z1 [gp_timed 116 n:* { gp_states n }]
         set zkeys [dict keys $::gp_z1]
-        assert_equal 23 [llength $zkeys]
+        assert_equal 28 [llength $zkeys]
         # All four states of GINFO are among them.
         set states {}
         foreach key $zkeys { dict incr states [gp_info $key state] }
@@ -3479,24 +4507,43 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         gp_teach r:cold 1
         assert_equal CALIBRATING [gp_info r:cold state]
         assert {[gp_info r:cold candidate] > 0}
-        # Created with a feedback timeout of half a second.
-        set waiting [gp_collect r:late 2]
-        set waitingc [gp_collect r:cold 2]
-        assert_equal 1 [gp_answer r:late [lindex $waiting 0]]
-        assert_equal 1 [gp_answer r:cold [lindex $waitingc 0]]
-        after 650
-        assert_equal 0 [gp_answer r:late [lindex $waiting 1]] "late feedback for r:late"
-        assert_equal 0 [gp_answer r:cold [lindex $waitingc 1]] "late feedback for r:cold"
+        # Created with a feedback timeout of half a second: an answer that
+        # comes at once is used, one that comes after 650 ms is not. (If
+        # the machine took half a second over the first, that says nothing
+        # about the gates: once more.)
+        for {set attempt 1} {1} {incr attempt} {
+            set missing [list [gp_info r:late missing] [gp_info r:cold missing]]
+            gp_mark half
+            set waiting [gp_collect r:late 2]
+            set waitingc [gp_collect r:cold 2]
+            set used [list [gp_answer r:late [lindex $waiting 0]] [gp_answer r:cold [lindex $waitingc 0]]]
+            set in_time [gp_still_in_time half 500 "two requests of r:late and of r:cold and an answer for each"]
+            after 650
+            lappend used [gp_answer r:late [lindex $waiting 1]] [gp_answer r:cold [lindex $waitingc 1]]
+            if {$in_time} break
+            if {$attempt >= 3} { fail "the machine stalled between two requests and an answer, three times out of three" }
+        }
+        assert_equal {1 1 0 0} $used "feedback for r:late and r:cold at once, and after 650 ms"
         # Each lost the answer of one request that was proof.
-        assert_equal 1 [gp_info r:late missing]
-        assert_equal 1 [gp_info r:cold missing]
+        assert_equal [list [expr {[lindex $missing 0] + 1}] [expr {[lindex $missing 1] + 1}]] \
+            [list [gp_info r:late missing] [gp_info r:cold missing]] "missing of r:late and of r:cold"
+        assert_equal {0 0} $missing "missing of r:late and of r:cold before"
     }
 
     gp_test {SAVE and restart: gates with late and lost answers, gates that stopped and gates that resumed, gates with spot checks and with a takeover undecided come back with the digests they had} {
-        gp_begin 310
-        set ::gp_z3 [gp_states q]
+        set ::gp_z3 [gp_timed 310 q:* { gp_states q }]
         set zkeys [dict keys $::gp_z3]
         foreach key $zkeys { set z_info($key) [gp_info $key] }
+        # Of some of them a copy goes into the file too, for the second
+        # half of their story (the gates themselves start over in the next
+        # test but one).
+        set ::gp_go {}
+        foreach {which name} {late-worse late:a late-unchecked late:a ended ended:a unch unch:a wait wait:a late-labels late:c spot spot:a} {
+            set payload [gp_dump_plain q:$name]
+            assert_equal OK [r restore go:$which 0 $payload]
+            assert_equal [debug_digest_value q:$name] [debug_digest_value go:$which]
+            dict set ::gp_go $which [dict create payload $payload meta [dict get $::gp_z3 q:$name] info $z_info(q:$name)]
+        }
         set before [gp_digests $zkeys]
         assert_equal OK [r save]
         gp_restart
@@ -3504,6 +4551,19 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         foreach key $zkeys {
             assert_equal gate-type [r type $key]
             gp_assert_came_back $key $z_info($key)
+        }
+    }
+
+    gp_test {After a restart, what a gate does next when an AOF or a primary goes on from it follows from the counts it was saved with: spot checks that wait for their turn or were counted late, a gate that can no longer be checked} {
+        # Follows from the test before: the copies it made. The server has
+        # loaded them from its file and nothing has written to them.
+        assert_equal 7 [dict size $::gp_go]
+        dict for {which dumped} $::gp_go {
+            assert_equal [debug_digest_value q:[dict get {late-worse late:a late-unchecked late:a ended ended:a unch unch:a wait wait:a late-labels late:c spot spot:a} $which]] \
+                [debug_digest_value go:$which] "digest of the copy for the story '$which' after the restart"
+            gp_goes_on go:$which [gp_second_half $which $dumped]
+            assert_equal {} [gp_unloadable go:$which] "the gate at the end of the story '$which'"
+            assert_equal 1 [r del go:$which]
         }
     }
 
@@ -3774,46 +4834,56 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
     }
 
     gp_test {AOF: a request that times out while the gate answers by itself is in the file} {
-        gp_begin 403
-        # Nearly no spot checks, so that the gate answers whatever is drawn.
-        r config set gate.feedback-timeout 1000
-        assert_equal OK [r gcreate a:tick ALPHA 0.2 DELTA 0.2 AUDIT 0.000000001 SCORE]
-        gp_defaults
-        # More requests than the proof needs, answered in order until the
-        # gate answers: the rest keeps waiting.
-        set ids {}
-        for {set i 0} {$i < 45} {incr i} { lappend ids [lindex [r gpredict a:tick SCORE 0.9] 1] }
-        set answered 0
-        foreach id $ids {
-            if {[gp_info a:tick state] eq "ACTIVE"} break
-            assert_equal 1 [r glearn a:tick $id CORRECT 1]
-            incr answered
+        # (The gate has a second for its proof: if the machine takes
+        # longer, the scenario starts again, with another key.)
+        gp_timed 403 a:tick* {
+            set key a:tick
+            if {$::gp_attempt > 1} { append key -$::gp_attempt }
+            # Nearly no spot checks, so that the gate answers whatever is
+            # drawn.
+            r config set gate.feedback-timeout 1000
+            assert_equal OK [r gcreate $key ALPHA 0.2 DELTA 0.2 AUDIT 0.000000001 SCORE]
+            gp_defaults
+            # More requests than the proof needs, answered in order until
+            # the gate answers: the rest keeps waiting.
+            gp_mark tick
+            set ids {}
+            for {set i 0} {$i < 45} {incr i} { lappend ids [lindex [r gpredict $key SCORE 0.9] 1] }
+            set used {}
+            foreach id $ids {
+                if {[gp_info $key state] eq "ACTIVE"} break
+                lappend used [r glearn $key $id CORRECT 1]
+            }
+            set info [gp_info $key]
+            gp_in_time tick 1000 "45 requests of $key and the answers its proof takes"
+            set answered [llength $used]
+            assert_equal [lrepeat $answered 1] $used "feedback for fresh ids on $key"
+            assert_equal ACTIVE [dict get $info state]
+            assert_equal [gp_need 1] $answered "answers the proof took"
+            set waiting [expr {45 - $answered}]
+            assert_equal $waiting [dict get $info pending]
         }
-        assert_equal ACTIVE [gp_info a:tick state]
-        assert_equal [gp_need 1] $answered "answers the proof took"
-        set waiting [expr {45 - $answered}]
-        assert_equal $waiting [gp_info a:tick pending]
         after 1100
         # This request is answered by the gate: nothing about it goes to
         # the file. That the waiting requests are now too old must.
-        assert_equal {ACCEPT {}} [r gpredict a:tick SCORE 0.9]
-        assert_equal $waiting [gp_info a:tick missing]
-        assert_equal 0 [gp_info a:tick pending]
+        assert_equal {ACCEPT {}} [r gpredict $key SCORE 0.9]
+        assert_equal $waiting [gp_info $key missing]
+        assert_equal 0 [gp_info $key pending]
         # It is there as what happened: time passed.
         gp_aof_flush
         assert_equal [concat CREATE [lrepeat 45 PREDICT] [lrepeat $answered LEARN] TICK] \
-            [gp_aof_ops [get_last_incr_aof_path r] a:tick]
+            [gp_aof_ops [get_last_incr_aof_path r] $key]
         # Requests the gate answers when nothing is due write nothing.
         set size [file size [get_last_incr_aof_path r]]
-        for {set i 0} {$i < 10} {incr i} { assert_equal {ACCEPT {}} [r gpredict a:tick SCORE 0.9] }
+        for {set i 0} {$i < 10} {incr i} { assert_equal {ACCEPT {}} [r gpredict $key SCORE 0.9] }
         gp_aof_flush
         assert {[file size [get_last_incr_aof_path r]] - $size < 100}
-        set before [debug_digest_value a:tick]
+        set before [debug_digest_value $key]
         assert_equal OK [r debug loadaof]
-        assert_equal $before [debug_digest_value a:tick]
-        assert_equal 0 [r glearn a:tick [lindex $ids end] CORRECT 1]
-        assert_equal $waiting [gp_info a:tick missing]
-        assert_equal 0 [gp_info a:tick pending]
+        assert_equal $before [debug_digest_value $key]
+        assert_equal 0 [r glearn $key [lindex $ids end] CORRECT 1]
+        assert_equal $waiting [gp_info $key missing]
+        assert_equal 0 [gp_info $key pending]
         gp_assert_all_fit
     }
 
@@ -3925,16 +4995,18 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         }
     }
 
-    # The clock in the file. Each round follows 23 gates into the states
-    # late and lost answers lead to (gp_states) and sixteen more through a
+    # The clock in the file. Each round follows 28 gates into the states
+    # late and lost answers lead to (gp_states) and eighteen more through a
     # story of late answers, lost answers and an outage (gp_story_*), and
     # then loads the file. In two rounds the file is rewritten in the middle
     # of the story, so that what the gates were doing at that moment goes
-    # through the snapshot a rewrite makes of them.
+    # through the snapshot a rewrite makes of them: answers that wait for
+    # their turn, spot checks that were counted late and wait with their
+    # numbers, a gate that has just stopped because it can no longer be
+    # checked. What they do afterwards follows from what they held then.
     foreach {rewrite seed} {none 430 yes 431 no 432} {
         set title [expr {$rewrite eq "none" ? "no rewrite" : "a rewrite in the middle with aof-use-rdb-preamble $rewrite"}]
         gp_test "AOF: late answers, lost answers, an outage, spot checks and a takeover, $title: DEBUG LOADAOF gives every gate the digest it had" {
-            gp_begin $seed
             if {$rewrite eq "none"} {
                 # Start from an empty history: what the tests did so far
                 # goes into a new base file, the story into a new log.
@@ -3943,35 +5015,43 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
                 waitForBgrewriteaof r
                 assert_equal ok [s aof_last_bgrewrite_status]
             }
-            set p t$rewrite
-            set z [gp_states_ask $p:z]
-            set story [gp_story_ask $p]
-            after $::gp_wait
-            set story [gp_story_late $story]
-            set z [gp_states_settle $z]
-            set keys [concat [dict keys $z] [gp_story_keys $story]]
-            if {$rewrite ne "none"} {
-                r config set aof-use-rdb-preamble $rewrite
-                r bgrewriteaof
-                waitForBgrewriteaof r
-                assert_equal ok [s aof_last_bgrewrite_status]
-                set base [get_base_aof_path r]
-                if {$rewrite eq "yes"} {
-                    assert_match "*.base.rdb" $base
-                } else {
-                    assert_match "*.base.aof" $base
-                    gp_assert_realized [gp_aof_commands $base]
-                    # A gate is one operation there: the gate as it is.
-                    set ops [gp_aof_read $base]
-                    foreach key $keys {
-                        assert_equal 1 [llength [dict get $ops $key]] "operations the base file holds for $key"
-                        assert_equal RESTORE [lindex [dict get $ops $key] 0 2]
+            gp_timed $seed [list "t$rewrite:*" "t$rewrite-*"] {
+                # (Other keys for a scenario that is started again: the
+                # file keeps what was done to the ones that are deleted.)
+                set p t$rewrite
+                if {$::gp_attempt > 1} { append p -$::gp_attempt }
+                # The gates whose answers are wanted in time are asked last.
+                set z [gp_states_ask $p:z early]
+                set story [gp_story_ask $p]
+                set z [dict merge $z [gp_states_ask $p:z tight]]
+                after $::gp_wait
+                set story [gp_story_late $story]
+                set z [gp_states_settle $z]
+                set keys [concat [dict keys $z] [gp_story_keys $story]]
+                if {$rewrite ne "none"} {
+                    r config set aof-use-rdb-preamble $rewrite
+                    r bgrewriteaof
+                    waitForBgrewriteaof r
+                    assert_equal ok [s aof_last_bgrewrite_status]
+                    set base [get_base_aof_path r]
+                    if {$rewrite eq "yes"} {
+                        assert_match "*.base.rdb" $base
+                    } else {
+                        assert_match "*.base.aof" $base
+                        gp_assert_realized [gp_aof_commands $base]
+                        # A gate is one operation there: the gate as it is.
+                        set ops [gp_aof_read $base]
+                        foreach key $keys {
+                            assert_equal 1 [llength [dict get $ops $key]] "operations the base file holds for $key"
+                            assert_equal RESTORE [lindex [dict get $ops $key] 0 2]
+                        }
                     }
                 }
+                set story [gp_story_answers $story]
+                after $::gp_wait2
+                set story [gp_story_lost $story]
             }
-            set story [gp_story_answers $story]
-            after $::gp_wait2
-            set story [gp_story_lost $story]
+            assert_equal 46 [llength $keys]
             # What the file says happened since it was last rewritten.
             gp_aof_flush
             set path [get_last_incr_aof_path r]
@@ -4004,12 +5084,66 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             assert_equal $before [gp_digests $keys]
             gp_assert_all_fit
             foreach key $keys { gp_assert_came_back $key $t_info($key) aof }
+            # (Kept for the tests below: some of the gates of gp_states as
+            # the file gave them back, before a client writes to them.)
+            set ::gp_aof_go {}
+            foreach {which name} {late-worse late:a late-unchecked late:a ended ended:a unch unch:a wait wait:a late-labels late:c spot spot:a} {
+                dict set ::gp_aof_go $which [dict create payload [gp_dump_plain $p:z:$name] meta [dict get $z $p:z:$name] \
+                                                 info $t_info($p:z:$name)]
+            }
             # The gates of gp_states recover at their first write and prove
             # themselves again, and the file holds that too.
             dict for {key meta} $z { gp_recovers $key $meta }
             set before [gp_digests $keys]
             assert_equal OK [r debug loadaof]
             assert_equal $before [gp_digests $keys]
+            gp_assert_all_fit
+        }
+    }
+
+    # The second half of a story without a client (gp_second_half): the
+    # operations an AOF or a primary would go on with are sent by a
+    # connection that may send them, and the server writes them to its file
+    # as they are. The file is rewritten after the first step of each
+    # story, so the gates go through the snapshot a rewrite makes of them
+    # with spot checks that wait, with spot checks that were counted late
+    # and their numbers, or stopped; what the rest of the file then makes
+    # of them must be what the server holds.
+    foreach {preamble seed} {yes 436 no 437} {
+        gp_test "AOF: what a gate does next, when the file goes on from it, follows from the counts it was saved with: a rewrite with aof-use-rdb-preamble $preamble in the middle, then DEBUG LOADAOF" {
+            # Follows from the test before: the gates it has kept.
+            gp_begin $seed
+            assert_equal 7 [dict size $::gp_aof_go]
+            set stories {}
+            dict for {which dumped} $::gp_aof_go {
+                set key go$preamble:$which
+                assert_equal OK [r restore $key 0 [dict get $dumped payload]]
+                set steps [gp_second_half $which $dumped]
+                assert {[llength $steps] >= 2}
+                gp_goes_on $key [lrange $steps 0 0]
+                dict set stories $key [lrange $steps 1 end]
+            }
+            set keys [dict keys $stories]
+            r config set aof-use-rdb-preamble $preamble
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal ok [s aof_last_bgrewrite_status]
+            if {$preamble eq "no"} {
+                # A gate is one operation there: the gate as it is.
+                set ops [gp_aof_read [get_base_aof_path r]]
+                foreach key $keys {
+                    assert_equal 1 [llength [dict get $ops $key]] "operations the base file holds for $key"
+                    assert_equal RESTORE [lindex [dict get $ops $key] 0 2]
+                }
+            }
+            dict for {key steps} $stories { gp_goes_on $key $steps }
+            set before [gp_digests $keys]
+            assert_equal OK [r debug loadaof]
+            assert_equal $before [gp_digests $keys]
+            # What the file made of each is what the last step says.
+            dict for {key steps} $stories {
+                gp_goes_on $key [list [list "the file was loaded" {} [lindex $steps end 2]]]
+            }
             gp_assert_all_fit
         }
     }
@@ -4086,21 +5220,30 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # The same gate as a server would have dumped it whose clock is an
         # hour ahead of this one's.
         set payload [gp_dump_join $head [string replace $blob $at [expr {$at + 7}] [binary format w [expr {$clock + 3600000}]]] $version]
-        assert_equal OK [r restore a:skew 0 $payload replace]
         # One answer in time and one too late for a feedback timeout of a
         # fifth of a second: the gate's clock goes on from where it was,
-        # at the pace of this server.
-        set ids [gp_right a:skew 2]
-        assert_equal 1 [r glearn a:skew [lindex $ids 1] CORRECT 1]
-        after 300
-        assert_equal 0 [r glearn a:skew [lindex $ids 0] CORRECT 1]
+        # at the pace of this server. (If the machine took a fifth of a
+        # second over two requests and an answer, that says nothing about
+        # the gate: the payload is restored once more.)
+        for {set attempt 1} {1} {incr attempt} {
+            assert_equal OK [r restore a:skew 0 $payload replace]
+            gp_mark skew
+            set ids [gp_right a:skew 2]
+            set used [r glearn a:skew [lindex $ids 1] CORRECT 1]
+            set in_time [gp_still_in_time skew 200 "two requests of a:skew and an answer"]
+            after 300
+            lappend used [r glearn a:skew [lindex $ids 0] CORRECT 1]
+            if {$in_time} break
+            if {$attempt >= 3} { fail "the machine stalled between two requests and an answer, three times out of three" }
+        }
+        assert_equal {1 0} $used "feedback for a:skew at once, and after 300 ms"
         assert_equal 1 [gp_info a:skew missing]
         assert_equal 2 [gp_info a:skew calibration-samples]
         # The file says so with the clock of the gate, an hour ahead: when
         # it came back, its two requests, the answer and the late answer.
         gp_aof_flush
         set ops [gp_aof_ops [get_last_incr_aof_path r] a:skew clocks]
-        set ops [lrange $ops [lsearch -index 0 $ops RECOVER] end]
+        set ops [lrange $ops [lindex [lsearch -all -index 0 $ops RECOVER] end] end]
         set names {}
         set last 0
         foreach op $ops {
@@ -4511,14 +5654,15 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal 5 [r del {*}[dict keys [dict get $lim gates]]]
         set o [dict get $lim opened]
         # The gate "all" of gp_limits, a hundred seconds before the last
-        # moment of its clock, and with one disagreement in each of its
-        # blocks of spot checks instead of nearly as many as a block holds
-        # (one more disagreement must not stop it).
+        # moment of its clock, and with one disagreement and one spot check
+        # without an answer (the fourth) in each of its blocks of spot
+        # checks instead of as many as a block holds (one more
+        # disagreement must not stop it).
         set early [expr {$::gp_clock_max - 100000}]
         set values [dict get $lim values all]
         lappend values created $early clock $early serv.frozen $early serv.promoted $early
         for {set i 0} {$i < 4} {incr i} { lappend values req.$i.created $early }
-        foreach scale {0 1 2} { lappend values serv.drift.0.wrong$scale 1 serv.drift.0.lost$scale 0 }
+        foreach scale {0 1 2} { lappend values serv.drift.0.wrong$scale 1 serv.drift.0.late$scale 1 }
         lassign [gp_dump_split [gp_payload_with $o {*}$values]] head blob version
         lassign [dict get $lim ids] first second third fourth
         set next [gp_payload_get $o next]
@@ -4527,13 +5671,15 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # the draw (0.5), the guess of the snapshot that answers (no label,
         # score 0.9), no snapshot that is tested, and the request number.
         set request [list PREDICT $early 3fe0000000000000 1 -1 3feccccccccccccd 0 -1 0000000000000000 $next]
-        # For one such gate the file goes on with the answers of the first
-        # spot check, which agrees, and of the fourth, which disagrees (so
-        # all four are counted), and one more spot check, the first of a
-        # new block. For another, with one more spot check and the last
-        # moment of the clock: its three spot checks without an answer are
-        # lost; the last was asked after the last answer and is the 32nd
-        # lost answer in a row (the gate came with 31): the gate stops.
+        # For one such gate the file goes on with the answer of the first
+        # spot check, which agrees (so its turn comes, and that of the two
+        # answers that waited behind it), with the answer of the fourth,
+        # which proof had moved on without and which disagrees, and with
+        # one more spot check. For another, with one more spot check and
+        # the last moment of the clock: its three spot checks without an
+        # answer are lost; the last was asked after the last answer and is
+        # the 32nd lost answer in a row (the gate came with 31): the gate
+        # stops.
         assert_equal OK [gp_aof_load_counting [list \
             [list _GATE.APPLY kl:work RESTORE $blob] \
             [list _GATE.APPLY kl:work LEARN $early $first 1] \
@@ -4556,19 +5702,24 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             fail [join $problems "\n"]
         }
         # The first gate: what it has counted beyond 2^62 is saved as 2^62
-        # (the proof and the answered spot checks of its snapshot, its spot
-        # checks and their disagreements, the number of the spot check that
-        # waits), and that spot check is alone in its blocks.
+        # (the proof and the answered spot checks of its snapshot, its
+        # disagreements). Its detector had counted 2^62 spot checks and
+        # counts no more (gate_stats.h): the three whose turn came are
+        # proof and answered spot checks, and leave its blocks as they
+        # were. The late answer of the fourth, which it had counted, is
+        # set right there: one spot check without an answer less, one
+        # disagreement more, in the block of each length. The spot check
+        # that waits has no number: its turn has not come.
         set w [gp_payload_open [gp_dump_plain kl:work]]
         assert_equal 1 [gp_payload_get $w count] "requests kl:work holds"
-        assert_equal $next [gp_payload_get $w req.0.seq]
+        assert_equal [list $next 11 0] [list [gp_payload_get $w req.0.seq] [gp_payload_get $w req.0.flags] [gp_payload_get $w req.0.spot]] \
+            "the request kl:work holds: its number, its flags, its number as a spot check"
         foreach name {serv.samples serv.errors serv.audits serv.audit_errors serv.region.0.0.n serv.region.0.0.errors
-                      serv.drift.0.asked serv.drift.0.errors req.0.spot stats.learned stats.observations} {
+                      serv.drift.0.counted serv.drift.0.errors stats.learned stats.observations} {
             assert_equal $max [gp_payload_get $w $name] "$name kl:work is saved with"
         }
-        foreach name {wrong0 wrong1 wrong2 lost0 lost1 lost2} {
-            assert_equal 0 [gp_payload_get $w serv.drift.0.$name] "$name of the new block of kl:work"
-        }
+        assert_equal [dict create alpha 0.2 counted $max errors $max wrong {2 2 2} late {0 0 0}] [gp_det_stored $w serv 0] \
+            "the detector of kl:work after the late answer of a spot check it had counted"
         assert_equal 1 [gp_payload_get $w serv]
         # The second gate has stopped, having lost three answers more and
         # stopped once more than 2^62 times.
@@ -4597,7 +5748,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         }
         # The file goes on for the first gate too: at the last moment of
         # the clock its spot check is lost. That is one lost answer, no
-        # run: the gate goes on answering.
+        # run: the gate goes on answering. (Its detector still counts no
+        # more: the blocks are as they were.)
         assert_equal OK [gp_aof_load_counting [list \
             [list _GATE.APPLY kl:work TICK $::gp_clock_max] \
         ] 0]
@@ -4607,7 +5759,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal {1 0 1 0} [list [gp_payload_get $w serv] [gp_payload_get $w blind] [gp_payload_get $w missing_run] \
                                      [gp_payload_get $w count]] \
             "kl:work: whether a snapshot answers, whether the gate has stopped, its run of missing answers, its requests"
-        assert_equal 1 [gp_payload_get $w serv.drift.0.lost0] "lost answers of the new block of kl:work"
+        assert_equal [dict create alpha 0.2 counted $max errors $max wrong {2 2 2} late {0 0 0}] [gp_det_stored $w serv 0] \
+            "the detector of kl:work, which has counted 2^62 spot checks, after one more was given up"
         # They can be used, and saved and loaded for good.
         foreach key {kl:work kl:run} {
             lappend problems {*}[gp_use_for_good $key "$key, a gate the AOF left at its limits"]
@@ -4864,11 +6017,10 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         }
     }
 
-    gp_test {DUMP / RESTORE: gates with late and lost answers, gates that stopped and gates that resumed, gates with spot checks and with a takeover undecided: the copy has the digest of the original and starts over, the original goes on} {
-        gp_begin 505
+    gp_test {DUMP / RESTORE: gates with late and lost answers, gates that stopped and gates that resumed, gates with spot checks that wait, were counted late or can no longer be checked, and with a takeover undecided: the copy has the digest of the original and starts over, the original goes on} {
         r flushall
         r config set rdbcompression no
-        set z [gp_states e]
+        set z [gp_timed 505 e:* { gp_states e }]
         # The payloads are kept for the tests of damaged payloads below.
         set ::gp_dumped {}
         dict for {key meta} $z {
@@ -4892,21 +6044,82 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             switch [dict get $meta state] {
                 wait {
                     # The answer the others waited for arrives: it is
-                    # counted, and so is the one behind it.
-                    set samples [gp_info $key calibration-samples]
+                    # counted, and so is the one behind it. Where the gate
+                    # answers, those of the two it would have answered by
+                    # itself (the requests whose cheap answer is right) are
+                    # spot checks, and are counted as such now that their
+                    # turn has come.
+                    set before [gp_info $key]
                     assert_equal 1 [gp_answer $key [lindex $old 0]] "feedback for $key"
-                    assert_equal [expr {$samples + 2}] [gp_info $key calibration-samples] "proof of $key"
-                    assert_equal 2 [gp_info $key pending] "pending of $key"
+                    set info [gp_info $key]
+                    assert_equal [expr {[dict get $before calibration-samples] + 2}] [dict get $info calibration-samples] "proof of $key"
+                    assert_equal 2 [dict get $info pending] "pending of $key"
+                    set spots 0
+                    if {$key eq "e:wait:a"} {
+                        foreach pair [lrange $old 0 1] { incr spots [expr {[lindex $pair 1] eq {CORRECT 1}}] }
+                        assert_equal 0 [dict get $before audit-samples] "audit-samples of $key while the answers wait"
+                    }
+                    assert_equal $spots [dict get $info audit-samples] "audit-samples of $key"
+                    assert_equal 0 [dict get $info audit-errors] "audit-errors of $key"
                 }
                 prov {
-                    # The late answer is still wanted there.
-                    assert_equal 1 [gp_answer $key [dict get $meta late]] "late feedback for $key"
-                    assert_equal 0 [gp_info $key pending] "pending of $key"
-                    assert_equal 0 [gp_info $key missing] "missing of $key"
+                    # The late answer is still wanted there (unless this
+                    # machine took seconds to get here).
+                    set used [gp_answer $key [dict get $meta late]]
+                    set info [gp_info $key]
+                    if {[gp_still_in_time states $::gp_late "the requests of $key, a sleep, the copies and a late answer"]} {
+                        assert_equal 1 $used "late feedback for $key"
+                        assert_equal 0 [dict get $info pending] "pending of $key"
+                        assert_equal 0 [dict get $info missing] "missing of $key"
+                    }
+                }
+                late {
+                    # So is that of the first spot check, which was counted
+                    # late and now disagrees: one more answered spot check,
+                    # one more disagreement.
+                    set used [gp_disagree $key [lindex $old 0]]
+                    set info [gp_info $key]
+                    if {[gp_still_in_time states $::gp_late "the spot checks of $key, a sleep, the copies and a late answer"]} {
+                        assert_equal 1 $used "late feedback for $key"
+                        assert_equal 4 [dict get $info audit-samples] "audit-samples of $key"
+                        assert_equal 2 [dict get $info audit-errors] "audit-errors of $key"
+                        assert_equal 2 [dict get $info pending] "pending of $key"
+                        assert_equal ACTIVE [dict get $info state] "state of $key"
+                    }
+                }
+                ended {
+                    # And that of the 64th, which agrees, in a block of 64
+                    # that has ended.
+                    set used [gp_answer $key [lindex $old 63]]
+                    set info [gp_info $key]
+                    if {[gp_still_in_time states $::gp_late "the spot checks of $key, a sleep, the copies and a late answer"]} {
+                        assert_equal 1 $used "late feedback for $key"
+                        assert_equal 66 [dict get $info audit-samples] "audit-samples of $key"
+                        assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
+                        assert_equal 1 [dict get $info pending] "pending of $key"
+                        assert_equal ACTIVE [dict get $info state] "state of $key"
+                    }
+                }
+                unch {
+                    # The gate that can no longer be checked still wants the
+                    # answers of the spot checks it stopped for: the first
+                    # is an answer, and starts the next snapshot.
+                    set used [gp_answer $key [lindex $old 0]]
+                    set info [gp_info $key]
+                    if {[gp_still_in_time states $::gp_late "the spot checks of $key, a sleep, the copies and a late answer"]} {
+                        assert_equal 1 $used "late feedback for $key"
+                        assert_equal [expr {[dict get $meta used] + 1}] [dict get $info candidate] "candidate of $key"
+                        assert_equal 0 [dict get $info generation] "generation of $key"
+                        assert_equal CALIBRATING [dict get $info state] "state of $key"
+                        assert_equal 1 [dict get $info revocations] "revocations of $key"
+                        assert_equal 0 [dict get $info missing] "missing of $key"
+                    }
                 }
                 blind {
                     # It has stopped, and wants feedback for whatever it is
                     # asked. Its first answer starts the next snapshot.
+                    # (These gates wait 0.7 seconds for an answer.)
+                    gp_mark blind
                     set asked [gp_collect $key 1]
                     if {$key eq "e:blind:s"} {
                         # A gate without a snapshot and with one request:
@@ -4914,9 +6127,14 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
                         set ::gp_tiny [r dump $key]
                     }
                     set asked [concat $asked [gp_collect $key 2]]
-                    assert_equal 0 [gp_info $key candidate] "candidate of $key"
-                    assert_equal 1 [gp_answer $key [lindex $asked 1]] "feedback for $key"
-                    assert_equal [expr {[dict get $meta used] + 1}] [gp_info $key candidate] "candidate of $key"
+                    set candidate [gp_info $key candidate]
+                    set used [gp_answer $key [lindex $asked 1]]
+                    set info [gp_info $key]
+                    if {[gp_still_in_time blind $::gp_lost "three requests of $key and an answer"]} {
+                        assert_equal 0 $candidate "candidate of $key"
+                        assert_equal 1 $used "feedback for $key"
+                        assert_equal [expr {[dict get $meta used] + 1}] [dict get $info candidate] "candidate of $key"
+                    }
                 }
                 spot {
                     # It is not written to here (its feedback timeout is
@@ -4925,8 +6143,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
                     # with its spot checks.
                     set info [gp_info $key]
                     assert_equal [dict get $meta used] [dict get $info generation] "generation of $key"
-                    assert_equal 4 [dict get $info audit-samples] "audit-samples of $key"
-                    assert_equal 2 [dict get $info audit-errors] "audit-errors of $key"
+                    assert_equal 2 [dict get $info audit-samples] "audit-samples of $key"
+                    assert_equal 1 [dict get $info audit-errors] "audit-errors of $key"
                     assert_equal 2 [dict get $info pending] "pending of $key"
                 }
                 behind {
@@ -4954,11 +6172,11 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal [expr {[dict get $z e:res:s used] + 1}] [gp_info e:res:s:copy generation]
     }
 
-    gp_test {DUMP: a serialized gate is laid out as gate_codec.c says, and holds what the gate holds: spot checks and their blocks, the count a takeover is decided on, what a snapshot left to the teacher, the run of missing answers and the mark of the last answer} {
+    gp_test {DUMP: a serialized gate is laid out as gate_codec.c says, and holds what the gate holds: spot checks, their blocks and the numbers of those that were counted late, the count a takeover is decided on, what a snapshot left to the teacher, the run of missing answers and the mark of the last answer} {
         # Follows from the test before: the payloads it has kept, of gates
         # whose story is known. (The tests of damaged payloads below find
         # the fields of a serialized gate by this layout.)
-        assert_equal 23 [dict size $::gp_dumped]
+        assert_equal 28 [dict size $::gp_dumped]
         set number {{pair} { lindex [split [lindex $pair 0] -] 1 }}
         set now [clock milliseconds]
         dict for {key dumped} $::gp_dumped {
@@ -5039,6 +6257,9 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             blind:a 1 0 first
             res:s   0 0 next
             spot:a  0 0 next
+            late:a  0 0 next
+            unch:a  1 0 next
+            unch:c  1 0 next
         } {
             set o $lay_open(e:$name)
             set old [dict get $::gp_dumped e:$name meta old]
@@ -5052,61 +6273,109 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
                 "whether e:$name has stopped, its run of missing answers and the mark of its last answer"
         }
 
-        # An answering gate numbers the spot checks of each label in the
-        # order they are asked, and counts those that disagreed and those
-        # whose answer was lost, for the open block of each length (all in
-        # the first block: there are ten). What became of the ten, in the
-        # order they were asked:
-        set fates {lost wrong lost right lost lost waits wrong right waits}
+        # What round 4 changed (CHANGES.md section 10). The detector of a
+        # label counts a spot check when proof gets to it, and what it
+        # holds is what it has counted: the spot checks, the disagreements
+        # among them, and for the open block of each length the
+        # disagreements and the spot checks that had no answer. A request
+        # has a number as a spot check only if it was counted without an
+        # answer and still waits for it (gp_assert_spots).
+        #
+        # The gates with ten spot checks. Six had their turn when their
+        # time was up, two of them with an answer; of the four asked last
+        # the first has no answer, so none is counted, answered or not.
         foreach name {spot:a spot:p spot:c} {
+            assert_equal {} [gp_assert_spots e:$name $lay_open(e:$name) [dict get $::gp_dumped e:$name] \
+                {lost wrong lost right lost lost waits waits-wrong waits-right waits}]
+        }
+        assert_equal [dict create alpha 0.2 counted 6 errors 1 wrong {1 1 1} late {4 4 4}] [gp_det_stored $lay_open(e:spot:a) serv 0] \
+            "the detector of e:spot:a"
+        # Six spot checks, four of which proof moved on without; two of
+        # those were answered since, one disagreeing. The first and the
+        # fourth wait with their numbers: 1 and 4 for the score gate, 1 and
+        # 2 of their labels for the classifier, whose labels take turns.
+        foreach name {late:a late:c} {
+            assert_equal {} [gp_assert_spots e:$name $lay_open(e:$name) [dict get $::gp_dumped e:$name] \
+                {late late-right late-wrong late right waits}]
+        }
+        set o $lay_open(e:late:a)
+        assert_equal [dict create alpha 0.2 counted 5 errors 1 wrong {1 1 1} late {2 2 2}] [gp_det_stored $o serv 0] "the detector of e:late:a"
+        assert_equal {1 4 0} [list [gp_payload_get $o req.0.spot] [gp_payload_get $o req.1.spot] [gp_payload_get $o req.2.spot]] \
+            "the numbers of the spot checks of e:late:a that wait"
+        set o $lay_open(e:late:c)
+        assert_equal {1 2 0} [list [gp_payload_get $o req.0.spot] [gp_payload_get $o req.1.spot] [gp_payload_get $o req.2.spot]] \
+            "the numbers of the spot checks of e:late:c that wait"
+        assert_equal {5 1} [list [expr {[gp_payload_get $o serv.drift.0.counted] + [gp_payload_get $o serv.drift.1.counted]}] \
+                                 [expr {[gp_payload_get $o serv.drift.0.errors] + [gp_payload_get $o serv.drift.1.errors]}]] \
+            "spot checks e:late:c has counted for its two labels, and disagreements"
+        # 67 spot checks: the 63rd and the 64th were counted late as the
+        # last of the first block of 64, the 65th and the 66th in the
+        # second. The late answer of the 63rd disagreed when its block of 64
+        # had ended: it counts in the longer blocks alone. That of the 65th
+        # agreed, in the block that is open.
+        set o $lay_open(e:ended:a)
+        assert_equal {} [gp_assert_spots e:ended:a $o [dict get $::gp_dumped e:ended:a] \
+            [concat [lrepeat 62 right] {late-wrong late late-right late right}]]
+        assert_equal [dict create alpha 0.2 counted 67 errors 1 wrong {0 1 1} late {1 2 2}] [gp_det_stored $o serv 0] "the detector of e:ended:a"
+        assert_equal {64 66} [list [gp_payload_get $o req.0.spot] [gp_payload_get $o req.1.spot]] \
+            "the numbers of the spot checks of e:ended:a that wait"
+        # The gates that can no longer be checked. Proof moved on without
+        # 20 spot checks of a label, and the 20th stopped the gate: the 20th
+        # request of the score gate, the 39th of the classifier. They wait
+        # for their answers with the numbers they were counted under, proof
+        # for a snapshot that is gone; the answer that was behind them is
+        # proof for nothing, and gone. The classifier keeps the two requests
+        # behind the 39th to learn from.
+        assert_equal {{19 unchecked}} [gp_assert_spots e:unch:a $lay_open(e:unch:a) [dict get $::gp_dumped e:unch:a] \
+            [concat [lrepeat 20 late] dropped]]
+        assert_equal {{38 unchecked}} [gp_assert_spots e:unch:c $lay_open(e:unch:c) [dict get $::gp_dumped e:unch:c] \
+            [concat [lrepeat 39 late] {kept kept dropped}]]
+        foreach name {unch:a unch:c} {
             set o $lay_open(e:$name)
-            set dumped [dict get $::gp_dumped e:$name]
-            set classes [dict get $dumped info classes]
-            set old [dict get $dumped meta old]
-            assert_equal 10 [llength $old]
-            set rows [expr {max(1, [llength $classes])}]
-            for {set row 0} {$row < $rows} {incr row} {
-                set lay_asked($row) 0
-                set lay_wrong($row) 0
-                set lay_lost($row) 0
-            }
-            set waiting {}
-            foreach spot $old fate $fates i {0 1 2 3 4 5 6 7 8 9} {
-                # The label of a spot check: the one its snapshot guessed.
-                set right [expr {$rows == 1 ? 1 : [lsearch -exact $classes [lindex $spot 1 1]]}]
-                set other [expr {$rows == 1 ? 0 : [lsearch -exact $classes [lindex $spot 2 1]]}]
-                set row [expr {$rows == 1 ? 0 : $right}]
-                incr lay_asked($row)
-                if {$fate eq "wrong"} { incr lay_wrong($row) }
-                if {$fate eq "lost"} { incr lay_lost($row) }
-                if {$i < 6} continue
-                # The four asked last are still there: flags 1 (sent to the
-                # teacher by the draw), 2 (the gate would have answered), 8
-                # (proof for the snapshot that answers) and, once answered,
-                # 16; the answer; the number as a spot check.
-                lappend waiting [list $row $lay_asked($row) \
-                    [expr {$fate eq "waits" ? 11 : 27}] [expr {$fate eq "waits" ? -1 : $fate eq "right" ? $right : $other}]]
-            }
-            assert_equal 4 [gp_payload_get $o count] "requests e:$name holds"
-            set i 0
-            foreach request $waiting {
-                lassign $request row spot flags result
-                assert_equal [list $spot $flags $result [expr {$rows == 1 ? -1 : $row}] [dict get $dumped info generation] 0] \
-                    [list [gp_payload_get $o req.$i.spot] [gp_payload_get $o req.$i.flags] [gp_payload_get $o req.$i.result] \
-                          [gp_payload_get $o req.$i.serv_label] [gp_payload_get $o req.$i.serv_gen] [gp_payload_get $o req.$i.cand_gen]] \
-                    "request $i of e:$name: its number as a spot check, flags, answer, label, and the snapshots it is proof for"
-                incr i
-            }
-            for {set row 0} {$row < $rows} {incr row} {
-                set expected [list $lay_asked($row) $lay_wrong($row)]
-                set stored [list [gp_payload_get $o serv.drift.$row.asked] [gp_payload_get $o serv.drift.$row.errors]]
-                foreach scale {0 1 2} {
-                    lappend expected $lay_wrong($row) $lay_lost($row)
-                    lappend stored [gp_payload_get $o serv.drift.$row.wrong$scale] [gp_payload_get $o serv.drift.$row.lost$scale]
-                }
-                assert_equal $expected $stored "spot checks of label $row of e:$name: asked, disagreed, and disagreed and lost in the open block of each length"
+            assert_equal {0 0 0 1} [list [gp_payload_get $o serv] [gp_payload_get $o cand] [gp_payload_get $o stats.missing] \
+                                         [gp_payload_get $o stats.revocations]] \
+                "e:$name: whether a snapshot answers or is tested, answers lost, and how often it stopped"
+        }
+        set o $lay_open(e:unch:a)
+        assert_equal {1 20} [list [gp_payload_get $o req.0.spot] [gp_payload_get $o req.19.spot]] "the numbers of the first and the last spot check of e:unch:a"
+        set o $lay_open(e:unch:c)
+        assert_equal {1 1 19 20} [list [gp_payload_get $o req.0.spot] [gp_payload_get $o req.1.spot] [gp_payload_get $o req.37.spot] \
+                                       [gp_payload_get $o req.38.spot]] "the numbers of the first two and the last two spot checks of e:unch:c"
+        for {set i 0} {$i < 41} {incr i} { assert {[gp_payload_get $o req.$i.clues] > 0} }
+        # Two gates that answer and are asked requests of both kinds: those
+        # whose cheap answer is right (score 0.9) they would answer by
+        # themselves, so these are spot checks; the others (score 0.3) are
+        # proof like them, but no spot checks. Of five requests the second
+        # and the fourth are answered and wait for the first: nothing is
+        # counted. Of three, proof has moved on without the first, and the
+        # two behind it had their turn: only what is a spot check is
+        # counted, the first of them late if it is one.
+        set dumped [dict get $::gp_dumped e:wait:a]
+        set fates {}
+        foreach pair [dict get $dumped meta old] answered {0 1 0 1 0} {
+            if {[lindex $pair 1] eq {CORRECT 1}} {
+                lappend fates [expr {$answered ? "waits-right" : "waits"}]
+            } else {
+                lappend fates [expr {$answered ? "plain-answered" : "plain"}]
             }
         }
+        # (Of five requests in a row at least one is of each kind.)
+        assert {[lsearch -glob $fates plain*] >= 0 && [lsearch -glob $fates waits*] >= 0}
+        assert_equal {} [gp_assert_spots e:wait:a $lay_open(e:wait:a) $dumped $fates]
+        assert_equal [gp_det_new] [gp_det_stored $lay_open(e:wait:a) serv 0] "the detector of e:wait:a"
+        set dumped [dict get $::gp_dumped e:prov:a]
+        set fates {}
+        set spots 0
+        foreach pair [dict get $dumped meta old] turn {late right right} {
+            if {[lindex $pair 1] eq {CORRECT 1}} {
+                lappend fates $turn
+                incr spots
+            } else {
+                lappend fates [expr {$turn eq "late" ? "plain-late" : "plain-gone"}]
+            }
+        }
+        assert_equal {} [gp_assert_spots e:prov:a $lay_open(e:prov:a) $dumped $fates]
+        assert_equal $spots [gp_payload_get $lay_open(e:prov:a) serv.drift.0.counted] "spot checks e:prov:a has counted"
 
         # A snapshot that is tested behind another keeps count of its proof
         # requests that the other one would answer: for each label and
@@ -5141,7 +6410,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         foreach {row topic} {0 spam 1 ham} {
             assert {[dict get $b audit.$topic] >= 30}
             set stored {}
-            foreach name {asked errors wrong0 wrong1 wrong2 lost0 lost1 lost2} { lappend stored [gp_payload_get $o serv.drift.$row.$name] }
+            foreach name {counted errors wrong0 wrong1 wrong2 late0 late1 late2} { lappend stored [gp_payload_get $o serv.drift.$row.$name] }
             assert_equal [list [dict get $b audit.$topic] 0 0 0 0 0 0 0] $stored "spot checks for $topic of e:behind:c"
         }
         # The three odd texts that wait are proof for both snapshots (flags
@@ -5171,6 +6440,131 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             assert_equal {1 0 1 2 0 -1 -1} $stored "request $i of e:defer:c"
             assert {[gp_payload_get $o req.$i.clues] > 0}
         }
+    }
+
+    gp_test {RESTORE and DEBUG RELOAD: what a gate does next, when an AOF or a primary goes on from it, follows from the counts it came back with: spot checks that wait for their turn, spot checks that were counted late in a block that is open or has ended, a gate that can no longer be checked} {
+        # Follows from the tests before: the payloads kept, of gates whose
+        # story is known. Each second half (gp_second_half) is told twice:
+        # to the gate as RESTORE made it, and to the gate as it came back
+        # from an RDB file. What it holds after each step is held against
+        # the model, and at the end the two are the same gate.
+        gp_begin 540
+        r flushall
+        r config set rdbcompression no
+        foreach {which name} {late-worse late:a late-unchecked late:a ended ended:a unch unch:a wait wait:a late-labels late:c spot spot:a} {
+            set dumped [dict get $::gp_dumped e:$name]
+            set steps [gp_second_half $which $dumped]
+            assert_equal OK [r restore x:go 0 [dict get $dumped payload]]
+            set restored [gp_goes_on x:go $steps]
+            assert_equal {} [gp_unloadable x:go] "the gate at the end of the story '$which'"
+            assert_equal OK [r restore x:go 0 [dict get $dumped payload] replace]
+            set digest [debug_digest_value x:go]
+            assert_equal OK [r debug reload]
+            assert_equal $digest [debug_digest_value x:go] "digest of the gate after DEBUG RELOAD"
+            set reloaded [gp_goes_on x:go $steps]
+            gp_assert_same_bytes $restored $reloaded "the gate at the end of the story '$which', restored and loaded from an RDB file"
+            assert_equal 1 [r del x:go]
+        }
+        assert_equal 0 [gp_mismatches] "operations that did not fit their gate"
+    }
+
+    gp_test {RESTORE: a gate that is saved and loaded before every operation an AOF or a primary goes on with ends as the same gate as one that never was: answers, right and wrong, in any order, new requests, the passing of time} {
+        # Follows from the tests before: the payloads kept, of the score
+        # gates with spot checks (waiting for their turn, counted late,
+        # across the end of a block, lost) and of the one that can no
+        # longer be checked. Two copies of each are sent the same
+        # operations, chosen at random: answers, more wrong than right, in
+        # and out of the order of the requests, some for requests that are
+        # lost; requests the gate would answer and requests it would not;
+        # time that passes (nothing, a quarter of the feedback timeout, all
+        # of it, give or take a millisecond); a pause. One copy is replaced
+        # by RESTORE of its own DUMP before every operation. After every
+        # operation the two must be the same, byte for byte: nothing a gate
+        # holds is lost on the way through a payload, and no state it gets
+        # to is one that cannot be loaded.
+        gp_begin 542
+        expr {srand(542)}
+        r flushall
+        r config set rdbcompression no
+        set bits {{x} { binary scan [binary format q $x] w v; format %016x [expr {$v & 0xffffffffffffffff}] }}
+        set applied 0
+        set stopped 0
+        set lost 0
+        assert_equal OK [r debug mark-internal-client]
+        set problem {}
+        foreach name {late:a ended:a unch:a spot:a wait:a prov:a} {
+            set dumped [dict get $::gp_dumped e:$name]
+            set payload [dict get $dumped payload]
+            set o [gp_payload_open $payload]
+            set epoch [format %016x [gp_payload_get $o epoch]]
+            set timeout [gp_payload_get $o timeout]
+            set quarter [expr {$timeout / 4}]
+            for {set round 0} {$round < 4 && $problem eq {}} {incr round} {
+                r restore x:one 0 $payload replace
+                r restore x:two 0 $payload replace
+                set clock [gp_payload_get $o clock]
+                set next [gp_payload_get $o next]
+                set known {}
+                foreach pair [dict get $dumped meta old] { lappend known [lindex $pair 0] }
+                set trace {}
+                set revocations [gp_payload_get $o stats.revocations]
+                for {set step 0} {$step < 60} {incr step} {
+                    set w [gp_payload_open [r dump x:one]]
+                    set pick [expr {int(rand() * 20)}]
+                    if {$pick < 9 && [llength $known]} {
+                        # An answer: for the oldest request the test has not
+                        # answered yet, or for one of the eight newest. It
+                        # disagrees three times out of four.
+                        set at [expr {int(rand() * 5) < 3 ? 0 : max(0, [llength $known] - 1 - int(rand() * 8))}]
+                        set op [list LEARN $clock [lindex $known $at] [expr {int(rand() * 4) == 0}]]
+                        set known [lreplace $known $at $at]
+                    } elseif {$pick < 16} {
+                        # As the server writes a request: the draw, what
+                        # the snapshot that answers and the one that is
+                        # tested make of it (the score, if there is such a
+                        # snapshot), and its number.
+                        set serv [gp_payload_get $w serv]
+                        set cand [gp_payload_get $w cand]
+                        set score [lindex {0.9 0.9 0.9 0.3} [expr {int(rand() * 4)}]]
+                        if {int(rand() * 4) == 0} { incr next }
+                        set op [list PREDICT $clock 3fe0000000000000 $serv -1 [apply $bits [expr {$serv ? $score : 0.0}]] \
+                                    $cand -1 [apply $bits [expr {$cand ? $score : 0.0}]] $next]
+                        lappend known $epoch-$next
+                        incr next
+                    } elseif {$pick < 19} {
+                        incr clock [lindex [list 0 1 [expr {$quarter - 1}] $quarter [expr {$quarter + 1}] $quarter \
+                                               [expr {$timeout - 1}] $timeout [expr {$timeout + 1}]] [expr {int(rand() * 9)}]]
+                        set op [list TICK $clock]
+                    } else {
+                        set op [list [lindex {PAUSE RESUME} [expr {int(rand() * 2)}]] $clock]
+                    }
+                    lappend trace $op
+                    if {[catch {r restore x:two 0 [r dump x:two] replace} reply]} {
+                        set problem "a copy of e:$name cannot be restored from its own DUMP ($reply) after:\n  [join [lrange $trace 0 end-1] "\n  "]"
+                        break
+                    }
+                    set replies [list [r _gate.apply x:one {*}$op] [r _gate.apply x:two {*}$op]]
+                    incr applied
+                    if {$replies ne {OK OK} || [r dump x:one] ne [r dump x:two]} {
+                        set problem "the copy of e:$name that is saved and loaded before every operation is another gate than the one that is not (replies: $replies), after:\n  [join $trace "\n  "]"
+                        break
+                    }
+                }
+                set w [gp_payload_open [r dump x:one]]
+                if {[gp_payload_get $w stats.revocations] > $revocations} { incr stopped }
+                incr lost [expr {[gp_payload_get $w stats.missing] - [gp_payload_get $o stats.missing]}]
+            }
+        }
+        r debug mark-internal-client unmark
+        r del x:one x:two
+        if {$problem ne {}} { fail $problem }
+        assert_equal 1440 $applied
+        if {$::verbose} { puts "operations applied to two copies: $applied; rounds in which the gate stopped: $stopped of 24; answers lost: $lost" }
+        # (The operations were not idle: gates stopped on the way, and lost
+        # answers.)
+        assert {$stopped >= 2}
+        assert {$lost >= 20}
+        assert_equal 0 [gp_mismatches] "operations that did not fit their gate"
     }
 
     # ------------------------- Damaged payloads ----------------------------
@@ -5467,8 +6861,12 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         expr {srand(518)}
         r flushall
         r config set rdbcompression no
-        # The 23 payloads the DUMP / RESTORE test above has kept.
-        assert_equal 23 [dict size $::gp_dumped]
+        # The 28 payloads the DUMP / RESTORE test above has kept: ten of
+        # classifiers, eighteen of score gates. Among them the gates with
+        # spot checks that wait for their turn, that were counted late and
+        # wait with their numbers, and the gates that can no longer be
+        # checked.
+        assert_equal 28 [dict size $::gp_dumped]
         set count {refused 0 accepted 0}
         set ::gp_kept {}
         dict for {key dumped} $::gp_dumped {
@@ -5527,7 +6925,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
                 }
             }
         }
-        assert_equal 578 [expr {[dict get $count refused] + [dict get $count accepted]}]
+        assert_equal [expr {10 * 16 + 18 * 30}] [expr {[dict get $count refused] + [dict get $count accepted]}]
         # A good share of the damage is noticed, and a good share is not.
         assert {[dict get $count refused] >= 100}
         assert {[llength $::gp_kept] >= 30}
@@ -5574,7 +6972,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         if {$::verbose} { puts "late answers for [llength $::gp_kept] damaged gates, by reply: $answers" }
     }
 
-    gp_test {RESTORE of a damaged payload: every single bit of a gate that has stopped, of the requests of gates with late answers, and of the spot checks of a gate that answers, is refused or leaves a working gate} {
+    gp_test {RESTORE of a damaged payload: every single bit of a gate that has stopped, of the requests of gates with late answers, of the spot checks of gates that answer (waiting for their turn, or counted late), and of the last requests of a gate that can no longer be checked, is refused or leaves a working gate} {
         gp_begin 520
         r flushall
         r config set rdbcompression no
@@ -5595,14 +6993,24 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # spot checks also what comes before its four requests, the count
         # of its spot checks and of their blocks (40 bytes) and the number
         # of the next request.
+        # The same of a gate whose spot checks were counted late and wait
+        # with their numbers (three requests), and of a gate that can no
+        # longer be checked the last three of the spot checks it stopped
+        # for, and the counters (120 bytes).
         set targets [list \
             "a gate that has stopped" $::gp_tiny 100000 \
             "a gate proof has moved on without a request of" [dict get $::gp_dumped e:prov:s payload] [expr {$record + 160}] \
             "a gate with an answer that waits" [r dump x:two] [expr {2 * $record + 160}] \
-            "a gate with spot checks" [dict get $::gp_dumped e:spot:a payload] [expr {4 * $record + 172}]]
-        # (The 172 bytes are where the layout puts them.)
-        set o [gp_payload_open [dict get $::gp_dumped e:spot:a payload]]
-        assert_equal [expr {[string length [dict get $o blob]] - 4 * $record - 172}] [lindex [dict get $o fields serv.drift.0.asked] 0]
+            "a gate with spot checks" [dict get $::gp_dumped e:spot:a payload] [expr {4 * $record + 172}] \
+            "a gate with spot checks that were counted late" [dict get $::gp_dumped e:late:a payload] [expr {3 * $record + 172}] \
+            "a gate that can no longer be checked" [dict get $::gp_dumped e:unch:a payload] [expr {3 * $record + 120}]]
+        # (The 172 and the 120 bytes are where the layout puts them.)
+        foreach {name requests} {spot:a 4 late:a 3} {
+            set o [gp_payload_open [dict get $::gp_dumped e:$name payload]]
+            assert_equal [expr {[string length [dict get $o blob]] - $requests * $record - 172}] [lindex [dict get $o fields serv.drift.0.counted] 0]
+        }
+        set o [gp_payload_open [dict get $::gp_dumped e:unch:a payload]]
+        assert_equal [expr {[string length [dict get $o blob]] - 3 * $record - 120}] [lindex [dict get $o fields req.17.seq] 0]
         # Each damaged payload is restored and, if it gets in, shown, asked,
         # dumped, deleted and restored from that dump, in one script: the
         # payloads are thousands.
@@ -5668,8 +7076,8 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         }
         assert_equal 0 [r exists gp:bit]
         # Thousands of payloads, a good share of each kind.
-        assert {[dict get $count refused] > 2500}
-        assert {[dict get $count accepted] > 2500}
+        assert {[dict get $count refused] > 4000}
+        assert {[dict get $count accepted] > 4000}
         assert_equal PONG [r ping]
         if {$::verbose} { puts "single bits: $count" }
     }
@@ -5742,65 +7150,144 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         }
     }
 
-    gp_test {RESTORE of a damaged payload: the counts of a snapshot are held against each other: its spot checks and their blocks, the numbers of the spot checks that wait, the count a takeover is decided on (CHANGES.md section 9)} {
+    gp_test {RESTORE of a damaged payload: the counts of a snapshot are held against each other: its spot checks and their blocks, the numbers of the spot checks that were counted late, the count a takeover is decided on (CHANGES.md sections 9 and 10)} {
         gp_begin 525
         r flushall
         r config set rdbcompression no
-        # A gate that answers: ten spot checks, two disagreed, four were
-        # lost; the spot checks number 7 to 10 wait (requests 0 to 3), the
-        # last of them unanswered.
+        # A gate that answers. Its detector has counted six spot checks:
+        # one disagreed, four had no answer. Four more wait (requests 0 to
+        # 3), the second and the third answered: their turn has not come.
         set o [gp_payload_open [dict get $::gp_dumped e:spot:a payload]]
         set d serv.drift.0
+        assert_equal [dict create alpha 0.2 counted 6 errors 1 wrong {1 1 1} late {4 4 4}] [gp_det_stored $o serv 0] "the detector of e:spot:a"
         foreach {values expected} [list \
-            "$d.wrong0 6" accepted \
-            "$d.wrong0 7" refused \
-            "$d.lost1 8" accepted \
-            "$d.lost1 9" refused \
-            "$d.wrong2 10 $d.lost2 0" accepted \
-            "$d.wrong2 10 $d.lost2 1" refused \
+            "$d.wrong0 2" accepted \
+            "$d.wrong0 3" refused \
+            "$d.late1 5" accepted \
+            "$d.late1 6" refused \
+            "$d.wrong2 6 $d.late2 0" accepted \
+            "$d.wrong2 6 $d.late2 1" refused \
             "$d.wrong0 4294967295" refused \
-            "$d.lost2 4294967295" refused \
-            "$d.wrong1 2147483648 $d.lost1 2147483648" refused \
-            "$d.errors 10" accepted \
-            "$d.errors 11" refused \
-            "$d.asked 64" accepted \
-            "$d.asked 65" refused \
-            "$d.asked 65 $d.wrong0 1 $d.lost0 0" accepted \
-            "$d.asked 65 $d.wrong0 1 $d.lost0 1" refused \
-            "$d.asked 512 $d.wrong0 0 $d.lost0 0" accepted \
-            "$d.asked 513 $d.wrong0 0 $d.lost0 0" refused \
-            "$d.asked 513 $d.wrong0 0 $d.lost0 0 $d.wrong1 0 $d.lost1 1" accepted \
-            "$d.asked 4097 $d.wrong0 0 $d.lost0 0 $d.wrong1 0 $d.lost1 0" refused \
-            "$d.asked 4097 $d.wrong0 0 $d.lost0 0 $d.wrong1 0 $d.lost1 0 $d.wrong2 1 $d.lost2 0" accepted \
-            "$d.asked 9" refused \
-            "$d.asked 10 req.3.spot 10" accepted \
-            "req.3.spot 11" refused \
-            "req.0.spot 11" refused \
-            "req.3.spot 1" accepted \
-            "req.3.spot 0" accepted \
-            "req.3.flags 9" refused \
-            "req.3.flags 10" refused \
+            "$d.late2 4294967295" refused \
+            "$d.wrong1 2147483648 $d.late1 2147483648" refused \
+            "$d.errors 6" accepted \
+            "$d.errors 7" refused \
+            "$d.counted 5" accepted \
+            "$d.counted 4" refused \
+            "$d.counted 64" accepted \
+            "$d.counted 65" refused \
+            "$d.counted 65 $d.wrong0 1 $d.late0 0" accepted \
+            "$d.counted 65 $d.wrong0 1 $d.late0 1" refused \
+            "$d.counted 512 $d.wrong0 0 $d.late0 0" accepted \
+            "$d.counted 513 $d.wrong0 0 $d.late0 0" refused \
+            "$d.counted 513 $d.wrong0 0 $d.late0 0 $d.wrong1 0 $d.late1 1" accepted \
+            "$d.counted 4097 $d.wrong0 0 $d.late0 0 $d.wrong1 0 $d.late1 0" refused \
+            "$d.counted 4097 $d.wrong0 0 $d.late0 0 $d.wrong1 0 $d.late1 0 $d.wrong2 1 $d.late2 0" accepted \
+            "req.0.spot 1" refused \
+            "req.1.spot 2" refused \
+            "req.3.spot 6" refused \
+            "req.3.flags 9" accepted \
             "req.3.flags 3" accepted \
-            "req.3.flags 8 req.3.spot 0" accepted \
-            "req.3.serv_gen 0" refused \
-            "req.1.flags 19 req.1.spot 8" refused \
+            "req.3.serv_gen 0" accepted \
+            "req.1.flags 19" refused \
         ] {
-            # Why each: a block holds no more disagreements and lost
-            # answers than spot checks were asked in it so far, and a block
+            # Why each: a block holds no more disagreements and spot checks
+            # without an answer than were counted in it so far, and a block
             # of 64 (512, 4,096) ends with its 64th: the next spot check is
             # the first of a new one; there are no more disagreements than
-            # spot checks; the number of a spot check that waits was handed
-            # out by its detector; and only a request the gate would have
-            # answered and the draw sent to the teacher has such a number
-            # (flags 1 and 2), asked of a snapshot that answered. (An
-            # answered request is proof for something: flag 16 needs 4 or 8.)
+            # spot checks; and none of these requests has a number as a
+            # spot check, for none was counted: their turn has not come.
+            # (What else a request says of itself is not held against
+            # anything, as before: one the gate would not have answered,
+            # one that is proof for nothing, one whose snapshot is gone.
+            # But an answer that waits is proof for something: flag 16
+            # needs 4 or 8.)
             set payload [gp_payload_with $o {*}$values]
             assert_equal $expected [gp_restore_damaged $payload "e:spot:a with $values"] "e:spot:a with $values"
+        }
+        # A gate that answers and that proof has moved on without spot
+        # checks of. Its detector has counted five; two of them still wait
+        # (requests 0 and 1), with the numbers they were counted under, 1
+        # and 4; a sixth spot check waits for its turn (request 2).
+        set o [gp_payload_open [dict get $::gp_dumped e:late:a payload]]
+        assert_equal [dict create alpha 0.2 counted 5 errors 1 wrong {1 1 1} late {2 2 2}] [gp_det_stored $o serv 0] "the detector of e:late:a"
+        assert_equal {43 1 43 4 11 0} [list [gp_payload_get $o req.0.flags] [gp_payload_get $o req.0.spot] [gp_payload_get $o req.1.flags] \
+                                            [gp_payload_get $o req.1.spot] [gp_payload_get $o req.2.flags] [gp_payload_get $o req.2.spot]] \
+            "flags and numbers of the spot checks of e:late:a that wait"
+        foreach {values expected} [list \
+            "req.1.spot 5" accepted \
+            "req.1.spot 6" refused \
+            "req.0.spot 6" refused \
+            "$d.counted 4" accepted \
+            "$d.counted 3" refused \
+            "$d.counted 3 req.1.spot 3" accepted \
+            "req.1.spot 0" accepted \
+            "req.2.spot 1" refused \
+            "req.2.flags 43 req.2.spot 5" accepted \
+            "req.0.flags 11" refused \
+            "req.0.flags 11 req.0.spot 0" accepted \
+            "req.0.flags 42" refused \
+            "req.0.flags 41" refused \
+            "req.0.flags 41 req.0.spot 0" accepted \
+            "req.0.flags 39 req.0.cand_gen 1" refused \
+            "req.0.flags 39 req.0.cand_gen 1 req.0.spot 0" accepted \
+            "req.0.serv_gen 0" refused \
+            "req.0.serv_gen 0 req.0.spot 0" accepted \
+        ] {
+            # Why each: the number of a spot check that was counted late is
+            # one its detector has handed out, 1 to what it has counted (0
+            # for the one a detector that has counted 2^62 will not count);
+            # and only a spot check that was counted late has one: a
+            # request that proof has moved on without (flag 32), that the
+            # gate would have answered (2), that the draw sent to the
+            # teacher (1) and that is proof for the snapshot that answered
+            # (8, here 4 in its place), a snapshot with a number.
+            set payload [gp_payload_with $o {*}$values]
+            assert_equal $expected [gp_restore_damaged $payload "e:late:a with $values"] "e:late:a with $values"
+        }
+        # The detector is that of the label the snapshot guessed. The
+        # classifier in the same state has counted three spot checks of
+        # the label of its first request and two of the other: the first
+        # and the fourth request wait, as numbers 1 and 2 of their labels.
+        set o [gp_payload_open [dict get $::gp_dumped e:late:c payload]]
+        set first [gp_payload_get $o req.0.serv_label]
+        set other [gp_payload_get $o req.1.serv_label]
+        assert_equal {0 1} [lsort [list $first $other]]
+        assert_equal {3 2 1 2} [list [gp_payload_get $o serv.drift.$first.counted] [gp_payload_get $o serv.drift.$other.counted] \
+                                     [gp_payload_get $o req.0.spot] [gp_payload_get $o req.1.spot]] \
+            "spot checks e:late:c has counted for each label, and the numbers of the two that wait"
+        foreach {values expected} {
+            "req.0.spot 3" accepted
+            "req.0.spot 4" refused
+            "req.1.spot 3" refused
+        } {
+            set payload [gp_payload_with $o {*}$values]
+            assert_equal $expected [gp_restore_damaged $payload "e:late:c with $values"] "e:late:c with $values"
+        }
+        # A gate that can no longer be checked. The spot checks it stopped
+        # for name a snapshot that is gone: there is no detector to hold
+        # their numbers against, but they are still spot checks that proof
+        # has moved on without.
+        set o [gp_payload_open [dict get $::gp_dumped e:unch:a payload]]
+        assert_equal {43 1 1} [list [gp_payload_get $o req.0.flags] [gp_payload_get $o req.0.spot] [gp_payload_get $o req.0.serv_gen]]
+        foreach {values expected} [list \
+            "req.0.spot 1000000" accepted \
+            "req.0.spot $::gp_count_max" accepted \
+            "req.0.spot 0" accepted \
+            "req.0.flags 11" refused \
+            "req.0.flags 41" refused \
+            "req.0.serv_gen 0" refused \
+            "req.0.serv_gen 2" refused \
+        ] {
+            # (The last: a snapshot number the gate has not handed out.)
+            set payload [gp_payload_with $o {*}$values]
+            assert_equal $expected [gp_restore_damaged $payload "e:unch:a with $values"] "e:unch:a with $values"
         }
         # No request of a gate that does not answer yet is a spot check.
         set o [gp_payload_open [dict get $::gp_dumped e:wait:s payload]]
         assert_equal 0 [gp_payload_get $o req.0.spot]
         assert_equal refused [gp_restore_damaged [gp_payload_with $o req.0.spot 1] "e:wait:s with a spot check"]
+        assert_equal refused [gp_restore_damaged [gp_payload_with $o req.0.spot 1 req.0.flags 43] "e:wait:s with a spot check that was counted late"]
         # The count a takeover is decided on: of the proof of the snapshot
         # that is tested, so never more than its proof, and never more for
         # a higher threshold than for a lower one.
@@ -5821,12 +7308,22 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # The number of a spot check is held against the detector of the
         # snapshot the request names also when that snapshot is the one
         # being tested, number 2 here: it may come to answer (gate_codec.c).
-        # Its detectors have handed out no number yet.
-        assert_equal {0 0} [list [gp_payload_get $o cand.drift.0.asked] [gp_payload_get $o cand.drift.1.asked]]
-        foreach {values expected} {
-            "req.0.serv_gen 2 req.0.flags 15 req.0.spot 1" refused
-            "req.0.serv_gen 2 req.0.flags 15 req.0.spot 0" accepted
-        } {
+        # Its detectors have handed out no number yet; that of the snapshot
+        # that answers has counted every spam text it was asked as a spot
+        # check. (The request is an odd text, which the first snapshot took
+        # for spam: here as a spot check that proof has moved on without,
+        # flags 1, 2, 4, 8 and 32.)
+        assert_equal {0 0} [list [gp_payload_get $o cand.drift.0.counted] [gp_payload_get $o cand.drift.1.counted]]
+        set spam [gp_payload_get $o serv.drift.0.counted]
+        assert_equal [dict get $::gp_dumped e:behind:c meta behind audit.spam] $spam "spot checks e:behind:c has counted for spam"
+        assert_equal {13 0 1} [list [gp_payload_get $o req.0.flags] [gp_payload_get $o req.0.serv_label] [gp_payload_get $o req.0.serv_gen]]
+        foreach {values expected} [list \
+            "req.0.flags 47 req.0.spot $spam" accepted \
+            "req.0.flags 47 req.0.spot [expr {$spam + 1}]" refused \
+            "req.0.serv_gen 2 req.0.flags 47 req.0.spot 1" refused \
+            "req.0.serv_gen 2 req.0.flags 47 req.0.spot 0" accepted \
+            "req.0.flags 15 req.0.spot 1" refused \
+        ] {
             set payload [gp_payload_with $o {*}$values]
             assert_equal $expected [gp_restore_damaged $payload "e:behind:c with $values"] "e:behind:c with $values"
         }
@@ -5878,7 +7375,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # behind another.
         set o [gp_payload_open [dict get $::gp_dumped e:behind:c payload]]
         foreach name {trainer.updates cand.updates serv.updates cand.gen cand.missed cand.budget cand.paired.0.0
-                      cand.paired.1.31 serv.drift.1.asked serv.drift.1.errors serv.region.1.31.n} {
+                      cand.paired.1.31 serv.drift.1.counted serv.drift.1.errors serv.region.1.31.n} {
             if {![catch {r restore x:over 0 [gp_payload_with $o $name [expr {$::gp_count_max + 1}]]} reply]} {
                 fail "a gate with $name = 2^62 + 1 was restored"
             }
@@ -5897,14 +7394,41 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # that decodes must still decode after the core has worked on it".
         gp_begin 531
         r config set rdbcompression no
+        # The gate whose detector has counted five spot checks, one of
+        # which disagreed; the first and the fourth were counted late and
+        # wait for their answers. A payload that says all five disagreed
+        # gets in (six would not).
+        set dumped [dict get $::gp_dumped e:late:a]
+        set o [gp_payload_open [dict get $dumped payload]]
+        assert_equal {5 1} [list [gp_payload_get $o serv.drift.0.counted] [gp_payload_get $o serv.drift.0.errors]]
+        assert_equal refused [gp_restore_damaged [gp_payload_with $o serv.drift.0.errors 6] "e:late:a with six disagreements among five spot checks"]
+        assert_equal OK [r restore x:rep 0 [gp_payload_with $o serv.drift.0.errors 5]]
+        # The answer of the first arrives after all, and disagrees: one
+        # more answered spot check that disagreed, set right in its blocks;
+        # but there is no sixth disagreement among five spot checks.
+        set first [lindex [dict get $dumped meta old] 0 0]
+        assert_equal OK [r debug mark-internal-client]
+        catch {r _gate.apply x:rep LEARN [gp_payload_get $o clock] $first 0} applied
+        r debug mark-internal-client unmark
+        assert_equal OK $applied
+        assert_equal 0 [gp_mismatches] "operations that did not fit their gate"
+        set problem [gp_unloadable x:rep]
+        set w [gp_payload_open [r dump x:rep]]
+        r del x:rep
+        if {$problem ne {}} {
+            fail "a gate restored with as many disagreements as spot checks, after the late answer of a spot check was applied to it, cannot be restored from its own DUMP: $problem"
+        }
+        assert_equal [dict create alpha 0.2 counted 5 errors 5 wrong {2 2 2} late {1 1 1}] [gp_det_stored $w serv 0] \
+            "the detector after the late answer"
+        assert_equal {2 4 2} [list [gp_payload_get $w count] [gp_payload_get $w serv.audits] [gp_payload_get $w serv.audit_errors]] \
+            "requests that wait, answered spot checks, and how many of them disagreed"
+        # The same for the gate with six spot checks counted and four more
+        # that wait for their turn, the second and the third with answers:
+        # the answer of the first of the four arrives, and disagrees.
         set dumped [dict get $::gp_dumped e:spot:a]
         set o [gp_payload_open [dict get $dumped payload]]
-        # Ten spot checks, two of which disagreed; the seventh and the
-        # tenth wait for their answers. A payload that says all ten
-        # disagreed gets in (eleven would not).
-        assert_equal {10 2} [list [gp_payload_get $o serv.drift.0.asked] [gp_payload_get $o serv.drift.0.errors]]
-        assert_equal OK [r restore x:rep 0 [gp_payload_with $o serv.drift.0.errors 10]]
-        # The answer of the seventh arrives, and disagrees.
+        assert_equal {6 1} [list [gp_payload_get $o serv.drift.0.counted] [gp_payload_get $o serv.drift.0.errors]]
+        assert_equal OK [r restore x:rep 0 [gp_payload_with $o serv.drift.0.errors 6]]
         set seventh [lindex [dict get $dumped meta spots] 0 0]
         assert_equal OK [r debug mark-internal-client]
         catch {r _gate.apply x:rep LEARN [gp_payload_get $o clock] $seventh 0} applied
@@ -5912,30 +7436,28 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         assert_equal OK $applied
         assert_equal 0 [gp_mismatches] "operations that did not fit their gate"
         set problem [gp_unloadable x:rep]
+        set w [gp_payload_open [r dump x:rep]]
         r del x:rep
         if {$problem ne {}} {
             fail "a gate restored with as many disagreements as spot checks, after the answer of a spot check that waited was applied to it, cannot be restored from its own DUMP: $problem"
         }
+        # Its turn has come, and that of the two answers behind it, one of
+        # which disagrees.
+        assert_equal {9 8 1} [list [gp_payload_get $w serv.drift.0.counted] [gp_payload_get $w serv.drift.0.errors] [gp_payload_get $w count]] \
+            "spot checks counted, disagreements, and requests that wait"
     }
 
     gp_test {RESTORE of a damaged payload: every single bit of the spot checks of a gate that answers is refused or leaves a gate that can be saved and loaded when an AOF or a primary goes on from it} {
         # As in the test before, for every payload that differs in one bit
         # from that of a gate with spot checks, in its count of them and of
-        # their blocks, its requests or its counters. What an AOF or a
+        # their blocks, its requests or its counters: of the gate whose
+        # spot checks wait for their turn, and of the one whose spot checks
+        # were counted late and wait with their numbers. What an AOF or a
         # primary goes on with: an answer that disagrees for each of the
-        # four spot checks that wait (two of them have their answer, so
-        # this one is not used), and then enough time for whatever still
-        # waits to be lost.
+        # spot checks that wait (where one has its answer, this one is not
+        # used), and then enough time for whatever still waits to be lost.
         gp_begin 535
         r config set rdbcompression no
-        set dumped [dict get $::gp_dumped e:spot:a]
-        set o [gp_payload_open [dict get $dumped payload]]
-        set clock [gp_payload_get $o clock]
-        set ops {}
-        foreach spot [dict get $dumped meta spots] {
-            lappend ops [list LEARN $clock [lindex $spot 0] 0]
-        }
-        lappend ops [list TICK [expr {$clock + [gp_payload_get $o timeout] + 1}]]
         set restore [r script load {
             local restored = redis.pcall('RESTORE', KEYS[1], 0, ARGV[1])
             if type(restored) == 'table' and restored.err then return 0 end
@@ -5949,31 +7471,43 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
             redis.call('DEL', KEYS[1])
             return ''
         }]
-        set bytes [expr {[string length [dict get $o blob]] - [lindex [dict get $o fields serv.drift.0.asked] 0]}]
         set count {refused 0 accepted 0}
         set problems {}
         assert_equal OK [r debug mark-internal-client]
-        gp_each_bit [dict get $dumped payload] $bytes what damaged {
-            if {[r evalsha $restore 1 gp:bit $damaged]} {
-                dict incr count accepted
-                foreach op $ops { r _gate.apply gp:bit {*}$op }
-                set problem [r evalsha $check 1 gp:bit]
-                if {$problem ne ""} {
-                    lappend problems "$what: after the answers of its spot checks and the passing of time the gate cannot be restored from its own DUMP: $problem"
+        foreach name {spot:a late:a} {
+            set dumped [dict get $::gp_dumped e:$name]
+            set o [gp_payload_open [dict get $dumped payload]]
+            set clock [gp_payload_get $o clock]
+            set waiting [expr {$name eq "spot:a" ? [dict get $dumped meta spots] : [lmap i {0 3 5} { lindex [dict get $dumped meta old] $i }]}]
+            assert_equal [llength $waiting] [gp_payload_get $o count] "requests e:$name holds"
+            set ops {}
+            foreach spot $waiting {
+                lappend ops [list LEARN $clock [lindex $spot 0] 0]
+            }
+            lappend ops [list TICK [expr {$clock + [gp_payload_get $o timeout] + 1}]]
+            set bytes [expr {[string length [dict get $o blob]] - [lindex [dict get $o fields serv.drift.0.counted] 0]}]
+            gp_each_bit [dict get $dumped payload] $bytes what damaged {
+                if {[r evalsha $restore 1 gp:bit $damaged]} {
+                    dict incr count accepted
+                    foreach op $ops { r _gate.apply gp:bit {*}$op }
+                    set problem [r evalsha $check 1 gp:bit]
+                    if {$problem ne ""} {
+                        lappend problems "e:$name, $what: after the answers of its spot checks and the passing of time the gate cannot be restored from its own DUMP: $problem"
+                    }
+                } else {
+                    dict incr count refused
                 }
-            } else {
-                dict incr count refused
             }
         }
         r debug mark-internal-client unmark
         r del gp:bit
         if {[llength $problems]} { fail [join [lrange $problems 0 9] "\n"] }
-        assert {[dict get $count refused] > 500 && [dict get $count accepted] > 1000}
+        assert {[dict get $count refused] > 1000 && [dict get $count accepted] > 2000}
         assert_equal 0 [gp_mismatches] "operations that did not fit their gate"
         if {$::verbose} { puts "single bits, with operations applied: $count" }
     }
 
-    gp_test {RESTORE: proof for a snapshot the gate no longer has is given up as such when its time is up, not counted as a lost answer} {
+    gp_test {RESTORE: a request that waits its turn for a snapshot the gate no longer has is forgotten when its time is up; one that proof moved on without is a missing answer} {
         # CHANGES.md 9e. A payload may hold requests that are proof for a
         # snapshot that is gone (gate_codec.c: the core copes). Seen as an
         # AOF or a primary leaves the gate, as in the test before.
@@ -5990,10 +7524,13 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         # is tested is number 2; in the second and the last, proof has
         # moved on without the requests (flag 32), so they are counted
         # as wrong guesses already, where there is a snapshot to count
-        # them for.
+        # them for. A request that still waited its turn for a snapshot
+        # that is gone was never counted: it is forgotten (dropped). One
+        # that proof moved on without was counted without its answer: a
+        # missing answer, whatever became of its snapshot.
         foreach {values expected} {
             {generations 2 cand.gen 2} {0 3 0}
-            {generations 2 cand.gen 2 req.0.flags 37 req.1.flags 37 req.2.flags 37} {0 3 0}
+            {generations 2 cand.gen 2 req.0.flags 37 req.1.flags 37 req.2.flags 37} {3 0 0}
             {} {3 0 3}
             {req.0.flags 37 req.1.flags 37 req.2.flags 37} {3 0 0}
         } {
@@ -6036,7 +7573,7 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         set dropped [gp_payload_get $o stats.dropped]
         assert_equal 0 [gp_payload_get $o stats.revocations]
         assert_equal OK [r restore x:queue 0 [gp_payload_with $o req.0.flags 43 missing_run 31 answer_mark 0 \
-                                                 req.1.serv_gen 0 req.1.spot 0 req.3.flags 3]]
+                                                 req.1.serv_gen 0 req.3.flags 3]]
         # Time passes, more than the feedback timeout. The first request is
         # given up: the 32nd lost answer in a row, so the gate stops. The
         # two answers are proof for nothing now, and the fourth request is
@@ -6492,6 +8029,51 @@ start_server [list tags {"modules external:skip"} overrides [list loadmodule $ga
         }
         r del x:huge
         if {[llength $problems]} { fail [join $problems "\n"] }
+    }
+
+    gp_test {_GATE.APPLY with one or two words from a connection that may send it is answered with OK, and counted as an operation that does not fit} {
+        # CHANGES.md section 10: an operation of fewer than three words
+        # reaches the module from every caller (Redis used to answer it
+        # with an error about its arguments, and an error reply to an AOF
+        # or to a primary can stop a server). The suite reaches the module
+        # that way through a connection marked internal; the test of the
+        # AOF has such operations in a file.
+        gp_begin 541
+        gp_score x:short
+        set ids [gp_right x:short 2]
+        set digest [debug_digest_value x:short]
+        set before [gp_mismatches]
+        set said [count_log_message 0 "did not fit"]
+        set errors [s unexpected_error_replies]
+        # No client can send the command, whatever its words.
+        assert_error "*unknown command*" {r _gate.apply}
+        assert_error "*unknown command*" {r _gate.apply x:short}
+        assert_equal $before [gp_mismatches] "operations that did not fit their gate"
+        assert_equal OK [r debug mark-internal-client]
+        set replies {}
+        foreach words {{} x:short x:nothing {x:short TICK} {x:short} {}} {
+            if {[catch {r _gate.apply {*}$words} reply]} { set reply "error: $reply" }
+            lappend replies $reply
+            lappend counted [gp_mismatches]
+        }
+        r debug mark-internal-client unmark
+        assert_equal [lrepeat 6 OK] $replies "replies to operations of one, two and three words"
+        # Each was counted when it came: one word, two words (a gate, no
+        # gate), and three (an operation that lacks its clock, which did
+        # not fit before either).
+        set expected {}
+        for {set i 1} {$i <= 6} {incr i} { lappend expected [expr {$before + $i}] }
+        assert_equal $expected $counted "operations that did not fit their gate, after each"
+        # The server says so in its log for the first ten, as for any other.
+        assert_equal [expr {min(10, $before + 6) - min(10, $before)}] [expr {[count_log_message 0 "did not fit"] - $said}]
+        assert_equal $errors [s unexpected_error_replies]
+        # Nothing happened to the gate, and nothing was created.
+        assert_equal $digest [debug_digest_value x:short]
+        assert_equal 0 [r exists x:nothing]
+        assert_equal 1 [r glearn x:short [lindex $ids 0] CORRECT 1]
+        assert_equal {} [gp_unloadable x:short]
+        assert_equal 1 [r del x:short]
+        assert_equal PONG [r ping]
     }
 
     gp_test {RESTORE of a damaged payload: the server is still there} {

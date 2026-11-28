@@ -13,7 +13,8 @@
  * 'runs' (default 400, about a minute and a half of CPU) is the number of
  * gates simulated for every row of the tables (A) to (G); (H) and (I)
  * simulate half as many, the classifier tables (J) a quarter and (K) an
- * eighth. Everything is deterministic for a given (runs, seed).
+ * eighth, (M) a twentieth and (L) a fortieth. Everything is deterministic
+ * for a given (runs, seed).
  *
  * Where sim_certify studies the betting test alone, this program drives
  * real gates through gateMaintain() / gateEvaluateFor() / gatePredict() /
@@ -49,7 +50,17 @@
  *       made (replayed here, not in use);
  *   (K) classifier gates with many labels, and with a label that is never
  *       answered (ALWAYSDEFER), also when at first it is the only label
- *       the teacher uses.
+ *       the teacher uses;
+ *   (L) a busy gate whose scorer breaks, at 10 to 1000 spot checks a second
+ *       and with answers that are late or never sent: how many spot checks
+ *       it asks until it stops, next to what the drift detector of the
+ *       previous round, which counted a spot check when it was asked, made
+ *       of the same spot checks (replayed here, not in use: at the higher
+ *       rates it never fired);
+ *   (M) what taking the spot checks in request order may cost: how often a
+ *       healthy gate is stopped because spot checks had no answer when
+ *       their turn came, with a teacher that is slower than the grace
+ *       period for some or all of its answers, or loses answers at random.
  *
  * A SCORER is a distribution of scores and, for each score, the probability
  * that the cheap result disagrees with the teacher. Scores are uniform on
@@ -75,7 +86,9 @@
  * although the teacher said so (or hid it), a gate that went on answering
  * through a long outage or used up snapshot numbers during one, a healthy
  * gate stopped by answers that came in batches, a takeover after which the
- * gate answers less, an answer with a label that is never to be answered.
+ * gate answers less, an answer with a label that is never to be answered, a
+ * busy gate that was not stopped, a healthy gate stopped for want of
+ * answers that all arrived inside the grace period.
  */
 
 #include <time.h>
@@ -319,6 +332,7 @@ typedef struct simResult {
     uint64_t first_accept;              /* requests until the first ACCEPT */
     uint64_t active;                    /* requests asked of an ACTIVE gate */
     uint64_t full, promotions, revocations, missing, generations;
+    uint64_t stops_seen, stops_worse, stops_unchecked; /* see simStops() */
     uint64_t late;                      /* answers that arrived when proof had moved on */
     uint64_t refused;                   /* ... when the id was forgotten */
     uint64_t guesses, guesses_wrong;    /* (G): what the snapshots guessed */
@@ -473,16 +487,36 @@ static void simWatch(const gate *g, const simSetup *su, int healthy, simResult *
         res->invalid = 1;
 }
 
+/* A gate that stops says why: "cannot be checked" leaves it blind until the
+ * next answer is used, "got worse" does not. Called after every call into
+ * the gate. (The sim runs the maintenance of a GLEARN as a call of its own
+ * before the answer is looked at: a gate that maintenance leaves blind
+ * would see again with the answer in the same call, and nobody could tell
+ * afterwards why it had stopped.) */
+static void simStops(const gate *g, simResult *res) {
+    if (g->stats.revocations == res->stops_seen) return;
+    res->stops_seen = g->stats.revocations;
+    if (g->blind) res->stops_unchecked++; else res->stops_worse++;
+}
+
 /* GLEARN. */
 static void simLearn(gate *g, int64_t now, uint64_t seq, int32_t result, simResult *res,
                      simShadow *sh)
 {
-    const gateObs *o = gateFindObservation(g, seq);
-    int moved_on = o != NULL && (o->flags & GATE_OBS_PROVISIONAL) != 0;
+    const uint32_t spot_flags = GATE_OBS_SERV | GATE_OBS_WOULD_ACCEPT | GATE_OBS_AUDIT;
+    const gateObs *o;
+    int moved_on, spot;
+    uint64_t gen;
+
+    gateMaintain(g, now);
+    simStops(g, res);
+    simShadowRun(sh, g);
+    o = gateFindObservation(g, seq);
+    moved_on = o != NULL && (o->flags & GATE_OBS_PROVISIONAL) != 0;
     /* A spot check of an answer of the generation that serves. */
-    int spot = o != NULL && o->spot != 0 && (o->flags & GATE_OBS_SERV) && g->serving &&
-               g->serving->gen == o->serv_gen;
-    uint64_t gen = spot ? g->serving->gen : 0;
+    spot = o != NULL && (o->flags & spot_flags) == spot_flags && g->serving &&
+           g->serving->gen == o->serv_gen;
+    gen = spot ? g->serving->gen : 0;
 
     if (!gateLearn(g, now, g->epoch, seq, result)) {
         res->refused++;
@@ -492,6 +526,7 @@ static void simLearn(gate *g, int64_t now, uint64_t seq, int32_t result, simResu
             simShadowSpot(sh, gen, !result, res->requests,
                           res->first_accept == SIM_NEVER ? res->requests : res->first_accept);
     }
+    simStops(g, res);
     simShadowRun(sh, g);
 }
 
@@ -569,6 +604,7 @@ static void simScoreRun(const simSetup *su, uint64_t seed, simResult *res) {
             simWatch(g, su, w == su->world, res);
         }
         gateMaintain(g, now);
+        simStops(g, res);
         simShadowRun(&sh, g);
         if ((su->broken || su->outage) && i == SIM_FLIP) {
             res->active_at_flip = g->serving != NULL;
@@ -583,6 +619,7 @@ static void simScoreRun(const simSetup *su, uint64_t seed, simResult *res) {
         if (gateEvaluateFor(g, NULL, score, u, &ev) != GATE_OK ||
             gatePredict(g, now, u, &ev, NULL, &r) != GATE_OK)
             simDie("gatePredict failed");
+        simStops(g, res);
         simShadowRun(&sh, g);
         res->requests++;
         if (g->serving) res->active++;
@@ -777,6 +814,7 @@ typedef struct simRow {
     uint64_t runs, ever_active, ever_accepted, invalid;
     uint64_t requests, accepted, wrong, tail_accepted, active;
     uint64_t full, revocations, missing, late, refused, guesses, guesses_wrong;
+    uint64_t stops_worse, stops_unchecked, gates_unchecked;
     uint64_t active_at_flip, stopped;
     uint64_t out_stopped, out_blind, out_generations, end_generations, model_lost;
     uint64_t was_stops, was_cusum_stopped, was_run_stopped;
@@ -817,6 +855,9 @@ static void simRowAdd(simRow *row, const simResult *res) {
     row->active += res->active;
     row->full += res->full;
     row->revocations += res->revocations;
+    row->stops_worse += res->stops_worse;
+    row->stops_unchecked += res->stops_unchecked;
+    row->gates_unchecked += res->stops_unchecked > 0;
     row->missing += res->missing;
     row->late += res->late;
     row->refused += res->refused;
@@ -1165,18 +1206,22 @@ static void simDrift(uint64_t runs, uint64_t seed) {
         int64_t tick_ms;
         simTeacher teacher;
         const char *traffic, *name;
-        uint32_t spots; /* a gate that is told must have stopped before it
-                         * has asked this many spot checks since the break;
-                         * 0: it is not told (the last three rows) */
+        uint32_t spots; /* a gate must have stopped before it has asked
+                         * this many spot checks since the break */
     } rows[] = {
         /* A block of 64 spot checks of a scorer that is wrong half of the
          * time gets to 1000 long before it ends (4^w (2/3)^(n - w) / 2 with
          * w = n / 2 is there at n = 16). The block that is open at the
          * break may hold too many spot checks that agreed; the next one
-         * does not: 63 + 64 spot checks at the most, a few more when the
-         * answers take some seconds. When "wrong" takes 45 seconds (30 spot
-         * checks at this rate) the blocks of 64 are of little use and it is
-         * the next block of 512. */
+         * does not: 63 + 64 spot checks at the most, and those that were
+         * asked while proof waited for the answers: a few more when the
+         * answers take some seconds, up to 45 when "wrong" takes 45 seconds
+         * (it is counted without an answer after 15 and set right when the
+         * answer comes, in the same block of 64 as a rule). A teacher who
+         * never says "wrong" is seen by the second statistic only, which
+         * has to get to 1e9: 44 spot checks if half of them are missing,
+         * which one block of 64 in twelve does not have; five in a row
+         * without is not to be expected in a few hundred gates. */
         {0.05, 1000, {SIM_PROMPT, 0, 0, 0.0}, "1 request/s", "every answer at once", 128},
         {0.20, 1000, {SIM_PROMPT, 0, 0, 0.0}, "1 request/s", "every answer at once", 128},
         {0.05, 1000, {SIM_PROMPT, 0, 0, 0.01}, "1 request/s", "1% of the answers lost", 128},
@@ -1185,13 +1230,13 @@ static void simDrift(uint64_t runs, uint64_t seed) {
         {0.05, 50, {SIM_PROMPT, 0, 0, 0.05}, "20 requests/s", "5% of the answers lost", 128},
         {0.05, 50, {SIM_FIXED, 10000, 0, 0.0}, "20 requests/s", "every answer after 10 s", 160},
         {0.05, 50, {SIM_PARETO, 3000, 0, 0.0}, "20 requests/s", "heavy tail, at least 3 s", 160},
-        {0.05, 50, {SIM_WRONG_LATE, SIM_A_LATE, 0, 0.0}, "20 requests/s", "\"wrong\" 45 s late", 640},
-        {0.05, 50, {SIM_WRONG_NEVER, 0, 0, 0.0}, "20 requests/s", "\"wrong\" never sent", 0},
-        {0.05, 1000, {SIM_WRONG_NEVER, 0, 0, 0.0}, "1 request/s", "\"wrong\" never sent", 0},
-        {0.20, 1000, {SIM_WRONG_NEVER, 0, 0, 0.0}, "1 request/s", "\"wrong\" never sent", 0}
+        {0.05, 50, {SIM_WRONG_LATE, SIM_A_LATE, 0, 0.0}, "20 requests/s", "\"wrong\" 45 s late", 192},
+        {0.05, 50, {SIM_WRONG_NEVER, 0, 0, 0.0}, "20 requests/s", "\"wrong\" never sent", 400},
+        {0.05, 1000, {SIM_WRONG_NEVER, 0, 0, 0.0}, "1 request/s", "\"wrong\" never sent", 400},
+        {0.20, 1000, {SIM_WRONG_NEVER, 0, 0, 0.0}, "1 request/s", "\"wrong\" never sent", 400}
     };
     clock_t start = clock();
-    uint64_t sooner = 0, gates = 0;
+    uint64_t sooner = 0, gates = 0, fast_never = SIM_NEVER;
     char b[7][32];
     simTruth tr;
     size_t r;
@@ -1222,14 +1267,21 @@ static void simDrift(uint64_t runs, uint64_t seed) {
         simScoreRow(&su, runs, seed, 300 + r, &row);
         n = row.active_at_flip;
         CHECK(n * 2 > runs);
-        /* Told, a gate must stop. It does not start over inside a block, so
-         * it may have to wait for the next one: a gate that is still
-         * answering at the end of the run must not have had the spot checks
-         * for that (see 'spots' above). */
-        if (rows[r].spots) CHECK(row.unstopped_spots < rows[r].spots);
-        /* Told or not, nearly every gate stops within the 10000 requests
-         * that are left (all but one in twenty, and one). */
+        /* A gate must stop, told or not. It does not start over inside a
+         * block, so it may have to wait for the next one: a gate that is
+         * still answering at the end of the run must not have had the spot
+         * checks for that (see 'spots' above). */
+        CHECK(row.unstopped_spots < rows[r].spots);
+        /* Nearly every gate stops within the 10000 requests that are left
+         * (all but one in twenty, and one). */
         CHECK((n - row.stopped) * 20 <= n + 20);
+        /* A teacher who hides every "wrong" is found out by the spot checks
+         * that have no answer when their turn comes, 15 seconds after they
+         * were asked: at twenty requests per second that is no slower than
+         * at one (before this round it took the feedback timeout, and most
+         * of the run). */
+        if (r == 9) fast_never = simQuantile(row.flip_requests, n, 0.5);
+        if (r == 10) CHECK(fast_never != SIM_NEVER && fast_never <= 2 * simQuantile(row.flip_requests, n, 0.5));
         if (r == 10) printf("\n");
         if (n) {
             printf("    %.2f   %-13s  %-24s  %5llu  %7llu  %7s %7s %7s   %7s %7s %7s  %5llu  %7s\n",
@@ -1248,27 +1300,27 @@ static void simDrift(uint64_t runs, uint64_t seed) {
         gates += n;
         simRowFree(&row);
     }
-    printf("\n    The drift detector hears of a disagreement the moment its answer arrives, whatever older\n"
-           "    answers are still out, and counts it in the blocks its spot check was asked in. It does\n"
-           "    not start over inside a block: the spot checks that agreed before the break count against\n"
-           "    the alarm until the block of 64 they are in has ended. A gate that answers little asks few\n"
-           "    spot checks and can wait for that longer than this run lasts (with other seeds a few of\n"
-           "    the gates that lose 5%% of their answers are still answering at the end; what is checked\n"
-           "    is that no such gate has asked 128 spot checks since the break). A disagreement that\n"
-           "    arrives when its block of 64 has ended counts in the blocks of 512 and 4096 only: 45\n"
-           "    seconds are 30 spot checks here, and a gate whose teacher is that slow to say \"wrong\"\n"
-           "    mostly waits for a block of 512 to begin. That is what the blocks cost: the detector of\n"
-           "    the previous round was sooner in %llu of these %llu gates. What they are for is in (H).\n"
-           "    A teacher who never sends \"wrong\" is not heard at all. But the gate\n"
-           "    keeps count of the spot checks whose answers it had to give up, and when a block of them\n"
-           "    holds so many that an error rate above the target can no longer be ruled out, it stops as\n"
-           "    well (and keeps its model: a lost answer says nothing about that). It is slower: a lost\n"
-           "    answer is known to be lost after a minute, every spot check asked meanwhile counts as\n"
-           "    right, and \"cannot be ruled out\" is held to a far higher level than \"got worse\". The\n"
-           "    last three rows are what a selective loss of the disagreeing answers costs: until the stop\n"
-           "    the gate goes on answering, wrong half of the time. At twenty requests per second the\n"
-           "    minute is some 40 spot checks long: a block of 64 has ended before most of its lost\n"
-           "    answers are known, and a gate can take the 10000 requests of this run and more to stop.\n"
+    printf("\n    The drift detector takes the spot checks in the order they were asked, each when proof gets\n"
+           "    to it: at once if its answer is in and nothing older is open, otherwise when the older\n"
+           "    requests are answered or, after 15 seconds, passed over. It does not start over inside a\n"
+           "    block: the spot checks that agreed before the break count against the alarm until the\n"
+           "    block of 64 they are in has ended. A gate that answers little asks few spot checks and\n"
+           "    can wait for that longer than this run lasts (with other seeds a few of the gates that\n"
+           "    lose 5%% of their answers are still answering at the end; what is checked is that no such\n"
+           "    gate has asked 128 spot checks since the break). A disagreement whose answer takes 45\n"
+           "    seconds is counted after 15, as a spot check without an answer, and becomes what it is\n"
+           "    when the answer arrives, in the blocks that are still open: as a rule the block of 64 it\n"
+           "    was counted in. That is what the blocks cost: the detector of the previous round was\n"
+           "    sooner in %llu of these %llu gates. What they are for is in (H).\n"
+           "    A teacher who never sends \"wrong\" is not heard at all. But a spot check that proof\n"
+           "    moves on without may hide a disagreement, and when a block holds so many of them that an\n"
+           "    error rate above the target can no longer be ruled out, the gate stops as well (and keeps\n"
+           "    its model: a missing answer says nothing about that). \"Cannot be ruled out\" is held to\n"
+           "    a far higher level than \"got worse\", so it takes more spot checks: the last three rows\n"
+           "    are what a selective loss of the disagreeing answers costs. Until the stop the gate goes\n"
+           "    on answering, wrong half of the time. It does not take the feedback timeout to know that\n"
+           "    an answer is missing, only the 15 seconds, and it does not matter how many spot checks\n"
+           "    are asked meanwhile: (L) has the rates at which that used to decide everything.\n"
            "    The table took %.1f s.\n", (unsigned long long)sooner, (unsigned long long)gates,
            simSeconds(start));
 }
@@ -1474,11 +1526,16 @@ static void simOutage(uint64_t runs, uint64_t seed) {
         int64_t tick_ms;
         uint64_t requests;
         const char *traffic, *length;
-        int must_stop;
+        int must_stop; /* 1: during the outage; 2: when it is over, at the latest; -1: not at all */
     } rows[] = {
-        {1000, 300, "1 request/s", "5 minutes", 0},   {1000, 600, "1 request/s", "10 minutes", 0},
+        /* A gate asks a spot check for one request in thirty or so here
+         * (5% of the 60% it could answer): 9 in five minutes at one request
+         * per second, too few to stop it; some 36 in a minute at twenty,
+         * which is more than twice what it takes when none of them has an
+         * answer (16 in a row). */
+        {1000, 300, "1 request/s", "5 minutes", -1},  {1000, 600, "1 request/s", "10 minutes", 0},
         {1000, 1200, "1 request/s", "20 minutes", 1}, {1000, 3600, "1 request/s", "1 hour", 1},
-        {50, 1200, "20 requests/s", "1 minute", 0},   {50, 2400, "20 requests/s", "2 minutes", 0},
+        {50, 1200, "20 requests/s", "1 minute", 2},   {50, 2400, "20 requests/s", "2 minutes", 0},
         {50, 6000, "20 requests/s", "5 minutes", 1}
     };
     clock_t start = clock();
@@ -1493,11 +1550,12 @@ static void simOutage(uint64_t runs, uint64_t seed) {
            "    request %u on no answer arrives for the given time; before and after, every answer at\n"
            "    once. Gates that were not answering when the outage began are left out of the columns about\n"
            "    stopping.\n\n", SIM_DELTA, SIM_HORIZON, SIM_FLIP);
-    printf("    %-14s  %-10s  %-9s  %-7s  %-18s  %-12s  %-20s  %-21s  %-8s\n", "traffic", "outage",
+    printf("    %-14s  %-10s  %-9s  %-15s  %-18s  %-12s  %-20s  %-21s  %-8s\n", "traffic", "outage",
            "answering", "stopped", "stopped after", "answers", "answering again after", "snapshot numbers",
            "wrong");
-    printf("    %-14s  %-10s  %-9s  %-7s  %8s %9s  %-12s  %9s %10s  %10s %10s  %-8s\n", "", "", "at start",
-           "", "requests", "seconds", "meanwhile", "median", "p90", "in outage", "by the end", "answered");
+    printf("    %-14s  %-10s  %-9s  %7s %7s  %8s %9s  %-12s  %9s %10s  %10s %10s  %-8s\n", "", "", "at start",
+           "in it", "later", "requests", "seconds", "meanwhile", "median", "p90", "in outage", "by the end",
+           "answered");
     for (r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
         simSetup su = {0.1, 0.05, &simUseful[1], &tr, NULL, simAtOnce, rows[r].requests,
                        rows[r].tick_ms, SIM_HORIZON};
@@ -1510,9 +1568,9 @@ static void simOutage(uint64_t runs, uint64_t seed) {
         nstop = row.out_stopped;
         /* Among the gates that stopped: the median of when. */
         stop = nstop ? simQuantile(row.out_stop, nstop, 0.5) : SIM_NEVER;
-        printf("    %-14s  %-10s  %9llu  %7llu  %8s %9s  %12s  %9s %10s  %10llu %10.2f  %6.2f%%\n",
+        printf("    %-14s  %-10s  %9llu  %7llu %7llu  %8s %9s  %12s  %9s %10s  %10llu %10.2f  %6.2f%%\n",
                rows[r].traffic, rows[r].length, (unsigned long long)n, (unsigned long long)nstop,
-               simFmt(b[0], 32, stop),
+               (unsigned long long)(row.stopped - nstop), simFmt(b[0], 32, stop),
                stop == SIM_NEVER ? "-" : simFmt(b[1], 32, stop * (uint64_t)rows[r].tick_ms / 1000),
                n ? simFmt(b[2], 32, simQuantile(row.out_accepted, n, 0.5)) : "-",
                n ? simFmt(b[3], 32, simQuantile(row.out_back, n, 0.5)) : "-",
@@ -1524,21 +1582,34 @@ static void simOutage(uint64_t runs, uint64_t seed) {
         CHECK(row.out_generations == 0);
         /* A long one stops every gate, by the gate seeing that it is blind;
          * and every gate answers again before the run is over. */
-        if (rows[r].must_stop) {
+        if (rows[r].must_stop == 1) {
             CHECK(nstop == n && row.out_blind == n);
             CHECK(n && simQuantile(row.out_back, n, 1.0) != SIM_NEVER);
         }
+        /* One that is over before the gate has given up a single answer,
+         * but has swallowed two dozen spot checks and more: when answers
+         * arrive again proof moves on without those, and the gate stops
+         * then (three gates in four at the least), to prove itself again.
+         * One that has swallowed fewer than it takes leaves the gate as it
+         * was (nine in ten at the least). */
+        CHECK(row.stopped >= nstop);
+        if (rows[r].must_stop == 2) CHECK(row.stopped * 4 >= n * 3);
+        if (rows[r].must_stop == -1) CHECK(row.stopped * 10 <= n);
         CHECK((double)row.wrong <= 0.1 * (double)row.accepted);
         simRowFree(&row);
     }
     printf("\n    A gate cannot tell an outage from a slow teacher until the answers it asked for have been\n"
-           "    missing for a minute. It stops when 32 of them in a row have had no answer and none has\n"
-           "    arrived for any request since the first was asked, or sooner, when the spot checks it had\n"
-           "    to give up are so many that it can no longer rule out that they hide wrong answers (16 in a\n"
-           "    row in a fresh block at this alpha). At 5%% spot checks that is some 500\n"
-           "    requests plus the minute. Until then it goes on answering unchecked ('answers meanwhile',\n"
-           "    the median over the gates). An outage shorter than that costs wealth (every spot check of\n"
-           "    the outage is a wrong guess to the proof) and nothing else. A gate that\n"
+           "    missing for a minute (while no answer arrives at all, proof has nothing to move on for).\n"
+           "    It stops when 32 of them in a row have had no answer and none has arrived for any request\n"
+           "    since the first was asked, or sooner, when the spot checks it had to give up are so many\n"
+           "    that it can no longer rule out that they hide wrong answers (16 in a row in a fresh block\n"
+           "    at this alpha). At 5%% spot checks that is some 500 requests plus the minute. Until then\n"
+           "    it goes on answering unchecked ('answers meanwhile', the median over the gates). An outage\n"
+           "    that is over sooner costs wealth (every spot check of the outage is a wrong guess to the\n"
+           "    proof), and if it has swallowed that many spot checks in a row it stops the gate after\n"
+           "    all, when answers arrive again and proof moves on without them ('stopped later': 36 spot\n"
+           "    checks or so in the one minute at twenty requests per second; 9 in the five minutes at\n"
+           "    one). Before this round such a gate went on answering in most cases. A gate that\n"
            "    stopped keeps what it has and takes no snapshot until an answer arrives: 'in outage' is the\n"
            "    largest number of snapshot numbers any gate used during the outage, 'by the end' the mean\n"
            "    from its beginning to the end of the run. 'answering again after' counts requests from the\n"
@@ -1701,9 +1772,11 @@ static void simBatches(uint64_t runs, uint64_t seed) {
     printf("\n    With 5%% spot checks half a minute seldom holds more than two or three disagreements, and\n"
            "    the previous detector stops a gate now and then. With more spot checks they come to half\n"
            "    a dozen and more, one after the other: to a detector that follows the answers as they\n"
-           "    arrive that is what a broken scorer looks like, batch after batch. The gate numbers its\n"
-           "    spot checks when they are asked and takes each block of them as a whole, so that the\n"
-           "    order and the timing of the answers change nothing.\n"
+           "    arrive that is what a broken scorer looks like, batch after batch. The gate takes its\n"
+           "    spot checks in the order they were asked, each when proof gets to it, and each block of\n"
+           "    them as a whole, so that the order and the timing of the answers change nothing. (A\n"
+           "    disagreement that is more than 15 seconds late is a spot check without an answer in the\n"
+           "    meantime; there are far too few of them here for that to matter.)\n"
            "    The table took %.1f s.\n", simSeconds(start));
 }
 
@@ -1774,8 +1847,11 @@ static void simPartial(uint64_t runs, uint64_t seed) {
         CHECK((double)row.wrong <= 0.1 * (double)row.accepted);
         simRowFree(&row);
     }
-    printf("\n    The gate stops by itself: the spot checks it had to give up are more than it can explain\n"
-           "    away ('stopped after', the median; it answers unchecked until then, 'answers meanwhile').\n"
+    printf("\n    The gate stops by itself: the spot checks that have no answer when their turn comes (15\n"
+           "    seconds after they were asked, as soon as an answer of a later request has arrived) are\n"
+           "    more than it can explain away ('stopped after', the median; it answers unchecked until\n"
+           "    then, 'answers meanwhile'). At twenty requests per second that is a third of the requests\n"
+           "    it took before this round, when an answer had to be a minute overdue to count as missing.\n"
            "    It keeps its scorer's proof no longer and starts one new test when the next answer\n"
            "    arrives. That test cannot succeed while every other answer or more is missing, each of\n"
            "    them a wrong guess, and it costs one snapshot number. Lost answers between answers that\n"
@@ -2243,6 +2319,471 @@ static void simManyLabels(uint64_t runs, uint64_t seed) {
            "    The table took %.1f s.\n", simSeconds(start));
 }
 
+/* --------------------------------- (L) -----------------------------------
+ * The drift detector of the round before this one, kept for comparison
+ * only: NOT IN USE by the gate. Its blocks, alternatives and levels were
+ * the ones in use now. What differed is when it was told of a spot check:
+ * a spot check got its number, and its place in a block, the moment it was
+ * ASKED, as one that agreed; a disagreement was reported under that number
+ * when its answer arrived, and a spot check that never got one when its
+ * request was given up, a feedback timeout after it was asked. Either
+ * changed the blocks the number was in, if they were still the open ones.
+ *
+ * It is replayed here by itself on the traffic of (L): on every spot check
+ * a gate would have asked, whether the gate of this round has stopped by
+ * then or not. Like the gate it asks no spot check while 4096 requests are
+ * waiting for their answer. */
+
+static const uint64_t simBlocks[3] = {64, 512, 4096};
+
+typedef struct simWas {
+    double inc_ok[2], inc_err[2];
+    uint64_t asked;
+    uint32_t wrong[3], lost[3];
+} simWas;
+
+static void simWasInit(simWas *d, double alpha) {
+    int k;
+
+    memset(d, 0, sizeof(*d));
+    for (k = 0; k < 2; k++) {
+        double p1 = (k ? 4.0 : 2.0) * alpha, cap = 0.5 * (1.0 + alpha);
+
+        if (p1 > cap) p1 = cap;
+        d->inc_err[k] = log(p1 / alpha);
+        d->inc_ok[k] = log((1.0 - p1) / (1.0 - alpha));
+    }
+}
+
+static uint64_t simWasAsk(simWas *d) {
+    int s;
+
+    for (s = 0; s < 3; s++)
+        if (d->asked % simBlocks[s] == 0) d->wrong[s] = d->lost[s] = 0;
+    return ++d->asked;
+}
+
+/* Log of the statistic of the open block of length simBlocks[s] with 'w'
+ * of its spot checks counted against the gate. */
+static double simWasStat(const simWas *d, int s, double w) {
+    double n = (double)((d->asked - 1) % simBlocks[s] + 1);
+    double l0 = w * d->inc_err[0] + (n - w) * d->inc_ok[0];
+    double l1 = w * d->inc_err[1] + (n - w) * d->inc_ok[1];
+    double hi = l0 > l1 ? l0 : l1, lo = l0 > l1 ? l1 : l0;
+
+    return hi + log((1.0 + exp(lo - hi)) / 2.0);
+}
+
+/* A disagreement, or ('lost') a spot check that was given up, under its
+ * number. 1: "got worse"; 2: "cannot be checked"; 0: neither. */
+static int simWasReport(simWas *d, uint64_t number, int lost) {
+    int s, verdict = 0;
+
+    for (s = 0; s < 3; s++) {
+        if ((number - 1) / simBlocks[s] != (d->asked - 1) / simBlocks[s]) continue; /* ended */
+        if (lost) d->lost[s]++; else d->wrong[s]++;
+        if (!lost && simWasStat(d, s, (double)d->wrong[s]) >= log(GATE_DRIFT_ALARM)) verdict = 1;
+        if (verdict != 1 &&
+            simWasStat(d, s, (double)d->wrong[s] + (double)d->lost[s]) >= log(GATE_LOST_ALARM))
+            verdict = 2;
+    }
+    return verdict;
+}
+
+enum { SIM_BUSY_NEVER, SIM_BUSY_WRONG_LATE, SIM_BUSY_ALL_LATE };
+
+typedef struct simBusy {
+    double alpha, wrong; /* the error target; how often the scorer is wrong */
+    uint32_t rate;       /* spot checks a second */
+    int kind;            /* NEVER: "right" at once, "wrong" never sent.
+                          * WRONG_LATE: "right" at once, "wrong" 'lag' ms later.
+                          * ALL_LATE: every answer 'lag' ms later. */
+    int64_t lag;
+} simBusy;
+
+typedef struct simBusyResult {
+    uint64_t now_spots, was_spots; /* spot checks asked until the stop; SIM_NEVER */
+    uint64_t now_ms, was_ms;       /* ... and the time it took */
+    int now_blind, was_blind;      /* the stop said "cannot be checked" */
+    uint64_t counted;              /* spot checks proof had got to when the gate stopped */
+} simBusyResult;
+
+/* An answer on its way, for the gate ('seq') or for the replay ('number'). */
+typedef struct simLate {
+    int64_t due;
+    uint64_t id;
+    int wrong;
+} simLate;
+
+/* A queue of answers that arrive in the order they were sent (every answer
+ * of a run that is late is late by the same time). */
+typedef struct simFifo {
+    simLate *a;
+    uint64_t head, tail, cap;
+} simFifo;
+
+static void simFifoPush(simFifo *f, int64_t due, uint64_t id, int wrong) {
+    if (f->tail == f->cap) {
+        f->cap = f->cap ? 2 * f->cap : 1024;
+        f->a = realloc(f->a, sizeof(simLate) * f->cap);
+        if (f->a == NULL) simDie("out of memory");
+    }
+    f->a[f->tail].due = due;
+    f->a[f->tail].id = id;
+    f->a[f->tail++].wrong = wrong;
+}
+
+/* One gate that answers everything (its scorer was never wrong so far) and
+ * spot checks every request, from the moment its scorer breaks: the same
+ * traffic for the gate and for the replay of the previous detector. */
+static void simBusyRun(const simBusy *su, uint64_t seed, simBusyResult *res) {
+    const uint64_t arrivals = 300ull * su->rate > 13000 ? 300ull * su->rate : 13000;
+    simFifo late = {NULL, 0, 0, 0}, was_late = {NULL, 0, 0, 0}, was_open = {NULL, 0, 0, 0};
+    uint8_t *was_answered = simAlloc(arrivals + 2, 1);
+    uint64_t rng = seed, i, asked = 0, was_outstanding = 0;
+    int stopped = 0, was_stopped = 0;
+    gatePredictResult r;
+    gateConfig cfg;
+    char err[128];
+    gateEval ev;
+    simWas was;
+    gate *g;
+
+    memset(res, 0, sizeof(*res));
+    res->now_spots = res->was_spots = res->now_ms = res->was_ms = SIM_NEVER;
+    simWasInit(&was, su->alpha);
+    gateConfigInit(&cfg);
+    cfg.alpha = su->alpha;
+    cfg.delta = SIM_DELTA;
+    cfg.audit = 1.0;
+    if (gateConfigValidate(&cfg, err, sizeof(err)) != GATE_OK) simDie(err);
+    g = gateCreate(&cfg, gate_test_rand64(&rng), gate_test_rand64(&rng), 0);
+    if (g == NULL) simDie("out of memory");
+    gateConfigFree(&cfg);
+    /* Until it answers: scores of 1.0, never wrong, every answer at once. */
+    for (i = 0; i < 5000 && !(g->serving && g->serving->policy[0] == 0); i++) {
+        gateMaintain(g, 0);
+        if (gateEvaluateFor(g, NULL, 1.0, 0.5, &ev) != GATE_OK ||
+            gatePredict(g, 0, 0.5, &ev, NULL, &r) != GATE_OK || r.seq == 0 ||
+            !gateLearn(g, 0, g->epoch, r.seq, 1))
+            simDie("the gate of (L) cannot be started");
+    }
+    if (!(g->serving && g->serving->policy[0] == 0)) simDie("the gate of (L) does not answer");
+
+    for (i = 0; i < arrivals && !(stopped && was_stopped); i++) {
+        const int64_t now = (int64_t)(i * 1000 / su->rate);
+        const int wrong = gate_test_uniform(&rng) < su->wrong;
+        /* When its answer arrives; -1: never. */
+        const int64_t due = su->kind == SIM_BUSY_ALL_LATE ? now + su->lag
+                            : (!wrong ? now : (su->kind == SIM_BUSY_NEVER ? -1 : now + su->lag));
+
+        /* The gate of this round. */
+        while (!stopped && late.head < late.tail && late.a[late.head].due <= now) {
+            simLate a = late.a[late.head++];
+
+            /* Maintenance first, as a call of its own: see simStops(). */
+            gateMaintain(g, a.due);
+            if (g->serving != NULL) (void)gateLearn(g, a.due, g->epoch, a.id, !a.wrong);
+            if (g->serving == NULL) {
+                stopped = 1;
+                res->now_ms = (uint64_t)a.due;
+                res->now_spots = asked;
+                res->now_blind = g->blind;
+            }
+        }
+        if (!stopped) {
+            gateMaintain(g, now);
+            if (g->serving != NULL) {
+                if (gateEvaluateFor(g, NULL, 1.0, 0.5, &ev) != GATE_OK ||
+                    gatePredict(g, now, 0.5, &ev, NULL, &r) != GATE_OK)
+                    simDie("gatePredict failed");
+                if (r.seq != 0) {
+                    if (r.action != GATE_ACTION_AUDIT) simDie("a request of (L) is no spot check");
+                    asked++;
+                    if (due == now) (void)gateLearn(g, now, g->epoch, r.seq, !wrong);
+                    else if (due > now) simFifoPush(&late, due, r.seq, wrong);
+                }
+            }
+            if (g->serving == NULL) {
+                stopped = 1;
+                res->now_ms = (uint64_t)now;
+            }
+            if (stopped) {
+                res->now_spots = asked;
+                res->now_blind = g->blind;
+            }
+        } else if (res->now_spots == SIM_NEVER) {
+            res->now_spots = asked;
+            res->now_blind = g->blind;
+        }
+
+        /* The detector of the previous round. What has happened by now, in
+         * the order it happened: answers that arrive, and requests whose
+         * time is up. */
+        while (!was_stopped) {
+            int answer = was_late.head < was_late.tail && was_late.a[was_late.head].due <= now;
+            int given_up = was_open.head < was_open.tail && was_open.a[was_open.head].due <= now;
+            int verdict = 0;
+            simLate e;
+
+            if (!answer && !given_up) break;
+            if (answer && given_up) answer = was_late.a[was_late.head].due < was_open.a[was_open.head].due;
+            if (answer) {
+                e = was_late.a[was_late.head++];
+                was_answered[e.id] = 1;
+                was_outstanding--;
+                if (e.wrong) verdict = simWasReport(&was, e.id, 0);
+            } else {
+                e = was_open.a[was_open.head++];
+                if (was_answered[e.id]) continue;
+                was_answered[e.id] = 1;
+                was_outstanding--;
+                verdict = simWasReport(&was, e.id, 1);
+            }
+            if (verdict) {
+                was_stopped = 1;
+                res->was_spots = was.asked;
+                res->was_ms = (uint64_t)e.due;
+                res->was_blind = verdict == 2;
+            }
+        }
+        if (!was_stopped && was_outstanding < GATE_MAX_PENDING) {
+            uint64_t number = simWasAsk(&was);
+
+            if (due == now) {
+                was_answered[number] = 1;
+                if (wrong && simWasReport(&was, number, 0)) {
+                    was_stopped = 1;
+                    res->was_spots = was.asked;
+                    res->was_ms = (uint64_t)now;
+                }
+            } else {
+                was_outstanding++;
+                /* An answer that takes the feedback timeout or longer is
+                 * refused: the request is given up first. */
+                if (due > now && due - now < SIM_TIMEOUT) simFifoPush(&was_late, due, number, wrong);
+                simFifoPush(&was_open, now + SIM_TIMEOUT, number, wrong);
+            }
+        }
+    }
+    if (stopped && res->now_spots == SIM_NEVER) res->now_spots = asked;
+    free(late.a);
+    free(was_late.a);
+    free(was_open.a);
+    free(was_answered);
+    gateFree(g);
+}
+
+static void simBusyGate(uint64_t runs, uint64_t seed) {
+    static const struct {
+        double alpha, wrong;
+        const char *scorer;
+    } worlds[] = {
+        {0.05, 0.5, "wrong half of the time"},
+        {0.05, 0.1, "wrong 10% of the time"}
+    };
+    static const uint32_t rates[] = {10, 70, 200, 1000};
+    static const struct {
+        int kind;
+        int64_t lag;
+        const char *name;
+    } teachers[] = {
+        {SIM_BUSY_NEVER, 0, "\"wrong\" never sent"},
+        {SIM_BUSY_WRONG_LATE, 30000, "\"wrong\" 30 s late"},
+        {SIM_BUSY_ALL_LATE, 10000, "every answer 10 s late"}
+    };
+    clock_t start = clock();
+    uint64_t *now_spots = simAlloc(runs, sizeof(uint64_t)), *was_spots = simAlloc(runs, sizeof(uint64_t));
+    uint64_t *now_ms = simAlloc(runs, sizeof(uint64_t)), *was_ms = simAlloc(runs, sizeof(uint64_t));
+    char b[6][32];
+    size_t w, t, r;
+    uint64_t i;
+
+    gate_test_current = "table L";
+    printf("\n(L) A BUSY GATE WHOSE SCORER BREAKS: WHAT TAKING THE SPOT CHECKS IN REQUEST ORDER IS FOR\n"
+           "    alpha = 0.05, delta = %.2f, the default feedback timeout (a minute; proof moves on after 15\n"
+           "    seconds). A gate that answers everything and spot checks every request (audit = 1), so the\n"
+           "    rate is in spot checks a second. Its scorer was never wrong; from now on it is, as the row\n"
+           "    says. The teacher answers at once when it agrees, except in the last rows of each group.\n"
+           "    Counted from the break: the spot checks the gate asked until it stopped and the seconds\n"
+           "    that took (the median over the gates; 'cannot be checked': the gates that stopped for that\n"
+           "    reason, the others because they got worse). 'previous detector': the same for the drift\n"
+           "    detector of the round before this one, which counted a spot check when it was asked and\n"
+           "    changed its block when the answer arrived or was given up (replayed by itself in this\n"
+           "    program on the same spot checks, NOT IN USE). 'never': not in the 300 seconds, and at least\n"
+           "    13000 spot checks, that a run lasts; with the number of gates that did not.\n\n", SIM_DELTA);
+    printf("    %-22s  %6s  %-22s  %5s  %-32s  %-34s\n", "the scorer is", "spot", "teacher", "gates",
+           "this gate: until it stops", "previous detector (not in use)");
+    printf("    %-22s  %6s  %-22s  %5s  %8s %8s  %-14s  %8s %8s  %-16s\n", "", "checks", "", "", "spot", "seconds",
+           "cannot be", "spot", "seconds", "never");
+    printf("    %-22s  %6s  %-22s  %5s  %8s %8s  %-14s  %8s %8s  %-16s\n", "", "per s", "", "", "checks", "",
+           "checked", "checks", "", "");
+    for (w = 0; w < sizeof(worlds) / sizeof(worlds[0]); w++) {
+        for (t = 0; t < sizeof(teachers) / sizeof(teachers[0]); t++) {
+            for (r = 0; r < sizeof(rates) / sizeof(rates[0]); r++) {
+                simBusy su;
+                uint64_t stopped = 0, blind = 0, was_stopped = 0, in_flight, slowest = 0;
+
+                su.alpha = worlds[w].alpha;
+                su.wrong = worlds[w].wrong;
+                su.rate = rates[r];
+                su.kind = teachers[t].kind;
+                su.lag = teachers[t].lag;
+                for (i = 0; i < runs; i++) {
+                    simBusyResult res;
+
+                    simBusyRun(&su, simStream(seed, (1200 + w * 100 + t * 10 + r) * 1000003ull + i), &res);
+                    now_spots[i] = res.now_spots;
+                    now_ms[i] = res.now_ms;
+                    was_spots[i] = res.was_spots;
+                    was_ms[i] = res.was_ms;
+                    stopped += res.now_spots != SIM_NEVER;
+                    blind += res.now_spots != SIM_NEVER && res.now_blind;
+                    was_stopped += res.was_spots != SIM_NEVER;
+                    if (res.now_ms != SIM_NEVER && res.now_ms > slowest) slowest = res.now_ms;
+                }
+                qsort(now_spots, runs, sizeof(uint64_t), simCmpU64);
+                qsort(now_ms, runs, sizeof(uint64_t), simCmpU64);
+                qsort(was_spots, runs, sizeof(uint64_t), simCmpU64);
+                qsort(was_ms, runs, sizeof(uint64_t), simCmpU64);
+                snprintf(b[4], 32, "%llu of %llu", (unsigned long long)blind, (unsigned long long)runs);
+                snprintf(b[5], 32, "%llu of %llu", (unsigned long long)(runs - was_stopped),
+                         (unsigned long long)runs);
+                printf("    %-22s  %6u  %-22s  %5llu  %8s %8s  %-14s  %8s %8s  %-16s\n", worlds[w].scorer,
+                       rates[r], teachers[t].name, (unsigned long long)runs,
+                       simFmt(b[0], 32, simQuantile(now_spots, runs, 0.5)),
+                       simQuantile(now_ms, runs, 0.5) == SIM_NEVER
+                           ? "never" : simFmt(b[1], 32, (simQuantile(now_ms, runs, 0.5) + 500) / 1000),
+                       b[4], simFmt(b[2], 32, simQuantile(was_spots, runs, 0.5)),
+                       simQuantile(was_ms, runs, 0.5) == SIM_NEVER
+                           ? "never" : simFmt(b[3], 32, (simQuantile(was_ms, runs, 0.5) + 500) / 1000),
+                       b[5]);
+                /* Every gate stops, whatever the rate. Proof gets to a spot
+                 * check when its answer is in or, at the latest, when it is
+                 * 15 seconds old and an answer waits behind it; with every
+                 * answer 10 seconds late, after those 10 seconds. From then
+                 * on the detector sees the spot checks as they were asked:
+                 * 16 without an answer in a row are enough, and with one in
+                 * ten wrong or missing about 370 or 1040 (test_core has the
+                 * exact numbers); 2500 is far beyond what chance adds. */
+                CHECK(stopped == runs);
+                CHECK(slowest <= (uint64_t)(su.kind == SIM_BUSY_ALL_LATE ? su.lag : SIM_GRACE) +
+                                     2500ull * 1000 / su.rate + 1000);
+                /* What the change was for. An answer that is given up, or
+                 * arrives, when 4096 spot checks or more have been asked
+                 * since is counted in no block of the previous detector: it
+                 * never fires. (A gate that is full asks no more: the lag in
+                 * spot checks is then 4096 at the least, twice that with
+                 * every second answer at once.) */
+                in_flight = (uint64_t)su.rate *
+                            (uint64_t)(su.kind == SIM_BUSY_NEVER ? SIM_TIMEOUT : su.lag) / 1000;
+                if (in_flight >= 4096 + 64) CHECK(was_stopped == 0);
+            }
+            printf("\n");
+        }
+    }
+    printf("    A gate takes its spot checks in the order they were asked, each when proof gets to it: with\n"
+           "    its answer, or without one when proof moves on (15 seconds). How many are on their way\n"
+           "    then does not matter, so the number of spot checks it needs after the break is the lag in\n"
+           "    spot checks plus what the detector needs: a few dozen for a scorer that is wrong half of\n"
+           "    the time, some hundreds for one that is wrong twice as often as allowed. A teacher who\n"
+           "    never says \"wrong\", or says it too late, is seen 15 seconds after the first such answer\n"
+           "    is due: the spot checks proof moves on without are counted as that at once. The previous\n"
+           "    detector put every spot check into its block when it was asked, as one that agreed, and\n"
+           "    corrected the block when the answer came or was given up: with enough spot checks on their\n"
+           "    way the blocks had ended by then (64, 512 and 4096 spot checks), and from about 70 spot\n"
+           "    checks a second a gate that lost its disagreeing answers was never stopped at all.\n"
+           "    The table took %.1f s.\n", simSeconds(start));
+    free(now_spots);
+    free(was_spots);
+    free(now_ms);
+    free(was_ms);
+}
+
+/* --------------------------------- (M) ---------------------------------- */
+
+static void simSlowTeacher(uint64_t runs, uint64_t seed) {
+    static const struct {
+        simTeacher teacher;
+        const char *name;
+        int harmless; /* nothing here may stop a gate (see the checks) */
+    } rows[] = {
+        {{SIM_PROMPT, 0, 0, 0.0}, "at once", 1},
+        {{SIM_UNIFORM, 0, 10000, 0.0}, "after 0 to 10 s", 1},
+        {{SIM_UNIFORM, 10000, 20000, 0.0}, "after 10 to 20 s", 0},
+        {{SIM_UNIFORM, 16000, 30000, 0.0}, "after 16 to 30 s", 0},
+        {{SIM_PARETO, 3000, 0, 0.0}, "heavy tail, at least 3 s", 0},
+        {{SIM_PROMPT, 0, 0, 0.001}, "at once, 0.1% lost", 1},
+        {{SIM_PROMPT, 0, 0, 0.01}, "at once, 1% lost", 1},
+        {{SIM_PROMPT, 0, 0, 0.05}, "at once, 5% lost", 0}
+    };
+    static const double alphas[] = {0.05, 0.2}, audits[] = {0.05, 0.5};
+    clock_t start = clock();
+    simTruth tr;
+    size_t a, d, r;
+
+    gate_test_current = "table M";
+    printf("\n(M) WHAT IT MAY COST: A HEALTHY GATE WHOSE TEACHER IS SLOW, OR LOSES ANSWERS AT RANDOM\n"
+           "    Scorer 'steep', delta = %.2f, twenty requests per second, %u requests per gate. The scorer\n"
+           "    never gets worse: every stop is a mistake. A spot check that proof moves on without (its\n"
+           "    answer takes longer than 15 seconds while others have arrived) counts as one that may hide\n"
+           "    a disagreement until its answer comes; one whose answer is lost counts as that for good.\n"
+           "    'cannot be checked': stops per gate because too many spot checks of a block had no answer\n"
+           "    when their turn came, and the gates that had one. 'got worse': the other stops (the false\n"
+           "    alarms of the first statistic). 'set right': answers per gate that arrived after proof\n"
+           "    had moved on.\n\n", SIM_DELTA, SIM_HORIZON);
+    printf("    %-5s  %-5s  %-11s  %-25s  %5s  %-8s  %8s  %-23s  %-9s  %9s\n", "alpha", "audit", "spot checks",
+           "the answer arrives", "gates", "time", "answered", "stops: cannot be", "stops:", "set right");
+    printf("    %-5s  %-5s  %-11s  %-25s  %5s  %-8s  %8s  %-23s  %-9s  %9s\n", "", "", "per second", "", "",
+           "ACTIVE", "", "checked: per gate, gates", "got worse", "");
+    for (a = 0; a < 2; a++) {
+        simTruthOf(&simUseful[1], alphas[a], &tr);
+        for (d = 0; d < 2; d++) {
+            for (r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+                simSetup su = {0.0, 0.0, &simUseful[1], &tr, NULL, rows[r].teacher, 0, 50, SIM_HORIZON};
+                simRow row;
+
+                su.alpha = alphas[a];
+                su.audit = audits[d];
+                simScoreRow(&su, runs, seed, 1500 + a * 100 + d * 20 + r, &row);
+                printf("    %.2f   %.2f   %-11s  %-25s  %5llu  %6.1f%%   %7.1f%%  %10.2f %5llu of %-4llu  %9.2f  %9.1f\n",
+                       alphas[a], audits[d], d ? "up to 10" : "up to 1", rows[r].name,
+                       (unsigned long long)runs, simPct(row.active, row.requests),
+                       simPct(row.accepted, row.requests), simPer(row.stops_unchecked, runs),
+                       (unsigned long long)row.gates_unchecked, (unsigned long long)runs,
+                       simPer(row.stops_worse, runs), simPer(row.late, runs));
+                CHECK((double)row.wrong <= alphas[a] * (double)row.accepted);
+                CHECK(row.stops_worse + row.stops_unchecked == row.revocations);
+                /* Answers inside the grace period are in when their turn
+                 * comes, whatever their order: nothing is ever counted
+                 * without an answer. Answers lost at a rate well below the
+                 * error target are too few for any block (at alpha 0.05 a
+                 * block of 4096 with 1% missing is at e^-170). No gate may
+                 * be stopped for want of answers. */
+                if (rows[r].harmless) CHECK(row.stops_unchecked == 0);
+                if (rows[r].teacher.kind == SIM_UNIFORM && rows[r].teacher.hi <= SIM_GRACE)
+                    CHECK(row.late == 0);
+                /* A block raises "got worse" by mistake with probability
+                 * 1/1000 at most, whenever the answers come. */
+                CHECK(row.stops_worse * 10 <= runs);
+                simRowFree(&row);
+            }
+            printf("\n");
+        }
+    }
+    printf("    A teacher that is slower than a quarter of the feedback timeout for a good part of its\n"
+           "    answers does not stop a gate that asks a spot check a second: few are out at a time. (It\n"
+           "    makes it slower to prove itself, as in (E): 'time ACTIVE'.)\n"
+           "    With ten a second, a block of 64 is asked in less time than such an answer takes, holds\n"
+           "    mostly spot checks without an answer when proof gets to it, and the gate stops, again and\n"
+           "    again, at alpha 0.05 sooner than at 0.2 (16 and 20 in a row are enough). Such a gate needs\n"
+           "    a longer gate.feedback-timeout: the grace period is a quarter of it. Answers lost at\n"
+           "    random are harmless to a gate that answers while they are clearly fewer than alpha allows\n"
+           "    errors. At 5%% and an alpha of 0.05 they are as many: such a gate never gets to answer in\n"
+           "    the first place (each lost answer is a wrong guess to the proof, see (D)).\n"
+           "    The table took %.1f s.\n", simSeconds(start));
+}
+
 /* ---------------------------------- main --------------------------------- */
 
 int main(int argc, char **argv) {
@@ -2269,6 +2810,8 @@ int main(int argc, char **argv) {
     simPartial(runs >= 2 ? runs / 2 : 1, seed);
     simTakeovers(runs >= 4 ? runs / 4 : 1, seed);
     simManyLabels(runs >= 8 ? runs / 8 : 1, seed);
+    simBusyGate(runs >= 40 ? runs / 40 : 1, seed);
+    simSlowTeacher(runs >= 20 ? runs / 20 : 1, seed);
     printf("\nTotal CPU time %.1f s. Consistency checks: ", simSeconds(start));
     return TEST_REPORT();
 }

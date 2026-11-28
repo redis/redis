@@ -138,7 +138,7 @@ Reply: a map (a flat field/value array in RESP2).
 | `learned` | labelled examples the model has learned from |
 | `requests`, `accepted`, `audited`, `abstained` | request counters |
 | `coverage` | estimated share of requests the gate can answer now |
-| `audit-samples`, `audit-errors` | answered spot checks of the answering snapshot, and how many disagreed |
+| `audit-samples`, `audit-errors` | answered spot checks of the answering snapshot that have had their turn (they are counted in the order they were asked), and how many disagreed |
 | `calibration-samples` | proof collected by the snapshot being tested (or answering) |
 | `pending` | requests waiting for `GLEARN` |
 | `missing` | requests that were needed as proof and never got their `GLEARN` |
@@ -230,7 +230,8 @@ a lost answer costs proof (about `2.5 / ALPHA` more requests each), and
 answers lost as often as `ALPHA` allows errors stop proof altogether. A
 classifier gate leaves such a debt behind with its next snapshot; a score
 gate carries it until it is paid, or until `GRESET`. If your teacher often
-needs more than a few seconds, raise `gate.feedback-timeout`.
+needs more than a few seconds, raise `gate.feedback-timeout`; proof and the
+drift detector then also wait longer behind an answer that never comes.
 
 **No answers at all.** When 32 requests in a row end without an answer and
 no answer of any request has arrived since the first of them was asked, the
@@ -246,13 +247,18 @@ is tried.
 
 **Getting worse.** Spot checks also feed a drift detector tuned to the
 error target. It takes them in the order they were asked, as proof does, so
-the order in which their answers arrive does not matter. When it fires the
-gate stops answering at once, forgets its model, and starts over by itself.
-A spot check whose turn comes without an answer may hide a disagreement.
+the order in which their answers arrive does not matter as long as they
+arrive within the quarter of the feedback timeout that proof waits for
+them. When it fires the gate stops answering at once, forgets its model,
+and starts over by itself. A spot check whose turn comes without an answer
+may hide a disagreement, and counts as missing until its answer arrives.
 When so many are missing that the gate can no longer rule that out (16 in a
 row at `ALPHA 0.05`, more among right ones), it stops answering, keeps its
-model, and proves itself again. A gate that answers therefore needs the
-answers of clearly more than `1 - ALPHA` of its spot checks.
+model, and proves itself again. Both alarms look for twice the error target
+or worse: while disagreements and missing spot checks together stay below
+about 1.4 times `ALPHA` they are silent. In practice a gate needs the
+answers of clearly more than `1 - ALPHA` of its spot checks, within a
+quarter of the feedback timeout.
 
 **Budget.** Snapshot number g may use `DELTA / (g (g + 1))` of the lifetime
 budget, split evenly over the thresholds it tests. These shares add up to at
@@ -300,7 +306,7 @@ independence the proof relies on.
 | learning rate | 0.1 |
 | first snapshot / next snapshot | 1,000 examples (`gate.snapshot-examples`) |
 | snapshot dropped | after 10 times the proof a flawless threshold of the strictest label needs, times the number of labels the gate may answer, without taking over (classifier); requests it left to the teacher although their label is one the gate may answer count like proof |
-| feedback timeout | 1 minute (`gate.feedback-timeout`, milliseconds); proof moves on without a late answer after a quarter of it, or as soon as 16,384 newer answers wait |
+| feedback timeout | 1 minute (`gate.feedback-timeout`, milliseconds); proof moves on without a late answer after a quarter of it, or as soon as more than 16,384 newer answers wait |
 | waiting requests | 4,096 (3,072 while they are only wanted as training examples; 16 MiB of stored clues) |
 | answers missing in a row before the gate stops | 32 |
 | drift detector | likelihood ratios for 2x and 4x the error rate (at most halfway to 1), averaged, over blocks of 64, 512 and 4,096 spot checks taken in the order they were asked, each when proof gets to it; alarm at 1,000, and at 10^9 with the spot checks that had no answer then counted as disagreements (an answer that still arrives while its block lasts is counted for what it is) |

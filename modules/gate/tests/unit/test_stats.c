@@ -35,8 +35,9 @@
  * The counts of gateBetsFlawless() were decided with exact rationals (the
  * wealth of n right answers against g (g + 1) regions / delta). For the
  * drift detector see the comment at the head of its section: a model that
- * keeps sets instead of counters, exact rationals for every alarm count,
- * an exact recursion for the alarm probabilities of a block.
+ * keeps what every spot check is instead of counters, exact arithmetic for
+ * every alarm count, an exact recursion for the alarm probabilities of a
+ * block.
  */
 
 #include <float.h>
@@ -2859,37 +2860,45 @@ TEST(grid_count) {
 
 /* ----------------------------- Drift detector ----------------------------
  *
- * WHAT IS TESTED. The contract of gate_stats.h: spot checks are numbered in
- * the order they are asked and cut into blocks of 64, 512 and 4,096; the
- * statistic of a block is the average over the two alternatives of the
- * product of e() over the spot checks asked in it so far, each counting as
- * right until a disagreeing answer arrives; a disagreement raises WORSE
- * when the statistic of a block it belongs to reaches the alarm level; a
- * second statistic counts lost answers next to the disagreements and
- * raises UNCHECKED at its own level; an answer whose block has ended counts
- * only in the longer blocks still open.
+ * WHAT IS TESTED. The contract of gate_stats.h and of CHANGES.md section 10.
+ * The detector is handed the spot checks one by one in the order they were
+ * asked, each with what is known of it when its turn comes: right, wrong,
+ * or late (no answer). They are numbered 1, 2, 3, ... and cut into blocks
+ * of 64, 512 and 4,096. The statistic of a block is the average over the
+ * two alternatives of the product of e() over the spot checks counted in
+ * it so far, a late one counting as right; a second statistic counts the
+ * late ones as disagreements. A wrong count raises WORSE when the first
+ * statistic of an open block is at its level, a wrong or a late count
+ * raises UNCHECKED when the second is at its own, a right count raises
+ * nothing. The answer of a late spot check sets it right in every block
+ * that is still open and, if it disagrees, is judged like a wrong count.
  *
  * WHERE THE EXPECTED NUMBERS COME FROM. A model of the detector that keeps
- * sets (which spot checks were reported wrong, which lost) instead of
- * counters, with the factors p1 / alpha and (1 - p1) / (1 - alpha) as exact
- * rationals (alpha at its binary value, p1 = min(2 alpha or 4 alpha,
- * (1 + alpha) / 2)): every alarm count below was decided by comparing exact
- * rationals with 1000 and with 10^9, every logarithm is 80 digit decimal
- * arithmetic printed with 20 digits, and the alarm probabilities are an
- * exact recursion over (asked in block, wrong) in 34 digit decimals. The
- * tests that compare long random or exhaustive call sequences use the same
- * model written in C below (refDrift): it shares no code and no constant
- * with gate_stats.c. */
+ * what every spot check is (right, wrong, late) instead of counters and
+ * finds the counters of a block by looking at the spot checks in it, with
+ * the factors p1 / alpha and (1 - p1) / (1 - alpha) as exact rationals
+ * (alpha at its binary value, p1 = min(2 alpha or 4 alpha, (1 + alpha) /
+ * 2)). Every alarm count below was decided by that model with logarithms
+ * of 60 digits or more, the counts in a row and the patterns that are
+ * quoted in comments also by comparing exact rationals with 1000 and with
+ * 10^9; every logarithm is printed with 20 digits; the alarm probabilities
+ * are an exact recursion over (counted in block, wrong) in 34 digit
+ * decimals. The tests that compare long random or exhaustive call
+ * sequences use the same model written in C below (refDrift): it shares no
+ * code and no constant with gate_stats.c. */
 
 #define ALTS GATE_DRIFT_ALTS
 #define SCALES GATE_DRIFT_SCALES
 #define QUIET GATE_DRIFT_QUIET
 #define WORSE GATE_DRIFT_ALARM_WORSE
 #define UNCHECKED GATE_DRIFT_ALARM_UNCHECKED
+#define RIGHT GATE_DRIFT_RIGHT
+#define WRONG GATE_DRIFT_WRONG
+#define LATE GATE_DRIFT_LATE
 
 /* log(1000) and log(10^9): the two alarm levels of the gate. */
 #define REF_LOG_ALARM 6.9077552789821370521
-#define REF_LOG_LOST 20.723265836946411156
+#define REF_LOG_LATE 20.723265836946411156
 
 /* log(p1 / alpha) and log((1 - p1) / (1 - alpha)) for the alternatives
  * p1 = 2 alpha and p1 = 4 alpha, each at most (1 + alpha) / 2. */
@@ -2926,78 +2935,86 @@ static const struct {
             {-6.9314718055994530942e-1, -6.9314718055994530942e-1}}
 };
 
-static void driftAskMany(gateDrift *d, uint64_t n) {
-    while (n--) gateDriftAsk(d);
+/* The next 'n' spot checks are all counted as 'outcome', at levels nothing
+ * reaches. */
+static void driftCountMany(gateDrift *d, const gateDriftBets *b, int outcome, uint64_t n) {
+    while (n--) gateDriftCount(d, b, outcome, INFINITY, INFINITY, NULL);
 }
 
 /* 1 if the detector holds exactly these counters. */
-static int driftIs(const gateDrift *d, uint64_t asked, uint64_t errors,
+static int driftIs(const gateDrift *d, uint64_t counted, uint64_t errors,
                    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t l0, uint32_t l1, uint32_t l2) {
-    return d->asked == asked && d->errors == errors &&
+    return d->counted == counted && d->errors == errors &&
            d->wrong[0] == w0 && d->wrong[1] == w1 && d->wrong[2] == w2 &&
-           d->lost[0] == l0 && d->lost[1] == l1 && d->lost[2] == l2;
+           d->late[0] == l0 && d->late[1] == l1 && d->late[2] == l2;
 }
 
-/* What holds for every detector, whatever it was fed: no block counts more
- * answers than it has spot checks, and a block is never longer than its
- * length. */
+/* What holds for every detector, whatever it was fed: a block is never
+ * longer than its length, no block counts more spot checks against the
+ * gate than it holds, and there are no more disagreements than spot
+ * checks. */
 static int driftBounded(const gateDrift *d) {
     int s;
 
     for (s = 0; s < SCALES; s++) {
         uint32_t open = gateDriftOpen(d, s);
 
-        if (open > gateDriftBlocks[s] || (uint64_t)open > d->asked) return 0;
-        if ((uint64_t)d->wrong[s] + d->lost[s] > open) return 0;
+        if (open > gateDriftBlocks[s] || (uint64_t)open > d->counted) return 0;
+        if ((uint64_t)d->wrong[s] + d->late[s] > open) return 0;
     }
-    return 1;
+    return d->errors <= d->counted;
 }
 
-/* ... and what holds as long as every spot check is reported at most once:
- * a short block is a part of the longer ones, so it is never longer and its
- * counters are never above theirs, and no block holds more disagreements
- * than were received. */
+/* ... and what holds as long as every late spot check is answered at most
+ * once and no other is answered at all: a short block is a part of the
+ * longer ones, so it is never longer and its counters are never above
+ * theirs, and no block holds more disagreements than there are. */
 static int driftConsistent(const gateDrift *d) {
     int s;
 
     if (!driftBounded(d)) return 0;
     for (s = 1; s < SCALES; s++) {
-        if (d->wrong[s] < d->wrong[s - 1] || d->lost[s] < d->lost[s - 1]) return 0;
+        if (d->wrong[s] < d->wrong[s - 1] || d->late[s] < d->late[s - 1]) return 0;
         if (gateDriftOpen(d, s) < gateDriftOpen(d, s - 1)) return 0;
     }
-    return d->wrong[SCALES - 1] <= d->errors && d->errors <= d->asked;
+    return d->wrong[SCALES - 1] <= d->errors;
 }
 
 /* ------------------------- The model (see above) ------------------------- */
 
 static const uint64_t ref_blocks[SCALES] = {64, 512, 4096};
 
-typedef struct refReport {
-    uint64_t number;
-    int lost;
-} refReport;
+enum { IS_RIGHT, IS_WRONG, IS_LATE };   /* what a spot check is, as far as the detector knows */
 
 typedef struct refDrift {
     size_t a;           /* index into ref_drift: the risk target */
-    uint64_t asked;
-    uint64_t errors;    /* disagreements reported */
-    size_t n;           /* reports so far */
-    refReport *rep;     /* caller's storage */
+    uint64_t skipped;   /* spot checks 1 .. skipped were right and are not kept */
+    uint64_t counted;
+    uint64_t errors;    /* disagreements among the spot checks counted */
+    unsigned char *is;  /* caller's storage: is[i] is spot check skipped + 1 + i */
 } refDrift;
 
-/* Spot checks asked in the block of scale 's' that is now open, and how
- * many of them were reported wrong and lost: by looking at every report. */
-static void refCounts(const refDrift *r, int s, uint32_t *open, uint32_t *wrong, uint32_t *lost) {
-    uint64_t first;
-    size_t i;
+static void refInit(refDrift *r, size_t a, uint64_t skipped, unsigned char *is) {
+    r->a = a;
+    r->skipped = r->counted = skipped;
+    r->errors = 0;
+    r->is = is;
+}
 
-    *open = *wrong = *lost = 0;
-    if (r->asked == 0) return;
-    first = (r->asked - 1) / ref_blocks[s] * ref_blocks[s] + 1;
-    *open = (uint32_t)(r->asked - first + 1);
-    for (i = 0; i < r->n; i++) {
-        if (r->rep[i].number < first) continue; /* its block has ended */
-        if (r->rep[i].lost) (*lost)++; else (*wrong)++;
+/* Spot checks counted in the block of scale 's' that is now open, and how
+ * many of them are wrong and late: by looking at every one of them. */
+static void refCounts(const refDrift *r, int s, uint32_t *open, uint32_t *wrong, uint32_t *late) {
+    uint64_t first, i;
+
+    *open = *wrong = *late = 0;
+    if (r->counted == 0) return;
+    first = (r->counted - 1) / ref_blocks[s] * ref_blocks[s] + 1;
+    *open = (uint32_t)(r->counted - first + 1);
+    for (i = first > r->skipped ? first : r->skipped + 1; i <= r->counted; i++) {
+        unsigned char is = r->is[i - r->skipped - 1];
+
+        if (is == IS_WRONG) (*wrong)++;
+        if (is == IS_LATE) (*late)++;
     }
 }
 
@@ -3015,57 +3032,84 @@ static double refBlockStat(size_t a, uint32_t n, uint32_t c) {
 }
 
 /* The largest statistic of the three open blocks. */
-static double refStat(const refDrift *r, int with_lost) {
+static double refStat(const refDrift *r, int with_late) {
     double best = 0.0;
     int s;
 
-    if (r->asked == 0) return 0.0;
+    if (r->counted == 0) return 0.0;
     for (s = 0; s < SCALES; s++) {
-        uint32_t open, wrong, lost;
+        uint32_t open, wrong, late;
         double stat;
 
-        refCounts(r, s, &open, &wrong, &lost);
-        stat = refBlockStat(r->a, open, wrong + (with_lost ? lost : 0));
+        refCounts(r, s, &open, &wrong, &late);
+        stat = refBlockStat(r->a, open, wrong + (with_late ? late : 0));
         if (s == 0 || stat > best) best = stat;
     }
     return best;
 }
 
-/* The answer of spot check 'number' disagreed ('lost' 0) or was given up
- * ('lost' 1). Returns the verdict the header promises: WORSE if the
- * disagreements of a block the answer belongs to reach 'la', else UNCHECKED
- * if disagreements and lost answers of such a block together reach 'll'.
- * '*near' is set when a statistic is within 1e-9 of its level: the verdict
- * is then a matter of rounding and the caller does not compare it. */
-static int refAnswer(refDrift *r, uint64_t number, int lost, double la, double ll, int *near) {
-    int s, worse = 0, unchecked = 0;
+/* What the open blocks say: WORSE if the disagreements of one of them are
+ * at 'la' (looked at only if 'worse'), else UNCHECKED if its disagreements
+ * and late spot checks together are at 'll'. '*near' is set when a
+ * statistic is within 1e-9 of its level: the verdict is then a matter of
+ * rounding and the caller does not compare it. */
+static int refVerdict(const refDrift *r, int worse, double la, double ll, int *near) {
+    int s, is_worse = 0, unchecked = 0;
 
-    if (number == 0 || number > r->asked) return QUIET; /* never handed out */
-    r->rep[r->n].number = number;
-    r->rep[r->n].lost = lost;
-    r->n++;
-    if (!lost) r->errors++;
     for (s = 0; s < SCALES; s++) {
-        uint32_t open, wr, lo;
+        uint32_t open, wr, lt;
         double stat;
 
-        if (number < (r->asked - 1) / ref_blocks[s] * ref_blocks[s] + 1) continue;
-        refCounts(r, s, &open, &wr, &lo);
-        if (!lost) {
+        refCounts(r, s, &open, &wr, &lt);
+        if (worse) {
             stat = refBlockStat(r->a, open, wr);
             if (fabs(stat - la) < 1e-9) *near = 1;
-            if (stat >= la) worse = 1;
+            if (stat >= la) is_worse = 1;
         }
-        stat = refBlockStat(r->a, open, wr + lo);
+        stat = refBlockStat(r->a, open, wr + lt);
         if (fabs(stat - ll) < 1e-9) *near = 1;
         if (stat >= ll) unchecked = 1;
     }
-    return worse ? WORSE : (unchecked ? UNCHECKED : QUIET);
+    return is_worse ? WORSE : (unchecked ? UNCHECKED : QUIET);
+}
+
+/* The next spot check is counted. A right one is not judged; a late one is
+ * a disagreement to the second statistic only. */
+static int refCount(refDrift *r, int outcome, double la, double ll, int *near) {
+    r->is[r->counted - r->skipped] = (unsigned char)(outcome == RIGHT ? IS_RIGHT : (outcome == LATE ? IS_LATE : IS_WRONG));
+    r->counted++;
+    if (outcome == RIGHT) return QUIET;
+    if (outcome == LATE) return refVerdict(r, 0, la, ll, near);
+    r->errors++;
+    return refVerdict(r, 1, la, ll, near);
+}
+
+/* The answer of spot check 'number', which is late, has arrived. */
+static int refAnswer(refDrift *r, uint64_t number, int wrong, double la, double ll, int *near) {
+    if (number <= r->skipped || number > r->counted) return QUIET;  /* not one of ours */
+    r->is[number - r->skipped - 1] = (unsigned char)(wrong ? IS_WRONG : IS_RIGHT);
+    if (!wrong) return QUIET;
+    r->errors++;
+    return refVerdict(r, 1, la, ll, near);
+}
+
+/* 1 if the detector holds what the model holds. */
+static int driftIsModel(const gateDrift *d, const refDrift *r) {
+    int s;
+
+    if (d->counted != r->counted || d->errors != r->errors) return 0;
+    for (s = 0; s < SCALES; s++) {
+        uint32_t open, wrong, late;
+
+        refCounts(r, s, &open, &wrong, &late);
+        if (gateDriftOpen(d, s) != open || d->wrong[s] != wrong || d->late[s] != late) return 0;
+    }
+    return 1;
 }
 
 /* The verdict a detector's state stands for: WORSE if the disagreements of
- * an open block are at 'la', else UNCHECKED if disagreements and lost
- * answers are at 'll'. */
+ * an open block are at 'la', else UNCHECKED if disagreements and late spot
+ * checks are at 'll'. */
 static int driftStateVerdict(const gateDrift *d, const gateDriftBets *b, double la, double ll) {
     if (gateDriftLogStat(d, b, 0) >= la) return WORSE;
     if (gateDriftLogStat(d, b, 1) >= ll) return UNCHECKED;
@@ -3084,10 +3128,14 @@ TEST(drift_constants) {
     CHECK(GATE_LOST_ALARM == 1e9);
     /* The levels as the gate passes them. */
     CHECK_NEAR(log(GATE_DRIFT_ALARM), REF_LOG_ALARM, 1e-14);
-    CHECK_NEAR(log(GATE_LOST_ALARM), REF_LOG_LOST, 1e-14);
+    CHECK_NEAR(log(GATE_LOST_ALARM), REF_LOG_LATE, 1e-14);
     /* Three different answers; QUIET is the zero one. */
     CHECK_EQ_INT(QUIET, 0);
     CHECK(WORSE != QUIET && UNCHECKED != QUIET && WORSE != UNCHECKED);
+    /* Three things a spot check can be when its turn comes. */
+    CHECK(RIGHT != WRONG && RIGHT != LATE && WRONG != LATE);
+    /* The detector stops counting where every counter of a gate stops. */
+    CHECK(GATE_COUNT_MAX == (uint64_t)1 << 62);
 }
 
 TEST(drift_increments) {
@@ -3139,8 +3187,10 @@ TEST(drift_increments) {
             double e1 = exp(b.inc_err[k]), e0 = exp(b.inc_ok[k]);
 
             /* A disagreement is evidence of drift, a right answer against
-             * it: the order independence of the alarm rests on these two
-             * signs (see drift_order_*). */
+             * it. Everything the detector promises about late answers
+             * rests on these two signs: a spot check that counts as right
+             * while its answer is out can only hold the first statistic
+             * down (see drift_late_*). */
             CHECK(isfinite(b.inc_err[k]) && b.inc_err[k] > 0.0);
             CHECK(isfinite(b.inc_ok[k]) && b.inc_ok[k] < 0.0);
             CHECK_NEAR(alpha * e1 + (1.0 - alpha) * e0, 1.0, 1e-13);
@@ -3190,6 +3240,7 @@ TEST(drift_alpha_next_to_one) {
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     gateDriftBets b;
     gateDrift d;
+    uint64_t number;
     int k, n, alarms = 0;
 
     CHECK(top < 1.0 && nextafter(top, 2.0) == 1.0);
@@ -3200,16 +3251,22 @@ TEST(drift_alpha_next_to_one) {
         CHECK(b.inc_err[k] == 0.0);
         CHECK(b.inc_ok[k] == 0.0);
     }
-    /* A block of 4,096 in which every answer disagrees, then one in which
-     * every answer is lost: not one alarm, and both statistics stay at 1. */
+    /* A block of 4,096 in which every spot check disagrees, then one in
+     * which every one is late: not one alarm, and both statistics stay at
+     * 1. */
     gateDriftInit(&d);
-    for (n = 0; n < 4096; n++) alarms += gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll) != QUIET;
+    for (n = 0; n < 4096; n++) alarms += gateDriftCount(&d, &b, WRONG, la, ll, NULL) != QUIET;
     CHECK(gateDriftLogStat(&d, &b, 0) == 0.0);
-    for (n = 0; n < 4096; n++) alarms += gateDriftLost(&d, &b, gateDriftAsk(&d), ll) != QUIET;
+    for (n = 0; n < 4096; n++) alarms += gateDriftCount(&d, &b, LATE, la, ll, NULL) != QUIET;
     CHECK_EQ_INT(alarms, 0);
     CHECK(gateDriftLogStat(&d, &b, 0) == 0.0);
     CHECK(gateDriftLogStat(&d, &b, 1) == 0.0);
     CHECK(driftIs(&d, 8192, 4096, 0, 0, 0, 64, 512, 4096));
+    /* ... nor when the answers of the late ones arrive, and all disagree. */
+    for (number = 4097; number <= 8192; number++) alarms += gateDriftAnswer(&d, &b, number, 1, la, ll) != QUIET;
+    CHECK_EQ_INT(alarms, 0);
+    CHECK(gateDriftLogStat(&d, &b, 0) == 0.0);
+    CHECK(driftIs(&d, 8192, 8192, 64, 512, 4096, 0, 0, 0));
 
     gateDriftBetsInit(&b, second);
     for (k = 0; k < ALTS; k++) {
@@ -3219,22 +3276,22 @@ TEST(drift_alpha_next_to_one) {
     }
     gateDriftInit(&d);
     alarms = 0;
-    for (n = 0; n < 4096; n++) alarms += gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll) != QUIET;
+    for (n = 0; n < 4096; n++) alarms += gateDriftCount(&d, &b, WRONG, la, ll, NULL) != QUIET;
     CHECK_EQ_INT(alarms, 0);
     /* 4,096 disagreements in one block move it, by 4,096 times next to
      * nothing. */
     CHECK(gateDriftLogStat(&d, &b, 0) > 0.0 && gateDriftLogStat(&d, &b, 0) < 1e-11);
-    /* And a right answer halves it. */
-    gateDriftAsk(&d);
+    /* And a right spot check, the first of the next block, halves it. */
+    CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, la, ll, NULL), QUIET);
     CHECK_NEAR(gateDriftLogStat(&d, &b, 0), -0.69314718055994530942, 1e-11);
 }
 
-/* Numbers are handed out 1, 2, 3, ... and a block of length L holds the
- * numbers k L + 1 .. (k + 1) L. gateDriftOpen() is the place of the latest
- * spot check in its block. */
+/* Numbers are handed out 1, 2, 3, ... whatever the spot check is, and a
+ * block of length L holds the numbers k L + 1 .. (k + 1) L.
+ * gateDriftOpen() is the place of the latest spot check in its block. */
 TEST(drift_init_and_numbering) {
     static const struct {
-        uint64_t asked;
+        uint64_t counted;
         uint32_t open[SCALES];
     } at[] = {
         {1, {1, 1, 1}},         {2, {2, 2, 2}},          {63, {63, 63, 63}},
@@ -3246,11 +3303,12 @@ TEST(drift_init_and_numbering) {
         {4095, {63, 511, 4095}}, {4096, {64, 512, 4096}}, {4097, {1, 1, 1}},
         {8192, {64, 512, 4096}}, {8193, {1, 1, 1}},      {10000, {16, 272, 1808}}
     };
+    static const int outcomes[] = {RIGHT, WRONG, LATE, WRONG, RIGHT, LATE, LATE};
     gateDriftBets b;
-    gateDrift d;
-    uint64_t n;
+    gateDrift d, mixed;
+    uint64_t n, number;
     size_t i = 0;
-    int s, wrong_number = 0, wrong_open = 0, moved = 0;
+    int s, wrong_number = 0, wrong_open = 0, moved = 0, verdicts = 0;
 
     memset(&d, 0xff, sizeof(d));
     gateDriftInit(&d);
@@ -3261,217 +3319,418 @@ TEST(drift_init_and_numbering) {
     CHECK(gateDriftLogStat(&d, &b, 0) == 0.0);
     CHECK(gateDriftLogStat(&d, &b, 1) == 0.0);
 
+    gateDriftInit(&mixed);
     for (n = 1; n <= 10000; n++) {
-        if (gateDriftAsk(&d) != n || d.asked != n) wrong_number++;
+        number = 0;
+        verdicts += gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, &number) != QUIET;
+        if (number != n || d.counted != n) wrong_number++;
         for (s = 0; s < SCALES; s++) {
             if (gateDriftOpen(&d, s) != (n - 1) % ref_blocks[s] + 1) wrong_open++;
         }
-        /* Asking counts nothing against the gate. */
+        /* A right spot check counts nothing against the gate. */
         if (!driftIs(&d, n, 0, 0, 0, 0, 0, 0, 0)) moved++;
-        if (i < COUNTOF(at) && at[i].asked == n) {
+        if (i < COUNTOF(at) && at[i].counted == n) {
             for (s = 0; s < SCALES; s++) CHECK_EQ_INT(gateDriftOpen(&d, s), at[i].open[s]);
             i++;
+        }
+        /* The same numbers and the same places for spot checks of every
+         * kind. */
+        number = 0;
+        gateDriftCount(&mixed, &b, outcomes[n % COUNTOF(outcomes)], INFINITY, INFINITY, &number);
+        if (number != n || mixed.counted != n) wrong_number++;
+        for (s = 0; s < SCALES; s++) {
+            if (gateDriftOpen(&mixed, s) != gateDriftOpen(&d, s)) wrong_open++;
         }
     }
     CHECK_EQ_INT(wrong_number, 0);
     CHECK_EQ_INT(wrong_open, 0);
     CHECK_EQ_INT(moved, 0);
+    CHECK_EQ_INT(verdicts, 0);
     CHECK_EQ_INT(i, COUNTOF(at));
+
+    /* The number is optional. */
+    gateDriftInit(&d);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL), QUIET);
+    CHECK(driftIs(&d, 2, 1, 1, 1, 1, 1, 1, 1));
 
     /* The numbers are 64 bit: across 2^32, which is the end of a block at
      * every length. */
     gateDriftInit(&d);
-    d.asked = 0xffffffffull;
-    CHECK(gateDriftAsk(&d) == 0x100000000ull);
+    d.counted = 0xffffffffull;
+    gateDriftCount(&d, &b, RIGHT, INFINITY, INFINITY, &number);
+    CHECK(number == 0x100000000ull);
     CHECK_EQ_INT(gateDriftOpen(&d, 0), 64);
     CHECK_EQ_INT(gateDriftOpen(&d, 1), 512);
     CHECK_EQ_INT(gateDriftOpen(&d, 2), 4096);
-    CHECK(gateDriftAsk(&d) == 0x100000001ull);
+    gateDriftCount(&d, &b, RIGHT, INFINITY, INFINITY, &number);
+    CHECK(number == 0x100000001ull);
     for (s = 0; s < SCALES; s++) CHECK_EQ_INT(gateDriftOpen(&d, s), 1);
 }
 
-/* Which blocks an answer counts in, step by step. Every counter after every
- * call follows from two rules: the first spot check of a block opens it
- * (its counters start at zero), and an answer counts in the blocks that
- * hold its number and are still open. The levels are infinite: this is
- * about counting. */
-TEST(drift_counts_by_block) {
-    gateDriftBets b;
+/* "A detector that has counted GATE_COUNT_MAX spot checks counts no more:
+ * number 0, QUIET." Up to there it counts as ever (2^62 is the end of a
+ * block at every length), and the answers of the spot checks it did count
+ * are still taken. */
+TEST(drift_stops_counting_at_the_limit) {
+    static const int outcomes[] = {RIGHT, WRONG, LATE, 7};
+    static const double levels[] = {INFINITY, REF_LOG_ALARM, -INFINITY, NAN};
+    gateDriftBets b, poisoned;
     gateDrift d, before;
+    uint64_t number = 99;
+    size_t i, j;
+
+    gateDriftBetsInit(&b, 0.05);
+    gateDriftBetsInit(&poisoned, NAN);
+    gateDriftInit(&d);
+    d.counted = GATE_COUNT_MAX - 2;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, &number), QUIET);
+    CHECK(number == GATE_COUNT_MAX - 1);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, &number), QUIET);
+    CHECK(number == GATE_COUNT_MAX);
+    CHECK(driftIs(&d, GATE_COUNT_MAX, 1, 1, 1, 1, 1, 1, 1));
+    CHECK_EQ_INT(gateDriftOpen(&d, 0), 64);
+    CHECK_EQ_INT(gateDriftOpen(&d, 1), 512);
+    CHECK_EQ_INT(gateDriftOpen(&d, 2), 4096);
+
+    /* Whatever comes next is not counted: no number, no verdict (not even
+     * from increments or levels that are not numbers), no change. */
+    before = d;
+    for (i = 0; i < COUNTOF(outcomes); i++) {
+        for (j = 0; j < COUNTOF(levels); j++) {
+            number = 99;
+            CHECK_EQ_INT(gateDriftCount(&d, &b, outcomes[i], levels[j], levels[j], &number), QUIET);
+            CHECK(number == 0);
+            CHECK_EQ_INT(gateDriftCount(&d, &poisoned, outcomes[i], levels[j], levels[j], NULL), QUIET);
+            CHECK(memcmp(&d, &before, sizeof(d)) == 0);
+        }
+    }
+    /* A number beyond the last one was never handed out ... */
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, GATE_COUNT_MAX + 1, 1, -INFINITY, -INFINITY), QUIET);
+    CHECK(memcmp(&d, &before, sizeof(d)) == 0);
+    /* ... and the late one of this block is still set right. */
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, GATE_COUNT_MAX - 1, 1, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, GATE_COUNT_MAX, 2, 2, 2, 2, 0, 0, 0));
+    CHECK(driftBounded(&d));
+}
+
+/* One call and the detector it must leave: 'times' spot checks counted as
+ * 'what' (call 0), or the answer of the late spot check 'arg' (call 1;
+ * 'what' 1: it disagrees). */
+typedef struct driftStep {
+    int call, what;
+    uint64_t arg;
+    uint64_t counted, errors;
+    uint32_t wrong[SCALES], late[SCALES];
+} driftStep;
+
+/* Runs the steps at levels nothing reaches (this is about counting) and
+ * returns the number of steps that left a different detector. */
+static int driftRunSteps(gateDrift *d, const gateDriftBets *b, const driftStep *steps, size_t n) {
+    size_t i;
+    int bad = 0;
+
+    for (i = 0; i < n; i++) {
+        const driftStep *st = &steps[i];
+        int quiet = 1;
+
+        if (st->call == 0) {
+            uint64_t k, number = 0;
+
+            for (k = 0; k < st->arg; k++) {
+                quiet &= gateDriftCount(d, b, st->what, INFINITY, INFINITY, &number) == QUIET;
+                quiet &= number == d->counted;  /* the number it was counted under */
+            }
+        } else {
+            quiet = gateDriftAnswer(d, b, st->arg, st->what, INFINITY, INFINITY) == QUIET;
+        }
+        if (!quiet || !driftConsistent(d) ||
+            !driftIs(d, st->counted, st->errors, st->wrong[0], st->wrong[1], st->wrong[2],
+                     st->late[0], st->late[1], st->late[2])) {
+            bad++;
+            printf("  step %d (%s %llu): counted %llu errors %llu wrong %u %u %u late %u %u %u\n", (int)i,
+                   st->call ? "answer" : "count", (unsigned long long)st->arg, (unsigned long long)d->counted,
+                   (unsigned long long)d->errors, d->wrong[0], d->wrong[1], d->wrong[2],
+                   d->late[0], d->late[1], d->late[2]);
+        }
+    }
+    return bad;
+}
+
+/* Which blocks a spot check and an answer count in, step by step. Every
+ * counter after every call follows from three rules: the first spot check
+ * of a block opens it (its counters start at zero); a spot check counts in
+ * the three blocks that hold it; and the answer of a late one sets it
+ * right in those of the three that are still open, while it is a
+ * disagreement among the spot checks counted whenever it arrives. */
+TEST(drift_counts_by_block) {
+    enum { C = 0, A = 1 };
+    /* Spot checks of every kind; answers while the blocks are open, on the
+     * last spot check of a block, after the block of 64 has ended, after
+     * the block of 512 has, after all three have. */
+    static const driftStep mixed[] = {
+        {C, LATE, 1, 1, 0, {0, 0, 0}, {1, 1, 1}},
+        {C, WRONG, 1, 2, 1, {1, 1, 1}, {1, 1, 1}},
+        {C, RIGHT, 1, 3, 1, {1, 1, 1}, {1, 1, 1}},
+        {C, LATE, 1, 4, 1, {1, 1, 1}, {2, 2, 2}},
+        {A, 0, 1, 4, 1, {1, 1, 1}, {1, 1, 1}},          /* it was right */
+        {A, 1, 4, 4, 2, {2, 2, 2}, {0, 0, 0}},          /* it was wrong */
+        {C, LATE, 7, 11, 2, {2, 2, 2}, {7, 7, 7}},      /* 5 .. 11 */
+        {C, RIGHT, 52, 63, 2, {2, 2, 2}, {7, 7, 7}},
+        {C, LATE, 1, 64, 2, {2, 2, 2}, {8, 8, 8}},      /* the last of the first block of 64 */
+        {A, 1, 64, 64, 3, {3, 3, 3}, {7, 7, 7}},        /* ... which is still open */
+        {C, LATE, 1, 65, 3, {0, 3, 3}, {1, 8, 8}},      /* opens the second block of 64 */
+        {A, 0, 65, 65, 3, {0, 3, 3}, {0, 7, 7}},
+        {A, 0, 5, 65, 3, {0, 3, 3}, {0, 6, 6}},         /* its block of 64 has ended */
+        {A, 1, 6, 65, 4, {0, 4, 4}, {0, 5, 5}},
+        {C, WRONG, 1, 66, 5, {1, 5, 5}, {0, 5, 5}},
+        {C, RIGHT, 445, 511, 5, {0, 5, 5}, {0, 5, 5}},
+        {C, LATE, 1, 512, 5, {0, 5, 5}, {1, 6, 6}},     /* the last of a block of 64 and of 512 */
+        {A, 1, 512, 512, 6, {1, 6, 6}, {0, 5, 5}},
+        {C, LATE, 1, 513, 6, {0, 0, 6}, {1, 1, 6}},     /* opens a block of 64 and one of 512 */
+        {A, 0, 7, 513, 6, {0, 0, 6}, {1, 1, 5}},        /* only its block of 4,096 is open */
+        {A, 1, 8, 513, 7, {0, 0, 7}, {1, 1, 4}},
+        {A, 1, 513, 513, 8, {1, 1, 8}, {0, 0, 3}},
+        {C, RIGHT, 3582, 4095, 8, {0, 0, 8}, {0, 0, 3}},
+        {C, LATE, 1, 4096, 8, {0, 0, 8}, {1, 1, 4}},    /* the last of all three */
+        {A, 0, 4096, 4096, 8, {0, 0, 8}, {0, 0, 3}},
+        {C, WRONG, 1, 4097, 9, {1, 1, 1}, {0, 0, 0}},   /* opens a block at every length */
+        {A, 0, 9, 4097, 9, {1, 1, 1}, {0, 0, 0}},       /* every block of it has ended: nothing */
+        {A, 1, 10, 4097, 10, {1, 1, 1}, {0, 0, 0}},     /* ... but a disagreement it is */
+        {C, LATE, 1, 4098, 10, {1, 1, 1}, {1, 1, 1}},
+        {A, 1, 11, 4098, 11, {1, 1, 1}, {1, 1, 1}},     /* the late one of the open blocks stays */
+        {A, 0, 4098, 4098, 11, {1, 1, 1}, {0, 0, 0}}
+    };
+    /* gateDriftAnswer() in every combination: the answer is right or
+     * wrong, and each of the three blocks of its spot check is open (also
+     * when the spot check counted last is the last of the block) or has
+     * ended. Twelve late spot checks to begin with. */
+    static const driftStep answers[] = {
+        {C, LATE, 12, 12, 0, {0, 0, 0}, {12, 12, 12}},
+        {A, 0, 1, 12, 0, {0, 0, 0}, {11, 11, 11}},      /* every block open */
+        {A, 1, 2, 12, 1, {1, 1, 1}, {10, 10, 10}},
+        {C, RIGHT, 52, 64, 1, {1, 1, 1}, {10, 10, 10}}, /* the first block of 64 is full */
+        {A, 0, 3, 64, 1, {1, 1, 1}, {9, 9, 9}},         /* ... and still open */
+        {A, 1, 4, 64, 2, {2, 2, 2}, {8, 8, 8}},
+        {C, LATE, 1, 65, 2, {0, 2, 2}, {1, 9, 9}},
+        {A, 0, 5, 65, 2, {0, 2, 2}, {1, 8, 8}},         /* the block of 64 has ended */
+        {A, 1, 6, 65, 3, {0, 3, 3}, {1, 7, 7}},
+        {A, 1, 65, 65, 4, {1, 4, 4}, {0, 6, 6}},
+        {C, RIGHT, 447, 512, 4, {0, 4, 4}, {0, 6, 6}},  /* the first block of 512 is full */
+        {C, LATE, 1, 513, 4, {0, 0, 4}, {1, 1, 7}},
+        {A, 0, 7, 513, 4, {0, 0, 4}, {1, 1, 6}},        /* the blocks of 64 and 512 have ended */
+        {A, 1, 8, 513, 5, {0, 0, 5}, {1, 1, 5}},
+        {A, 0, 513, 513, 5, {0, 0, 5}, {0, 0, 4}},
+        {C, RIGHT, 3583, 4096, 5, {0, 0, 5}, {0, 0, 4}},    /* the first block of 4,096 is full */
+        {A, 0, 9, 4096, 5, {0, 0, 5}, {0, 0, 3}},       /* ... and still open */
+        {A, 1, 10, 4096, 6, {0, 0, 6}, {0, 0, 2}},
+        {C, LATE, 1, 4097, 6, {0, 0, 0}, {1, 1, 1}},
+        {A, 0, 11, 4097, 6, {0, 0, 0}, {1, 1, 1}},      /* all three have ended */
+        {A, 1, 12, 4097, 7, {0, 0, 0}, {1, 1, 1}},
+        {A, 1, 4097, 4097, 8, {1, 1, 1}, {0, 0, 0}}
+    };
+    gateDriftBets b;
+    gateDrift d;
+    uint64_t number;
     int s;
 
     gateDriftBetsInit(&b, 0.05);
     gateDriftInit(&d);
-
-    /* A number before any spot check was asked: nothing is handed out. */
-    before = d;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 1, INFINITY, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 1, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 0, INFINITY, INFINITY), QUIET);
-    CHECK(memcmp(&d, &before, sizeof(d)) == 0);
-
-    driftAskMany(&d, 64);
-    /* The first and the last spot check of the first block, at every
-     * length. */
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 1, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, 64, 1, 1, 1, 1, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 64, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, 64, 2, 2, 2, 2, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 2, INFINITY), QUIET);
-    CHECK(driftIs(&d, 64, 2, 2, 2, 2, 1, 1, 1));
-
-    /* Numbers that were never handed out, and 0: ignored, bit for bit. */
-    before = d;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 0, INFINITY, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 65, INFINITY, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 66, -INFINITY, -INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 4096, INFINITY, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, UINT64_MAX, INFINITY, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 0x100000001ull, INFINITY, INFINITY), QUIET);    /* 1 + 2^32 */
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 0, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 65, -INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftLost(&d, &b, UINT64_MAX, INFINITY), QUIET);
-    CHECK(memcmp(&d, &before, sizeof(d)) == 0);
-
-    /* Spot check 65 opens the second block of 64: its counters start at
-     * zero, the longer blocks keep theirs. Nothing is reset before that:
-     * the answers of a full block still count in it. */
-    CHECK_EQ_INT(gateDriftAsk(&d), 65);
-    CHECK(driftIs(&d, 65, 2, 0, 2, 2, 0, 1, 1));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 65, INFINITY, INFINITY), QUIET);    /* the first of its block */
-    CHECK(driftIs(&d, 65, 3, 1, 3, 3, 0, 1, 1));
-    /* A disagreement for a number whose block of 64 has ended while its
-     * blocks of 512 and 4,096 are open: it counts in those two only. */
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 3, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, 65, 4, 1, 4, 4, 0, 1, 1));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 63, INFINITY, INFINITY), QUIET);    /* the last but one of it */
-    CHECK(driftIs(&d, 65, 5, 1, 5, 5, 0, 1, 1));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 4, INFINITY), QUIET);                /* the same for a lost one */
-    CHECK(driftIs(&d, 65, 5, 1, 5, 5, 0, 2, 2));
-    for (s = 0; s < SCALES; s++) CHECK_EQ_INT(gateDriftOpen(&d, s), s == 0 ? 1 : 65);
-
-    /* On to the end of the first block of 512. */
-    driftAskMany(&d, 512 - 65);
-    CHECK(driftIs(&d, 512, 5, 0, 5, 5, 0, 2, 2));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 512, INFINITY, INFINITY), QUIET);   /* last of 64 and of 512 */
-    CHECK(driftIs(&d, 512, 6, 1, 6, 6, 0, 2, 2));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 449, INFINITY, INFINITY), QUIET);   /* first of that block of 64 */
-    CHECK(driftIs(&d, 512, 7, 2, 7, 7, 0, 2, 2));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 448, INFINITY), QUIET);              /* last of the one before */
-    CHECK(driftIs(&d, 512, 7, 2, 7, 7, 0, 3, 3));
-
-    /* Spot check 513 opens a block of 64 and a block of 512. */
-    CHECK_EQ_INT(gateDriftAsk(&d), 513);
-    CHECK(driftIs(&d, 513, 7, 0, 0, 7, 0, 0, 3));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 513, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, 513, 8, 1, 1, 8, 0, 0, 3));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 511, INFINITY, INFINITY), QUIET);   /* only 4,096 is still open */
-    CHECK(driftIs(&d, 513, 9, 1, 1, 9, 0, 0, 3));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 5, INFINITY), QUIET);
-    CHECK(driftIs(&d, 513, 9, 1, 1, 9, 0, 0, 4));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 513 + 1, INFINITY), QUIET);          /* not handed out yet */
-    CHECK(driftIs(&d, 513, 9, 1, 1, 9, 0, 0, 4));
-
-    /* On to the end of the first block of 4,096. */
-    driftAskMany(&d, 4096 - 513);
-    CHECK(driftIs(&d, 4096, 9, 0, 0, 9, 0, 0, 4));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 4096, INFINITY, INFINITY), QUIET);  /* the last of all three */
-    CHECK(driftIs(&d, 4096, 10, 1, 1, 10, 0, 0, 4));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 3585, INFINITY), QUIET);             /* first of this block of 512 */
-    CHECK(driftIs(&d, 4096, 10, 1, 1, 10, 0, 1, 5));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 4033, INFINITY), QUIET);             /* first of this block of 64 */
-    CHECK(driftIs(&d, 4096, 10, 1, 1, 10, 1, 2, 6));
-
-    /* Spot check 4,097 opens a block at every length. An answer for an
-     * older spot check has no open block left: it is counted as a
-     * disagreement received and in no block; a lost one changes nothing. */
-    CHECK_EQ_INT(gateDriftAsk(&d), 4097);
-    CHECK(driftIs(&d, 4097, 10, 0, 0, 0, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 4094, INFINITY, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, 4097, 12, 0, 0, 0, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 4095, INFINITY), QUIET);
-    CHECK(driftIs(&d, 4097, 12, 0, 0, 0, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 4097, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, 4097, 13, 1, 1, 1, 0, 0, 0));
-    CHECK(driftConsistent(&d));
+    CHECK_EQ_INT(driftRunSteps(&d, &b, mixed, COUNTOF(mixed)), 0);
+    for (s = 0; s < SCALES; s++) CHECK_EQ_INT(gateDriftOpen(&d, s), 2);
+    gateDriftInit(&d);
+    CHECK_EQ_INT(driftRunSteps(&d, &b, answers, COUNTOF(answers)), 0);
 
     /* The same far beyond 2^32: block arithmetic on 64 bit numbers. 2^40 is
      * the end of a block at every length. */
     gateDriftInit(&d);
-    d.asked = (uint64_t)1 << 40;
-    CHECK(gateDriftAsk(&d) == ((uint64_t)1 << 40) + 1);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, (uint64_t)1 << 40, INFINITY, INFINITY), QUIET);   /* ended */
-    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 1, 0, 0, 0, 0, 0, 0));
-    /* ... one with the low 32 bits of the open spot check ... */
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 1, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 2, 0, 0, 0, 0, 0, 0));
+    d.counted = ((uint64_t)1 << 40) - 1;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, &number), QUIET);
+    CHECK(number == (uint64_t)1 << 40);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, &number), QUIET);
+    CHECK(number == ((uint64_t)1 << 40) + 1);
+    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 0, 0, 0, 0, 1, 1, 1));
+    /* The answer of the last spot check of the blocks that have ended ... */
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, (uint64_t)1 << 40, 1, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 1, 0, 0, 0, 1, 1, 1));
     /* ... a number that was not handed out yet ... */
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, ((uint64_t)1 << 40) + 2, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 2, 0, 0, 0, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, ((uint64_t)1 << 40) + 1, INFINITY, INFINITY), QUIET);
-    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 3, 1, 1, 1, 0, 0, 0));
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 1, INFINITY), QUIET);
-    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 3, 1, 1, 1, 0, 0, 0));
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, ((uint64_t)1 << 40) + 2, 1, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 1, 0, 0, 0, 1, 1, 1));
+    /* ... and the open one. */
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, ((uint64_t)1 << 40) + 1, 1, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, ((uint64_t)1 << 40) + 1, 2, 1, 1, 1, 0, 0, 0));
+}
+
+/* Answers the detector cannot use, or cannot tell from a mistake. A number
+ * that was never handed out is ignored. A spot check that was not counted
+ * late has nothing to be set right: with no late spot check in its blocks
+ * the blocks stay as they are, and whatever the caller does, the late
+ * counters never pass zero, no block counts more against the gate than it
+ * holds and there are never more disagreements than spot checks. (The gate
+ * answers each late spot check at most once; the encoding of a gate
+ * refuses a detector that breaks these bounds.) */
+TEST(drift_answers_that_are_not_due) {
+    static const uint64_t never[] = {0, 4, 5, 64, 4096, 0x100000001ull, UINT64_MAX};
+    static const double levels[] = {INFINITY, REF_LOG_ALARM, -INFINITY, NAN};
+    gateDriftBets b, poisoned;
+    gateDrift d, before;
+    size_t i, j;
+    int wrong, k, s;
+
+    gateDriftBetsInit(&b, 0.05);
+    gateDriftBetsInit(&poisoned, NAN);
+
+    /* Before any spot check, and with three counted (one of each kind):
+     * numbers 0, 4 and up were never handed out. Not a bit changes, and
+     * there is no verdict, whatever the levels and the increments are. */
+    for (k = 0; k < 2; k++) {
+        gateDriftInit(&d);
+        if (k) {
+            gateDriftCount(&d, &b, RIGHT, INFINITY, INFINITY, NULL);
+            gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL);
+            gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL);
+        }
+        before = d;
+        for (i = 0; i < COUNTOF(never); i++) {
+            for (j = 0; j < COUNTOF(levels); j++) {
+                for (wrong = 0; wrong < 2; wrong++) {
+                    CHECK_EQ_INT(gateDriftAnswer(&d, &b, never[i], wrong, levels[j], levels[j]), QUIET);
+                    CHECK_EQ_INT(gateDriftAnswer(&d, &poisoned, never[i], wrong, levels[j], levels[j]), QUIET);
+                }
+            }
+        }
+        if (!k) CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 1, -INFINITY, -INFINITY), QUIET);
+        CHECK(memcmp(&d, &before, sizeof(d)) == 0);
+    }
+
+    /* Not counted late, and no late spot check in any block: a right
+     * answer changes nothing at all, a wrong one nothing in the blocks. */
+    gateDriftInit(&d);
+    gateDriftCount(&d, &b, RIGHT, INFINITY, INFINITY, NULL);
+    gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL);
+    gateDriftCount(&d, &b, RIGHT, INFINITY, INFINITY, NULL);
+    before = d;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 0, INFINITY, INFINITY), QUIET);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 2, 0, INFINITY, INFINITY), QUIET);
+    CHECK(memcmp(&d, &before, sizeof(d)) == 0);
+    for (k = 0; k < 10; k++) {
+        CHECK_EQ_INT(gateDriftAnswer(&d, &b, (uint64_t)(1 + k % 3), 1, INFINITY, INFINITY), QUIET);
+        for (s = 0; s < SCALES; s++) {
+            CHECK_EQ_INT(d.wrong[s], 1);
+            CHECK_EQ_INT(d.late[s], 0);     /* not 2^32 - 1 */
+        }
+        CHECK(d.counted == 3 && d.errors <= 3);
+    }
+    /* A wrong answer is judged all the same, on the blocks as they are:
+     * one disagreement of three is a statistic of 2.32 = e^0.84. */
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 3, 1, 1.0, INFINITY), QUIET);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 3, 1, 0.5, INFINITY), WORSE);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 3, 0, 0.5, 0.5), QUIET);   /* a right one never is */
+
+    /* Answered twice. One spot check, late; its answer disagrees, twice:
+     * one disagreement, not two. */
+    gateDriftInit(&d);
+    gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 1, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, 1, 1, 1, 1, 1, 0, 0, 0));
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 1, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, 1, 1, 1, 1, 1, 0, 0, 0));
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 0, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, 1, 1, 1, 1, 1, 0, 0, 0));
+    /* ... or agrees, twice: no late spot check is left, and none below
+     * none. */
+    gateDriftInit(&d);
+    gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 0, INFINITY, INFINITY), QUIET);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 0, INFINITY, INFINITY), QUIET);
+    CHECK(driftIs(&d, 1, 0, 0, 0, 0, 0, 0, 0));
+    /* Three late ones, the first answered ten times: three is all a block
+     * of three can hold, and all there can be. */
+    gateDriftInit(&d);
+    driftCountMany(&d, &b, LATE, 3);
+    for (k = 0; k < 10; k++) {
+        gateDriftAnswer(&d, &b, 1, 1, REF_LOG_ALARM, REF_LOG_LATE);
+        CHECK(driftBounded(&d));
+        for (s = 0; s < SCALES; s++) CHECK(d.wrong[s] + d.late[s] <= 3);
+    }
+    CHECK(d.errors <= 3 && d.counted == 3);
+    /* The same after the blocks have ended, where an answer is nothing but
+     * a disagreement. */
+    gateDriftInit(&d);
+    gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL);
+    driftCountMany(&d, &b, RIGHT, 4096);
+    for (k = 0; k < 5000; k++) gateDriftAnswer(&d, &b, 1, 1, INFINITY, INFINITY);
+    CHECK(d.errors <= d.counted && d.counted == 4097);
+    CHECK(driftBounded(&d));
+    for (s = 0; s < SCALES; s++) CHECK(d.wrong[s] == 0 && d.late[s] == 0);
 }
 
 /* alpha = 0.2 makes every factor a small fraction: the alternatives are
  * p1 = 0.4 and p1 = 0.6 (0.8, capped at (1 + 0.2) / 2), so a disagreement
  * multiplies the two products by 2 and 3 and a right answer by 3/4 and 1/2.
- * With n spot checks asked in the block and w of them known wrong the
- * statistic is (2^w (3/4)^(n-w) + 3^w (1/2)^(n-w)) / 2:
+ * With n spot checks counted in the block, w of them wrong and l late, the
+ * first statistic is (2^w (3/4)^(n-w) + 3^w (1/2)^(n-w)) / 2 and the second
+ * the same with w + l in the place of w:
  *
- *     call        n  w   2^w (3/4)^(n-w)   3^w (1/2)^(n-w)   statistic
- *     ask         1  0   0.75              0.5               0.625
- *     ask         2  0   0.5625            0.25              0.40625
- *     wrong(1)    2  1   1.5               1.5               1.5
- *     ask         3  1   1.125             0.75              0.9375
- *     wrong(3)    3  2   3                 4.5               3.75
- *     ask         4  2   2.25              2.25              2.25
- *     ask         5  2   1.6875            1.125             1.40625
- *     wrong(5)    5  3   4.5               6.75              5.625
- *     wrong(4)    5  4   12                40.5              26.25
- *     lost(2)     5  4   12                40.5              26.25    (with lost: n 5, w 5: 137.5)
+ *     call            n  w  l   first                        second
+ *     count right     1  0  0   (0.75 + 0.5) / 2 = 0.625     0.625
+ *     count late      2  0  1   (0.5625 + 0.25) / 2 = 0.40625   (1.5 + 1.5) / 2 = 1.5
+ *     count wrong     3  1  1   (1.125 + 0.75) / 2 = 0.9375  (3 + 4.5) / 2 = 3.75
+ *     count late      4  1  2   (0.84375 + 0.375) / 2 = 0.609375   (6 + 13.5) / 2 = 9.75
+ *     answer 2 wrong  4  2  1   (2.25 + 2.25) / 2 = 2.25     9.75
+ *     count right     5  2  1   (1.6875 + 1.125) / 2 = 1.40625   (4.5 + 6.75) / 2 = 5.625
+ *     answer 4 right  5  2  0   1.40625                      1.40625
+ *     count wrong     6  3  0   (3.375 + 3.375) / 2 = 3.375  3.375
  *
- * The answer of spot check 4 arrives after that of spot check 5, and the
- * answer of spot check 2 never: neither matters to the first statistic. A
- * spot check that was asked counts as right until its answer says
- * otherwise, which is why the statistic falls on every ask. */
+ * A late spot check lowers the first statistic like a right one and raises
+ * the second like a wrong one. When its answer arrives it becomes what it
+ * is, in both: the detector ends as if spot check 2 had been counted wrong
+ * and spot check 4 right in the first place. */
 TEST(drift_hand_computed_sequence) {
     static const struct {
-        int call;           /* 0 ask, 1 wrong, 2 lost */
-        uint64_t number;
-        double stat, with_lost;
+        int call;           /* 0 count, 1 answer */
+        int what;           /* outcome, or whether the answer disagrees */
+        uint64_t number;    /* the number counted, or answered */
+        double stat, with_late;
     } steps[] = {
-        {0, 1, 0.625, 0.625},     {0, 2, 0.40625, 0.40625}, {1, 1, 1.5, 1.5},
-        {0, 3, 0.9375, 0.9375},   {1, 3, 3.75, 3.75},       {0, 4, 2.25, 2.25},
-        {0, 5, 1.40625, 1.40625}, {1, 5, 5.625, 5.625},     {1, 4, 26.25, 26.25},
-        {2, 2, 26.25, 137.5}
+        {0, RIGHT, 1, 0.625, 0.625},  {0, LATE, 2, 0.40625, 1.5},   {0, WRONG, 3, 0.9375, 3.75},
+        {0, LATE, 4, 0.609375, 9.75}, {1, 1, 2, 2.25, 9.75},        {0, RIGHT, 5, 1.40625, 5.625},
+        {1, 0, 4, 1.40625, 1.40625},  {0, WRONG, 6, 3.375, 3.375}
     };
     gateDriftBets b;
-    gateDrift d;
+    gateDrift d, in_place;
     size_t i;
 
     gateDriftBetsInit(&b, 0.2);
     gateDriftInit(&d);
     for (i = 0; i < COUNTOF(steps); i++) {
         if (steps[i].call == 0) {
-            CHECK(gateDriftAsk(&d) == steps[i].number);
-        } else if (steps[i].call == 1) {
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, steps[i].number, log(1000.0), log(1e9)), QUIET);
+            uint64_t number = 0;
+
+            CHECK_EQ_INT(gateDriftCount(&d, &b, steps[i].what, log(1000.0), log(1e9), &number), QUIET);
+            CHECK(number == steps[i].number);
         } else {
-            CHECK_EQ_INT(gateDriftLost(&d, &b, steps[i].number, log(1e9)), QUIET);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, steps[i].number, steps[i].what, log(1000.0), log(1e9)), QUIET);
         }
         CHECK_NEAR(gateDriftLogStat(&d, &b, 0), log(steps[i].stat), 1e-13);
-        CHECK_NEAR(gateDriftLogStat(&d, &b, 1), log(steps[i].with_lost), 1e-13);
+        CHECK_NEAR(gateDriftLogStat(&d, &b, 1), log(steps[i].with_late), 1e-13);
     }
-    CHECK(driftIs(&d, 5, 4, 4, 4, 4, 1, 1, 1));
-    /* Two of them spelled out: log(26.25) and log(137.5). */
-    CHECK_NEAR(gateDriftLogStat(&d, &b, 0), 3.2676659890376326042e+0, 1e-13);
-    CHECK_NEAR(gateDriftLogStat(&d, &b, 1), 4.9236239171066263e+0, 1e-13);
+    CHECK(driftIs(&d, 6, 3, 3, 3, 3, 0, 0, 0));
+    /* The last one spelled out: log(3.375). */
+    CHECK_NEAR(gateDriftLogStat(&d, &b, 0), 1.2163953243244930419e+0, 1e-13);
+
+    /* Right, wrong, wrong, right, right, wrong: the same detector. */
+    gateDriftInit(&in_place);
+    gateDriftCount(&in_place, &b, RIGHT, log(1000.0), log(1e9), NULL);
+    gateDriftCount(&in_place, &b, WRONG, log(1000.0), log(1e9), NULL);
+    gateDriftCount(&in_place, &b, WRONG, log(1000.0), log(1e9), NULL);
+    gateDriftCount(&in_place, &b, RIGHT, log(1000.0), log(1e9), NULL);
+    gateDriftCount(&in_place, &b, RIGHT, log(1000.0), log(1e9), NULL);
+    gateDriftCount(&in_place, &b, WRONG, log(1000.0), log(1e9), NULL);
+    CHECK(memcmp(&d, &in_place, sizeof(d)) == 0);
 }
 
-/* The statistic of a block as a function of (spot checks asked in it,
+/* The statistic of a block as a function of (spot checks counted in it,
  * disagreements): both alternatives and the log of their average. The
  * alternatives are checked through the increments the detector is built
  * from, the average through gateDriftLogStat() on a block holding exactly
@@ -3516,56 +3775,80 @@ TEST(drift_statistic_of_a_block) {
 
     for (i = 0; i < COUNTOF(cases); i++) {
         uint32_t n = cases[i].n, w = cases[i].w;
+        double tol = 1e-13 * (1.0 + fabs(cases[i].stat));
         gateDriftBets b;
-        gateDrift d;
+        gateDrift d, first_wrong, all_right;
 
         gateDriftBetsInit(&b, ref_drift[cases[i].a].alpha);
         for (k = 0; k < ALTS; k++)
             CHECK_NEAR(w * b.inc_err[k] + (double)(n - w) * b.inc_ok[k], cases[i].lw[k],
                        1e-13 * (1.0 + fabs(cases[i].lw[k])));
 
-        /* The disagreements are the last w of the n spot checks, reported
-         * after all n were asked ... */
+        /* The disagreements are the last w of the n spot checks ... */
         gateDriftInit(&d);
-        driftAskMany(&d, n);
-        for (j = 0; j < w; j++) gateDriftWrong(&d, &b, n - j, INFINITY, INFINITY);
-        CHECK_NEAR(gateDriftLogStat(&d, &b, 0), cases[i].stat, 1e-13 * (1.0 + fabs(cases[i].stat)));
+        driftCountMany(&d, &b, RIGHT, n - w);
+        driftCountMany(&d, &b, WRONG, w);
+        CHECK_NEAR(gateDriftLogStat(&d, &b, 0), cases[i].stat, tol);
         CHECK_NEAR(gateDriftLogStat(&d, &b, 0), refBlockStat((size_t)cases[i].a, n, w), 1e-12);
-        /* (no lost answer: the second statistic is the first) */
+        /* (no late spot check: the second statistic is the first) */
         CHECK(gateDriftLogStat(&d, &b, 1) == gateDriftLogStat(&d, &b, 0));
         for (s = 0; s < SCALES; s++) CHECK_EQ_INT(d.wrong[s], w);
 
-        /* ... or the first w, each reported the moment it is asked: the
-         * same statistic. */
-        gateDriftInit(&d);
-        for (j = 1; j <= n; j++) {
-            gateDriftAsk(&d);
-            if (j <= w) gateDriftWrong(&d, &b, j, INFINITY, INFINITY);
-        }
-        CHECK_NEAR(gateDriftLogStat(&d, &b, 0), cases[i].stat, 1e-13 * (1.0 + fabs(cases[i].stat)));
+        /* ... or the first w: the same statistic. */
+        gateDriftInit(&first_wrong);
+        driftCountMany(&first_wrong, &b, WRONG, w);
+        driftCountMany(&first_wrong, &b, RIGHT, n - w);
+        CHECK_NEAR(gateDriftLogStat(&first_wrong, &b, 0), cases[i].stat, tol);
 
-        /* ... or as lost answers: the same number, in the second statistic
-         * only. The first is that of a block without a disagreement. */
+        /* ... or the first w are late: the same number, in the second
+         * statistic only. The first is that of a block without a
+         * disagreement. */
         gateDriftInit(&d);
-        driftAskMany(&d, n);
-        for (j = 0; j < w; j++) gateDriftLost(&d, &b, n - j, INFINITY);
-        CHECK_NEAR(gateDriftLogStat(&d, &b, 1), cases[i].stat, 1e-13 * (1.0 + fabs(cases[i].stat)));
+        driftCountMany(&d, &b, LATE, w);
+        driftCountMany(&d, &b, RIGHT, n - w);
+        CHECK_NEAR(gateDriftLogStat(&d, &b, 1), cases[i].stat, tol);
         CHECK_NEAR(gateDriftLogStat(&d, &b, 0), refBlockStat((size_t)cases[i].a, n, 0), 1e-12);
         CHECK(gateDriftLogStat(&d, &b, 0) <= 0.0);
+        CHECK(d.errors == 0);
+        for (s = 0; s < SCALES; s++) CHECK(d.wrong[s] == 0 && d.late[s] == w);
+
+        /* Their answers arrive, the newest first, and disagree: now it is
+         * the first statistic too, and the detector is the one that
+         * counted them wrong, bit for bit. */
+        all_right = d;
+        for (j = w; j > 0; j--) gateDriftAnswer(&d, &b, j, 1, INFINITY, INFINITY);
+        CHECK_NEAR(gateDriftLogStat(&d, &b, 0), cases[i].stat, tol);
+        CHECK(memcmp(&d, &first_wrong, sizeof(d)) == 0);
+        /* Or they agree: the detector of n right spot checks. */
+        for (j = 1; j <= w; j++) gateDriftAnswer(&all_right, &b, j, 0, INFINITY, INFINITY);
+        gateDriftInit(&d);
+        driftCountMany(&d, &b, RIGHT, n);
+        CHECK(memcmp(&d, &all_right, sizeof(d)) == 0);
+        CHECK(gateDriftLogStat(&d, &b, 1) == gateDriftLogStat(&d, &b, 0));
     }
 }
 
-/* Detectors that hold more than one block: N spot checks are asked, then
- * some are reported as disagreements and some as lost (numbers first,
- * first + step, ...). Expected: the counters of the three open blocks and
- * the largest of their statistics, without and with the lost answers. */
+/* 1 if 'i' is one of the numbers first, first + step, ... ('count' of
+ * them). */
+static int driftInSeries(uint32_t i, const uint32_t *series) {
+    uint32_t first = series[0], step = series[1], count = series[2];
+
+    if (count == 0 || i < first) return 0;
+    if (step == 0) return i == first;
+    return (i - first) % step == 0 && (i - first) / step < count;
+}
+
+/* Detectors that hold more than one block: N spot checks are counted, some
+ * of them wrong and some late (numbers first, first + step, ...).
+ * Expected: the counters of the three open blocks and the largest of their
+ * statistics, without and with the late ones. */
 TEST(drift_statistic_across_blocks) {
     static const struct {
         int a;
-        uint32_t asked;
-        uint32_t wrong_at[3], lost_at[3];   /* first, step, count */
-        uint32_t wrong[SCALES], lost[SCALES];
-        double stat, with_lost;
+        uint32_t counted;
+        uint32_t wrong_at[3], late_at[3];   /* first, step, count */
+        uint32_t wrong[SCALES], late[SCALES];
+        double stat, with_late;
     } cases[] = {
         {A05, 10, {1, 1, 3}, {0, 0, 0}, {3, 3, 3}, {0, 0, 0},
          2.5136106555476902470e+0, 2.5136106555476902470e+0},
@@ -3576,8 +3859,8 @@ TEST(drift_statistic_across_blocks) {
          * block (log 3 = 1.0986), seven of 65 in the long ones (1.1524). */
         {A05, 65, {59, 1, 7}, {0, 0, 0}, {1, 7, 7}, {0, 0, 0},
          1.1523919583959086489e+0, 1.1523919583959086489e+0},
-        /* 38 late disagreements of the first block of 64, seen from spot
-         * check 100: the blocks of 512 and 4,096 are above log(1000). */
+        /* 38 disagreements of the first block of 64, seen from spot check
+         * 100: the blocks of 512 and 4,096 are above log(1000). */
         {A20, 100, {1, 1, 38}, {0, 0, 0}, {0, 38, 38}, {0, 0, 0},
          7.8102165901353213183e+0, 7.8102165901353213183e+0},
         {A02, 512, {1, 1, 26}, {0, 0, 0}, {0, 26, 26}, {0, 0, 0},
@@ -3609,62 +3892,79 @@ TEST(drift_statistic_across_blocks) {
         {A001, 4096, {4033, 1, 6}, {1, 512, 8}, {6, 6, 6}, {0, 1, 8},
          7.4675834278882887790e+0, 7.5134023265345878159e+0},
         {A20, 600, {400, 3, 60}, {2, 5, 30}, {1, 22, 60}, {0, 0, 30},
-         -4.4309259721944490609e+0, -4.4309259721944490609e+0}
+         -4.4309259721944490609e+0, -4.4309259721944490609e+0},
+        /* Late and wrong ones inside one open block of 64, and of 512. */
+        {A05, 4160, {4100, 8, 5}, {4097, 4, 12}, {5, 5, 5}, {12, 12, 12},
+         -3.8713827323840908946e-1, 1.4798827913880361238e+1},
+        {A02, 700, {520, 31, 5}, {513, 17, 9}, {1, 5, 5}, {1, 9, 9},
+         -9.8756366407400668897e-1, 7.8175101169629442649e+0}
     };
     size_t i;
     uint32_t j;
-    int order, s;
+    int way, s;
 
     for (i = 0; i < COUNTOF(cases); i++) {
-        const uint32_t *wa = cases[i].wrong_at, *la = cases[i].lost_at;
         gateDriftBets b;
+        gateDrift first;
 
         gateDriftBetsInit(&b, ref_drift[cases[i].a].alpha);
-        /* Disagreements first and upwards, or lost answers first and both
-         * downwards: the same detector. */
-        for (order = 0; order < 2; order++) {
+        gateDriftInit(&first);
+        /* Each spot check counted as what it is when its turn comes; or
+         * every disagreeing one counted late and answered before the next
+         * spot check is counted: the same detector, bit for bit. */
+        for (way = 0; way < 2; way++) {
             gateDrift d;
 
             gateDriftInit(&d);
-            driftAskMany(&d, cases[i].asked);
-            if (order == 0) {
-                for (j = 0; j < wa[2]; j++) gateDriftWrong(&d, &b, wa[0] + j * wa[1], INFINITY, INFINITY);
-                for (j = 0; j < la[2]; j++) gateDriftLost(&d, &b, la[0] + j * la[1], INFINITY);
-            } else {
-                for (j = la[2]; j-- > 0;) gateDriftLost(&d, &b, la[0] + j * la[1], INFINITY);
-                for (j = wa[2]; j-- > 0;) gateDriftWrong(&d, &b, wa[0] + j * wa[1], INFINITY, INFINITY);
+            for (j = 1; j <= cases[i].counted; j++) {
+                int wrong = driftInSeries(j, cases[i].wrong_at), late = driftInSeries(j, cases[i].late_at);
+
+                CHECK(!(wrong && late));
+                if (late || (wrong && way == 1)) {
+                    gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL);
+                    if (wrong) gateDriftAnswer(&d, &b, j, 1, INFINITY, INFINITY);
+                } else {
+                    gateDriftCount(&d, &b, wrong ? WRONG : RIGHT, INFINITY, INFINITY, NULL);
+                }
             }
-            CHECK_EQ_INT(d.asked, cases[i].asked);
-            CHECK_EQ_INT(d.errors, wa[2]);
+            CHECK_EQ_INT(d.counted, cases[i].counted);
+            CHECK_EQ_INT(d.errors, cases[i].wrong_at[2]);
             for (s = 0; s < SCALES; s++) {
                 CHECK_EQ_INT(d.wrong[s], cases[i].wrong[s]);
-                CHECK_EQ_INT(d.lost[s], cases[i].lost[s]);
+                CHECK_EQ_INT(d.late[s], cases[i].late[s]);
             }
             CHECK_NEAR(gateDriftLogStat(&d, &b, 0), cases[i].stat, 1e-12 * (1.0 + fabs(cases[i].stat)));
-            CHECK_NEAR(gateDriftLogStat(&d, &b, 1), cases[i].with_lost,
-                       1e-12 * (1.0 + fabs(cases[i].with_lost)));
+            CHECK_NEAR(gateDriftLogStat(&d, &b, 1), cases[i].with_late,
+                       1e-12 * (1.0 + fabs(cases[i].with_late)));
             CHECK(driftConsistent(&d));
+            if (way == 0) first = d;
+            else CHECK(memcmp(&d, &first, sizeof(d)) == 0);
         }
     }
 }
 
-/* A gate that is never wrong: nothing is ever reported, so nothing can
- * alarm, and the statistic of a block falls with every spot check. The
- * largest of the three is that of the block opened last: one right spot
- * check when a block of 64 has just begun, (18/19 + 16/19) / 2 = 17/19 at
- * alpha = 0.05, and 64 of them at its end. */
-TEST(drift_right_answers_only) {
-    gateDriftBets b;
-    gateDrift d;
+/* "A RIGHT count is not judged": it is never an alarm, whatever the
+ * detector holds, whatever the levels are, and even with increments that
+ * are not numbers. For a gate that is never wrong nothing can alarm, and
+ * the statistic of a block falls with every spot check. The largest of the
+ * three is that of the block opened last: one right spot check when a
+ * block of 64 has just begun, (18/19 + 16/19) / 2 = 17/19 at alpha = 0.05,
+ * and 64 of them at its end. */
+TEST(drift_right_counts_never_alarm) {
+    static const double levels[][2] = {{REF_LOG_ALARM, REF_LOG_LATE}, {0.0, 0.0}, {-INFINITY, -INFINITY},
+                                       {NAN, NAN}, {-1e300, NAN}, {NAN, INFINITY}};
+    gateDriftBets b, poisoned;
+    gateDrift d, before;
     double prev = 0.0;
-    int n, rising = 0, positive = 0, differ = 0;
+    size_t i;
+    int n, rising = 0, positive = 0, differ = 0, verdicts = 0;
 
     gateDriftBetsInit(&b, 0.05);
     gateDriftInit(&d);
     for (n = 1; n <= 9000; n++) {
         double stat;
 
-        gateDriftAsk(&d);
+        verdicts += gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, NULL) != QUIET;
         stat = gateDriftLogStat(&d, &b, 0);
         if (!(stat < 0.0)) positive++;
         if (n % 64 != 1 && !(stat < prev)) rising++;
@@ -3673,48 +3973,78 @@ TEST(drift_right_answers_only) {
         if (gateDriftLogStat(&d, &b, 1) != stat) differ++;
         prev = stat;
     }
+    CHECK_EQ_INT(verdicts, 0);
     CHECK_EQ_INT(positive, 0);  /* never above 1 */
     CHECK_EQ_INT(rising, 0);    /* lower with every spot check of a block */
-    CHECK_EQ_INT(differ, 0);    /* no lost answer: one statistic */
+    CHECK_EQ_INT(differ, 0);    /* no late spot check: one statistic */
     CHECK(driftIs(&d, 9000, 0, 0, 0, 0, 0, 0, 0));
+
+    /* A detector far beyond both levels (thirty disagreements and twenty
+     * late spot checks in a row; the gate would have stopped long ago): a
+     * right spot check still says nothing, and counts nothing but itself. */
+    gateDriftBetsInit(&poisoned, NAN);
+    gateDriftInit(&d);
+    driftCountMany(&d, &b, WRONG, 30);
+    driftCountMany(&d, &b, LATE, 20);
+    CHECK(gateDriftLogStat(&d, &b, 0) > REF_LOG_ALARM && gateDriftLogStat(&d, &b, 1) > REF_LOG_LATE);
+    for (i = 0; i < COUNTOF(levels); i++) {
+        before = d;
+        CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, levels[i][0], levels[i][1], NULL), QUIET);
+        CHECK_EQ_INT(gateDriftCount(&d, &poisoned, RIGHT, levels[i][0], levels[i][1], NULL), QUIET);
+        CHECK(driftIs(&d, before.counted + 2, 30, 30, 30, 30, 20, 20, 20));
+    }
+    /* ... while the next disagreement, and the next late one, do. */
+    before = d;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, REF_LOG_ALARM, REF_LOG_LATE, NULL), WORSE);
+    d = before;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, REF_LOG_ALARM, REF_LOG_LATE, NULL), UNCHECKED);
 }
 
 /* ------------------------------- The alarms ------------------------------ */
 
-/* A fresh detector; 'right' spot checks are asked and never reported (they
- * count as right); then every further spot check is reported the moment it
- * is asked, as a disagreement ('lost' 0) or as a lost answer ('lost' 1), at
- * the levels of the gate. Returns how many of those it takes until the
- * verdict is not QUIET (0 if 5000 are not enough); '*verdict' receives it. */
-static int driftRunLength(double alpha, uint32_t right, int lost, int *verdict) {
+/* A fresh detector; 'right' spot checks are counted right; then the
+ * pattern (a string of R, W and L: right, wrong, late) is counted again
+ * and again, at the levels of the gate. Returns how many spot checks of
+ * the pattern it takes until the verdict is not QUIET (0 if 6000 are not
+ * enough); '*verdict' receives it and '*end', unless NULL, the detector. */
+static int driftPatternLength(double alpha, uint32_t right, const char *pattern, int *verdict, gateDrift *end) {
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
+    size_t len = strlen(pattern);
     gateDriftBets b;
     gateDrift d;
-    int k;
+    int k, found = 0;
 
     gateDriftBetsInit(&b, alpha);
     gateDriftInit(&d);
-    driftAskMany(&d, right);
-    for (k = 1; k <= 5000; k++) {
-        uint64_t n = gateDriftAsk(&d);
-
-        *verdict = lost ? gateDriftLost(&d, &b, n, ll) : gateDriftWrong(&d, &b, n, la, ll);
-        if (*verdict != QUIET) return k;
+    *verdict = QUIET;
+    for (k = 0; k < (int)right; k++) {
+        if (gateDriftCount(&d, &b, RIGHT, la, ll, NULL) != QUIET) *verdict = -1;    /* cannot be */
     }
-    return 0;
+    for (k = 1; k <= 6000 && *verdict == QUIET; k++) {
+        char c = pattern[(size_t)(k - 1) % len];
+
+        *verdict = gateDriftCount(&d, &b, c == 'R' ? RIGHT : (c == 'W' ? WRONG : LATE), la, ll, NULL);
+        if (*verdict != QUIET) found = k;
+    }
+    if (end) *end = d;
+    return found;
 }
 
-/* The exact disagreement that raises the alarm, decided in exact rational
- * arithmetic. In every case the statistic that alarms is more than 0.009
- * (in log) above its level and the closest one before it more than 0.12
- * below: no count here is a matter of rounding.
+/* ... where every one of them is wrong, or late. */
+static int driftRunLength(double alpha, uint32_t right, int outcome, int *verdict) {
+    return driftPatternLength(alpha, right, outcome == LATE ? "L" : "W", verdict, NULL);
+}
+
+/* The exact spot check that raises the alarm, decided in exact rational
+ * arithmetic. The closest any decision of the two tables comes to its
+ * level is 0.009 (in log): no count here is a matter of rounding.
  *
  * FROM A FRESH BLOCK the statistic after k disagreements in a row is
  * (2^k + 4^k) / 2 whenever neither alternative is capped (alpha <= 1/7):
  * 528 after five, 2080 after six. At alpha = 0.2 it is (2^k + 3^k) / 2:
  * 396.5 after six, 1157.5 after seven. For the second statistic and its
  * level 10^9: (2^15 + 4^15) / 2 = 5.4e8 and (2^16 + 4^16) / 2 = 2.1e9, so
- * the sixteenth lost answer in a row; (2^19 + 3^19) / 2 = 5.8e8 and
+ * the sixteenth late spot check in a row; (2^19 + 3^19) / 2 = 5.8e8 and
  * (2^20 + 3^20) / 2 = 1.7e9, the twentieth, at alpha = 0.2.
  *
  * AFTER r RIGHT SPOT CHECKS IN THE SAME BLOCK it takes more, because there
@@ -3728,7 +4058,7 @@ static int driftRunLength(double alpha, uint32_t right, int lost, int *verdict) 
  *
  * THE LONGER BLOCKS. r >= 64: the block of 64 holds r mod 64 right spot
  * checks, the longer ones all r, so the short block decides (448, 512 and
- * 4096 are fresh starts; 511 and 4095 are "63"). For lost answers the
+ * 4096 are fresh starts; 511 and 4095 are "63"). For late spot checks the
  * longer blocks do decide some cases: after 50 right ones at alpha = 0.05
  * the 14 left in the block of 64 are not enough, the next block would need
  * its 16 (30 in all), but the block of 512 is at 4^22 (16/19)^50 / 2 =
@@ -3742,7 +4072,7 @@ TEST(drift_alarm_counts) {
         {6, 6, 8, 7, 6, 8, 6, 8, 7, 6, 8, 7, 7, 6},
         {6, 6, 7, 7, 6, 7, 6, 7, 7, 6, 7, 7, 7, 6}
     };
-    static const int lost_run[COUNTOF(alphas)][COUNTOF(right)] = {
+    static const int late_run[COUNTOF(alphas)][COUNTOF(right)] = {
         {20, 26, 34, 21, 20, 48, 20, 32, 21, 20, 44, 52, 21, 20},
         {16, 17, 22, 17, 16, 20, 16, 28, 17, 16, 21, 20, 17, 16},
         {16, 16, 18, 17, 16, 18, 16, 28, 17, 16, 18, 17, 17, 16},
@@ -3753,75 +4083,205 @@ TEST(drift_alarm_counts) {
 
     for (a = 0; a < COUNTOF(alphas); a++) {
         for (r = 0; r < COUNTOF(right); r++) {
-            CHECK_EQ_INT(driftRunLength(alphas[a], right[r], 0, &verdict), wrong_run[a][r]);
+            CHECK_EQ_INT(driftRunLength(alphas[a], right[r], WRONG, &verdict), wrong_run[a][r]);
             CHECK_EQ_INT(verdict, WORSE);
-            CHECK_EQ_INT(driftRunLength(alphas[a], right[r], 1, &verdict), lost_run[a][r]);
+            CHECK_EQ_INT(driftRunLength(alphas[a], right[r], LATE, &verdict), late_run[a][r]);
             CHECK_EQ_INT(verdict, UNCHECKED);
         }
     }
 
     /* Capped alternatives. alpha = 0.3: factors 2 and 13/6, their average
-     * is 782 after nine disagreements and 1652 after ten; 28 lost answers.
+     * is 782 after nine disagreements and 1652 after ten; 28 late ones.
      * alpha = 0.6: both factors are 4/3, and (4/3)^24 = 996.6 while
      * (4/3)^25 = 1328.8; (4/3)^72 = 9.9e8 and (4/3)^73 = 1.3e9: more than
      * a block of 64 holds, so the alarm comes from the block of 512.
      * alpha = 0.5: (3/2)^17 = 985 and (3/2)^18 = 1478. */
-    CHECK_EQ_INT(driftRunLength(0.3, 0, 0, &verdict), 10);
-    CHECK_EQ_INT(driftRunLength(0.3, 0, 1, &verdict), 28);
-    CHECK_EQ_INT(driftRunLength(0.6, 0, 0, &verdict), 25);
-    CHECK_EQ_INT(driftRunLength(0.6, 0, 1, &verdict), 73);
-    CHECK_EQ_INT(driftRunLength(0.5, 0, 0, &verdict), 18);
-    CHECK_EQ_INT(driftRunLength(0.5, 0, 1, &verdict), 52);
-    CHECK_EQ_INT(driftRunLength(0.1, 0, 0, &verdict), 6);
+    CHECK_EQ_INT(driftRunLength(0.3, 0, WRONG, &verdict), 10);
+    CHECK_EQ_INT(driftRunLength(0.3, 0, LATE, &verdict), 28);
+    CHECK_EQ_INT(driftRunLength(0.6, 0, WRONG, &verdict), 25);
+    CHECK_EQ_INT(driftRunLength(0.6, 0, LATE, &verdict), 73);
+    CHECK_EQ_INT(driftRunLength(0.5, 0, WRONG, &verdict), 18);
+    CHECK_EQ_INT(driftRunLength(0.5, 0, LATE, &verdict), 52);
+    CHECK_EQ_INT(driftRunLength(0.1, 0, WRONG, &verdict), 6);
+    CHECK_EQ_INT(driftRunLength(0.1, 0, LATE, &verdict), 16);
+    /* 1/7, the largest alpha without a cap: still the sixth and the
+     * sixteenth ("16 at ALPHA up to 1/7"). */
+    CHECK_EQ_INT(driftRunLength(1.0 / 7.0, 0, WRONG, &verdict), 6);
+    CHECK_EQ_INT(driftRunLength(1.0 / 7.0, 0, LATE, &verdict), 16);
     /* alpha = 0.9: the factor is 19/18 and (19/18)^127 = 959, (19/18)^128
      * = 1012. No block of 64 can do that: the alarm is the block of 512's. */
-    CHECK_EQ_INT(driftRunLength(0.9, 0, 0, &verdict), 128);
+    CHECK_EQ_INT(driftRunLength(0.9, 0, WRONG, &verdict), 128);
     CHECK_EQ_INT(verdict, WORSE);
-    CHECK_EQ_INT(driftRunLength(0.9, 0, 1, &verdict), 384);
+    CHECK_EQ_INT(driftRunLength(0.9, 0, LATE, &verdict), 384);
     CHECK_EQ_INT(verdict, UNCHECKED);
 
     /* The far end of the range. At alpha = 0.99 the factor is 199/198: the
      * 1372nd disagreement in a row raises WORSE (it clears log(1000) by
      * 0.004, the one before misses it by 0.0009), while a whole block of
-     * 4,096 lost answers is a statistic of e^20.63 = 9.1e8, short of 10^9:
-     * no UNCHECKED, whatever is lost. At alpha = 0.999 a block of 4,096
-     * disagreements is a statistic of e^2.05 = 7.8: the detector cannot
-     * say WORSE at all. (No block of 4,096 can reach 1000 for an alpha
-     * above 0.9966, nor 10^9 above 0.9899.) */
-    CHECK_EQ_INT(driftRunLength(0.99, 0, 0, &verdict), 1372);
+     * 4,096 late spot checks is a statistic of e^20.63 = 9.1e8, short of
+     * 10^9: no UNCHECKED, however many are late. At alpha = 0.999 a block
+     * of 4,096 disagreements is a statistic of e^2.05 = 7.8: the detector
+     * cannot say WORSE at all. (No block of 4,096 can reach 1000 for an
+     * alpha above 0.9966, nor 10^9 above 0.9899.) */
+    CHECK_EQ_INT(driftRunLength(0.99, 0, WRONG, &verdict), 1372);
     CHECK_EQ_INT(verdict, WORSE);
-    CHECK_EQ_INT(driftRunLength(0.99, 0, 1, &verdict), 0);
-    CHECK_EQ_INT(driftRunLength(0.999, 0, 0, &verdict), 0);
-    CHECK_EQ_INT(driftRunLength(0.999, 0, 1, &verdict), 0);
+    CHECK_EQ_INT(driftRunLength(0.99, 0, LATE, &verdict), 0);
+    CHECK_EQ_INT(verdict, QUIET);
+    CHECK_EQ_INT(driftRunLength(0.999, 0, WRONG, &verdict), 0);
+    CHECK_EQ_INT(driftRunLength(0.999, 0, LATE, &verdict), 0);
 }
 
-/* The alarm boundary of a block, measured through the detector for every
- * n up to 4,096: boundary[n] is the smallest number of answers counted
- * against the gate, among the n spot checks asked in a block, at which the
- * verdict is 'alarm' (0 if even n of n are not enough). One detector walks
- * n upwards and always holds one answer less than the boundary; the next
- * answer is tried on a copy. The answers are those of spot checks 1, 2, 3,
- * ..., so from n = 65 on they come after their block of 64 has ended and
- * from n = 513 on after their block of 512 has: what is measured is the
- * block of 64 up to n = 64, the block of 512 up to 512 and the block of
- * 4,096 beyond. Returns the number of steps that broke the rule "one more
- * spot check asked moves the boundary by 0 or 1". */
-static int driftMeasureBoundary(const gateDriftBets *b, int lost, double la, double ll,
-                                uint32_t *boundary) {
-    const int alarm = lost ? UNCHECKED : WORSE;
-    gateDrift d, probe;
-    uint32_t n, held = 0;   /* answers reported to 'd' */
-    int broken = 0;
+/* Late spot checks mixed with disagreements, and both among right ones:
+ * patterns that repeat, after r right spot checks. The first statistic
+ * takes a late one for right, the second for wrong, and WORSE wins when
+ * both are at their levels with the same spot check.
+ *
+ * alpha = 0.05, a late one and a disagreement in turn, from a fresh block:
+ * after 12 spot checks the first statistic is 2^6 (18/19)^6 + 4^6 (16/19)^6
+ * over 2 = 753; the 13th is late (the second statistic is (2^13 + 4^13) / 2
+ * = 3.4e7); the 14th is the seventh disagreement: 2504, WORSE. With two
+ * late ones for every disagreement the second statistic gets to 10^9
+ * first, with the 16th spot check, whoever that is: late, or (alpha = 0.02,
+ * the disagreement first) the sixth disagreement, which is WORSE as well
+ * (1115), and WORSE it is.
+ *
+ * STEADY TRAFFIC. "2 of 5 wrong" at alpha = 0.2 is twice the target: the
+ * 30th disagreement is the alarm when the two come last in every five (75
+ * spot checks), the 26th when they come first (62). "Every tenth late" at
+ * alpha = 0.05 leaves the short blocks far from 10^9 (two late ones in a
+ * block of 64) and stops the gate through the block of 4,096, with the
+ * 104th late spot check, the 1,040th in all; every twentieth never does,
+ * which is why a gate needs the answers of clearly more than 1 - alpha of
+ * its spot checks, and no more than that. A fixed pattern at 1.25 times
+ * the target is not noticed either (every fourth wrong at alpha = 0.2):
+ * the alternatives are 2 and 4 times the target, and the first of them
+ * gains from a stream only above 1.47 times. */
+TEST(drift_alarm_counts_mixed) {
+    static const struct {
+        double alpha;
+        uint32_t right;
+        const char *pattern;
+        int k, verdict;
+    } cases[] = {
+        {0.05, 0, "LW", 14, WORSE},        {0.05, 0, "WL", 13, WORSE},         {0.05, 0, "LLW", 16, UNCHECKED},
+        {0.05, 0, "WLL", 16, UNCHECKED},   {0.05, 0, "LLLW", 16, UNCHECKED},   {0.05, 0, "LR", 35, UNCHECKED},
+        {0.05, 0, "LRW", 24, WORSE},       {0.05, 0, "RRWL", 35, WORSE},
+        {0.05, 0, "LLLLLLLLLLLLLLLW", 16, UNCHECKED},
+        {0.05, 10, "LW", 16, WORSE},       {0.05, 10, "WL", 15, WORSE},        {0.05, 10, "LLW", 17, UNCHECKED},
+        {0.05, 10, "LR", 37, UNCHECKED},   {0.05, 10, "LRW", 27, WORSE},       {0.05, 10, "RRWL", 40, UNCHECKED},
+        {0.05, 50, "LW", 22, UNCHECKED},   {0.05, 50, "WL", 22, UNCHECKED},    {0.05, 50, "LR", 49, UNCHECKED},
+        {0.05, 50, "LRW", 33, WORSE},      {0.05, 50, "RRWL", 47, WORSE},
+        {0.05, 64, "LW", 14, WORSE},       {0.05, 64, "RRWL", 35, WORSE},
+        {0.05, 100, "LW", 20, UNCHECKED},  {0.05, 100, "LR", 63, UNCHECKED},   {0.05, 100, "LRW", 45, UNCHECKED},
+        {0.05, 100, "RRWL", 63, WORSE},
+        {0.2, 0, "LW", 20, UNCHECKED},     {0.2, 0, "WL", 20, UNCHECKED},      {0.2, 0, "LR", 99, UNCHECKED},
+        {0.2, 0, "LRW", 43, UNCHECKED},    {0.2, 0, "RRWL", 104, UNCHECKED},   {0.2, 10, "LW", 26, UNCHECKED},
+        {0.2, 50, "LRW", 55, UNCHECKED},   {0.2, 100, "LRW", 72, UNCHECKED},
+        {0.02, 0, "LW", 12, WORSE},        {0.02, 0, "WL", 11, WORSE},         {0.02, 0, "LLW", 16, UNCHECKED},
+        {0.02, 0, "WLL", 16, WORSE},       {0.02, 0, "LR", 33, UNCHECKED},     {0.02, 0, "LRW", 21, WORSE},
+        {0.02, 0, "RRWL", 27, WORSE},      {0.02, 50, "LW", 18, WORSE},        {0.02, 50, "LLW", 18, UNCHECKED},
+        {0.02, 100, "RRWL", 44, UNCHECKED},
+        {0.01, 0, "LW", 12, WORSE},        {0.01, 0, "WLL", 16, WORSE},        {0.01, 0, "LR", 31, UNCHECKED},
+        {0.01, 0, "RRWL", 23, WORSE},      {0.01, 50, "LLW", 17, UNCHECKED},   {0.01, 100, "LR", 37, UNCHECKED},
+        /* Steady traffic: disagreements among right ones ... */
+        {0.2, 0, "WWRRR", 62, WORSE},      {0.2, 0, "WRWRR", 68, WORSE},       {0.2, 0, "RRWRW", 75, WORSE},
+        {0.2, 0, "RRRWW", 75, WORSE},      {0.05, 0, "WWRRR", 16, WORSE},      {0.05, 0, "RRRWW", 19, WORSE},
+        {0.05, 0, "RRRRW", 55, WORSE},     {0.05, 0, "RRRRRRRW", 200, WORSE},  {0.05, 0, "RRRRRRRRRW", 370, WORSE},
+        {0.02, 0, "RRRRRRRRRW", 100, WORSE}, {0.02, 0, "RRRRRRRRRRRRRRRRRRRW", 520, WORSE},
+        {0.2, 0, "RRW", 195, WORSE},       {0.2, 0, "RRRW", 0, QUIET},
+        /* ... and late ones among right ones. */
+        {0.05, 0, "RRRRRRRRRL", 1040, UNCHECKED}, {0.05, 0, "RRRRL", 155, UNCHECKED},
+        {0.05, 0, "RRRLL", 50, UNCHECKED}, {0.2, 0, "RRRLL", 205, UNCHECKED},  {0.02, 0, "RRRRRRRRRL", 270, UNCHECKED},
+        {0.05, 0, "RRRRRRRRRRRRRRRRRRRL", 0, QUIET}, {0.2, 0, "RRRRL", 0, QUIET}
+    };
+    gateDrift end;
+    size_t i;
+    int verdict;
+
+    for (i = 0; i < COUNTOF(cases); i++) {
+        int k = driftPatternLength(cases[i].alpha, cases[i].right, cases[i].pattern, &verdict, &end);
+
+        if (k != cases[i].k || verdict != cases[i].verdict)
+            printf("  alpha %g, %u right, then \"%s\":\n", cases[i].alpha, cases[i].right, cases[i].pattern);
+        CHECK_EQ_INT(k, cases[i].k);
+        CHECK_EQ_INT(verdict, cases[i].verdict);
+        CHECK(driftConsistent(&end));
+    }
+    /* The detectors of three of them, at the alarm. */
+    CHECK_EQ_INT(driftPatternLength(0.2, 0, "RRRWW", &verdict, &end), 75);
+    CHECK(driftIs(&end, 75, 30, 5, 30, 30, 0, 0, 0));       /* the 30th disagreement */
+    CHECK_EQ_INT(driftPatternLength(0.05, 0, "RRRRRRRRRL", &verdict, &end), 1040);
+    CHECK(driftIs(&end, 1040, 0, 0, 0, 0, 2, 2, 104));      /* the block of 4,096 */
+    CHECK_EQ_INT(driftPatternLength(0.05, 0, "RRRRRRRRRW", &verdict, &end), 370);
+    CHECK(driftIs(&end, 370, 37, 5, 37, 37, 0, 0, 0));      /* the block of 512 */
+}
+
+/* The alarm boundary of a block, measured through the detector for every n
+ * up to 4,096: boundary[n] is the smallest number of spot checks counted
+ * against the gate, among the n counted in a block, at which the verdict
+ * is the alarm (0 if even n of n are not enough): disagreements and WORSE
+ * ('outcome' WRONG), or late ones and UNCHECKED ('outcome' LATE). The
+ * detector that is asked holds the oldest spot checks of the block against
+ * the gate, right ones after them, and the one counted last, which is the
+ * one that is judged, against it again. So from n = 65 on all but that
+ * last one are in a block of 64 that has ended, and from n = 513 on in a
+ * block of 512 that has: what is measured is the block of 64 up to n = 64,
+ * the block of 512 up to 512 and the block of 4,096 beyond. Returns the
+ * number of steps that broke the rule "one more spot check counted moves
+ * the boundary by 0 or 1". */
+static int driftMeasureBoundary(const gateDriftBets *b, int outcome, double la, double ll, uint32_t *boundary) {
+    const int alarm = outcome == LATE ? UNCHECKED : WORSE;
+    gateDrift d, probe;     /* d: 'held' against the gate, then right ones: n - 1 in all */
+    uint32_t n, held = 0;
+    int broken = 0, v;
 
     gateDriftInit(&d);
     boundary[0] = 0;
     for (n = 1; n <= 4096; n++) {
-        int v;
-
-        gateDriftAsk(&d);
         probe = d;
-        v = lost ? gateDriftLost(&probe, b, held + 1, ll) : gateDriftWrong(&probe, b, held + 1, la, ll);
+        v = gateDriftCount(&probe, b, outcome, la, ll, NULL);   /* held + 1 of n */
         if (v == alarm) {
+            boundary[n] = held + 1;
+            gateDriftCount(&d, b, RIGHT, la, ll, NULL);
+            continue;
+        }
+        if (v != QUIET) broken++;
+        /* Not enough: one more of the oldest is against the gate. */
+        held++;
+        gateDriftInit(&d);
+        driftCountMany(&d, b, outcome, held);
+        driftCountMany(&d, b, RIGHT, n - held);
+        if (held == n) {
+            boundary[n] = 0;    /* every one of them, and still quiet */
+            continue;
+        }
+        gateDriftInit(&probe);
+        driftCountMany(&probe, b, outcome, held);
+        driftCountMany(&probe, b, RIGHT, n - held - 1);
+        if (gateDriftCount(&probe, b, outcome, la, ll, NULL) != alarm) broken++;    /* held + 1 of n */
+        boundary[n] = held + 1;
+    }
+    return broken;
+}
+
+/* The same boundary for WORSE, through late answers: every spot check is
+ * counted late, and the answers arrive afterwards, the oldest first, and
+ * disagree. One detector walks n upwards and always holds one disagreeing
+ * answer less than the boundary; the next answer is tried on a copy. Here
+ * the answers of the oldest spot checks arrive after their block of 64 (of
+ * 512) has ended, and count in the longer blocks only. */
+static int driftMeasureBoundaryByAnswers(const gateDriftBets *b, double la, uint32_t *boundary) {
+    gateDrift d, probe;
+    uint32_t n, held = 0;   /* answers given to 'd' */
+    int broken = 0, v;
+
+    gateDriftInit(&d);
+    boundary[0] = 0;
+    for (n = 1; n <= 4096; n++) {
+        gateDriftCount(&d, b, LATE, INFINITY, INFINITY, NULL);
+        probe = d;
+        v = gateDriftAnswer(&probe, b, held + 1, 1, la, INFINITY);
+        if (v == WORSE) {
             boundary[n] = held + 1;
             continue;
         }
@@ -3829,21 +4289,20 @@ static int driftMeasureBoundary(const gateDriftBets *b, int lost, double la, dou
         d = probe;
         held++;
         if (held == n) {
-            boundary[n] = 0;    /* every one of them, and still quiet */
+            boundary[n] = 0;
             continue;
         }
         probe = d;
-        v = lost ? gateDriftLost(&probe, b, held + 1, ll) : gateDriftWrong(&probe, b, held + 1, la, ll);
-        if (v != alarm) broken++;
+        if (gateDriftAnswer(&probe, b, held + 1, 1, la, INFINITY) != WORSE) broken++;
         boundary[n] = held + 1;
     }
     return broken;
 }
 
 /* Probability that a block of 'len' spot checks raises the alarm when each
- * answer disagrees with probability p and is reported at once: forward
- * recursion over the number of disagreements of the blocks that have not
- * alarmed yet. */
+ * of them disagrees with probability p and is counted with its answer:
+ * forward recursion over the number of disagreements of the blocks that
+ * have not alarmed yet. */
 static double driftBlockAlarmProbability(const uint32_t *boundary, uint32_t len, double p) {
     static double alive[4098];
     double absorbed = 0.0;
@@ -3856,7 +4315,7 @@ static double driftBlockAlarmProbability(const uint32_t *boundary, uint32_t len,
         alive[0] *= 1.0 - p;
         top++;
         /* The states at or above the boundary got there by a disagreement
-         * (the boundary never falls as n grows): that report alarmed. */
+         * (the boundary never falls as n grows): that count alarmed. */
         while (boundary[n] != 0 && top >= boundary[n]) {
             absorbed += alive[top];
             alive[top] = 0.0;
@@ -3872,20 +4331,20 @@ static double driftBlockAlarmProbability(const uint32_t *boundary, uint32_t len,
  * any decision of the reference comes to its level is 4e-6 (in log).
  *
  * 'at_alpha' and 'at_twice' are the probabilities that a block of 64, of
- * 512, of 4,096 raises WORSE when the answers arrive in order and disagree
- * with probability alpha, and 2 alpha (exact recursion, 34 digits). At
- * alpha this is the false alarm probability the header bounds by
- * 1 / GATE_DRIFT_ALARM for every block: the true values are between 4e-6
- * and 7.2e-4. At 2 alpha it is the power of one block: a block of 64 almost
- * never notices a doubled error rate at a small alpha (0.03% at 0.01), a
- * block of 4,096 nearly always does (95% to 100%). */
+ * 512, of 4,096 raises WORSE when every spot check is counted with its
+ * answer and disagrees with probability alpha, and 2 alpha (exact
+ * recursion, 34 digits). At alpha this is the false alarm probability the
+ * header bounds by 1 / GATE_DRIFT_ALARM for every block: the true values
+ * are between 4e-6 and 7.2e-4. At 2 alpha it is the power of one block: a
+ * block of 64 almost never notices a doubled error rate at a small alpha
+ * (0.03% at 0.01), a block of 4,096 nearly always does (95% to 100%). */
 TEST(drift_alarm_boundary) {
     static const uint32_t at[] = {1, 5, 6, 7, 8, 16, 17, 20, 21, 32, 50, 63, 64, 65, 100, 128, 256,
                                   511, 512, 513, 1000, 1024, 2048, 4000, 4095, 4096};
     static const struct {
         double alpha;
         uint32_t worse[COUNTOF(at)], worse_sum[SCALES];
-        uint32_t lost[COUNTOF(at)], lost_sum[SCALES];
+        uint32_t late[COUNTOF(at)], late_sum[SCALES];
         double at_alpha[SCALES], at_twice[SCALES];
     } cases[] = {
         {0.2,
@@ -3917,7 +4376,7 @@ TEST(drift_alarm_boundary) {
          {4.1034413371159982206e-6, 3.0527549143383291616e-4, 6.9202686253260301465e-4},
          {3.0493198840947744356e-4, 7.0177644003156462776e-2, 9.4683331824027809359e-1}}
     };
-    static uint32_t worse[4097], lost[4097];
+    static uint32_t worse[4097], late[4097], answered[4097];
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     size_t i, k;
     uint32_t n;
@@ -3929,28 +4388,34 @@ TEST(drift_alarm_boundary) {
         gateDriftBets b;
 
         gateDriftBetsInit(&b, cases[i].alpha);
-        CHECK_EQ_INT(driftMeasureBoundary(&b, 0, la, ll, worse), 0);
-        CHECK_EQ_INT(driftMeasureBoundary(&b, 1, la, ll, lost), 0);
+        CHECK_EQ_INT(driftMeasureBoundary(&b, WRONG, la, ll, worse), 0);
+        CHECK_EQ_INT(driftMeasureBoundary(&b, LATE, la, ll, late), 0);
         for (k = 0; k < COUNTOF(at); k++) {
             CHECK_EQ_INT(worse[at[k]], cases[i].worse[k]);
-            CHECK_EQ_INT(lost[at[k]], cases[i].lost[k]);
+            CHECK_EQ_INT(late[at[k]], cases[i].late[k]);
         }
         for (n = 1, s = 0; n <= 4096; n++) {
             sum_w += worse[n];
-            sum_l += lost[n];
+            sum_l += late[n];
             if (n == gateDriftBlocks[s]) {
                 CHECK_EQ_INT(sum_w, cases[i].worse_sum[s]);
-                CHECK_EQ_INT(sum_l, cases[i].lost_sum[s]);
+                CHECK_EQ_INT(sum_l, cases[i].late_sum[s]);
                 s++;
             }
             /* One more right spot check never makes the alarm easier, and
              * 10^9 is never reached before 1000. */
             if (n > 1 && worse[n - 1] != 0 && worse[n] < worse[n - 1]) falls++;
-            if (lost[n] != 0 && !(worse[n] != 0 && worse[n] < lost[n])) below++;
+            if (late[n] != 0 && !(worse[n] != 0 && worse[n] < late[n])) below++;
         }
         CHECK_EQ_INT(s, SCALES);
         CHECK_EQ_INT(falls, 0);
         CHECK_EQ_INT(below, 0);
+
+        /* A disagreement that is known from a late answer counts like one
+         * that was counted in its turn: the same boundary, entry by
+         * entry. */
+        CHECK_EQ_INT(driftMeasureBoundaryByAnswers(&b, la, answered), 0);
+        CHECK(memcmp(answered, worse, sizeof(worse)) == 0);
 
         for (s = 0; s < SCALES; s++) {
             double h0 = driftBlockAlarmProbability(worse, gateDriftBlocks[s], cases[i].alpha);
@@ -3962,27 +4427,29 @@ TEST(drift_alarm_boundary) {
              * 1/A", and it does not get worse for a better gate. */
             CHECK(h0 <= 1.0 / GATE_DRIFT_ALARM);
             CHECK(driftBlockAlarmProbability(worse, gateDriftBlocks[s], 0.5 * cases[i].alpha) < h0);
-            /* The same block with answers lost instead of wrong reaches
+            /* The same block with its disagreements late instead reaches
              * 10^9 a million times less often than that bound. */
-            CHECK(driftBlockAlarmProbability(lost, gateDriftBlocks[s], cases[i].alpha) <=
+            CHECK(driftBlockAlarmProbability(late, gateDriftBlocks[s], cases[i].alpha) <=
                   1.0 / GATE_LOST_ALARM);
         }
     }
 }
 
 /* Every block of every length follows the same boundary, not only the first
- * one. Spot checks 1 .. skip are asked and never reported, the next 'n' are
- * asked, and then the answers of those n arrive one by one, the oldest
- * first. With skip a multiple of 64 (512, 4096) the n are alone in a block
- * of 64 (512, 4096) while every longer block also holds the skipped right
- * ones and is further from its level; and where n is more than 64 (512)
- * the oldest of them are in blocks of 64 (512) that have ended, so that
- * only the longer block counts them. */
+ * one. Spot checks 1 .. skip are right, and of the next 'n' the oldest k - 1
+ * and the last one are wrong (or late): the smallest k at which that last
+ * one raises the alarm is boundary[n]. With skip a multiple of 64 (512,
+ * 4096) the n are alone in a block of 64 (512, 4096) while every longer
+ * block also holds the skipped right ones and is further from its level;
+ * and where n is more than 64 (512) the oldest of them are in blocks of 64
+ * (512) that have ended, so that only the longer block counts them. For
+ * WORSE the same once more through late answers: all n are counted late
+ * and their answers arrive, wrong, the oldest first. */
 TEST(drift_alarm_boundary_in_later_blocks) {
     static const struct {
         double alpha;
         uint64_t skip;
-        uint32_t n, worse, lost;    /* boundary[n] of the table above */
+        uint32_t n, worse, late;    /* boundary[n] of the table above */
     } cases[] = {
         /* A block of 64. Six of six raise WORSE; nothing six spot checks
          * can do reaches 10^9. */
@@ -3999,150 +4466,215 @@ TEST(drift_alarm_boundary_in_later_blocks) {
     };
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     size_t i;
-    int lost;
+    int late;
 
     for (i = 0; i < COUNTOF(cases); i++) {
         gateDriftBets b;
+        gateDrift skipped, d;
+        uint32_t k, at = 0;
 
         gateDriftBetsInit(&b, cases[i].alpha);
-        for (lost = 0; lost < 2; lost++) {
-            uint32_t expected = lost ? cases[i].lost : cases[i].worse, k, at = 0;
-            gateDrift d;
+        gateDriftInit(&skipped);
+        driftCountMany(&skipped, &b, RIGHT, cases[i].skip);
+        for (late = 0; late < 2; late++) {
+            int outcome = late ? LATE : WRONG;
+            uint32_t expected = late ? cases[i].late : cases[i].worse;
 
-            gateDriftInit(&d);
-            driftAskMany(&d, cases[i].skip + cases[i].n);
+            at = 0;
             for (k = 1; k <= cases[i].n && at == 0; k++) {
-                uint64_t number = cases[i].skip + k;
-                int v = lost ? gateDriftLost(&d, &b, number, ll) : gateDriftWrong(&d, &b, number, la, ll);
+                int v;
 
+                d = skipped;
+                driftCountMany(&d, &b, outcome, k - 1);
+                driftCountMany(&d, &b, RIGHT, cases[i].n - k);
+                v = gateDriftCount(&d, &b, outcome, la, ll, NULL);
                 if (v != QUIET) {
                     at = k;
-                    CHECK_EQ_INT(v, lost ? UNCHECKED : WORSE);
+                    CHECK_EQ_INT(v, late ? UNCHECKED : WORSE);
                 }
+                CHECK(driftConsistent(&d));
             }
             CHECK_EQ_INT(at, expected);
-            CHECK(driftConsistent(&d));
         }
+        /* Through late answers. (The second level is out of reach here:
+         * n late spot checks are far beyond it.) */
+        d = skipped;
+        driftCountMany(&d, &b, LATE, cases[i].n);
+        at = 0;
+        for (k = 1; k <= cases[i].n && at == 0; k++) {
+            int v = gateDriftAnswer(&d, &b, cases[i].skip + k, 1, la, INFINITY);
+
+            if (v != QUIET) {
+                at = k;
+                CHECK_EQ_INT(v, WORSE);
+            }
+        }
+        CHECK_EQ_INT(at, cases[i].worse);
+        CHECK(driftConsistent(&d));
     }
 }
 
 /* "Reached" means >=: a level equal to the statistic fires, one ulp above
- * it does not. For both statistics. */
+ * it does not. For both statistics, for a count and for an answer. */
 TEST(drift_alarm_level_is_inclusive) {
     gateDriftBets b;
-    gateDrift start, d;
+    gateDrift eight, nine, d;
     double stat;
 
     gateDriftBetsInit(&b, 0.05);
-    gateDriftInit(&start);
-    driftAskMany(&start, 9);
-    gateDriftWrong(&start, &b, 2, INFINITY, INFINITY);
-    gateDriftLost(&start, &b, 5, INFINITY);
+    /* Eight spot checks: the second is wrong, the fifth late. */
+    gateDriftInit(&eight);
+    driftCountMany(&eight, &b, RIGHT, 1);
+    driftCountMany(&eight, &b, WRONG, 1);
+    driftCountMany(&eight, &b, RIGHT, 2);
+    driftCountMany(&eight, &b, LATE, 1);
+    driftCountMany(&eight, &b, RIGHT, 3);
 
     /* The first statistic after one more disagreement: 2 of 9. */
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, INFINITY, INFINITY), QUIET);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL), QUIET);
     stat = gateDriftLogStat(&d, &b, 0);
-    CHECK_NEAR(stat, refBlockStat(A05, 9, 2), 1e-13);
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, stat, INFINITY), WORSE);
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, nextafter(stat, INFINITY), INFINITY), QUIET);
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, nextafter(stat, -INFINITY), INFINITY), WORSE);
+    CHECK_NEAR(stat, 1.3276763987029708809e+0, 1e-13);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, stat, INFINITY, NULL), WORSE);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, nextafter(stat, INFINITY), INFINITY, NULL), QUIET);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, nextafter(stat, -INFINITY), INFINITY, NULL), WORSE);
 
     /* The second after that disagreement: 3 of 9 ... */
-    d = start;
-    gateDriftWrong(&d, &b, 7, INFINITY, INFINITY);
+    d = eight;
+    gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL);
     stat = gateDriftLogStat(&d, &b, 1);
-    CHECK_NEAR(stat, refBlockStat(A05, 9, 3), 1e-13);
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, INFINITY, stat), UNCHECKED);
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, INFINITY, nextafter(stat, INFINITY)), QUIET);
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, INFINITY, nextafter(stat, -INFINITY)), UNCHECKED);
-    /* ... and after one more lost answer instead: the same 3 of 9. */
-    d = start;
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 7, stat), UNCHECKED);
-    d = start;
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 7, nextafter(stat, INFINITY)), QUIET);
-    d = start;
-    CHECK_EQ_INT(gateDriftLost(&d, &b, 7, nextafter(stat, -INFINITY)), UNCHECKED);
+    CHECK_NEAR(stat, 2.6605028494928862081e+0, 1e-13);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, stat, NULL), UNCHECKED);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, nextafter(stat, INFINITY), NULL), QUIET);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, nextafter(stat, -INFINITY), NULL), UNCHECKED);
+    /* ... and after one more late spot check instead: the same 3 of 9. */
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, stat, NULL), UNCHECKED);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, nextafter(stat, INFINITY), NULL), QUIET);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, nextafter(stat, -INFINITY), NULL), UNCHECKED);
+
+    /* An answer. The ninth spot check is right, and then the fifth turns
+     * out wrong: 2 of 9 again, in both statistics now. */
+    nine = eight;
+    gateDriftCount(&nine, &b, RIGHT, INFINITY, INFINITY, NULL);
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, INFINITY, INFINITY), QUIET);
+    stat = gateDriftLogStat(&d, &b, 0);
+    CHECK_NEAR(stat, 1.3276763987029708809e+0, 1e-13);
+    CHECK(gateDriftLogStat(&d, &b, 1) == stat);
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, stat, INFINITY), WORSE);
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, nextafter(stat, INFINITY), INFINITY), QUIET);
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, nextafter(stat, -INFINITY), INFINITY), WORSE);
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, INFINITY, stat), UNCHECKED);
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, INFINITY, nextafter(stat, INFINITY)), QUIET);
+    /* If it turns out right nothing is compared with anything. */
+    d = nine;
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 0, -INFINITY, -INFINITY), QUIET);
 
     /* The alarm is a level, not a latch held by the detector: the same
      * state is quiet again at a higher level, and it alarms again on the
      * next disagreement of the block at the lower one. */
-    d = start;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 7, 0.5, INFINITY), WORSE);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 8, log(1000.0), INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 9, 0.5, INFINITY), WORSE);
+    d = eight;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, 0.5, INFINITY, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, log(1000.0), INFINITY, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, 0.5, INFINITY, NULL), WORSE);
 }
 
-/* ------------------------------ Lost answers ----------------------------- */
+/* ---------------------------- Late spot checks --------------------------- */
 
-/* A lost answer is counted next to the disagreements in the second
- * statistic and nowhere else: not as a disagreement received, not in the
- * first statistic, and it can never raise WORSE, however many there are.
- * To the first statistic a lost spot check is one that was asked: it
- * counts as right, like any spot check without a disagreeing answer. */
-TEST(drift_lost_answers_only_in_the_second_statistic) {
-    static const double alphas[] = {0.2, 0.05, 0.01};
+/* A late spot check is counted next to the disagreements in the second
+ * statistic and nowhere else: it is not a disagreement among the spot
+ * checks counted, to the first statistic it is a right one, and it can
+ * never raise WORSE, however many there are. */
+TEST(drift_late_counts_only_in_the_second_statistic) {
+    static const struct {
+        double alpha;
+        int a;
+        double all_late;    /* log statistic of 904 of 904 */
+        double one_of_nine; /* ... of 1 of 9 */
+    } cases[] = {
+        {0.2, A20, 9.9245236177541117389e+2, -2.2445776337706809880e+0},
+        {0.05, A05, 1.2525169552718211741e+3, 1.4378829796489609413e-1},
+        {0.01, A01, 1.2525169552718211741e+3, 9.1050011305884959352e-1}
+    };
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     size_t a;
+    uint64_t number;
     int n, k;
 
-    for (a = 0; a < COUNTOF(alphas); a++) {
-        size_t ra = alphas[a] == 0.2 ? A20 : (alphas[a] == 0.05 ? A05 : A01);
+    for (a = 0; a < COUNTOF(cases); a++) {
         gateDriftBets b;
         gateDrift d, right;
-        int worse = 0, moved = 0;
+        int worse = 0, moved = 0, unchecked = 0;
 
-        gateDriftBetsInit(&b, alphas[a]);
+        gateDriftBetsInit(&b, cases[a].alpha);
         gateDriftInit(&d);
-        gateDriftInit(&right);  /* the same spot checks, none of them lost */
+        gateDriftInit(&right);  /* the same spot checks, all of them right */
         for (n = 1; n <= 5000; n++) {
-            uint64_t number = gateDriftAsk(&d);
             int v;
 
-            gateDriftAsk(&right);
-            /* Lost at a level nothing reaches and at the level that the
-             * state is far beyond: UNCHECKED at most, never WORSE. */
-            v = gateDriftLost(&d, &b, number, n % 2 ? INFINITY : ll);
+            gateDriftCount(&right, &b, RIGHT, la, ll, NULL);
+            /* At a level nothing reaches, and at the level of the gate,
+             * which the state is far beyond: UNCHECKED at most. */
+            v = gateDriftCount(&d, &b, LATE, la, n % 2 ? INFINITY : ll, NULL);
             if (v == WORSE || (n % 2 && v != QUIET)) worse++;
+            unchecked += v == UNCHECKED;
             if (d.errors != 0 || d.wrong[0] || d.wrong[1] || d.wrong[2]) moved++;
             if (gateDriftLogStat(&d, &b, 0) != gateDriftLogStat(&right, &b, 0)) moved++;
         }
         CHECK_EQ_INT(worse, 0);
         CHECK_EQ_INT(moved, 0);
+        CHECK(unchecked > 2000);
         /* 5000 = 4096 + 904 = 9 * 512 + 392 = 78 * 64 + 8. */
         CHECK(driftIs(&d, 5000, 0, 0, 0, 0, 8, 392, 904));
-        /* Every spot check of every open block is lost: the second
+        /* Every spot check of every open block is late: the second
          * statistic is the one of a block in which all disagree. */
-        CHECK_NEAR(gateDriftLogStat(&d, &b, 1), refBlockStat(ra, 904, 904), 1e-9);
+        CHECK_REL(gateDriftLogStat(&d, &b, 1), cases[a].all_late, 1e-12);
+        CHECK_NEAR(gateDriftLogStat(&d, &b, 1), refBlockStat((size_t)cases[a].a, 904, 904), 1e-9);
         CHECK(gateDriftLogStat(&d, &b, 0) < 0.0);
 
         /* A disagreement now is the first one to the first statistic: one
          * of nine in the block of 64, far below 1000. The verdict comes
          * from the second statistic, which was beyond its level before. */
-        k = gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll);
+        k = gateDriftCount(&d, &b, WRONG, la, ll, NULL);
         CHECK_EQ_INT(k, UNCHECKED);
-        CHECK_NEAR(gateDriftLogStat(&d, &b, 0), refBlockStat(ra, 9, 1), 1e-12);
+        CHECK_NEAR(gateDriftLogStat(&d, &b, 0), cases[a].one_of_nine, 1e-13);
         CHECK(driftIs(&d, 5001, 1, 1, 1, 1, 8, 392, 904));
+
+        /* The answers of the late ones of the open blocks arrive and
+         * agree: what is left is the detector of 5000 right spot checks
+         * and one disagreement, bit for bit. */
+        for (number = 4097; number <= 5000; number++)
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, number, 0, la, ll), QUIET);
+        gateDriftCount(&right, &b, WRONG, la, ll, NULL);
+        CHECK(memcmp(&d, &right, sizeof(d)) == 0);
+        CHECK(gateDriftLogStat(&d, &b, 1) == gateDriftLogStat(&d, &b, 0));
     }
 
-    /* Lost answers do not bring WORSE forward either. After r spot checks
-     * whose answers were lost it takes exactly as many disagreements in a
-     * row as after r right ones (drift_alarm_counts): 7 after 10 at
-     * alpha = 0.05, 12 after 50. What they do bring is UNCHECKED, as soon
-     * as lost and wrong together make 16 of a fresh start: with the sixth
-     * disagreement after ten lost answers, (2^16 + 4^16) / 2, and with the
-     * first after fifty (the lost answers alone were there before: they
-     * are reported here at a level out of reach). */
+    /* Late spot checks do not bring WORSE forward either. After r late
+     * ones it takes exactly as many disagreements in a row as after r
+     * right ones (drift_alarm_counts): 7 after 10 at alpha = 0.05, 12
+     * after 50. What they do bring is UNCHECKED, as soon as late and wrong
+     * together make 16 of a fresh start: with the sixth disagreement after
+     * ten late ones, (2^16 + 4^16) / 2, and with the first after fifty
+     * (the fifty are counted here at a level out of reach). */
     {
         static const struct {
-            uint32_t lost;
-            double lost_level;  /* for the lost answers themselves */
+            uint32_t late;
+            double late_level;  /* for the late spot checks themselves */
             int unchecked_at, worse_at;
         } after[] = {{10, 1e9, 6, 7}, {50, INFINITY, 1, 12}};
         gateDriftBets b;
@@ -4154,10 +4686,10 @@ TEST(drift_lost_answers_only_in_the_second_statistic) {
             gateDrift d;
 
             gateDriftInit(&d);
-            for (n = 0; n < (int)after[i].lost; n++)
-                CHECK_EQ_INT(gateDriftLost(&d, &b, gateDriftAsk(&d), log(after[i].lost_level)), QUIET);
+            for (n = 0; n < (int)after[i].late; n++)
+                CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, la, log(after[i].late_level), NULL), QUIET);
             for (k = 1; k <= 20 && !first_worse; k++) {
-                int v = gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll);
+                int v = gateDriftCount(&d, &b, WRONG, la, ll, NULL);
 
                 if (v == UNCHECKED && !first_unchecked) first_unchecked = k;
                 if (v == WORSE) first_worse = k;
@@ -4171,159 +4703,280 @@ TEST(drift_lost_answers_only_in_the_second_statistic) {
     }
 }
 
-/* An answer counts in the blocks that hold its spot check and are still
- * open. The latest it can come and still count anywhere is therefore 4,095
- * spot checks after its own was asked, and that only for the first spot
- * check of a block of 4,096 (which ends with the 4,095th after it). Here
- * every one of 20,000 spot checks disagrees, or is lost, and its answer
- * comes a fixed number of spot checks later. 4,096 or more: nothing is ever
- * counted in any block and the detector never says a word. 4,095: one
- * answer per block of 4,096 counts.
+/* Every spot check is counted late and its answer arrives when 'lag' more
+ * have been counted. The detector is followed to its first verdict, at the
+ * levels of the gate.
  *
- * This is the rule as gate_stats.h states it ("counts only in the longer
- * blocks that are still open"). What it means for a key that asks
- * thousands of spot checks while an answer is on its way is table (D5) of
- * sim_certify. */
-TEST(drift_answers_after_their_blocks_have_ended) {
+ * The answers disagree. With no lag at all this is "wrong, in a row": the
+ * sixth answer (the seventh at alpha = 0.2). With a lag the first
+ * statistic also holds the spot checks whose answers are still out, as
+ * right ones: at alpha = 0.05 and a lag of 8 it is 2^7 (18/19)^8 + 4^7
+ * (16/19)^8 over 2 = 2113 when the seventh answer arrives, after 15 spot
+ * checks. With a lag of 13 (8 at alpha = 0.2) the second statistic is
+ * first: the 16th (20th) spot check in a row that was late when its turn
+ * came, and it does not matter how many of them have been answered wrong
+ * since. UNCHECKED comes from a count, never from an answer.
+ *
+ * The answers agree. Then the second statistic only holds the 'lag' + 1
+ * spot checks whose answers are out: up to a lag of 14 (18) the detector
+ * never says a word, from 15 (19) on it is the 16th (20th) again. */
+TEST(drift_late_answers_with_a_lag) {
+    static const struct {
+        double alpha;
+        uint32_t lag;
+        int wrong;
+        int at, verdict, by_answer;
+    } cases[] = {
+        {0.05, 0, 0, 0, QUIET, 0},       {0.05, 0, 1, 6, WORSE, 1},        {0.05, 1, 1, 7, WORSE, 1},
+        {0.05, 5, 0, 0, QUIET, 0},       {0.05, 5, 1, 12, WORSE, 1},       {0.05, 8, 1, 15, WORSE, 1},
+        {0.05, 13, 0, 0, QUIET, 0},      {0.05, 13, 1, 16, UNCHECKED, 0},  {0.05, 14, 0, 0, QUIET, 0},
+        {0.05, 14, 1, 16, UNCHECKED, 0}, {0.05, 15, 0, 16, UNCHECKED, 0},  {0.05, 15, 1, 16, UNCHECKED, 0},
+        {0.05, 16, 0, 16, UNCHECKED, 0}, {0.05, 20, 1, 16, UNCHECKED, 0},  {0.05, 64, 0, 16, UNCHECKED, 0},
+        {0.05, 64, 1, 16, UNCHECKED, 0}, {0.05, 4096, 1, 16, UNCHECKED, 0}, {0.05, 40000, 0, 16, UNCHECKED, 0},
+        {0.2, 0, 0, 0, QUIET, 0},        {0.2, 0, 1, 7, WORSE, 1},         {0.2, 1, 1, 9, WORSE, 1},
+        {0.2, 5, 1, 15, WORSE, 1},       {0.2, 8, 1, 20, UNCHECKED, 0},    {0.2, 18, 0, 0, QUIET, 0},
+        {0.2, 18, 1, 20, UNCHECKED, 0},  {0.2, 19, 0, 20, UNCHECKED, 0},   {0.2, 64, 0, 20, UNCHECKED, 0},
+        {0.01, 0, 1, 6, WORSE, 1},       {0.01, 5, 1, 11, WORSE, 1},       {0.01, 8, 1, 14, WORSE, 1},
+        {0.01, 13, 1, 16, UNCHECKED, 0}, {0.01, 14, 0, 0, QUIET, 0},       {0.01, 15, 0, 16, UNCHECKED, 0}
+    };
+    const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
+    size_t i;
+
+    for (i = 0; i < COUNTOF(cases); i++) {
+        gateDriftBets b;
+        gateDrift d;
+        uint32_t n, at = 0;
+        int v = QUIET, by_answer = 0;
+
+        gateDriftBetsInit(&b, cases[i].alpha);
+        gateDriftInit(&d);
+        for (n = 1; n <= 9000 && v == QUIET; n++) {
+            v = gateDriftCount(&d, &b, LATE, la, ll, NULL);
+            if (v == QUIET && n > cases[i].lag) {
+                v = gateDriftAnswer(&d, &b, n - cases[i].lag, cases[i].wrong, la, ll);
+                by_answer = v != QUIET;
+            }
+            if (v != QUIET) at = n;
+        }
+        if ((int)at != cases[i].at || v != cases[i].verdict)
+            printf("  alpha %g, lag %u, wrong %d:\n", cases[i].alpha, cases[i].lag, cases[i].wrong);
+        CHECK_EQ_INT(at, cases[i].at);
+        CHECK_EQ_INT(v, cases[i].verdict);
+        CHECK_EQ_INT(by_answer, cases[i].by_answer);
+        CHECK(driftConsistent(&d));
+    }
+}
+
+/* There is no horizon. Every one of 20,000 spot checks is late when its
+ * turn comes and its answer arrives, wrong, a fixed number of spot checks
+ * later; the detector is followed to the end, alarm or not (a gate stops
+ * at the first one).
+ *
+ * 4,096 or more later every block the spot check was counted in has
+ * ended: the answer is a disagreement among the spot checks counted and
+ * changes no block, so the first statistic stays that of right answers
+ * for ever and WORSE never comes. That is what makes the second statistic
+ * necessary, and it does not depend on the answers at all: the 16th late
+ * spot check of every block of 4,096 is UNCHECKED, and so is every one
+ * after it (15 quiet ones in each of the five blocks of 4,096 that begin
+ * here). An answer says UNCHECKED only where the count before it did.
+ *
+ * 4,095 later one answer in 4,096 still finds its block of 4,096 open:
+ * that of the first spot check of the block, which arrives when the last
+ * one is counted. */
+TEST(drift_late_answers_after_their_blocks_have_ended) {
     static const uint32_t lags[] = {4096, 5000, 4095};
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     gateDriftBets b;
     size_t i;
-    int lost;
 
     gateDriftBetsInit(&b, 0.05);
     for (i = 0; i < COUNTOF(lags); i++) {
-        for (lost = 0; lost < 2; lost++) {
-            uint32_t lag = lags[i], n, counted = 0, verdicts = 0, above = 0;
-            gateDrift d;
+        uint32_t lag = lags[i], n, quiet_counts = 0, worse = 0, first = 0, in_blocks = 0, above = 0, made_up = 0;
+        gateDrift d;
 
-            gateDriftInit(&d);
-            for (n = 1; n <= 20000; n++) {
-                gateDriftAsk(&d);
-                if (n <= lag) continue;
-                verdicts += (lost ? gateDriftLost(&d, &b, n - lag, ll)
-                                  : gateDriftWrong(&d, &b, n - lag, la, ll)) != QUIET;
-                counted += d.wrong[0] + d.wrong[1] + d.lost[0] + d.lost[1];
-                if (lag >= 4096) counted += d.wrong[2] + d.lost[2];
-                /* Both statistics stay those of blocks of right answers
-                 * (or of one disagreement in more than 4,000). */
-                if (!(gateDriftLogStat(&d, &b, 1) < 0.0)) above++;
-                if (lag == 4095 && n == 4096) {
-                    /* The answer of spot check 1 as spot check 4,096, the
-                     * last of its block, is asked. */
-                    CHECK(driftIs(&d, 4096, lost ? 0 : 1, 0, 0, lost ? 0 : 1, 0, 0, lost ? 1 : 0));
-                }
-                if (lag == 4095 && n == 4097) CHECK(driftIs(&d, 4097, lost ? 0 : 2, 0, 0, 0, 0, 0, 0));
-            }
-            CHECK_EQ_INT(verdicts, 0);
-            CHECK_EQ_INT(counted, 0);
-            CHECK_EQ_INT(above, 0);
-            CHECK_EQ_INT(d.asked, 20000);
-            CHECK_EQ_INT(d.errors, lost ? 0 : 20000 - lag);
+        gateDriftInit(&d);
+        for (n = 1; n <= 20000; n++) {
+            int v = gateDriftCount(&d, &b, LATE, la, ll, NULL), va;
+
+            quiet_counts += v == QUIET;
+            worse += v == WORSE;
+            if (v != QUIET && !first) first = n;
+            /* QUIET exactly for the first 15 of a block of 4,096. */
+            if ((v == QUIET) != ((n - 1) % 4096 < 15)) made_up++;
+            if (n <= lag) continue;
+            va = gateDriftAnswer(&d, &b, n - lag, 1, la, ll);
+            worse += va == WORSE;
+            if (va != v) made_up++;     /* the blocks are as the count left them */
+            in_blocks += d.wrong[0] + d.wrong[1];
+            if (lag >= 4096) in_blocks += d.wrong[2];
+            if (!(gateDriftLogStat(&d, &b, 0) < 0.0)) above++;
+            if (lag == 4095 && n == 4096) CHECK(driftIs(&d, 4096, 1, 0, 0, 1, 64, 512, 4095));
+            if (lag == 4095 && n == 4097) CHECK(driftIs(&d, 4097, 2, 0, 0, 0, 1, 1, 1));
         }
+        CHECK_EQ_INT(first, 16);
+        CHECK_EQ_INT(quiet_counts, 5 * 15);
+        CHECK_EQ_INT(worse, 0);
+        CHECK_EQ_INT(made_up, 0);
+        CHECK_EQ_INT(in_blocks, 0);
+        /* The first statistic never left the right answers' side of 1
+         * (one disagreement in a block of 4,096 does not take it there
+         * either). */
+        CHECK_EQ_INT(above, 0);
+        /* 20000 = 4 * 4096 + 3616 = 39 * 512 + 32 = 312 * 64 + 32. */
+        CHECK(driftIs(&d, 20000, 20000 - lag, 0, 0, 0, 32, 32, 3616));
+        CHECK_REL(gateDriftLogStat(&d, &b, 1), 5.0121472626289645324e+3, 1e-12);    /* 3,616 of 3,616 */
     }
 }
 
 /* The three verdicts and their precedence: WORSE if the disagreements of
- * any block the answer belongs to are at the level, whatever the lost
- * answers say; else UNCHECKED; else QUIET. alpha = 0.05, where six
- * disagreements of six raise WORSE and sixteen answers of sixteen
+ * an open block are at their level, whatever the late spot checks say;
+ * else UNCHECKED if disagreements and late spot checks together are at
+ * theirs; else QUIET. A right spot check and a right answer are never
+ * judged; a late spot check is judged by the second statistic only; a
+ * disagreement, counted or answered, by both. alpha = 0.05, where six
+ * disagreements of six raise WORSE and sixteen spot checks of sixteen
  * UNCHECKED. */
 TEST(drift_verdict_precedence) {
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     gateDriftBets b;
-    gateDrift d, lost15;
+    gateDrift d, late15, p;
     int k;
 
     gateDriftBetsInit(&b, 0.05);
 
-    /* QUIET, then WORSE alone: six disagreements, no lost answer. */
+    /* QUIET, then WORSE alone: six disagreements, no late spot check. */
     gateDriftInit(&d);
-    for (k = 1; k <= 5; k++) CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), WORSE);
-    /* A lost answer in that state is not a disagreement: the first
-     * statistic stays where it is, the second is 7 of 7, far from 10^9. */
-    CHECK_EQ_INT(gateDriftLost(&d, &b, gateDriftAsk(&d), ll), QUIET);
+    for (k = 1; k <= 5; k++) CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), WORSE);
+    /* A late spot check in that state is not a disagreement: the first
+     * statistic falls, the second is 7 of 7, far from 10^9. */
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, la, ll, NULL), QUIET);
+    /* Its answer is one, if it disagrees: seven of seven. */
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 7, 1, la, ll), WORSE);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 7, 0, la, ll), QUIET);
 
-    /* UNCHECKED alone: fifteen lost answers and one disagreement. */
-    gateDriftInit(&lost15);
-    for (k = 1; k <= 15; k++) CHECK_EQ_INT(gateDriftLost(&lost15, &b, gateDriftAsk(&lost15), ll), QUIET);
-    d = lost15;
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), UNCHECKED);
-    /* ... or a sixteenth lost answer. */
-    d = lost15;
-    CHECK_EQ_INT(gateDriftLost(&d, &b, gateDriftAsk(&d), ll), UNCHECKED);
+    /* WORSE from an answer alone: five disagreements and a late spot
+     * check, whose answer is the sixth. */
+    gateDriftInit(&d);
+    for (k = 1; k <= 5; k++) CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, la, ll, NULL), QUIET);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 6, 0, la, ll), QUIET);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 6, 1, la, ll), WORSE);
+    CHECK(driftIs(&d, 6, 6, 6, 6, 6, 0, 0, 0));
 
-    /* Both at once, in the same block: WORSE wins. Fifteen lost answers,
-     * then disagreements. The first is UNCHECKED (16 of 16). To the first
+    /* UNCHECKED alone: fifteen late ones and one disagreement ... */
+    gateDriftInit(&late15);
+    for (k = 1; k <= 15; k++) CHECK_EQ_INT(gateDriftCount(&late15, &b, LATE, la, ll, NULL), QUIET);
+    d = late15;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), UNCHECKED);
+    /* ... while a right one instead says nothing ... */
+    d = late15;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, la, ll, NULL), QUIET);
+    /* ... or a sixteenth late one. */
+    d = late15;
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, la, ll, NULL), UNCHECKED);
+    /* An answer that disagrees leaves the second statistic where it is
+     * (16 of 16, as the count before it found it); one that agrees takes
+     * its spot check out of it, and 15 of 16 is quiet again. */
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 1, 1, la, ll), UNCHECKED);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 2, 0, la, ll), QUIET);
+    CHECK_EQ_INT(gateDriftAnswer(&d, &b, 3, 1, la, ll), QUIET);
+    CHECK(driftIs(&d, 16, 2, 2, 2, 2, 13, 13, 13));
+
+    /* Both at once, in the same block: WORSE wins. Fifteen late ones, then
+     * disagreements. The first is UNCHECKED (16 of 16). To the first
      * statistic the fifteen count as right, so WORSE needs
      * 2^k (18/19)^15 + 4^k (16/19)^15 >= 2000: the eighth disagreement
      * (0.444 * 256 + 0.0760 * 65536 = 5093; the seventh gives 1302). From
      * then on both statistics are beyond their levels. */
-    d = lost15;
-    for (k = 1; k <= 7; k++) CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), UNCHECKED);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), WORSE);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), WORSE);
-    /* A lost answer is never WORSE, even now. */
-    CHECK_EQ_INT(gateDriftLost(&d, &b, gateDriftAsk(&d), ll), UNCHECKED);
-    /* With the lost level out of reach only WORSE is left, and with the
-     * first level out of reach only UNCHECKED. */
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, INFINITY), WORSE);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), INFINITY, ll), UNCHECKED);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), INFINITY, INFINITY), QUIET);
+    d = late15;
+    for (k = 1; k <= 7; k++) CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), WORSE);
+    /* A late spot check is never WORSE, even now, and a right one never
+     * anything. */
+    CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, la, ll, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, la, ll, NULL), QUIET);
+    /* With the second level out of reach only WORSE is left, and with the
+     * first out of reach only UNCHECKED: for a disagreement that is
+     * counted ... */
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, INFINITY, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, ll, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL), QUIET);
+    /* ... and for one that is the answer of a late spot check. */
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 1, la, ll), WORSE);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 1, la, INFINITY), WORSE);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 1, INFINITY, ll), UNCHECKED);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 1, INFINITY, INFINITY), QUIET);
 
     /* In different blocks, short block UNCHECKED and long block WORSE: 30
-     * disagreements of the first block of 64 arrive late and unnoticed
-     * (level out of reach); then the second block of 64 has 15 lost
-     * answers and one disagreement. Its own statistics say UNCHECKED (one
-     * disagreement of 16; 16 of 16 with the lost ones), the block of 512
-     * holds 31 disagreements of 80: WORSE. */
+     * of the first 64 spot checks disagree, unnoticed (levels out of
+     * reach); then the second block of 64 has 15 late ones and one
+     * disagreement. Its own statistics say UNCHECKED (one disagreement of
+     * 16; 16 of 16 with the late ones), the block of 512 holds 31
+     * disagreements of 80: WORSE. */
     gateDriftInit(&d);
-    driftAskMany(&d, 64);
-    gateDriftAsk(&d);
-    for (k = 1; k <= 30; k++) CHECK_EQ_INT(gateDriftWrong(&d, &b, (uint64_t)k, INFINITY, INFINITY), QUIET);
-    for (k = 0; k < 15; k++) {
-        if (k > 0) gateDriftAsk(&d);
-        CHECK_EQ_INT(gateDriftLost(&d, &b, d.asked, INFINITY), QUIET);
-    }
+    driftCountMany(&d, &b, WRONG, 30);
+    driftCountMany(&d, &b, RIGHT, 34);
+    driftCountMany(&d, &b, LATE, 15);
     CHECK(driftIs(&d, 79, 30, 0, 30, 30, 15, 15, 15));
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), WORSE);
     CHECK(driftIs(&d, 80, 31, 1, 31, 31, 15, 15, 15));
 
     /* The other way round, short block WORSE and long block UNCHECKED: 20
-     * lost answers of the first block of 64 arrive late, then six
-     * disagreements open the second block. The block of 512 holds 6
-     * disagreements of 70 (quiet) and 26 answers of 70 with the lost ones
-     * (4^26 (16/19)^44 / 2 = 1.2e12: UNCHECKED); the block of 64 holds six
-     * of six. */
+     * of the first 64 are late, then six disagreements open the second
+     * block. The block of 512 holds 6 disagreements of 70 (quiet) and 26
+     * of 70 with the late ones (4^26 (16/19)^44 / 2 = 1.2e12: UNCHECKED);
+     * the block of 64 holds six of six. */
     gateDriftInit(&d);
-    driftAskMany(&d, 64);
-    gateDriftAsk(&d);
-    for (k = 1; k <= 20; k++) CHECK_EQ_INT(gateDriftLost(&d, &b, (uint64_t)k, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 65, la, ll), UNCHECKED);    /* 21 of 65 with the lost ones */
-    for (k = 2; k <= 5; k++) CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), UNCHECKED);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), la, ll), WORSE);
+    driftCountMany(&d, &b, LATE, 20);
+    driftCountMany(&d, &b, RIGHT, 44);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), UNCHECKED);   /* 21 of 65 with the late ones */
+    for (k = 2; k <= 5; k++) CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, la, ll, NULL), WORSE);
     CHECK(driftIs(&d, 70, 6, 6, 6, 6, 0, 20, 20));
+    /* A late spot check now is UNCHECKED, for the block of 512: it is not
+     * judged by the first statistic, which the block of 64 is beyond. */
+    p = d;
+    CHECK_EQ_INT(gateDriftCount(&p, &b, LATE, la, ll, NULL), UNCHECKED);
+    CHECK(driftIs(&p, 71, 6, 6, 6, 6, 1, 21, 21));
 
-    /* An answer only says something about the blocks it belongs to. The
-     * block of 64 that is open is beyond both levels; a late disagreement
-     * of the block before it counts in the blocks of 512 and 4,096, which
-     * are quiet (7 of 71): QUIET. */
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 64, la, INFINITY), QUIET);
-    gateDriftAsk(&d);
-    CHECK_EQ_INT(gateDriftWrong(&d, &b, 71, la, INFINITY), WORSE);  /* seven of seven */
+    /* A disagreeing answer is judged on every block that is open, as it is
+     * then. The first of the twenty turns out wrong: its block of 64 has
+     * ended, the blocks of 512 and 4,096 hold 7 disagreements of 70, which
+     * is quiet, and the open block of 64 is where it was: WORSE. With the
+     * first level out of reach it is UNCHECKED (26 of 70, as before). If
+     * it turns out right there is no verdict. */
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 1, la, ll), WORSE);
+    CHECK(driftIs(&p, 70, 7, 6, 7, 7, 0, 19, 19));
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 1, INFINITY, ll), UNCHECKED);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &b, 1, 0, la, ll), QUIET);
+    CHECK(driftIs(&p, 70, 6, 6, 6, 6, 0, 19, 19));
 }
 
 /* ------------------------------- Fail closed ----------------------------- */
 
 /* Arguments outside the documented domain must raise the alarm, never
- * switch the detector off. */
+ * switch the detector off: a disagreement, counted or answered, raises
+ * WORSE, and a late spot check the alarm it can raise, UNCHECKED. A right
+ * spot check and a right answer are not judged. */
 TEST(drift_fails_closed) {
     const double bad[] = {0.0, -0.0, 1.0, -0.1, 1.5, 1e300, -1e300, NAN, INFINITY, -INFINITY};
-    const double levels[] = {REF_LOG_ALARM, REF_LOG_LOST, 1e300, DBL_MAX, INFINITY};
+    const double levels[] = {REF_LOG_ALARM, REF_LOG_LATE, 1e300, DBL_MAX, INFINITY};
     double poison[3];
     gateDriftBets b, good;
-    gateDrift d;
+    gateDrift d, p;
     size_t i, j, v;
     int k, slot;
 
@@ -4332,37 +4985,61 @@ TEST(drift_fails_closed) {
     poison[2] = -INFINITY;
 
     /* An alpha that is not a risk target: every increment is NaN, and the
-     * first disagreement alarms, whatever the levels are, wherever it
-     * falls in its block and whichever blocks it still counts in. A lost
-     * answer cannot be WORSE: it gets the alarm it can get. */
+     * first disagreement and the first late spot check alarm, whatever the
+     * levels are, wherever they fall in their block. */
     for (i = 0; i < COUNTOF(bad); i++) {
         gateDriftBetsInit(&b, bad[i]);
         for (k = 0; k < ALTS; k++) CHECK(isnan(b.inc_ok[k]) && isnan(b.inc_err[k]));
         for (j = 0; j < COUNTOF(levels); j++) {
             gateDriftInit(&d);
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), levels[j], levels[j]), WORSE);
-            CHECK_EQ_INT(gateDriftLost(&d, &b, gateDriftAsk(&d), levels[j]), UNCHECKED);
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, gateDriftAsk(&d), levels[j], levels[j]), WORSE);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, levels[j], levels[j], NULL), WORSE);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, levels[j], levels[j], NULL), UNCHECKED);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, levels[j], levels[j], NULL), WORSE);
             CHECK(driftIs(&d, 3, 2, 2, 2, 2, 1, 1, 1));
             CHECK(isnan(gateDriftLogStat(&d, &b, 0)) && isnan(gateDriftLogStat(&d, &b, 1)));
+            /* The answer of the late one: an alarm if it disagrees. */
+            p = d;
+            CHECK_EQ_INT(gateDriftAnswer(&p, &b, 2, 1, levels[j], levels[j]), WORSE);
+            p = d;
+            CHECK_EQ_INT(gateDriftAnswer(&p, &b, 2, 0, levels[j], levels[j]), QUIET);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, levels[j], levels[j], NULL), QUIET);
 
-            /* After a long quiet time; an answer that only the block of
-             * 512, or only the block of 4,096, still counts. */
+            /* After a long quiet time. Late spot checks 3 to 6, 520 and
+             * 521, 598 and 599, seen from spot check 600: an answer whose
+             * blocks are all open, one that only the blocks of 512 and
+             * 4,096 still hold, one that only the block of 4,096 holds. */
             gateDriftInit(&d);
-            driftAskMany(&d, 600);
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, 600, levels[j], levels[j]), WORSE);
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, 520, levels[j], levels[j]), WORSE);
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, 3, levels[j], levels[j]), WORSE);
-            CHECK_EQ_INT(gateDriftLost(&d, &b, 521, levels[j]), UNCHECKED);
-            CHECK_EQ_INT(gateDriftLost(&d, &b, 4, levels[j]), UNCHECKED);
+            driftCountMany(&d, &b, RIGHT, 2);
+            driftCountMany(&d, &b, LATE, 4);
+            driftCountMany(&d, &b, RIGHT, 513);
+            driftCountMany(&d, &b, LATE, 2);
+            driftCountMany(&d, &b, RIGHT, 76);
+            driftCountMany(&d, &b, LATE, 2);
+            driftCountMany(&d, &b, RIGHT, 1);
+            CHECK(driftIs(&d, 600, 0, 0, 0, 0, 2, 4, 8));
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 599, 1, levels[j], levels[j]), WORSE);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 520, 1, levels[j], levels[j]), WORSE);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 3, 1, levels[j], levels[j]), WORSE);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 598, 0, levels[j], levels[j]), QUIET);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 521, 0, levels[j], levels[j]), QUIET);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 4, 0, levels[j], levels[j]), QUIET);
+            CHECK(driftIs(&d, 600, 3, 1, 2, 3, 0, 0, 2));
+            /* And one whose blocks have all ended (spot check 4,097 opens
+             * a block at every length): it changes no block, and it is an
+             * alarm all the same. */
+            driftCountMany(&d, &b, RIGHT, 3500);
+            CHECK(driftIs(&d, 4100, 3, 0, 0, 0, 0, 0, 0));
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 5, 1, levels[j], levels[j]), WORSE);
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 6, 0, levels[j], levels[j]), QUIET);
+            CHECK(driftIs(&d, 4100, 4, 0, 0, 0, 0, 0, 0));
         }
         /* A number that was never handed out is still ignored. */
         gateDriftInit(&d);
-        gateDriftAsk(&d);
-        CHECK_EQ_INT(gateDriftWrong(&d, &b, 2, REF_LOG_ALARM, REF_LOG_LOST), QUIET);
-        CHECK_EQ_INT(gateDriftLost(&d, &b, 0, REF_LOG_LOST), QUIET);
+        gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, NULL);
+        CHECK_EQ_INT(gateDriftAnswer(&d, &b, 2, 1, REF_LOG_ALARM, REF_LOG_LATE), QUIET);
+        CHECK_EQ_INT(gateDriftAnswer(&d, &b, 0, 1, REF_LOG_ALARM, REF_LOG_LATE), QUIET);
         CHECK(driftIs(&d, 1, 0, 0, 0, 0, 0, 0, 0));
-        /* Nothing was asked: no statistic yet. */
+        /* Nothing was counted: no statistic yet. */
         gateDriftInit(&d);
         CHECK(gateDriftLogStat(&d, &b, 0) == 0.0);
     }
@@ -4374,109 +5051,132 @@ TEST(drift_fails_closed) {
         for (slot = 0; slot < 2 * ALTS; slot++) {
             b = good;
             if (slot < ALTS) b.inc_ok[slot] = poison[v]; else b.inc_err[slot - ALTS] = poison[v];
+            /* A right one and a disagreement: both increments are used. */
             gateDriftInit(&d);
-            driftAskMany(&d, 3);    /* one disagreement and two right ones: both increments are used */
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, 2, REF_LOG_ALARM, REF_LOG_LOST), WORSE);
-            CHECK_EQ_INT(gateDriftWrong(&d, &b, 1, INFINITY, INFINITY), WORSE);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, REF_LOG_ALARM, REF_LOG_LATE, NULL), WORSE);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, WRONG, INFINITY, INFINITY, NULL), WORSE);
             CHECK(isnan(gateDriftLogStat(&d, &b, 0)));
+            /* A right one and a late one, and then its answer. */
             gateDriftInit(&d);
-            driftAskMany(&d, 3);
-            CHECK_EQ_INT(gateDriftLost(&d, &b, 2, REF_LOG_LOST), UNCHECKED);
-            CHECK_EQ_INT(gateDriftLost(&d, &b, 3, INFINITY), UNCHECKED);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, REF_LOG_ALARM, REF_LOG_LATE, NULL), UNCHECKED);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, RIGHT, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);
+            CHECK_EQ_INT(gateDriftCount(&d, &b, LATE, INFINITY, INFINITY, NULL), UNCHECKED);
             CHECK(isnan(gateDriftLogStat(&d, &b, 1)));
+            CHECK_EQ_INT(gateDriftAnswer(&d, &b, 2, 1, INFINITY, INFINITY), WORSE);
         }
     }
 
     /* A level that is not a number cannot vouch for anything: the alarm it
-     * stands for is raised by the first answer that is compared with it,
-     * on a healthy detector far below any real level. */
+     * stands for is raised by the first spot check or answer that is
+     * compared with it, on a healthy detector far below any real level. */
     gateDriftInit(&d);
-    driftAskMany(&d, 40);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 1, REF_LOG_ALARM, REF_LOG_LOST), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 2, NAN, REF_LOG_LOST), WORSE);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 3, NAN, NAN), WORSE);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 4, REF_LOG_ALARM, NAN), UNCHECKED);
-    CHECK_EQ_INT(gateDriftLost(&d, &good, 5, NAN), UNCHECKED);
-    CHECK_EQ_INT(gateDriftLost(&d, &good, 6, REF_LOG_LOST), QUIET);     /* the detector itself is fine */
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 7, REF_LOG_ALARM, REF_LOG_LOST), QUIET);
+    driftCountMany(&d, &good, RIGHT, 40);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, NAN, REF_LOG_LATE, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, NAN, NAN, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, REF_LOG_ALARM, NAN, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, LATE, REF_LOG_ALARM, NAN, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, LATE, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);    /* the detector itself is fine */
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, REF_LOG_ALARM, REF_LOG_LATE, NULL), QUIET);
     CHECK(isfinite(gateDriftLogStat(&d, &good, 1)));
+    CHECK(driftIs(&d, 47, 5, 5, 5, 5, 2, 2, 2));
+    /* The answer of spot check 45, which is late. */
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 45, 1, REF_LOG_ALARM, REF_LOG_LATE), QUIET);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 45, 1, NAN, REF_LOG_LATE), WORSE);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 45, 1, REF_LOG_ALARM, NAN), UNCHECKED);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 45, 0, NAN, NAN), QUIET);
+    p = d;
+    CHECK_EQ_INT(gateDriftCount(&p, &good, RIGHT, NAN, NAN, NULL), QUIET);
+    /* ... also for a disagreeing answer whose blocks have all ended and
+     * that changes nothing but the number of disagreements. */
+    gateDriftInit(&d);
+    driftCountMany(&d, &good, LATE, 1);
+    driftCountMany(&d, &good, RIGHT, 4096);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 1, 1, REF_LOG_ALARM, REF_LOG_LATE), QUIET);
+    CHECK(driftIs(&p, 4097, 1, 0, 0, 0, 0, 0, 0));
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 1, 1, NAN, REF_LOG_LATE), WORSE);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 1, 1, REF_LOG_ALARM, NAN), UNCHECKED);
+    p = d;
+    CHECK_EQ_INT(gateDriftAnswer(&p, &good, 1, 0, NAN, NAN), QUIET);
 
     /* A level that is already reached alarms; minus infinity always is. */
     gateDriftInit(&d);
-    driftAskMany(&d, 40);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 1, -INFINITY, INFINITY), WORSE);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 2, INFINITY, -INFINITY), UNCHECKED);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 3, -INFINITY, -INFINITY), WORSE);
-    CHECK_EQ_INT(gateDriftLost(&d, &good, 4, -INFINITY), UNCHECKED);
-    /* One, two and three disagreements of 40 at alpha = 0.05 are statistics
-     * of 0.124, 0.268 and 0.597: logs of -2.09, -1.32 and -0.52. */
+    driftCountMany(&d, &good, RIGHT, 40);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, -INFINITY, INFINITY, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, INFINITY, -INFINITY, NULL), UNCHECKED);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, -INFINITY, -INFINITY, NULL), WORSE);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, LATE, INFINITY, -INFINITY, NULL), UNCHECKED);
+    /* One of 38, two of 39 and three of 40 at alpha = 0.05 are statistics
+     * of 0.139, 0.284 and 0.597: logs of -1.98, -1.26 and -0.52. */
     gateDriftInit(&d);
-    driftAskMany(&d, 40);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 11, 0.0, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 12, -1.0, INFINITY), QUIET);
-    CHECK_EQ_INT(gateDriftWrong(&d, &good, 13, -1.0, INFINITY), WORSE);
+    driftCountMany(&d, &good, RIGHT, 37);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, 0.0, INFINITY, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, -1.0, INFINITY, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &good, WRONG, -1.0, INFINITY, NULL), WORSE);
+    CHECK_NEAR(gateDriftLogStat(&d, &good, 0), -5.1667182318986186514e-1, 1e-13);
     CHECK_NEAR(gateDriftLogStat(&d, &good, 0), refBlockStat(A05, 40, 3), 1e-13);
-    CHECK(gateDriftLogStat(&d, &good, 0) > -0.6 && gateDriftLogStat(&d, &good, 0) < -0.5);
 
     /* An infinite level is never reached: a block of 4,096 in which every
-     * answer disagrees, and one in which every answer is lost. */
+     * spot check disagrees, and one in which every one is late. */
     gateDriftInit(&d);
     slot = 0;
-    for (k = 0; k < 4096; k++)
-        slot += gateDriftWrong(&d, &good, gateDriftAsk(&d), INFINITY, INFINITY) != QUIET;
-    CHECK_NEAR(gateDriftLogStat(&d, &good, 0), 4096.0 * log(4.0) - log(2.0), 1e-9);
-    for (k = 0; k < 4096; k++) slot += gateDriftLost(&d, &good, gateDriftAsk(&d), INFINITY) != QUIET;
+    for (k = 0; k < 4096; k++) slot += gateDriftCount(&d, &good, WRONG, INFINITY, INFINITY, NULL) != QUIET;
+    CHECK_REL(gateDriftLogStat(&d, &good, 0), 5.6775685559665120294e+3, 1e-12);     /* 4096 log 4 - log 2 */
+    for (k = 0; k < 4096; k++) slot += gateDriftCount(&d, &good, LATE, INFINITY, INFINITY, NULL) != QUIET;
     CHECK_EQ_INT(slot, 0);
-    CHECK_NEAR(gateDriftLogStat(&d, &good, 1), 4096.0 * log(4.0) - log(2.0), 1e-9);
+    CHECK_REL(gateDriftLogStat(&d, &good, 1), 5.6775685559665120294e+3, 1e-12);
     CHECK(gateDriftLogStat(&d, &good, 0) < 0.0);
 }
 
-/* No block ever counts more answers than it has spot checks, whatever the
- * caller does: the same answer reported again and again, as a disagreement
- * and as lost, numbers of ended blocks, numbers never handed out. (The
- * gate reports every spot check once. A statistic over more disagreements
- * than spot checks would be meaningless, and the encoding of a gate refuses
- * such a detector.) */
+/* No block ever counts more spot checks against the gate than it holds,
+ * and there are never more disagreements than spot checks, whatever the
+ * caller does: outcomes that are none of the three, the same answer again
+ * and again, answers for spot checks that were not late, numbers of ended
+ * blocks, numbers never handed out. (A statistic over more disagreements
+ * than spot checks would be meaningless, and the encoding of a gate
+ * refuses such a detector.) */
 TEST(drift_counters_never_exceed_the_block) {
+    static const int outcomes[] = {RIGHT, WRONG, LATE, RIGHT, LATE, WRONG, 3, -1};
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     gateDriftBets b;
     gateDrift d;
     uint64_t rng = 0xb10c;
-    int i, s, inconsistent = 0;
+    int i, unbounded = 0;
 
     gateDriftBetsInit(&b, 0.05);
 
-    /* Three spot checks, the first reported ten times: three is all a
-     * block of three can hold. */
+    /* A block is full when every one of its spot checks counts against the
+     * gate, not before: 64 of 64, half of them late. */
     gateDriftInit(&d);
-    driftAskMany(&d, 3);
-    for (i = 0; i < 10; i++) gateDriftWrong(&d, &b, 1, la, ll);
-    for (s = 0; s < SCALES; s++) CHECK(d.wrong[s] <= 3);
-    for (i = 0; i < 10; i++) gateDriftLost(&d, &b, 2, ll);
-    for (s = 0; s < SCALES; s++) CHECK(d.wrong[s] + d.lost[s] <= 3);
-    CHECK(driftBounded(&d));
-    /* The fourth spot check has room for one more answer. */
-    gateDriftAsk(&d);
-    for (i = 0; i < 10; i++) gateDriftLost(&d, &b, 4, ll);
-    for (s = 0; s < SCALES; s++) CHECK(d.wrong[s] + d.lost[s] <= 4);
-
-    /* A block is full when every one of its spot checks was reported, not
-     * before: 64 answers of 64, half of them lost, all count. */
-    gateDriftInit(&d);
-    driftAskMany(&d, 64);
-    for (i = 1; i <= 64; i++) {
-        if (i % 2) gateDriftWrong(&d, &b, (uint64_t)i, INFINITY, INFINITY);
-        else gateDriftLost(&d, &b, (uint64_t)i, INFINITY);
-    }
+    for (i = 1; i <= 64; i++) gateDriftCount(&d, &b, i % 2 ? WRONG : LATE, INFINITY, INFINITY, NULL);
     CHECK(driftIs(&d, 64, 32, 32, 32, 32, 32, 32, 32));
     /* ... and the same at the other two lengths. */
     gateDriftInit(&d);
-    driftAskMany(&d, 4096);
-    for (i = 1; i <= 4096; i++) {
-        if (i % 4) gateDriftWrong(&d, &b, (uint64_t)i, INFINITY, INFINITY);
-        else gateDriftLost(&d, &b, (uint64_t)i, INFINITY);
-    }
+    for (i = 1; i <= 4096; i++) gateDriftCount(&d, &b, i % 4 ? WRONG : LATE, INFINITY, INFINITY, NULL);
     CHECK(driftIs(&d, 4096, 3072, 48, 384, 3072, 16, 128, 1024));
+    /* The late ones turn out wrong: every spot check a disagreement. */
+    for (i = 4; i <= 4096; i += 4) gateDriftAnswer(&d, &b, (uint64_t)i, 1, INFINITY, INFINITY);
+    CHECK(driftIs(&d, 4096, 4096, 64, 512, 4096, 0, 0, 0));
+    CHECK(driftBounded(&d));
+
+    /* An outcome that is none of the three is taken as wrong: reading
+     * garbage as "right" would be the unsafe direction. */
+    gateDriftInit(&d);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, 3, INFINITY, INFINITY, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, -1, INFINITY, INFINITY, NULL), QUIET);
+    CHECK(driftIs(&d, 2, 2, 2, 2, 2, 0, 0, 0));
+    for (i = 3; i <= 5; i++) CHECK_EQ_INT(gateDriftCount(&d, &b, 1000 + i, la, ll, NULL), QUIET);
+    CHECK_EQ_INT(gateDriftCount(&d, &b, 77, la, ll, NULL), WORSE);  /* the sixth */
 
     /* Anything at all, for 300,000 calls. */
     gateDriftInit(&d);
@@ -4485,22 +5185,23 @@ TEST(drift_counters_never_exceed_the_block) {
         unsigned what = (unsigned)(r & 7);
 
         r >>= 3;
-        if (d.asked == 0 || what < 3) {
-            gateDriftAsk(&d);
+        if (d.counted == 0 || what < 4) {
+            gateDriftCount(&d, &b, outcomes[(r >> 2) % COUNTOF(outcomes)], r & 1 ? la : INFINITY,
+                           r & 2 ? ll : INFINITY, NULL);
         } else {
             /* Mostly recent numbers, sometimes any, sometimes beyond. */
             switch (r & 3) {
-            case 0: number = d.asked - (r >> 2) % (d.asked < 8 ? d.asked : 8); break;
-            case 1: number = d.asked - (r >> 2) % (d.asked < 70 ? d.asked : 70); break;
-            case 2: number = (r >> 2) % (d.asked + 3); break;
-            default: number = d.asked; break;
+            case 0: number = d.counted - (r >> 2) % (d.counted < 8 ? d.counted : 8); break;
+            case 1: number = d.counted - (r >> 2) % (d.counted < 70 ? d.counted : 70); break;
+            case 2: number = (r >> 2) % (d.counted + 3); break;
+            default: number = d.counted; break;
             }
-            if (what < 6) gateDriftWrong(&d, &b, number, la, ll); else gateDriftLost(&d, &b, number, ll);
+            gateDriftAnswer(&d, &b, number, (int)(what & 1), la, ll);
         }
-        if (!driftBounded(&d)) inconsistent++;
+        if (!driftBounded(&d)) unbounded++;
     }
-    CHECK_EQ_INT(inconsistent, 0);
-    CHECK(d.asked > 100000);
+    CHECK_EQ_INT(unbounded, 0);
+    CHECK(d.counted > 100000);
 }
 
 /* No hidden state: the same calls give the same detector, bit for bit, and
@@ -4509,209 +5210,112 @@ TEST(drift_determinism) {
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     gateDriftBets b1, b2;
     gateDrift d1, d2;
-    uint64_t rng = 20261128;
-    int i, differ = 0, alarms = 0;
+    uint64_t rng = 20261128, out[16];
+    int i, differ = 0, alarms = 0, answers = 0;
 
     gateDriftBetsInit(&b1, 0.02);
     memset(&b2, 0xff, sizeof(b2));
     gateDriftBetsInit(&b2, 0.02);
     CHECK(memcmp(&b1, &b2, sizeof(b1)) == 0);
 
+    memset(out, 0, sizeof(out));
     memset(&d1, 0xff, sizeof(d1));
     gateDriftInit(&d1);
     memset(&d2, 0, sizeof(d2));
     gateDriftInit(&d2);
     for (i = 0; i < 50000; i++) {
         double u = gate_test_uniform(&rng);
-        uint64_t n1 = gateDriftAsk(&d1), n2 = gateDriftAsk(&d2);
-        int v1 = QUIET, v2 = QUIET;
+        int outcome = u < 0.04 ? WRONG : (u < 0.10 ? LATE : RIGHT), slot = (int)(gate_test_rand64(&rng) & 15);
+        uint64_t n1 = 0, n2 = 0;
+        int v1 = gateDriftCount(&d1, &b1, outcome, la, ll, &n1);
+        int v2 = gateDriftCount(&d2, &b2, outcome, la, ll, &n2);
 
-        if (u < 0.04) {
-            v1 = gateDriftWrong(&d1, &b1, n1, la, ll);
-            v2 = gateDriftWrong(&d2, &b2, n2, la, ll);
-        } else if (u < 0.06) {
-            v1 = gateDriftLost(&d1, &b1, n1, ll);
-            v2 = gateDriftLost(&d2, &b2, n2, ll);
-        }
         if (n1 != n2 || v1 != v2 || memcmp(&d1, &d2, sizeof(d1)) != 0) differ++;
-        if (gateDriftLogStat(&d1, &b1, 1) != gateDriftLogStat(&d2, &b2, 1)) differ++;
         alarms += v1 != QUIET;
+        /* The answer of an earlier late spot check, if that slot holds
+         * one; then the slot is this spot check's, if it is late. */
+        if (out[slot] != 0) {
+            int wrong = u > 0.7;
+
+            v1 = gateDriftAnswer(&d1, &b1, out[slot], wrong, la, ll);
+            v2 = gateDriftAnswer(&d2, &b2, out[slot], wrong, la, ll);
+            if (v1 != v2 || memcmp(&d1, &d2, sizeof(d1)) != 0) differ++;
+            alarms += v1 != QUIET;
+            answers++;
+            out[slot] = 0;
+        }
+        if (outcome == LATE) out[slot] = n1;
+        if (gateDriftLogStat(&d1, &b1, 1) != gateDriftLogStat(&d2, &b2, 1)) differ++;
     }
     CHECK_EQ_INT(differ, 0);
     CHECK(alarms > 0);
+    CHECK(answers > 1000);
 }
 
-/* --------------------------- Order independence --------------------------
+/* ------------------ Late answers: the same detector, no new alarm ---------
  *
- * WHAT THE HEADER PROMISES. (1) The statistic of a block is a product, so
- * its value does not depend on the order in which answers arrive: the same
- * spot checks with the same answers leave the same detector, however the
- * answers were delayed, batched or reordered. (2) At any moment that value
- * is never above the product over the same spot checks with their true
- * answers taken in the order they were asked. So whenever a block raises an
- * alarm, the same spot checks answered in order, each at once, raise it
- * too, and no later: late answers can lose an alarm, they can never make
- * one. That is what keeps the false alarm probability of a block at 1/A
- * "whatever the timing of the answers".
+ * WHAT IS PROMISED (gate_stats.h, CHANGES.md section 10).
  *
- * Why (2) holds: with n spot checks asked in a block and w disagreements
- * known, each alternative is e(1)^w e(0)^(n - w) with e(1) >= 1 >= e(0).
- * The disagreements known are some of those among the n, and the in order
- * sequence looked at the block when the last of them was asked, with all
- * of them known and no more spot checks asked than n. The tests below do
- * not rely on this argument: they try. */
-
-/* ---- every interleaving of a few spot checks, by brute force ---- */
-
-typedef struct driftBrute {
-    gateDriftBets b;
-    double la, ll;
-    int m;                      /* spot checks */
-    unsigned char truth[8];     /* 0 right, 1 wrong, 2 lost */
-    gateDrift start;            /* the detector before the first of them */
-    gateDrift in_order;         /* after all of them, each answered at once */
-    int in_order_worse, in_order_alarm; /* did that sequence ever say so */
-    long leaves, calls, alarms, bad_end, made_up;
-} driftBrute;
-
-/* 'a' of the spot checks are asked, 'pending' is the set of those whose
- * answer (wrong or lost) is still out. Tries everything that can come
- * next: the next spot check, or any one of the answers. */
-static void driftBruteFrom(driftBrute *q, int a, unsigned pending, const gateDrift *d) {
-    int i;
-
-    if (a == q->m && pending == 0) {
-        q->leaves++;
-        /* The same counters as in order, bit for bit. */
-        if (memcmp(d, &q->in_order, sizeof(*d)) != 0) q->bad_end++;
-        return;
-    }
-    if (a < q->m) {
-        gateDrift next = *d;
-
-        gateDriftAsk(&next);
-        driftBruteFrom(q, a + 1, q->truth[a] ? pending | (1u << a) : pending, &next);
-    }
-    for (i = 0; i < a; i++) {
-        gateDrift next = *d;
-        uint64_t number = q->start.asked + (uint64_t)i + 1;
-        int v;
-
-        if (!(pending & (1u << i))) continue;
-        v = q->truth[i] == 1 ? gateDriftWrong(&next, &q->b, number, q->la, q->ll)
-                             : gateDriftLost(&next, &q->b, number, q->ll);
-        q->calls++;
-        if (v != QUIET) q->alarms++;
-        /* Never an alarm the in order sequence did not raise. */
-        if (v == WORSE && !q->in_order_worse) q->made_up++;
-        if (v == UNCHECKED && !q->in_order_alarm) q->made_up++;
-        driftBruteFrom(q, a, pending & ~(1u << i), &next);
-    }
-}
-
-/* Five spot checks, each right, wrong or lost (243 sets of true answers),
- * and every order in which the five can be asked and their answers can
- * arrive (945 timed sequences when all five have an answer; 49,171 over
- * the 243 sets, 119,610 answers delivered). Two cases do the same with six
- * (1,084,483 sequences). The spot checks begin a detector or straddle the
- * end of a block of 64, of 512, of 4,096. The levels are low enough for a
- * few spot checks to reach them; the last case has the levels of the gate
- * (which the random streams further down use throughout). */
-TEST(drift_order_every_interleaving) {
-    static const struct {
-        int a, m;
-        uint64_t before;    /* right spot checks asked before these */
-        double alarm, lost; /* the two levels, not as logs */
-        long leaves, calls; /* counted by a separate enumeration */
-    } cases[] = {
-        {A05, 5, 0, 8.0, 64.0, 49171, 119610},    {A05, 5, 62, 8.0, 64.0, 49171, 119610},
-        {A20, 5, 0, 6.0, 30.0, 49171, 119610},    {A20, 6, 61, 6.0, 30.0, 1084483, 2694006},
-        {A001, 5, 510, 8.0, 64.0, 49171, 119610}, {A001, 5, 4093, 2.5, 9.5, 49171, 119610},
-        {A01, 5, 4094, 8.0, 64.0, 49171, 119610}, {A60, 5, 0, 1.7, 3.0, 49171, 119610},
-        {A05, 6, 0, 1000.0, 1e9, 1084483, 2694006}
-    };
-    size_t c;
-    int i, pattern, patterns;
-
-    for (c = 0; c < COUNTOF(cases); c++) {
-        driftBrute q;
-        long with_alarm = 0;
-
-        memset(&q, 0, sizeof(q));
-        gateDriftBetsInit(&q.b, ref_drift[cases[c].a].alpha);
-        q.la = log(cases[c].alarm);
-        q.ll = log(cases[c].lost);
-        q.m = cases[c].m;
-        gateDriftInit(&q.start);
-        driftAskMany(&q.start, cases[c].before);
-        for (patterns = 1, i = 0; i < q.m; i++) patterns *= 3;
-        for (pattern = 0; pattern < patterns; pattern++) {
-            int p = pattern;
-
-            for (i = 0; i < q.m; i++, p /= 3) q.truth[i] = (unsigned char)(p % 3);
-            /* In order: every spot check answered before the next is
-             * asked. */
-            q.in_order = q.start;
-            q.in_order_worse = q.in_order_alarm = 0;
-            for (i = 0; i < q.m; i++) {
-                uint64_t number = gateDriftAsk(&q.in_order);
-                int v = QUIET;
-
-                if (q.truth[i] == 1) v = gateDriftWrong(&q.in_order, &q.b, number, q.la, q.ll);
-                if (q.truth[i] == 2) v = gateDriftLost(&q.in_order, &q.b, number, q.ll);
-                if (v == WORSE) q.in_order_worse = 1;
-                if (v != QUIET) q.in_order_alarm = 1;
-            }
-            with_alarm += q.in_order_alarm;
-            driftBruteFrom(&q, 0, 0, &q.start);
-        }
-        CHECK_EQ_INT(q.leaves, cases[c].leaves);    /* every sequence, once */
-        CHECK_EQ_INT(q.calls, cases[c].calls);
-        CHECK_EQ_INT(q.bad_end, 0);                 /* the same detector at the end */
-        CHECK_EQ_INT(q.made_up, 0);                 /* no alarm the in order sequence lacks */
-        if (cases[c].alarm < 100.0) {
-            /* Alarms were raised, for some sets of answers and not for
-             * others. */
-            CHECK(q.alarms > 1000 && with_alarm > 20 && with_alarm < patterns);
-        } else {
-            /* Six spot checks at the levels of the gate: WORSE if and only
-             * if all six disagree, and then exactly once in each of the
-             * 10,395 timed sequences, when the last of the six answers
-             * arrives. */
-            CHECK_EQ_INT(with_alarm, 1);
-            CHECK_EQ_INT(q.alarms, 10395);
-        }
-    }
-}
+ * (1) A spot check that was counted late and whose answer arrives is, from
+ * then on, what it is: the detector is the one that would have counted it
+ * right or wrong in its place, bit for bit. The header promises that for
+ * every block that is still open; a block that has ended is no part of the
+ * detector any more, and the disagreement is counted whenever it arrives,
+ * so it holds for the whole detector, whenever the answer arrives, and
+ * whatever was counted or answered in between.
+ *
+ * (2) While its answer is out the spot check counts as right in the first
+ * statistic. So whenever a block says WORSE, the same spot checks counted
+ * with their true answers, in the order they were asked, said WORSE too,
+ * in that block and no later: answers that are late can lose that alarm,
+ * they can never make one. That is what keeps the false alarm probability
+ * of a block at 1/A whatever the timing of the answers.
+ *
+ * (3) An answer never raises the second alarm: it takes a late spot check
+ * out of the second statistic or leaves the statistic where it is. An
+ * answer says UNCHECKED only where the detector was beyond that level
+ * already.
+ *
+ * Why (2) holds: with n spot checks counted in a block and w of them known
+ * to disagree, each alternative is e(1)^w e(0)^(n - w) with e(1) >= 1 >=
+ * e(0). The disagreements that are known are some of those among the n,
+ * and the sequence with the true answers looked at the block when the last
+ * of them was counted, with all of them known and no more spot checks
+ * counted than n. The tests below do not rely on this argument: they try. */
 
 /* ---- every state a few spot checks can be in ---- */
 
 #define WALK_MAX 7
 
-/* A spot check of the window is right (nothing will ever be reported),
- * wrong or lost with its answer still out, or wrong or lost with its
- * answer delivered. A state is the number of spot checks asked and what
- * each of them is. Every timed sequence of asks and answers is a path
- * through these states, and every path is tried edge by edge: an edge
- * taken from a state must lead to the same detector, bit for bit,
- * whichever path led to that state. The detector of every state is also
- * compared with the model built from the state alone, and the verdict of
- * every edge with the model's. */
-enum { W_RIGHT, W_WRONG_OUT, W_LOST_OUT, W_WRONG_IN, W_LOST_IN };
+/* A spot check of the window was counted right or wrong; or it was counted
+ * late and its answer (right or wrong, when it comes) is still out; or it
+ * was counted late and has been answered. A state is the number of spot
+ * checks counted and what each of them is. Every sequence of counts and
+ * answers is a path through these states, and every path is tried edge by
+ * edge: an edge taken from a state must lead to the same detector, bit for
+ * bit, whichever path led to that state. The detector of every state is
+ * also compared with the model built from the state alone, the verdict of
+ * every edge with the model's, and the detector of every state in which
+ * no answer is out with the one that counted the same spot checks in
+ * their places. */
+enum { W_RIGHT, W_WRONG, W_LATE_R, W_LATE_W, W_ANS_R, W_ANS_W, W_KINDS };
 
 typedef struct driftWalk {
     size_t a;                   /* index into ref_drift */
     gateDriftBets b;
     double la, ll;
     int m;                      /* spot checks in the window */
-    gateDrift start;            /* the detector before the first of them */
+    uint64_t before;            /* right spot checks counted before it */
+    gateDrift start;            /* the detector before the first of the window */
     gateDrift *canon;           /* the detector of each state reached */
     unsigned char *seen;
-    unsigned char in_order[3281]; /* per set of true answers of the first a
-                                   * spot checks: 1 known, 2 said WORSE, 4
-                                   * said anything but QUIET */
-    long states, edges, verdicts[3];
-    long bad_state, bad_counter, bad_stat, bad_verdict, bad_number, made_up, near;
+    /* Per set of true answers of the first a spot checks: the detector
+     * that counted them with those answers, in order; and flags: 1 known,
+     * 2 the model of that sequence said WORSE on the way. */
+    gateDrift in_place[2 << WALK_MAX];
+    unsigned char in_place_flags[2 << WALK_MAX];
+    long states, count_edges, answer_edges, verdicts[3], answer_verdicts[3];
+    long bad_state, bad_model, bad_stat, bad_verdict, bad_number, bad_place, made_up, unchecked_by_answer, near;
 } driftWalk;
 
 static size_t walkIndex(const unsigned char *st, int a) {
@@ -4719,69 +5323,64 @@ static size_t walkIndex(const unsigned char *st, int a) {
     int i;
 
     for (i = 0; i < a; i++) {
-        base += p;          /* states with fewer spot checks asked */
+        base += p;          /* states with fewer spot checks counted */
         idx += st[i] * p;
-        p *= 5;
+        p *= W_KINDS;
     }
     return base + idx;
 }
 
-static int walkTruth(unsigned char st) {
-    return st == W_RIGHT ? 0 : (st == W_WRONG_OUT || st == W_WRONG_IN ? 1 : 2);
+static int walkWrong(unsigned char st) {
+    return st == W_WRONG || st == W_LATE_W || st == W_ANS_W;
 }
 
-/* What the spot checks of the state, answered in order, each at once, made
- * the detector say. */
-static int walkInOrder(driftWalk *w, const unsigned char *st, int a) {
-    size_t base = 0, idx = 0, p = 1;
+/* The spot checks of the state counted with their true answers, each in
+ * its turn: index of the detector that leaves and of what was said on the
+ * way. */
+static size_t walkInPlace(driftWalk *w, const unsigned char *st, int a) {
+    size_t idx = ((size_t)1 << a) - 1;
     int i;
 
-    for (i = 0; i < a; i++) {
-        base += p;
-        idx += (size_t)walkTruth(st[i]) * p;
-        p *= 3;
-    }
-    if (!(w->in_order[base + idx] & 1)) {
+    for (i = 0; i < a; i++) idx += (size_t)walkWrong(st[i]) << i;
+    if (!(w->in_place_flags[idx] & 1)) {
+        unsigned char is[WALK_MAX + 1], flags = 1;
         gateDrift d = w->start;
-        int flags = 1;
+        refDrift r;
+        int near = 0;
 
+        refInit(&r, w->a, w->before, is);
         for (i = 0; i < a; i++) {
-            uint64_t number = gateDriftAsk(&d);
-            int v = QUIET;
+            int outcome = walkWrong(st[i]) ? WRONG : RIGHT;
 
-            if (walkTruth(st[i]) == 1) v = gateDriftWrong(&d, &w->b, number, w->la, w->ll);
-            if (walkTruth(st[i]) == 2) v = gateDriftLost(&d, &w->b, number, w->ll);
-            if (v == WORSE) flags |= 2;
-            if (v != QUIET) flags |= 4;
+            gateDriftCount(&d, &w->b, outcome, w->la, w->ll, NULL);
+            if (refCount(&r, outcome, w->la, w->ll, &near) == WORSE) flags |= 2;
         }
-        w->in_order[base + idx] = (unsigned char)flags;
+        if (near) flags |= 2;   /* a matter of rounding is not held against anyone */
+        w->in_place[idx] = d;
+        w->in_place_flags[idx] = flags;
     }
-    return w->in_order[base + idx];
+    return idx;
 }
 
-/* The model of a state: nothing but what was asked and what was reported. */
-static void walkModel(const driftWalk *w, const unsigned char *st, int a, refDrift *r, refReport *rep) {
+/* The model of a state: nothing but what each spot check is. */
+static void walkModel(const driftWalk *w, const unsigned char *st, int a, refDrift *r, unsigned char *is) {
     int i;
 
-    r->a = w->a;
-    r->asked = w->start.asked + (uint64_t)a;
-    r->errors = 0;
-    r->n = 0;
-    r->rep = rep;
+    refInit(r, w->a, w->before, is);
     for (i = 0; i < a; i++) {
-        if (st[i] != W_WRONG_IN && st[i] != W_LOST_IN) continue;
-        rep[r->n].number = w->start.asked + (uint64_t)i + 1;
-        rep[r->n].lost = st[i] == W_LOST_IN;
-        if (st[i] == W_WRONG_IN) r->errors++;
-        r->n++;
+        if (st[i] == W_RIGHT || st[i] == W_ANS_R) is[i] = IS_RIGHT;
+        else if (st[i] == W_WRONG || st[i] == W_ANS_W) is[i] = IS_WRONG;
+        else is[i] = IS_LATE;
+        if (is[i] == IS_WRONG) r->errors++;
     }
+    r->counted = w->before + (uint64_t)a;
 }
 
 static void walkFrom(driftWalk *w, unsigned char *st, int a, const gateDrift *d) {
     size_t idx = walkIndex(st, a);
-    refReport rep[WALK_MAX + 1];
+    unsigned char is[WALK_MAX + 1];
     refDrift r;
-    int i, s, with_lost;
+    int i, kind, with_late, out = 0;
 
     if (w->seen[idx]) {
         if (memcmp(&w->canon[idx], d, sizeof(*d)) != 0) w->bad_state++;
@@ -4791,146 +5390,84 @@ static void walkFrom(driftWalk *w, unsigned char *st, int a, const gateDrift *d)
     w->canon[idx] = *d;
     w->states++;
 
-    walkModel(w, st, a, &r, rep);
-    if (d->asked != r.asked || d->errors != r.errors) w->bad_counter++;
-    for (s = 0; s < SCALES; s++) {
-        uint32_t open, wrong, lost;
-
-        refCounts(&r, s, &open, &wrong, &lost);
-        if (gateDriftOpen(d, s) != open || d->wrong[s] != wrong || d->lost[s] != lost) w->bad_counter++;
+    walkModel(w, st, a, &r, is);
+    if (!driftIsModel(d, &r) || !driftConsistent(d)) w->bad_model++;
+    for (with_late = 0; with_late < 2; with_late++) {
+        if (!(fabs(gateDriftLogStat(d, &w->b, with_late) - refStat(&r, with_late)) <= 1e-10)) w->bad_stat++;
     }
-    for (with_lost = 0; with_lost < 2; with_lost++) {
-        if (!(fabs(gateDriftLogStat(d, &w->b, with_lost) - refStat(&r, with_lost)) <= 1e-10)) w->bad_stat++;
-    }
+    for (i = 0; i < a; i++) out += st[i] == W_LATE_R || st[i] == W_LATE_W;
+    /* No answer is out: the detector that counted every spot check in its
+     * place, whenever the answers came. */
+    if (!out && memcmp(d, &w->in_place[walkInPlace(w, st, a)], sizeof(*d)) != 0) w->bad_place++;
 
     if (a < w->m) {
-        int kind;
-
-        for (kind = W_RIGHT; kind <= W_LOST_OUT; kind++) {
+        for (kind = W_RIGHT; kind <= W_LATE_W; kind++) {
             gateDrift next = *d;
+            uint64_t number = 0;
+            int outcome = kind == W_RIGHT ? RIGHT : (kind == W_WRONG ? WRONG : LATE), near = 0, v, expected;
 
-            if (gateDriftAsk(&next) != r.asked + 1) w->bad_number++;
+            v = gateDriftCount(&next, &w->b, outcome, w->la, w->ll, &number);
+            if (number != r.counted + 1) w->bad_number++;
+            expected = refCount(&r, outcome, w->la, w->ll, &near);
+            walkModel(w, st, a, &r, is);    /* the model is this state's again */
+            w->count_edges++;
+            if (near) w->near++;
+            else if (v != expected) w->bad_verdict++;
+            if (v == QUIET || v == WORSE || v == UNCHECKED) w->verdicts[v]++;
             st[a] = (unsigned char)kind;
+            /* Never WORSE unless the spot checks counted so far, with
+             * their true answers in order, said so as well. */
+            if (v == WORSE && !(w->in_place_flags[walkInPlace(w, st, a + 1)] & 2)) w->made_up++;
             walkFrom(w, st, a + 1, &next);
         }
     }
     for (i = 0; i < a; i++) {
         gateDrift next = *d;
-        uint64_t number = w->start.asked + (uint64_t)i + 1, errors = r.errors;
-        size_t reports = r.n;
-        int lost = st[i] == W_LOST_OUT, near = 0, v, expected;
+        uint64_t number = w->before + (uint64_t)i + 1;
+        int wrong = st[i] == W_LATE_W, near = 0, v, expected;
 
-        if (st[i] != W_WRONG_OUT && st[i] != W_LOST_OUT) continue;
-        v = lost ? gateDriftLost(&next, &w->b, number, w->ll)
-                 : gateDriftWrong(&next, &w->b, number, w->la, w->ll);
-        expected = refAnswer(&r, number, lost, w->la, w->ll, &near);
-        r.n = reports;      /* the model is this state's again */
-        r.errors = errors;
-        w->edges++;
+        if (st[i] != W_LATE_R && st[i] != W_LATE_W) continue;
+        v = gateDriftAnswer(&next, &w->b, number, wrong, w->la, w->ll);
+        expected = refAnswer(&r, number, wrong, w->la, w->ll, &near);
+        walkModel(w, st, a, &r, is);
+        w->answer_edges++;
         if (near) w->near++;
         else if (v != expected) w->bad_verdict++;
-        if (v == QUIET || v == WORSE || v == UNCHECKED) w->verdicts[v]++;
-        /* Never an alarm that the spot checks asked so far, answered in
-         * order, did not raise as well. */
-        if (v == WORSE && !(walkInOrder(w, st, a) & 2)) w->made_up++;
-        if (v == UNCHECKED && !(walkInOrder(w, st, a) & 4)) w->made_up++;
-        st[i] = (unsigned char)(st[i] + 2);
+        if (v == QUIET || v == WORSE || v == UNCHECKED) w->answer_verdicts[v]++;
+        if (v == WORSE && !(w->in_place_flags[walkInPlace(w, st, a)] & 2)) w->made_up++;
+        /* Never UNCHECKED unless the detector was there before. */
+        if (v == UNCHECKED && !(gateDriftLogStat(d, &w->b, 1) >= w->ll - 1e-9)) w->unchecked_by_answer++;
+        if (v != QUIET && !wrong) w->unchecked_by_answer++;     /* a right answer says nothing */
+        st[i] = (unsigned char)(st[i] + 2);     /* W_LATE_x becomes W_ANS_x */
         walkFrom(w, st, a, &next);
         st[i] = (unsigned char)(st[i] - 2);
     }
 }
 
-/* Rank of a verdict: WORSE over UNCHECKED over QUIET. */
-static int verdictRank(int v) {
-    return v == WORSE ? 2 : (v == UNCHECKED ? 1 : 0);
-}
-
-/* Everything is asked first and the answers arrive afterwards, in any
- * order: the detector goes through different states, but the worst verdict
- * it gives on the way is the same for every order, and it is the verdict
- * of the final state. Returns the number of sets of true answers for which
- * that is not so. '*alarms' counts the sets that end in an alarm. */
-static long walkAnyOrder(driftWalk *w, long *alarms) {
-    unsigned char st[WALK_MAX], set[1 << WALK_MAX];
-    long bad = 0, patterns = 1;
-    long pattern;
-    int i, at[WALK_MAX], k;
-
-    for (i = 0; i < w->m; i++) patterns *= 3;
-    for (pattern = 0; pattern < patterns; pattern++) {
-        long p = pattern;
-        unsigned mask, full;
-
-        k = 0;
-        for (i = 0; i < w->m; i++, p /= 3) {
-            st[i] = (unsigned char)(p % 3);     /* W_RIGHT, W_WRONG_OUT, W_LOST_OUT */
-            if (st[i] != W_RIGHT) at[k++] = i;
-        }
-        full = (1u << k) - 1;
-        memset(set, 0, sizeof(set));
-        set[0] = 1;     /* nothing delivered: the worst verdict so far is QUIET */
-        for (mask = 0; mask <= full; mask++) {
-            unsigned char now[WALK_MAX];
-            size_t idx;
-            int j;
-
-            memcpy(now, st, sizeof(now));
-            for (j = 0; j < k; j++) {
-                if (mask & (1u << j)) now[at[j]] = (unsigned char)(now[at[j]] + 2);
-            }
-            idx = walkIndex(now, w->m);
-            if (!w->seen[idx]) {
-                bad++;
-                continue;
-            }
-            for (j = 0; j < k; j++) {
-                gateDrift next = w->canon[idx];
-                uint64_t number = w->start.asked + (uint64_t)at[j] + 1;
-                int v, x;
-
-                if (mask & (1u << j)) continue;
-                v = st[at[j]] == W_LOST_OUT ? gateDriftLost(&next, &w->b, number, w->ll)
-                                            : gateDriftWrong(&next, &w->b, number, w->la, w->ll);
-                for (x = 0; x < 3; x++) {
-                    if (set[mask] & (1u << x)) {
-                        int worst = x > verdictRank(v) ? x : verdictRank(v);
-
-                        set[mask | (1u << j)] = (unsigned char)(set[mask | (1u << j)] | (1u << worst));
-                    }
-                }
-            }
-            if (mask == full) {
-                int final_verdict = driftStateVerdict(&w->canon[idx], &w->b, w->la, w->ll);
-
-                if (set[full] != (1u << verdictRank(final_verdict))) bad++;
-                if (final_verdict != QUIET) (*alarms)++;
-            }
-        }
-    }
-    return bad;
-}
-
-/* Seven spot checks: 97,656 states and every edge between them (263,672
- * answers delivered), or six: 19,531 states. The windows begin a detector
- * or straddle the end of a block of 64, 512 or 4,096 (and the end of all
- * three at once), at risk targets with weak and strong right answers and
- * with capped alternatives. */
-TEST(drift_order_every_state) {
+/* Six spot checks: 55,987 states, 37,324 counts and 108,242 answers between
+ * them; or seven: 335,923 states, 223,948 counts and 761,426 answers. The
+ * windows begin a detector or straddle the end of a block of 64, 512 or
+ * 4,096 (so that answers arrive after the block of their spot check has
+ * ended, at each length), at risk targets with weak and strong right
+ * answers and with capped alternatives. The levels are low enough for a
+ * few spot checks to reach them, except in two cases that have the levels
+ * of the gate (which the random streams further down use throughout). */
+TEST(drift_late_answers_every_state) {
     static const struct {
         int a, m;
-        uint64_t before;    /* right spot checks asked before the window */
-        double alarm, lost; /* the two levels, not as logs */
+        uint64_t before;    /* right spot checks counted before the window */
+        double alarm, late; /* the two levels, not as logs */
     } cases[] = {
-        {A05, 7, 0, 8.0, 64.0},     {A05, 7, 62, 8.0, 64.0},    {A05, 7, 0, 1000.0, 1e9},
-        {A20, 6, 0, 6.0, 30.0},     {A20, 6, 62, 6.0, 30.0},    {A001, 7, 509, 8.0, 64.0},
-        {A001, 7, 4092, 2.5, 9.5},  {A01, 6, 4094, 8.0, 64.0},  {A02, 6, 4090, 2.5, 5.0},
-        {A60, 6, 62, 1.7, 3.0},     {A001, 7, 507, 1000.0, 1e9}
+        {A05, 6, 0, 8.0, 64.0},     {A05, 6, 62, 8.0, 64.0},    {A05, 7, 0, 1000.0, 1e9},
+        {A20, 6, 0, 6.0, 30.0},     {A20, 6, 62, 6.0, 30.0},    {A001, 6, 510, 8.0, 64.0},
+        {A001, 6, 4093, 2.5, 9.5},  {A01, 6, 4094, 8.0, 64.0},  {A02, 6, 4092, 2.5, 5.0},
+        {A60, 6, 62, 1.7, 3.0},     {A001, 6, 508, 1000.0, 1e9}
     };
     size_t c, nstates = 0, p = 1;
     driftWalk *w = malloc(sizeof(*w));
     int i;
 
-    for (i = 0; i <= WALK_MAX; i++, p *= 5) nstates += p;
+    for (i = 0; i <= WALK_MAX; i++, p *= W_KINDS) nstates += p;
     CHECK(w != NULL);
     if (w == NULL) return;
     w->canon = malloc(nstates * sizeof(gateDrift));
@@ -4940,7 +5477,7 @@ TEST(drift_order_every_state) {
         unsigned char st[WALK_MAX];
         gateDrift *canon = w->canon;
         unsigned char *seen = w->seen;
-        long alarms = 0, reachable = 0, patterns = 1;
+        long reachable = 0, counts = 0, answers = 0, pw;
 
         memset(w, 0, sizeof(*w));
         w->canon = canon;
@@ -4949,35 +5486,51 @@ TEST(drift_order_every_state) {
         w->a = (size_t)cases[c].a;
         gateDriftBetsInit(&w->b, ref_drift[w->a].alpha);
         w->la = log(cases[c].alarm);
-        w->ll = log(cases[c].lost);
+        w->ll = log(cases[c].late);
         w->m = cases[c].m;
-        for (i = 0, p = 1; i <= w->m; i++, p *= 5) reachable += (long)p;
-        for (i = 0; i < w->m; i++) patterns *= 3;
+        w->before = cases[c].before;
+        /* States with a spot checks counted: 6^a. Each has four counts
+         * leading on, if a is not the last, and the answers of its late
+         * spot checks: 2 a 6^(a - 1) over all of them. */
+        for (i = 0, pw = 1; i <= w->m; i++, pw *= W_KINDS) {
+            reachable += pw;
+            if (i < w->m) counts += 4 * pw;
+            if (i < w->m) answers += 2 * (i + 1) * pw;
+        }
         gateDriftInit(&w->start);
-        driftAskMany(&w->start, cases[c].before);
+        driftCountMany(&w->start, &w->b, RIGHT, w->before);
         memset(st, 0, sizeof(st));
         walkFrom(w, st, 0, &w->start);
 
-        CHECK_EQ_INT(w->states, reachable);     /* every state was reached */
-        CHECK_EQ_INT(w->bad_state, 0);          /* ... with the same detector on every path */
-        CHECK_EQ_INT(w->bad_counter, 0);        /* ... which is the model's */
+        CHECK_EQ_INT(reachable, w->m == 7 ? 335923 : 55987);
+        CHECK_EQ_INT(w->states, reachable);         /* every state was reached */
+        CHECK_EQ_INT(w->count_edges, counts);       /* ... and every edge taken, once */
+        CHECK_EQ_INT(w->answer_edges, answers);
+        CHECK_EQ_INT(w->answer_edges, w->m == 7 ? 761426 : 108242);
+        CHECK_EQ_INT(w->bad_state, 0);              /* the same detector on every path */
+        CHECK_EQ_INT(w->bad_model, 0);              /* ... which is the model's */
         CHECK_EQ_INT(w->bad_stat, 0);
         CHECK_EQ_INT(w->bad_number, 0);
-        CHECK_EQ_INT(w->bad_verdict, 0);        /* every answer got the model's verdict */
-        CHECK_EQ_INT(w->near, 0);               /* ... none of them a matter of rounding */
-        CHECK_EQ_INT(w->made_up, 0);            /* no alarm the in order sequence lacks */
-        CHECK_EQ_INT(w->edges, w->m == 7 ? 263672 : 44922);  /* sum over a of 2 a 5^(a-1) */
-        CHECK_EQ_INT(walkAnyOrder(w, &alarms), 0);
+        CHECK_EQ_INT(w->bad_place, 0);              /* (1) as if counted in its place */
+        CHECK_EQ_INT(w->bad_verdict, 0);            /* every call got the model's verdict */
+        CHECK_EQ_INT(w->near, 0);                   /* ... none of them a matter of rounding */
+        CHECK_EQ_INT(w->made_up, 0);                /* (2) no WORSE the true answers in order lack */
+        CHECK_EQ_INT(w->unchecked_by_answer, 0);    /* (3) */
         if (cases[c].alarm < 100.0) {
-            /* All three verdicts were given, many times, and some sets of
-             * answers end in an alarm while others do not. */
+            /* All three verdicts were given, many times, by counts, and
+             * WORSE by answers too. */
             CHECK(w->verdicts[QUIET] > 100 && w->verdicts[WORSE] > 100 && w->verdicts[UNCHECKED] > 100);
-            CHECK(alarms > 50 && alarms < patterns);
-        } else {
+            CHECK(w->answer_verdicts[QUIET] > 100 && w->answer_verdicts[WORSE] > 100);
+        } else if (cases[c].before == 0) {
             /* At the levels of the gate seven spot checks can only say
-             * WORSE: six or seven disagreements. */
+             * WORSE: six or seven disagreements, the last of them counted
+             * or answered. */
             CHECK(w->verdicts[WORSE] > 0 && w->verdicts[UNCHECKED] == 0);
-            CHECK(alarms > 0 && alarms <= 15);
+            CHECK(w->answer_verdicts[WORSE] > 0 && w->answer_verdicts[UNCHECKED] == 0);
+        } else {
+            /* ... and six that follow 508 right ones nothing at all. */
+            CHECK(w->verdicts[WORSE] == 0 && w->verdicts[UNCHECKED] == 0);
+            CHECK(w->answer_verdicts[WORSE] == 0 && w->answer_verdicts[UNCHECKED] == 0);
         }
     }
     free(w->canon);
@@ -4985,13 +5538,13 @@ TEST(drift_order_every_state) {
     free(w);
 }
 
-/* ---- long random streams with late, batched and reordered answers ---- */
+/* ---- long random streams with late and lost answers ---- */
 
 typedef struct driftEvent {
-    uint32_t when;      /* delivered after this many spot checks were asked */
-    uint32_t key;       /* order among those delivered at the same time */
+    uint32_t when;      /* the answer arrives after this many spot checks were counted */
+    uint32_t key;       /* order among those that arrive at the same time */
     uint32_t number;
-    int lost;
+    int wrong;
 } driftEvent;
 
 static int driftEventCmp(const void *x, const void *y) {
@@ -5002,103 +5555,117 @@ static int driftEventCmp(const void *x, const void *y) {
     return (a->number > b->number) - (a->number < b->number);
 }
 
-/* Streams of several thousand spot checks whose error rate and loss rate
- * change from stretch to stretch (fine, at the target, twice and four
- * times the target, half of the answers wrong; no loss, a little, a lot).
- * Each stream is answered twice: in order, every answer at once; and with
- * its answers late by a fixed number of spot checks, late by random
- * amounts, in batches, all at the very end, or held back and released in
- * bursts, those that arrive together in random order. Both detectors run
- * to the end, alarms or not.
+/* Streams of several thousand spot checks whose error rate changes from
+ * stretch to stretch (fine, at the target, twice and four times the
+ * target, half of the answers wrong), and so does the share of spot checks
+ * that have no answer when their turn comes (none, a few, many, all; of
+ * every spot check or of the disagreeing ones only) and how many of those
+ * answers never come. The answers that do come are late by a fixed number
+ * of spot checks (none to 5,000), by random amounts, in batches, all at
+ * the very end, or held back and released in bursts, those that arrive
+ * together in random order. Every detector runs to the end, alarms or not.
  *
- * Checked: every verdict of both runs against the model; the invariants
- * after every call; that the two detectors end bit for bit equal; and that
- * every alarm of the second run was raised by the first run too, in the
- * same block of 4,096 and no later (counted in spot checks asked). */
-TEST(drift_order_random_streams) {
-    enum { MAXN = 9600 };
+ * Three detectors per stream: one is handed every spot check with its true
+ * answer in its turn; one the same, except that a spot check whose answer
+ * never comes is late; the third gets them as they are known, late ones
+ * first late and then answered.
+ *
+ * Checked: every verdict of the first and the third against the model; the
+ * invariants after every call; (1) that the second and the third end bit
+ * for bit equal; (2) that every WORSE of the third was raised by the model
+ * of the first too, in the same block of 4,096 and no later (counted in
+ * spot checks); (3) that no answer says UNCHECKED unless the detector was
+ * beyond that level before it. */
+TEST(drift_late_answers_random_streams) {
+    enum { MAXN = 9000 };
     static const int alpha_at[] = {A05, A02, A20, A01, A60, A10};
-    static const uint32_t lags[] = {1, 10, 63, 64, 100, 511, 512, 1000, 4095, 4096, 5000};
+    static const uint32_t lags[] = {0, 1, 10, 63, 64, 100, 511, 512, 1000, 4095, 4096, 5000};
     static const uint32_t batches[] = {2, 16, 64, 100, 512, 1000, 4096};
     static driftEvent ev[MAXN];
-    static refReport rep_a[MAXN], rep_b[MAXN];
-    static uint32_t last_worse[MAXN + 1], last_alarm[MAXN + 1];
-    static unsigned char truth[MAXN + 1];
+    static unsigned char truth[MAXN + 1], fate[MAXN + 1];   /* fate: 0 on time, 1 late, 2 never */
+    static unsigned char is_true[MAXN], is_known[MAXN];
+    static uint32_t last_worse[MAXN + 1];
     const double la = log(GATE_DRIFT_ALARM), ll = log(GATE_LOST_ALARM);
     uint64_t rng = 0x0bde2;
-    long compared = 0, near = 0, bad_verdict = 0, inconsistent = 0, bad_end = 0, bad_stat = 0;
-    long made_up = 0, verdicts[3] = {0, 0, 0}, late_verdicts[3] = {0, 0, 0};
+    long compared = 0, near = 0, bad_verdict = 0, inconsistent = 0, bad_end = 0, bad_stat = 0, bad_number = 0;
+    long made_up = 0, unchecked_by_answer = 0, answered = 0, never = 0;
+    long verdicts[3] = {0, 0, 0}, count_verdicts[3] = {0, 0, 0}, answer_verdicts[3] = {0, 0, 0};
     int trial;
 
-    for (trial = 0; trial < 60; trial++) {
+    for (trial = 0; trial < 48; trial++) {
         size_t a = (size_t)alpha_at[trial % COUNTOF(alpha_at)];
-        double alpha = ref_drift[a].alpha, p = 0.0, loss = 0.0;
-        uint32_t n = 4500 + (uint32_t)(gate_test_rand64(&rng) % 5000), i, t, nev = 0, next = 0, left = 0;
+        double alpha = ref_drift[a].alpha, p = 0.0, share = 0.0, lost = 0.0;
+        uint32_t n = 4000 + (uint32_t)(gate_test_rand64(&rng) % 5000), i, t, nev = 0, next = 0, left = 0;
         uint32_t burst = 4 + (uint32_t)(gate_test_rand64(&rng) % 12);
-        int mode = trial % 6;
+        int mode = trial % 6, selective = 0;
         uint32_t lag = lags[(trial / 6) % COUNTOF(lags)], batch = batches[(trial / 6) % COUNTOF(batches)];
-        /* One trial in five at levels a few answers reach, for more
+        /* One trial in five at levels a few spot checks reach, for more
          * verdicts of every kind. */
         double la_t = trial % 5 == 4 ? log(20.0) : la, ll_t = trial % 5 == 4 ? log(400.0) : ll;
         gateDriftBets b;
-        gateDrift d0, d1;
-        refDrift r0, r1;
+        gateDrift d0, d1, d2;
+        refDrift r0, r2;
 
         gateDriftBetsInit(&b, alpha);
-        /* The true answers. */
+        /* The true answers, and what becomes of them. */
         for (i = 1; i <= n; i++) {
-            double u;
+            double u, u2, u3;
 
             if (left == 0) {
                 static const double mult[] = {0.3, 1.0, 2.0, 4.0, 0.0};
-                static const double losses[] = {0.0, 0.0, 0.01, 0.05, 0.3};
+                static const double shares[] = {0.0, 0.0, 0.03, 0.2, 1.0};
+                static const double losses[] = {0.0, 0.0, 0.2, 1.0};
                 size_t m = gate_test_rand64(&rng) % COUNTOF(mult);
 
                 p = mult[m] > 0.0 ? mult[m] * alpha : 0.5;
                 if (p > 0.9) p = 0.9;
-                loss = losses[gate_test_rand64(&rng) % COUNTOF(losses)];
+                share = shares[gate_test_rand64(&rng) % COUNTOF(shares)];
+                selective = (int)(gate_test_rand64(&rng) % 3 == 0);
+                lost = losses[gate_test_rand64(&rng) % COUNTOF(losses)];
                 left = 200 + (uint32_t)(gate_test_rand64(&rng) % 2800);
             }
             left--;
             u = gate_test_uniform(&rng);
-            truth[i] = u < p ? 1 : (u < p + loss * (1.0 - p) ? 2 : 0);
+            u2 = gate_test_uniform(&rng);
+            u3 = gate_test_uniform(&rng);
+            truth[i] = u < p;
+            fate[i] = 0;
+            if (u2 < share && (truth[i] || !selective)) fate[i] = (unsigned char)(u3 < lost ? 2 : 1);
         }
 
-        /* In order. */
+        /* Every spot check with its true answer, in its turn. */
         gateDriftInit(&d0);
-        r0.a = a;
-        r0.asked = r0.errors = 0;
-        r0.n = 0;
-        r0.rep = rep_a;
-        last_worse[0] = last_alarm[0] = 0;
+        refInit(&r0, a, 0, is_true);
+        last_worse[0] = 0;
         for (i = 1; i <= n; i++) {
-            int v = QUIET, expected = QUIET, nr = 0;
+            int outcome = truth[i] ? WRONG : RIGHT, nr = 0;
+            int v = gateDriftCount(&d0, &b, outcome, la_t, ll_t, NULL);
+            int expected = refCount(&r0, outcome, la_t, ll_t, &nr);
 
-            gateDriftAsk(&d0);
-            r0.asked++;
             last_worse[i] = last_worse[i - 1];
-            last_alarm[i] = last_alarm[i - 1];
-            if (truth[i]) {
-                v = truth[i] == 1 ? gateDriftWrong(&d0, &b, i, la_t, ll_t) : gateDriftLost(&d0, &b, i, ll_t);
-                expected = refAnswer(&r0, i, truth[i] == 2, la_t, ll_t, &nr);
-                if (nr) near++;
-                else {
-                    compared++;
-                    if (v != expected) bad_verdict++;
-                }
-                verdicts[v == WORSE ? 1 : (v == UNCHECKED ? 2 : 0)]++;
-                if (v == WORSE) last_worse[i] = i;
-                if (v != QUIET) last_alarm[i] = i;
-                if (!driftConsistent(&d0)) inconsistent++;
+            if (nr) near++;
+            else {
+                compared++;
+                if (v != expected) bad_verdict++;
             }
+            if (expected == WORSE || nr) last_worse[i] = i;
+            verdicts[v == WORSE ? 1 : (v == UNCHECKED ? 2 : 0)]++;
+            if (truth[i] && !driftConsistent(&d0)) inconsistent++;
         }
+        if (!driftIsModel(&d0, &r0)) bad_end++;
 
-        /* When each answer arrives the second time. */
+        /* The same, but a spot check whose answer never comes is late. */
+        gateDriftInit(&d1);
+        for (i = 1; i <= n; i++)
+            gateDriftCount(&d1, &b, fate[i] == 2 ? LATE : (truth[i] ? WRONG : RIGHT), la_t, ll_t, NULL);
+
+        /* When each late answer arrives. */
         for (i = 1; i <= n; i++) {
             uint64_t r = gate_test_rand64(&rng);
             uint32_t when = i;
 
-            if (!truth[i]) continue;
+            never += fate[i] == 2;
+            if (fate[i] != 1) continue;
             switch (mode) {
             case 0: when = i + lag; break;
             case 1: /* mostly soon, sometimes very late */
@@ -5113,17 +5680,17 @@ TEST(drift_order_random_streams) {
             case 2: when = (i + batch - 1) / batch * batch; break;
             case 3: when = n; break;
             case 4: when = 0; break;    /* held back until 'burst' answers are in hand: see below */
-            default: when = r % 3 ? i : i + lag; break; /* a third of them late */
+            default: when = r % 3 ? i : i + lag; break; /* a third of them later still */
             }
             ev[nev].when = when;
             ev[nev].key = (uint32_t)(r >> 40);
             ev[nev].number = i;
-            ev[nev].lost = truth[i] == 2;
+            ev[nev].wrong = truth[i];
             nev++;
         }
         if (mode == 4) {
             /* Each answer is released when the last one of its group of
-             * 'burst' was asked. */
+             * 'burst' was counted. */
             for (i = 0; i < nev; i++) {
                 uint32_t group_end = (i / burst + 1) * burst - 1;
 
@@ -5135,61 +5702,74 @@ TEST(drift_order_random_streams) {
         }
         qsort(ev, nev, sizeof(ev[0]), driftEventCmp);
 
-        gateDriftInit(&d1);
-        r1.a = a;
-        r1.asked = r1.errors = 0;
-        r1.n = 0;
-        r1.rep = rep_b;
+        /* As they are known. */
+        gateDriftInit(&d2);
+        refInit(&r2, a, 0, is_known);
         for (t = 1; t <= n; t++) {
-            gateDriftAsk(&d1);
-            r1.asked++;
-            while (next < nev && ev[next].when <= t) {
-                uint32_t number = ev[next].number, first = (t - 1) / 4096 * 4096 + 1;
-                int lost = ev[next].lost, nr = 0, v, expected;
+            uint32_t first = (t - 1) / 4096 * 4096 + 1;
+            int outcome = fate[t] ? LATE : (truth[t] ? WRONG : RIGHT), nr = 0;
+            uint64_t number = 0;
+            int v = gateDriftCount(&d2, &b, outcome, la_t, ll_t, &number);
+            int expected = refCount(&r2, outcome, la_t, ll_t, &nr);
 
-                v = lost ? gateDriftLost(&d1, &b, number, ll_t) : gateDriftWrong(&d1, &b, number, la_t, ll_t);
-                expected = refAnswer(&r1, number, lost, la_t, ll_t, &nr);
+            if (number != t) bad_number++;
+            if (nr) near++;
+            else {
+                compared++;
+                if (v != expected) bad_verdict++;
+                /* In order, a block of the open block of 4,096 said so
+                 * too, by now. */
+                if (v == WORSE && !(last_worse[t] >= first)) made_up++;
+            }
+            count_verdicts[v == WORSE ? 1 : (v == UNCHECKED ? 2 : 0)]++;
+            if (outcome != RIGHT && !driftConsistent(&d2)) inconsistent++;
+            while (next < nev && ev[next].when <= t) {
+                double before = gateDriftLogStat(&d2, &b, 1);
+
+                nr = 0;
+                v = gateDriftAnswer(&d2, &b, ev[next].number, ev[next].wrong, la_t, ll_t);
+                expected = refAnswer(&r2, ev[next].number, ev[next].wrong, la_t, ll_t, &nr);
+                answered++;
                 if (nr) near++;
                 else {
                     compared++;
                     if (v != expected) bad_verdict++;
+                    if (v == WORSE && !(last_worse[t] >= first)) made_up++;
+                    if (v == UNCHECKED && !(before >= ll_t)) unchecked_by_answer++;
                 }
-                late_verdicts[v == WORSE ? 1 : (v == UNCHECKED ? 2 : 0)]++;
-                /* In order, a block of the open block of 4,096 said so
-                 * too, by now. */
-                if (v == WORSE && !(last_worse[t] >= first)) made_up++;
-                if (v == UNCHECKED && !(last_alarm[t] >= first)) made_up++;
-                if (!driftConsistent(&d1)) inconsistent++;
+                if (v != QUIET && !ev[next].wrong) unchecked_by_answer++;   /* a right answer says nothing */
+                answer_verdicts[v == WORSE ? 1 : (v == UNCHECKED ? 2 : 0)]++;
+                if (!driftConsistent(&d2)) inconsistent++;
                 if (next % 64 == 0) {
-                    if (!(fabs(gateDriftLogStat(&d1, &b, 0) - refStat(&r1, 0)) <= 1e-9)) bad_stat++;
-                    if (!(fabs(gateDriftLogStat(&d1, &b, 1) - refStat(&r1, 1)) <= 1e-9)) bad_stat++;
+                    if (!(fabs(gateDriftLogStat(&d2, &b, 0) - refStat(&r2, 0)) <= 1e-9)) bad_stat++;
+                    if (!(fabs(gateDriftLogStat(&d2, &b, 1) - refStat(&r2, 1)) <= 1e-9)) bad_stat++;
                 }
                 next++;
             }
         }
         if (next != nev) bad_end++;
-        /* The same detector at the end, bit for bit, and it is the
+        /* (1) The same detector at the end, bit for bit, as if every
+         * answer that came had been there in its turn; and it is the
          * model's. */
-        if (memcmp(&d0, &d1, sizeof(d0)) != 0) bad_end++;
-        if (d1.asked != r1.asked || d1.errors != r1.errors) bad_end++;
-        for (i = 0; i < SCALES; i++) {
-            uint32_t open, wrong, lost;
-
-            refCounts(&r1, (int)i, &open, &wrong, &lost);
-            if (gateDriftOpen(&d1, (int)i) != open || d1.wrong[i] != wrong || d1.lost[i] != lost) bad_end++;
-        }
-        if (driftStateVerdict(&d0, &b, la_t, ll_t) != driftStateVerdict(&d1, &b, la_t, ll_t)) bad_end++;
+        if (memcmp(&d1, &d2, sizeof(d1)) != 0) bad_end++;
+        if (!driftIsModel(&d2, &r2)) bad_end++;
+        if (driftStateVerdict(&d1, &b, la_t, ll_t) != driftStateVerdict(&d2, &b, la_t, ll_t)) bad_end++;
     }
     CHECK_EQ_INT(bad_verdict, 0);
+    CHECK_EQ_INT(bad_number, 0);
     CHECK_EQ_INT(inconsistent, 0);
     CHECK_EQ_INT(bad_end, 0);
     CHECK_EQ_INT(bad_stat, 0);
     CHECK_EQ_INT(made_up, 0);
+    CHECK_EQ_INT(unchecked_by_answer, 0);
     /* The comparison was almost never a matter of rounding, and the streams
-     * exercised every verdict in both runs. */
-    CHECK(compared > 100000 && near * 1000 < compared);
-    CHECK(verdicts[0] > 10000 && verdicts[1] > 10000 && verdicts[2] > 1000);
-    CHECK(late_verdicts[0] > 10000 && late_verdicts[1] > 1000 && late_verdicts[2] > 300);
+     * exercised every verdict, by counts and by answers, with answers that
+     * came and answers that never did. */
+    CHECK(compared > 300000 && near * 1000 < compared);
+    CHECK(answered > 10000 && never > 3000);
+    CHECK(verdicts[0] > 10000 && verdicts[1] > 3000);
+    CHECK(count_verdicts[0] > 10000 && count_verdicts[1] > 1000 && count_verdicts[2] > 3000);
+    CHECK(answer_verdicts[0] > 5000 && answer_verdicts[1] > 1000 && answer_verdicts[2] > 100);
 }
 
 int main(void) {
@@ -5239,23 +5819,26 @@ int main(void) {
     RUN(drift_increments);
     RUN(drift_alpha_next_to_one);
     RUN(drift_init_and_numbering);
+    RUN(drift_stops_counting_at_the_limit);
     RUN(drift_counts_by_block);
+    RUN(drift_answers_that_are_not_due);
     RUN(drift_hand_computed_sequence);
     RUN(drift_statistic_of_a_block);
     RUN(drift_statistic_across_blocks);
-    RUN(drift_right_answers_only);
+    RUN(drift_right_counts_never_alarm);
     RUN(drift_alarm_counts);
+    RUN(drift_alarm_counts_mixed);
     RUN(drift_alarm_boundary);
     RUN(drift_alarm_boundary_in_later_blocks);
     RUN(drift_alarm_level_is_inclusive);
-    RUN(drift_lost_answers_only_in_the_second_statistic);
-    RUN(drift_answers_after_their_blocks_have_ended);
+    RUN(drift_late_counts_only_in_the_second_statistic);
+    RUN(drift_late_answers_with_a_lag);
+    RUN(drift_late_answers_after_their_blocks_have_ended);
     RUN(drift_verdict_precedence);
     RUN(drift_fails_closed);
     RUN(drift_counters_never_exceed_the_block);
     RUN(drift_determinism);
-    RUN(drift_order_every_interleaving);
-    RUN(drift_order_every_state);
-    RUN(drift_order_random_streams);
+    RUN(drift_late_answers_every_state);
+    RUN(drift_late_answers_random_streams);
     return TEST_REPORT();
 }

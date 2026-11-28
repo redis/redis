@@ -19,7 +19,8 @@ again (bars, thresholds), derived here from the rules of gate_core.h.
 The gates are made up: what matters is that every kind of field holds a
 value of its own somewhere, so that two fields written in the wrong order,
 or with the wrong width, change the bytes. They obey what the decoder
-enforces (see check_drift() and check_paired() below) and nothing else.
+enforces (see check_drift(), check_paired() and check_spots() below) and
+nothing else.
 """
 import math
 import struct
@@ -91,21 +92,21 @@ def region(logw=(0.0, 0.0, 0.0, 0.0), n=0, errors=0, certified_at=0):
     return b''.join(f64(x) for x in logw) + u64(n) + u64(errors) + u64(certified_at)
 
 
-def check_drift(asked, errors, wrong, lost):
+def check_drift(counted, errors, wrong, late):
     """What the decoder asks of a detector: no more disagreements than spot
-    checks, and in the block now open of each length (the spot checks asked
-    since the last multiple of that length) no more disagreements and lost
-    answers together than it holds."""
-    assert errors <= asked
-    for length, w, l in zip(BLOCKS, wrong, lost):
-        still_open = (asked - 1) % length + 1 if asked else 0
-        assert w + l <= still_open, (asked, length, w, l)
+    checks counted, and in the block now open of each length (the spot
+    checks counted since the last multiple of that length) no more
+    disagreements and spot checks without an answer together than it holds."""
+    assert errors <= counted
+    for length, w, l in zip(BLOCKS, wrong, late):
+        still_open = (counted - 1) % length + 1 if counted else 0
+        assert w + l <= still_open, (counted, length, w, l)
 
 
-def drift(asked=0, errors=0, wrong=(0, 0, 0), lost=(0, 0, 0)):
-    check_drift(asked, errors, wrong, lost)
-    return (u64(asked) + u64(errors) + b''.join(u32(x) for x in wrong) +
-            b''.join(u32(x) for x in lost))
+def drift(counted=0, errors=0, wrong=(0, 0, 0), late=(0, 0, 0)):
+    check_drift(counted, errors, wrong, late)
+    return (u64(counted) + u64(errors) + b''.join(u32(x) for x in wrong) +
+            b''.join(u32(x) for x in late))
 
 
 def check_paired(rows, samples, paired):
@@ -143,9 +144,12 @@ def generation(k, rows, gen, frozen, promoted, samples, errors, missed, audits,
 def request(seq, created, flags, cand_label, serv_label, cand_score, serv_score,
             cand_gen, serv_gen, result, spot, idx=(), val=()):
     assert len(idx) == len(val)
-    # A spot check is an audited request the serving generation would have
-    # answered.
-    assert spot == 0 or (flags & (AUDIT | WOULD) == (AUDIT | WOULD) and serv_gen != 0)
+    # Only a spot check (an audited request that the serving generation
+    # would have answered, and that is proof for it) that the proof has
+    # moved on without carries a number: the one the drift detector of its
+    # row counted it under.
+    late_spot_check = AUDIT | WOULD | SERV | PROVISIONAL
+    assert spot == 0 or (flags & late_spot_check == late_spot_check and serv_gen != 0)
     out = bytearray()
     out += u64(seq) + i64(created) + u32(flags) + i32(cand_label) + i32(serv_label)
     out += f64(cand_score) + f64(serv_score) + u64(cand_gen) + u64(serv_gen)
@@ -159,6 +163,19 @@ def request(seq, created, flags, cand_label, serv_label, cand_score, serv_score,
 
 def requests(next_seq, reqs):
     return u64(next_seq) + u32(len(reqs)) + b''.join(reqs)
+
+
+def check_spots(spots, counted):
+    """The number of a spot check is one the detector of its row has counted
+    if the generation the request names is still there (the one that serves
+    or the candidate). spots: [(generation, row, number)]; counted:
+    {(generation, row): spot checks counted}, for the generations of the
+    gate. A generation that is gone took its detectors with it: any number
+    will do."""
+    generations = {g for g, _ in counted}
+    for gen, row, number in spots:
+        assert number >= 1
+        assert gen not in generations or number <= counted[(gen, row)], (gen, row, number)
 
 
 def counters(c):
@@ -200,13 +217,16 @@ class Blob:
 
 # ---------------------------------------------------------------------------
 # The score gate: it answers (generation 3 serves, its widest region is
-# proven) and nothing is being tested. Seventy spot checks have been asked:
-# the second block of 64 is open, with one disagreement and one lost answer
-# in it, and the first blocks of 512 and 4,096, with more. Three requests
-# wait: a spot check the proof has moved on without (PROVISIONAL), a request
-# that waits for its answer, and behind that a spot check with its answer.
-# Seven answers in a row are missing, and the last answer that arrived did
-# so when request 6 was the next to be asked: one waiting request is older.
+# proven) and nothing is being tested. Seventy spot checks have been counted
+# by its drift detector: the second block of 64 is open, with one
+# disagreement and one spot check without an answer in it, and the first
+# blocks of 512 and 4,096, with more. Three requests wait: a spot check the
+# proof has moved on without (PROVISIONAL), which the detector counted
+# without an answer as its 61st; a request that waits for its answer; and
+# behind that a spot check with its answer, which has no number: its turn
+# has not come. Seven answers in a row are missing, and the last answer that
+# arrived did so when request 6 was the next to be asked: one waiting
+# request is older.
 
 def score_gate():
     b = Blob()
@@ -229,8 +249,9 @@ def score_gate():
                 0, 3, -1, 61),
         request(7, 1699999999000, AUDIT | SERV, -1, -1, 0.0, 0.625, 0, 3, -1, 0),
         request(8, 1699999999500, AUDIT | WOULD | SERV | RESOLVED, -1, -1, 0.0, 0.03125,
-                0, 3, 1, 70),
+                0, 3, 1, 0),
     ]))
+    check_spots([(3, 0, 61)], {(3, 0): 70})
     b.add_counters(counters(dict(requests=100, accepted=60, audited=10, abstained=30,
                                  full=4, window=100, coverage=0.75, observations=40,
                                  learned=30, ignored=2, missing=1, dropped=3,
@@ -243,13 +264,17 @@ def score_gate():
 # deferred), paused, generation 5 serving and generation 7 being tested.
 # The candidate has a paired table (what the serving generation's own guess
 # made of its proof requests) and has missed five requests. The serving
-# generation has asked 600 spot checks of its second label: blocks of all
+# generation has counted 600 spot checks of its second label: blocks of all
 # three lengths are open at different places, each with disagreements and
-# lost answers of its own. Six requests wait: one kept for training from
-# before any snapshot, one the proof has moved on without, an unanswered
-# piece of evidence, an answered spot check behind it, one recorded while
-# paused, and a spot check of a generation that is gone, kept for training.
-# The last answer arrived when request 4 was the next to be asked.
+# spot checks without an answer of its own. Seven requests wait: one kept
+# for training from before any snapshot; one the proof has moved on without
+# (proof for the candidate only: no spot check, no number); a spot check of
+# the second label that the proof has moved on without, counted as the
+# 599th of its detector; an unanswered piece of evidence; an answered spot
+# check behind it (its turn has not come: no number); one recorded while
+# paused; and a spot check that a generation that is gone had counted
+# without an answer, under a number that means nothing to the detectors of
+# today. The last answer arrived when request 4 was the next to be asked.
 
 def classifier_gate():
     k = 3
@@ -286,14 +311,18 @@ def classifier_gate():
         request(2, 1700000001000, 0, -1, -1, 0.0, 0.0, 0, 0, -1, 0, [3, 4000], [1.0, -1.0]),
         request(3, 1700000040000, AUDIT | CAND | PROVISIONAL, 0, 2, 0.625, 0.53125, 7, 5, -1,
                 0, [7, 8190], [0.5, 1.5]),
+        request(4, 1700000100000, AUDIT | WOULD | SERV | PROVISIONAL, 1, 1, 0.6875, 0.984375,
+                7, 5, -1, 599, [4095], [2.5]),
         request(5, 1700000110000, AUDIT | CAND | SERV, 1, 0, 0.75, 0.5, 7, 5, -1, 0,
                 [5, 100, 8191], [1.0, -0.5, 0.25]),
         request(6, 1700000110001, AUDIT | WOULD | CAND | SERV | RESOLVED, 0, 1, 0.875, 0.9375,
-                7, 5, 2, 599),
+                7, 5, 2, 0),
         request(9, 1700000123456, WOULD, 2, 1, 0.4375, 0.96875, 7, 5, -1, 0, [0], [-2.0]),
-        request(10, 1700000123456, AUDIT | WOULD, 1, 1, 0.8125, 0.90625, 6, 4, -1,
-                0x0102030405, [9], [0.75]),
+        request(10, 1700000123456, AUDIT | WOULD | SERV | PROVISIONAL, 1, 1, 0.8125, 0.90625,
+                6, 4, -1, 0x0102030405, [9], [0.75]),
     ]))
+    check_spots([(5, 1, 599), (4, 1, 0x0102030405)],
+                {(5, 0): 2, (5, 1): 600, (5, 2): 0, (7, 0): 0, (7, 1): 0, (7, 2): 0})
     b.add_counters(counters(dict(requests=1000, accepted=700, audited=100, abstained=200,
                                  full=7, window=512, coverage=0.5, observations=300,
                                  learned=250, ignored=4, missing=5, dropped=6,
@@ -302,11 +331,12 @@ def classifier_gate():
 
 
 # ---------------------------------------------------------------------------
-# The blind gate: a score gate whose answers stopped arriving. It holds no
-# generation. Three requests wait: one the proof had moved on without before
-# the generation it was proof for was dropped, and two recorded while blind
-# so that there is an id to answer (one of them drew an audit). The last
-# answer arrived when the second of them was the next to be asked.
+# The blind gate: a score gate that could no longer be checked. It holds no
+# generation. Three requests wait: a spot check the proof had moved on
+# without, counted without an answer as the 17th of its detector before the
+# generation it was a spot check of was dropped, and two recorded while
+# blind so that there is an id to answer (one of them drew an audit). The
+# last answer arrived when the second of them was the next to be asked.
 
 def blind_gate():
     b = Blob()
@@ -318,7 +348,8 @@ def blind_gate():
     b.add(absent())                           # no candidate
     b.add(absent())                           # nothing serving
     b.add(requests(0x123456789, [
-        request(0x123456000, 86350000, CAND | PROVISIONAL, -1, -1, 0.9375, 0.0, 4, 0, -1, 0),
+        request(0x123456000, 86350000, AUDIT | WOULD | SERV | PROVISIONAL, -1, -1, 0.0,
+                0.9375, 0, 4, -1, 17),
         request(0x123456700, 86399000, AUDIT, -1, -1, 0.0, 0.0, 0, 0, -1, 0),
         request(0x123456788, 86400000, 0, -1, -1, 0.0, 0.0, 0, 0, -1, 0),
     ]))
@@ -326,6 +357,7 @@ def blind_gate():
                                  full=0, window=0, coverage=0.0, observations=700,
                                  learned=500, ignored=0, missing=96, dropped=12,
                                  promotions=3, revocations=3, retired=0)))
+    check_spots([(4, 0, 17)], {})
     return b
 
 

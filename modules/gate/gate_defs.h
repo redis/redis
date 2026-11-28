@@ -80,8 +80,9 @@
                                          * flawless threshold needs, for each
                                          * label it may answer */
 #define GATE_DRIFT_ALARM 1000.0     /* drift detector alarm level */
-#define GATE_LOST_ALARM 1e9         /* ... with lost answers counted as
-                                     * disagreements: cannot be checked */
+#define GATE_LOST_ALARM 1e9         /* ... with the spot checks that had no
+                                     * answer when their turn came counted
+                                     * as disagreements: cannot be checked */
 #define GATE_MISSING_RUN 32u        /* this many answers missing in a row
                                      * make a gate drop its proof */
 
