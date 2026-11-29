@@ -1305,7 +1305,8 @@ static int connTLSRead(connection *conn_, void *buf, size_t buf_len) {
 
     if (conn->c.state != CONN_STATE_CONNECTED) return -1;
     ERR_clear_error();
-    ret = SSL_read(conn->ssl, buf, buf_len);
+    int len = buf_len > INT_MAX ? INT_MAX : (int)buf_len;
+    ret = SSL_read(conn->ssl, buf, len);
     ret = updateStateAfterSSLIO(conn, ret, 1);
     /* A graceful TLS shutdown (peer close_notify) leaves the connection in the
      * CLOSED state and returns -1. Report it as a zero-length read so callers
