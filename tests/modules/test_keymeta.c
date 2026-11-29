@@ -47,9 +47,9 @@
  *    Return total number of active metadata at the moment.
  *
  * 6) KEYMETA.REMOVE <4-char-id> <key> [READONLY]
- *    Free the string attached to the key (if any) and detach the class from the
- *    key via RedisModule_RemoveKeyMeta. READONLY opens the key without write
- *    access (expected to fail).
+ *    Detach the class from the key via RedisModule_RemoveKeyMeta. The attached
+ *    string (if any) is released by the free callback. READONLY opens the key
+ *    without write access (expected to fail).
  *
  * 7) KEYMETA.ATTACHED <4-char-id> <key>
  *    Return 1 if the class is attached to the key (RedisModule_GetKeyMeta
@@ -555,18 +555,7 @@ static int KeyMetaRemove_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **a
         return REDISMODULE_OK;
     }
 
-    /* The caller is responsible for retrieving and freeing any existing
-     * pointer-based metadata before RM_RemoveKeyMeta(). The stale pointer is
-     * deliberately left in the slot: removal must not pass it to free callback. */
-    uint64_t meta = 0;
-    if ((mode & REDISMODULE_WRITE) &&
-        RedisModule_GetKeyMeta(class_id, key, &meta) == REDISMODULE_OK &&
-        meta != 0)
-    {
-        free((char *)meta);
-        active_metadata_count--; /* Old metadata freed */
-    }
-
+    /* Unlike RM_SetKeyMeta(), existing metadata is released by the free callback */
     int res = RedisModule_RemoveKeyMeta(class_id, key);
     RedisModule_CloseKey(key);
 
@@ -622,12 +611,12 @@ static int KeyMetaListIter_RedisCommand(RedisModuleCtx *ctx, RedisModuleString *
     /* Caches a list iterator in the key handle */
     RedisModuleString *first = RedisModule_ListGet(key, 0);
 
-    uint64_t meta = 0;
-    if (RedisModule_GetKeyMeta(class_id, key, &meta) == REDISMODULE_OK && meta != 0) {
-        free((char *)meta);
-        active_metadata_count--; /* Old metadata freed */
-    }
     if (set) {
+        uint64_t meta = 0;
+        if (RedisModule_GetKeyMeta(class_id, key, &meta) == REDISMODULE_OK && meta != 0) {
+            free((char *)meta);
+            active_metadata_count--; /* Old metadata freed */
+        }
         if (RedisModule_SetKeyMeta(class_id, key, (uint64_t)strdup("listiter")) == REDISMODULE_OK)
             active_metadata_count++; /* New metadata instance created */
     } else {

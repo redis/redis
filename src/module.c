@@ -4793,8 +4793,10 @@ int RM_GetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *m
  * memory right away. After removal, RM_GetKeyMeta() returns REDISMODULE_ERR
  * for this class and key until metadata is set again.
  *
- * The class `free` callback is not invoked. The caller is responsible for
- * retrieving and freeing any existing pointer-based metadata before removing it.
+ * Unlike RM_SetKeyMeta(), the removed value is released by Redis: the class
+ * `free` callback is invoked on it, unless it equals the class `reset_value`.
+ * The caller must not free it beforehand. To detach metadata while keeping
+ * ownership of the value, set it to `reset_value` with RM_SetKeyMeta() first.
  *
  * The key must be opened for writing and the class must not be released.
  * Otherwise REDISMODULE_ERR is returned. If the class is not attached to the

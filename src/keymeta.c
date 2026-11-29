@@ -882,8 +882,8 @@ kvobj *keyMetaSetMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id, uint64_t me
  * class is not attached to the key, it is a no-op and kv is returned as is. The
  * caller must update any references to the old kv pointer.
  *
- * The class 'free' callback is not invoked. It is the caller's responsibility
- * to release any resource referenced by the metadata value beforehand. */
+ * The class 'free' callback is invoked on the removed value, unless it equals
+ * the class reset_value. */
 kvobj *keyMetaRemoveMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id) {
     serverAssert(id >= KEY_META_ID_MODULE_FIRST && id <= KEY_META_ID_MODULE_LAST);
 
@@ -895,11 +895,9 @@ kvobj *keyMetaRemoveMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id) {
     if (!(kv->metabits & (1u << id)))
         return kv;
 
-    /* The dropped slot is left behind in the old kvobj (see keyMetaTransition).
-     * Reset it so that keyMetaOnFree() won't invoke 'free' callback on it. */
-    *kvobjMetaRef(kv, id) = keyMetaClass[id].conf.reset_value;
-
-    /* Shrink kv to drop the 8-byte metadata slot. */
+    /* Shrink kv to drop the 8-byte metadata slot. The dropped value is left
+     * behind in the old kvobj (see keyMetaTransition) and released by
+     * keyMetaOnFree() once the old kvobj is freed. */
     return keyMetaReallocKv(db, kv, kv->metabits & ~(1u << id));
 }
 

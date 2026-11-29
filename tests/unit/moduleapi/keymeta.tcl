@@ -1539,22 +1539,25 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         flushallAndVerifyCleanup
     }
 
-    test {RemoveKeyMeta - free callback is not invoked} {
+    test {RemoveKeyMeta - free callback is invoked on the removed value} {
         r set k1 v1
-        r set k2 v2
         r keymeta.set [cname 1] k1 "meta1"
-        r keymeta.set [cname 1] k2 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
         set freecalls [r keymeta.freecalls]
 
+        # Invoked once, only for the removed class
         assert_equal OK [r keymeta.remove [cname 1] k1]
-        assert_equal $freecalls [r keymeta.freecalls]
-        assert_equal 1 [r keymeta.active]
-        r del k1
-        assert_equal $freecalls [r keymeta.freecalls]
-
-        # Sanity: deleting a key with attached metadata does invoke it
-        r del k2
         assert_equal [expr {$freecalls + 1}] [r keymeta.freecalls]
+        assert_equal 1 [r keymeta.active]
+        assert_equal "meta2" [r keymeta.get [cname 2] k1]
+
+        # Not invoked if the class is not attached
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal [expr {$freecalls + 1}] [r keymeta.freecalls]
+
+        # Not invoked again for the removed class once the key is deleted
+        r del k1
+        assert_equal [expr {$freecalls + 2}] [r keymeta.freecalls]
         assert_equal 0 [r keymeta.active]
     }
 
