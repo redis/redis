@@ -112,6 +112,20 @@ start_server {tags {"modules external:skip"}} {
         assert_equal [r list.getall k] {y z}
     }
 
+    test {Module list - cached iterator survives key realloc by SetExpire / SetAbsExpire} {
+        foreach mode {REL ABS} {
+            r del k
+            r rpush k a b c
+            set expire [expr {$mode eq "ABS" ? [clock milliseconds] + 100000 : 100000}]
+            # First expire on a key reallocates it to make room for the TTL
+            assert_equal {a b} [r list.getexpire k $mode $expire]
+            assert_range [r pttl k] 90000 100000
+            assert_equal {a b} [r list.getexpire k $mode $expire]
+            assert_equal {a b c} [r lrange k 0 -1]
+        }
+        r del k
+    }
+
     test {Module list - list entry and index should be updated when deletion} {
         set original_config [config_get_set list-max-listpack-size 1]
 

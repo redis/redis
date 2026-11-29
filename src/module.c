@@ -782,6 +782,14 @@ static void moduleFreeKeyIterator(RedisModuleKey *key) {
     key->iter = NULL;
 }
 
+/* Updates key->kv after an operation that might have reallocated the kvobj.
+ * A cached iterator refers to the old kvobj, so it is freed as well. */
+static void moduleKeyUpdateKv(RedisModuleKey *key, kvobj *kv) {
+    if (kv == key->kv) return;
+    key->kv = kv;
+    if (key->iter) moduleFreeKeyIterator(key);
+}
+
 /* Callback for listTypeTryConversion().
  * Frees list iterator and sets it to NULL. */
 static void moduleFreeListIterator(void *data) {
@@ -4455,8 +4463,8 @@ int RM_SetExpire(RedisModuleKey *key, mstime_t expire) {
         return REDISMODULE_ERR;
     if (expire != REDISMODULE_NO_EXPIRE) {
         expire += commandTimeSnapshot();
-        /* setExpire() might realloc kvobj */ 
-        key->kv = setExpire(key->ctx->client,key->db,key->key,expire);
+        /* setExpire() might realloc kvobj */
+        moduleKeyUpdateKv(key, setExpire(key->ctx->client,key->db,key->key,expire));
     } else {
         removeExpire(key->db,key->key);
     }
@@ -4486,7 +4494,8 @@ int RM_SetAbsExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
     if (expire != REDISMODULE_NO_EXPIRE) {
-        key->kv = setExpire(key->ctx->client,key->db,key->key,expire);
+        /* setExpire() might realloc kvobj */
+        moduleKeyUpdateKv(key, setExpire(key->ctx->client,key->db,key->key,expire));
     } else {
         removeExpire(key->db,key->key);
     }
@@ -4751,7 +4760,7 @@ int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t me
         return REDISMODULE_ERR;
 
     /* Update the key->kv pointer in case it was reallocated */
-    key->kv = new_kv;
+    moduleKeyUpdateKv(key, new_kv);
 
     return REDISMODULE_OK;
 }
@@ -4788,7 +4797,7 @@ int RM_RemoveKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key) {
         return REDISMODULE_ERR;
 
     /* Update the key->kv pointer in case it was reallocated */
-    key->kv = new_kv;
+    moduleKeyUpdateKv(key, new_kv);
 
     return REDISMODULE_OK;
 }

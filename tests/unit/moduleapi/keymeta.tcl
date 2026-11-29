@@ -1692,6 +1692,26 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         }
     }
 
+    foreach enc {listpack quicklist} {
+        test "SetKeyMeta / RemoveKeyMeta - cached list iterator survives realloc ($enc)" {
+            if {$enc eq "quicklist"} {
+                r config set list-max-listpack-size 4
+            }
+            r rpush l1 a b c d e f g h
+            assert_encoding $enc l1
+
+            # Attaching a new class and detaching it both reallocate the key
+            assert_equal {a b} [r keymeta.listiter [cname 1] l1 SET]
+            assert_equal "listiter" [r keymeta.get [cname 1] l1]
+            assert_equal {a b} [r keymeta.listiter [cname 1] l1 REMOVE]
+            assert_equal 0 [r keymeta.attached [cname 1] l1]
+            assert_equal {a b c d e f g h} [r lrange l1 0 -1]
+
+            r config set list-max-listpack-size -2
+            flushallAndVerifyCleanup
+        }
+    }
+
     test {RemoveKeyMeta - DEBUG RELOAD after removal} {
         r set k1 v1
         r set k2 v2

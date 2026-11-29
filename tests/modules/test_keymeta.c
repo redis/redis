@@ -57,6 +57,12 @@
  *
  * 8) KEYMETA.FREECALLS
  *    Return the number of times the free callback was invoked.
+ *
+ * 9) KEYMETA.LISTITER <4-char-id> <list-key> SET|REMOVE
+ *    Read the first list element, attach (SET) or detach (REMOVE) the class,
+ *    then read the second element, all on the same key handle. Verifies that
+ *    the cached list iterator survives reallocation of the key.
+ *    Returns the two elements.
  */
 
 #include "redismodule.h"
@@ -593,6 +599,52 @@ static int KeyMetaAttached_RedisCommand(RedisModuleCtx *ctx, RedisModuleString *
     return REDISMODULE_OK;
 }
 
+/* KEYMETA.LISTITER <4-char-id> <list-key> SET|REMOVE */
+static int KeyMetaListIter_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 4) {
+        return RedisModule_WrongArity(ctx);
+    }
+
+    RedisModuleKeyMetaClassId class_id = lookupClassId(RedisModule_StringPtrLen(argv[1], NULL));
+    if (class_id < 0) {
+        RedisModule_ReplyWithError(ctx, "ERR metadata class not found");
+        return REDISMODULE_OK;
+    }
+    int set = !strcasecmp(RedisModule_StringPtrLen(argv[3], NULL), "SET");
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[2], REDISMODULE_READ | REDISMODULE_WRITE);
+    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_LIST) {
+        RedisModule_CloseKey(key);
+        RedisModule_ReplyWithError(ctx, "ERR not a list");
+        return REDISMODULE_OK;
+    }
+
+    /* Caches a list iterator in the key handle */
+    RedisModuleString *first = RedisModule_ListGet(key, 0);
+
+    uint64_t meta = 0;
+    if (RedisModule_GetKeyMeta(class_id, key, &meta) == REDISMODULE_OK && meta != 0) {
+        free((char *)meta);
+        active_metadata_count--; /* Old metadata freed */
+    }
+    if (set) {
+        if (RedisModule_SetKeyMeta(class_id, key, (uint64_t)strdup("listiter")) == REDISMODULE_OK)
+            active_metadata_count++; /* New metadata instance created */
+    } else {
+        RedisModule_RemoveKeyMeta(class_id, key);
+    }
+
+    RedisModuleString *second = RedisModule_ListGet(key, 1);
+    RedisModule_CloseKey(key);
+
+    RedisModule_ReplyWithArray(ctx, 2);
+    if (first) RedisModule_ReplyWithString(ctx, first); else RedisModule_ReplyWithNull(ctx);
+    if (second) RedisModule_ReplyWithString(ctx, second); else RedisModule_ReplyWithNull(ctx);
+    if (first) RedisModule_FreeString(ctx, first);
+    if (second) RedisModule_FreeString(ctx, second);
+    return REDISMODULE_OK;
+}
+
 /* KEYMETA.FREECALLS
  * Returns the number of times the free callback was invoked. */
 static int KeyMetaFreeCalls_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
@@ -689,6 +741,11 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
 
     if (RedisModule_CreateCommand(ctx, "keymeta.attached",
         KeyMetaAttached_RedisCommand, "readonly", 2, 2, 1) == REDISMODULE_ERR) {
+        return REDISMODULE_ERR;
+    }
+
+    if (RedisModule_CreateCommand(ctx, "keymeta.listiter",
+        KeyMetaListIter_RedisCommand, "write deny-oom", 2, 2, 1) == REDISMODULE_ERR) {
         return REDISMODULE_ERR;
     }
 
