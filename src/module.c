@@ -707,7 +707,7 @@ void moduleReleaseTempClient(client *c) {
     clearClientConnectionState(c);
     listEmpty(c->reply);
     c->reply_bytes = c->reply_bytes_shared = c->reply_bytes_unshared = 0;
-    c->duration = 0;
+    resetClientCommandDuration(c);
     resetClient(c, -1);
     serverAssert(c->all_argv_len_sum == 0);
     c->bufpos = 0;
@@ -889,13 +889,16 @@ void modulePostExecutionUnitOperations(void) {
         if (server.current_client)
             unprotectClient(server.current_client);
         unblockPostponedClients();
+        replicationResumeMasterClient();
     }
 }
 
 /* Free the context after the user function was called. */
 void moduleFreeContext(RedisModuleCtx *ctx) {
     /* See comment in moduleCreateContext */
-    if (!(ctx->flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND))) {
+    if (!(ctx->flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND|
+                        REDISMODULE_CTX_KEYS_POS_REQUEST|REDISMODULE_CTX_CHANNELS_POS_REQUEST)))
+    {
         exitExecutionUnit();
         postExecutionUnitOperationsEx(moduleTakeUnaccountedBackgroundDuration(ctx));
     }
@@ -991,8 +994,14 @@ void moduleCreateContext(RedisModuleCtx *out_ctx, RedisModule *module, int ctx_f
      *    In the former, the counter has been already incremented from within
      *    call() and in the latter we don't care about execution_nesting
      * 2. If we are running in a thread (execution_nesting will be dealt with
-     *    when locking/unlocking the GIL) */
-    if (!(ctx_flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND))) {
+     *    when locking/unlocking the GIL)
+     * 3. Key / channel position requests (getkeys-api / getchannels-api).
+     *    The callback only reports argument positions, and it can be invoked
+     *    from an IO thread (preprocessCommand() -> extractKeysAndSlot()), so it
+     *    must not touch the global execution_nesting / propagation state. */
+    if (!(ctx_flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND|
+                       REDISMODULE_CTX_KEYS_POS_REQUEST|REDISMODULE_CTX_CHANNELS_POS_REQUEST)))
+    {
         enterExecutionUnit(1, 0);
     }
 }
@@ -5602,10 +5611,8 @@ int zsetInitLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleStr
             const unsigned char *ele;
             size_t len;
             serverAssert(moduleZsetBtreeElementAtRank(key, rank, &ele, &len, NULL));
-            sds value = sdsnewlen(ele, len);
-            int in_range = zslLexValueGteMin(value, zlrs) &&
-                           zslLexValueLteMax(value, zlrs);
-            sdsfree(value);
+            int in_range = zsetLexValueGteMin(ele, len, zlrs) &&
+                           zsetLexValueLteMax(ele, len, zlrs);
             if (in_range)
                 key->u.zset.current = (void *)(uintptr_t)(rank + 1);
         }
@@ -5749,10 +5756,7 @@ int RM_ZsetRangeNext(RedisModuleKey *key) {
         if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
             if (!zslValueLteMax(score, &key->u.zset.rs)) goto end;
         } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
-            sds value = sdsnewlen(ele, len);
-            int valid = zslLexValueLteMax(value, &key->u.zset.lrs);
-            sdsfree(value);
-            if (!valid) goto end;
+            if (!zsetLexValueLteMax(ele, len, &key->u.zset.lrs)) goto end;
         }
         key->u.zset.current = (void *)(uintptr_t)(rank + 1);
         return 1;
@@ -5836,10 +5840,7 @@ int RM_ZsetRangePrev(RedisModuleKey *key) {
         if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
             if (!zslValueGteMin(score, &key->u.zset.rs)) goto end;
         } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
-            sds value = sdsnewlen(ele, len);
-            int valid = zslLexValueGteMin(value, &key->u.zset.lrs);
-            sdsfree(value);
-            if (!valid) goto end;
+            if (!zsetLexValueGteMin(ele, len, &key->u.zset.lrs)) goto end;
         }
         key->u.zset.current = (void *)(uintptr_t)(rank + 1);
         return 1;
@@ -11605,7 +11606,8 @@ void RM_DictIteratorStop(RedisModuleDictIter *di) {
  * or REDISMODULE_ERR in case it was not possible to seek the specified
  * element. It is possible to reseek an iterator as many times as you want. */
 int RM_DictIteratorReseekC(RedisModuleDictIter *di, const char *op, void *key, size_t keylen) {
-    return raxSeek(&di->ri,op,key,keylen);
+    if (!raxSeek(&di->ri,op,key,keylen) || raxEOF(&di->ri)) return REDISMODULE_ERR;
+    return REDISMODULE_OK;
 }
 
 /* Like RedisModule_DictIteratorReseekC() but takes the key as a
@@ -12452,6 +12454,42 @@ float RM_GetUsedMemoryRatio(void){
     float level;
     getMaxmemoryState(NULL, NULL, NULL, &level);
     return level;
+}
+
+/* Copy of server.maxmemory that other threads can read, since server.maxmemory
+ * is a plain field written by CONFIG SET. */
+static redisAtomic unsigned long long maxmemory_snapshot = 0;
+
+/* Publish server.maxmemory for RM_GetUsedMemoryRatioEstimate(). Must be
+ * called on the main thread after every change of server.maxmemory. */
+void moduleUpdateMaxmemorySnapshot(void) {
+    atomicSet(maxmemory_snapshot, server.maxmemory);
+}
+
+/* Return a number between 0 and 1 indicating the amount of memory currently
+ * used, relative to the Redis "maxmemory" configuration, like
+ * RedisModule_GetUsedMemoryRatio(), with two differences:
+ *
+ * * The used memory is the raw allocator total (INFO `used_memory`). The
+ *   replication and AOF buffers that RedisModule_GetUsedMemoryRatio() excludes
+ *   are counted, because reading them is what makes that API main-thread only.
+ * * It is thread safe: it may be called from any thread, with or without
+ *   holding the GIL.
+ *
+ * The value is approximate: used memory is a relaxed sum of per-thread
+ * counters, and the maxmemory snapshot is refreshed by the main thread when
+ * the configuration changes.
+ *
+ * * 0 - No memory limit configured.
+ * * Between 0 and 1 - The percentage of the memory used normalized in 0-1 range.
+ * * Exactly 1 - Memory limit reached.
+ * * Greater 1 - More memory used than the configured limit.
+ */
+float RM_GetUsedMemoryRatioEstimate(void) {
+    unsigned long long maxmemory;
+    atomicGet(maxmemory_snapshot, maxmemory);
+    if (maxmemory == 0) return 0;
+    return (float)zmalloc_used_memory() / (float)maxmemory;
 }
 
 /* --------------------------------------------------------------------------
@@ -13697,20 +13735,37 @@ void moduleInitModulesSystemLast(void) {
 }
 
 
-dictType sdsKeyValueHashDictType = {
+static void moduleConfigEntryDestructor(dict *d, void *val) {
+    UNUSED(d);
+    moduleConfigEntry *entry = val;
+    sdsfree(entry->value);
+    zfree(entry);
+}
+
+static dictType moduleConfigQueueDictType = {
     dictSdsCaseHash,            /* hash function */
     NULL,                       /* key dup */
     NULL,                       /* val dup */
     dictSdsKeyCaseCompare,      /* key compare */
     dictSdsDestructor,          /* key destructor */
-    dictSdsDestructor,          /* val destructor */
+    moduleConfigEntryDestructor,/* val destructor */
     NULL                        /* allow to expand */
 };
+
+/* Takes ownership of name and value. Replacing an entry replaces its source
+ * as well, and the dictionary frees the previous value and entry together. */
+void queueModuleConfig(sds name, sds value, configSource source) {
+    moduleConfigEntry *entry = zmalloc(sizeof(*entry));
+    entry->value = value;
+    entry->source = source;
+    if (!dictReplace(server.module_configs_queue, name, entry))
+        sdsfree(name);
+}
 
 void moduleInitModulesSystem(void) {
     moduleUnblockedClients = listCreate();
     server.loadmodule_queue = listCreate();
-    server.module_configs_queue = dictCreate(&sdsKeyValueHashDictType);
+    server.module_configs_queue = dictCreate(&moduleConfigQueueDictType);
     server.module_gil_acquiring = 0;
     modules = dictCreate(&modulesDictType);
     moduleAuthCallbacks = listCreate();
@@ -13811,7 +13866,7 @@ int VectorSets_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc);
 /* Load internal data types that bundled as modules */
 void moduleLoadInternalModules(void) {
 #ifdef INCLUDE_VEC_SETS
-    int retval = moduleOnLoad((int (*)(void *, void **, int)) VectorSets_OnLoad, NULL, NULL, NULL, 0, 0);
+    int retval = moduleOnLoad((int (*)(void *, void **, int)) VectorSets_OnLoad, NULL, NULL, NULL, 0, 0, CONFIG_SOURCE_RUNTIME);
     serverAssert(retval == C_OK);
 #endif
 }
@@ -13832,7 +13887,7 @@ void moduleLoadFromQueue(void) {
     listRewind(server.loadmodule_queue,&li);
     while((ln = listNext(&li))) {
         struct moduleLoadQueueEntry *loadmod = ln->value;
-        if (moduleLoad(loadmod->path,(void **)loadmod->argv,loadmod->argc, 0)
+        if (moduleLoad(loadmod->path,(void **)loadmod->argv,loadmod->argc, 0, loadmod->source)
             == C_ERR)
         {
             serverLog(LL_WARNING,
@@ -13849,7 +13904,8 @@ void moduleLoadFromQueue(void) {
         dictEntry *de;
         dictInitIterator(&di, server.module_configs_queue);
         while ((de = dictNext(&di)) != NULL) {
-            serverLog(LL_WARNING, ">>> '%s %s'", redactLogCstr((char *)dictGetKey(de)), redactLogCstr((char *)dictGetVal(de)));
+            moduleConfigEntry *entry = dictGetVal(de);
+            serverLog(LL_WARNING, ">>> '%s %s'", redactLogCstr((char *)dictGetKey(de)), redactLogCstr(entry->value));
         }
         dictResetIterator(&di);
         serverLog(LL_WARNING, "Module Configuration detected without loadmodule directive or no ApplyConfig call: aborting");
@@ -13965,7 +14021,7 @@ void moduleUnregisterCommands(struct RedisModule *module) {
     resumeAllIOThreads();
 }
 
-/* We parse argv to add sds "NAME VALUE" pairs to the server.module_configs_queue list of configs.
+/* Parse argv into queued module configuration values with RUNTIME source.
  * We also increment the module_argv pointer to just after ARGS if there are args, otherwise
  * we set it to NULL */
 int parseLoadexArguments(RedisModuleString ***module_argv, int *module_argc) {
@@ -13981,7 +14037,7 @@ int parseLoadexArguments(RedisModuleString ***module_argv, int *module_argc) {
             }
             sds name = sdsdup(argv[i + 1]->ptr);
             sds value = sdsdup(argv[i + 2]->ptr);
-            if (!dictReplace(server.module_configs_queue, name, value)) sdsfree(name);
+            queueModuleConfig(name, value, CONFIG_SOURCE_RUNTIME);
             i += 2;
         } else if (!strcasecmp(arg_val, "ARGS")) {
             args_specified = 1;
@@ -14022,7 +14078,7 @@ void moduleUnregisterCleanup(RedisModule *module) {
 
 /* Load a module by path and initialize it. On success C_OK is returned, otherwise
  * C_ERR is returned. */
-int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loadex) {
+int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loadex, configSource source) {
     int (*onload)(void *, void **, int);
     void *handle;
 
@@ -14049,12 +14105,12 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
         return C_ERR;
     }
 
-    return moduleOnLoad(onload, path, handle, module_argv, module_argc, is_loadex);
+    return moduleOnLoad(onload, path, handle, module_argv, module_argc, is_loadex, source);
 }
 
 /* Load a module by its 'onload' callback and initialize it. On success C_OK is returned, otherwise
  * C_ERR is returned. */
-int moduleOnLoad(int (*onload)(void *, void **, int), const char *path, void *handle, void **module_argv, int module_argc, int is_loadex) {
+int moduleOnLoad(int (*onload)(void *, void **, int), const char *path, void *handle, void **module_argv, int module_argc, int is_loadex, configSource source) {
     RedisModuleCtx ctx;
     moduleCreateContext(&ctx, NULL, REDISMODULE_CTX_TEMP_CLIENT); /* We pass NULL since we don't have a module yet. */
     if (onload((void*)&ctx,module_argv,module_argc) == REDISMODULE_ERR) {
@@ -14075,6 +14131,7 @@ int moduleOnLoad(int (*onload)(void *, void **, int), const char *path, void *ha
     ctx.module->blocked_clients = 0;
     ctx.module->handle = handle;
     ctx.module->loadmod = zmalloc(sizeof(struct moduleLoadQueueEntry));
+    ctx.module->loadmod->source = source;
     ctx.module->loadmod->path = sdsnew(path);
     ctx.module->loadmod->argv = module_argc ? zmalloc(sizeof(robj*)*module_argc) : NULL;
     ctx.module->loadmod->argc = module_argc;
@@ -14512,7 +14569,7 @@ int loadModuleDefaultConfigs(RedisModule *module) {
     return REDISMODULE_OK;
 }
 
-/* This function takes a module and a list of configs stored as sds NAME VALUE pairs.
+/* This function takes a module and its queued configuration values and sources.
  * It attempts to call set on each of these configs. */
 int loadModuleConfigs(RedisModule *module) {
     listIter li;
@@ -14528,7 +14585,8 @@ int loadModuleConfigs(RedisModule *module) {
 
         /* If found in the queue, set the value. Otherwise, set the default value. */
         if (de) {
-            if (!performModuleConfigSetFromName(dictGetKey(de), dictGetVal(de), &err)) {
+            moduleConfigEntry *entry = dictGetVal(de);
+            if (!performModuleConfigSetFromName(dictGetKey(de), entry->value, entry->source, &err)) {
                 serverLog(LL_WARNING, "Issue during loading of configuration %s : %s", redactLogCstr((char *)dictGetKey(de)), err);
                 dictFreeUnlinkedEntry(server.module_configs_queue, de);
                 dictEmpty(server.module_configs_queue, NULL);
@@ -15399,7 +15457,7 @@ NULL
             argv = &c->argv[3];
         }
 
-        if (moduleLoad(c->argv[2]->ptr,(void **)argv,argc, 0) == C_OK)
+        if (moduleLoad(c->argv[2]->ptr,(void **)argv,argc, 0, CONFIG_SOURCE_RUNTIME) == C_OK)
             addReply(c,shared.ok);
         else
             addReplyError(c,
@@ -15415,7 +15473,7 @@ NULL
         /* If this is a loadex command we want to populate server.module_configs_queue with 
          * sds NAME VALUE pairs. We also want to increment argv to just after ARGS, if supplied. */
         if (parseLoadexArguments((RedisModuleString ***) &argv, &argc) == REDISMODULE_OK &&
-            moduleLoad(c->argv[2]->ptr, (void **)argv, argc, 1) == C_OK)
+            moduleLoad(c->argv[2]->ptr, (void **)argv, argc, 1, CONFIG_SOURCE_RUNTIME) == C_OK)
             addReply(c,shared.ok);
         else {
             dictEmpty(server.module_configs_queue, NULL);
@@ -16373,6 +16431,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(SignalKeyAsReady);
     REGISTER_API(GetBlockedClientReadyKey);
     REGISTER_API(GetUsedMemoryRatio);
+    REGISTER_API(GetUsedMemoryRatioEstimate);
     REGISTER_API(MallocSize);
     REGISTER_API(MallocUsableSize);
     REGISTER_API(MallocSizeString);

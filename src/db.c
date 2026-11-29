@@ -582,6 +582,25 @@ kvobj *dbAddRDBLoad(redisDb *db, sds key, robj **valref, const kvSpec *spec) {
     return *valref = kv;
 }
 
+/* Keep `*plink` if it still points at `kv`, otherwise look the key up again and
+ * update `*plink`. The key must exist. Use before reusing a link after code that
+ * may look up keys (KSN, module hooks): a lookup may run a rehash step that
+ * moves entries (see dictFindLink()).
+ *
+ * `kv` is compared by address only and may already be freed (e.g. a module
+ * hook replaced the value), so the key is passed separately.
+ *
+ * The check reads through the old link, so it assumes that code didn't free
+ * what the link points into: it must not add or delete keys, and no rehash
+ * may complete in between (completing a rehash frees the old table). */
+void dbRefreshLink(redisDb *db, sds key, dictEntryLink *plink, kvobj *kv) {
+    dictEntryLink link = *plink;
+    if (link && *link && dictGetKV(*link) == kv) return;
+    link = kvstoreDictFindLink(db->keys, getKeySlot(key), key, NULL);
+    serverAssert(link != NULL);
+    *plink = link;
+}
+
 /**
  * Overwrite an existing key's value in db with a new value.
  *
@@ -639,6 +658,11 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
          * need to incr to retain old */
         incrRefCount(old);
 
+        /* The hooks below may run module code that looks up or deletes keys in
+         * this dict. Keep rehashing paused, so that `link` stays valid. */
+        dict *keys = kvstoreGetDict(db->keys, slot);
+        dictPauseRehashing(keys);
+
         /* Free related metadata. Ignore builtin metadata (currently only expire) */
         if (getModuleMetaBits(old->metabits)) {
             keyMetaOnUnlink(db, key, old);
@@ -652,8 +676,11 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
         /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db,key,old->type);
         decrRefCount(old);
-        /* Because of RM_StringDMA, old may be changed, so we need get old again */
+        /* The module hooks above may have replaced the value (RM_StringDMA) or
+         * looked up keys, which may move entries. */
+        dbRefreshLink(db, key->ptr, &link, old);
         old = dictGetKV(*link);
+        dictResumeRehashing(keys);
     }
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(old);
@@ -779,6 +806,9 @@ void setKey(client *c, redisDb *db, robj *key, robj **valref, int flags) {
  *   provided, it will point to the bucket where the key should be added.
  * - If flag is not set (0) then add or update key, and `link` must be NULL
  * On return, link get updated, by need, to the inserted kvobj.
+ *
+ * This fires keyspace notifications, so check the link with dbRefreshLink()
+ * before using it again.
  */
 void setKeyByLink(client *c, redisDb *db, robj *key, robj **valref, int flags, dictEntryLink *plink) {
     dictEntryLink dummy = NULL, *link = plink ? plink : &dummy;
@@ -1088,7 +1118,7 @@ long long emptyData(int dbnum, int flags, void(callback)(dict*)) {
          * task. As this is not a common operation, the next ASM retry will
          * succeed. Trim jobs are canceled too, since there is no data left to
          * trim. */
-        clusterAsmCancel(NULL, "flush");
+        clusterAsmForceCancel(NULL, "flush");
         asmCancelTrimJobs();
     }
 
@@ -1479,7 +1509,7 @@ void delexCommand(client *c) {
 
     /* If there are no conditions specified we just delete the key */
     if (c->argc == 2) {
-        delGenericCommand(c, server.lazyfree_lazy_server_del);
+        delGenericCommand(c, server.lazyfree_lazy_user_del);
         return;
     }
 
@@ -1506,44 +1536,34 @@ void delexCommand(client *c) {
 
     char *condition = c->argv[2]->ptr;
     if (!strcasecmp("ifeq", condition)) {
-        robj *valueobj = getDecodedObject(o);
-        sds match_value = c->argv[3]->ptr;
-        if (sdscmp(valueobj->ptr, match_value) == 0)
+        if (equalStringObjects(o, c->argv[3]))
             should_delete = 1;
-
-        decrRefCount(valueobj);
     } else if (!strcasecmp("ifne", condition)) {
-        robj *valueobj = getDecodedObject(o);
-        sds match_value = c->argv[3]->ptr;
-        if (sdscmp(valueobj->ptr, match_value) != 0)
-           should_delete = 1;
-
-        decrRefCount(valueobj);
+        if (!equalStringObjects(o, c->argv[3]))
+            should_delete = 1;
     } else if (!strcasecmp("ifdeq", condition)) {
         if (validateHexDigest(c, c->argv[3]->ptr) != C_OK)
             return;
 
-        sds current_digest = stringDigest(o);
+        char current_digest[DIGEST_BUF_SIZE];
+        stringDigest(o, current_digest);
         if (strcasecmp(current_digest, c->argv[3]->ptr) == 0)
             should_delete = 1;
-
-        sdsfree(current_digest);
     } else if (!strcasecmp("ifdne", condition)) {
         if (validateHexDigest(c, c->argv[3]->ptr) != C_OK)
             return;
 
-        sds current_digest = stringDigest(o);
+        char current_digest[DIGEST_BUF_SIZE];
+        stringDigest(o, current_digest);
         if (strcasecmp(current_digest, c->argv[3]->ptr) != 0)
             should_delete = 1;
-
-        sdsfree(current_digest);
     } else {
         addReplyError(c, "Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE");
         return;
     }
 
     if (should_delete) {
-        deleted = server.lazyfree_lazy_server_del ?
+        deleted = server.lazyfree_lazy_user_del ?
                   dbAsyncDelete(c->db, key) :
                   dbSyncDelete(c->db, key);
     }
@@ -2758,6 +2778,8 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
+
+    trackingInvalidateKeysOnFlush(1);
     return C_OK;
 }
 
