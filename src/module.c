@@ -4457,7 +4457,11 @@ mstime_t RM_GetExpire(RedisModuleKey *key) {
  * the number of milliseconds of TTL the key should have.
  *
  * The function returns REDISMODULE_OK on success or REDISMODULE_ERR if
- * the key was not open for writing or is an empty key. */
+ * the key was not open for writing or is an empty key.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_SetExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
@@ -4489,7 +4493,11 @@ mstime_t RM_GetAbsExpire(RedisModuleKey *key) {
  * the absolute Unix timestamp the key should have.
  *
  * The function returns REDISMODULE_OK on success or REDISMODULE_ERR if
- * the key was not open for writing or is an empty key. */
+ * the key was not open for writing or is an empty key.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_SetAbsExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
@@ -4750,7 +4758,10 @@ int RM_ReleaseKeyMetaClass(RedisModuleKeyMetaClassId id) {
 
 /* Set metadata of class id on an opened key. If metadata is already attached,
  * it will be overwritten. The caller is responsible for retrieving and freeing
- * any existing pointer-based metadata before setting a new value. */
+ * any existing pointer-based metadata before setting a new value.
+ *
+ * Note that attaching a class to a key for the first time may reallocate the
+ * key. Other open handles of the same key become invalid. */
 int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t metadata) {
     if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
         return REDISMODULE_ERR;
@@ -4787,7 +4798,11 @@ int RM_GetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *m
  *
  * The key must be opened for writing and the class must not be released.
  * Otherwise REDISMODULE_ERR is returned. If the class is not attached to the
- * key, nothing is done and REDISMODULE_OK is returned. */
+ * key, nothing is done and REDISMODULE_OK is returned.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_RemoveKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key) {
     if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
         return REDISMODULE_ERR;
