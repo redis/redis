@@ -4767,6 +4767,32 @@ int RM_GetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *m
     return REDISMODULE_OK;
 }
 
+/* Detach metadata of class id from an opened key and release the 8-byte slot
+ * it occupies in the key. Unlike RM_SetKeyMeta() with the class `reset_value`,
+ * which keeps the slot allocated until the key is deleted, this reclaims the
+ * memory right away. After removal, RM_GetKeyMeta() returns REDISMODULE_ERR
+ * for this class and key until metadata is set again.
+ *
+ * The class `free` callback is not invoked. The caller is responsible for
+ * retrieving and freeing any existing pointer-based metadata before removing it.
+ *
+ * The key must be opened for writing and the class must not be released.
+ * Otherwise REDISMODULE_ERR is returned. If the class is not attached to the
+ * key, nothing is done and REDISMODULE_OK is returned. */
+int RM_RemoveKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key) {
+    if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
+        return REDISMODULE_ERR;
+
+    kvobj *new_kv = keyMetaRemoveMetadata(key->db, key->kv, id);
+    if (new_kv == NULL)
+        return REDISMODULE_ERR;
+
+    /* Update the key->kv pointer in case it was reallocated */
+    key->kv = new_kv;
+
+    return REDISMODULE_OK;
+}
+
 /* Performs similar operation to FLUSHALL, and optionally start a new AOF file (if enabled)
  * If restart_aof is true, you must make sure the command that triggered this call is not
  * propagated to the AOF file.
@@ -16149,6 +16175,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(CreateKeyMetaClass);
     REGISTER_API(SetKeyMeta);
     REGISTER_API(GetKeyMeta);
+    REGISTER_API(RemoveKeyMeta);
     REGISTER_API(ReplyWithCString);
     REGISTER_API(ReplyWithNull);
     REGISTER_API(ReplyWithBool);
