@@ -163,6 +163,36 @@ tags {"wait aof network external:skip"} {
             $rd close
         }
 
+        test {WAITAOF does not acknowledge until the rotated AOF is synced} {
+            waitForBgrewriteaof r
+            r config set appendfsync no
+            wait_for_condition 50 100 {
+                [s aof_pending_bio_fsync] == 0
+            } else {
+                fail "AOF fsync did not finish"
+            }
+            r debug aof-close-fsync pause
+            # The write goes to the old INCR. The new INCR starts empty, so
+            # the delayed fsync on the old file is the only one that matters.
+            set rc [catch {
+                r incr foo
+                assert_equal {Background append only file rewriting started} [r bgrewriteaof]
+                waitForBgrewriteaof r
+                assert_equal ok [s aof_last_bgrewrite_status]
+                set before [r waitaof 1 0 50]
+            } result options]
+            r debug aof-close-fsync resume
+            if {$rc} {
+                r config set appendfsync everysec
+                return -options $options $result
+            }
+
+            assert_equal {0 0} $before
+            assert_equal {1 0} [r waitaof 1 0 10000]
+            waitForBgrewriteaof r
+            assert_equal OK [r config set appendfsync everysec]
+        } {} {needs:debug}
+
         test {WAITAOF local if AOFRW was postponed} {
             r config set appendfsync everysec
 
