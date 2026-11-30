@@ -27,16 +27,23 @@ MODULE_COMMAND_GROUPS = {
 
 MODULE_COMMAND_PREFIXES = sorted(MODULE_COMMAND_GROUPS, key=len, reverse=True)
 
+# Modules whose command names don't share a prefix are grouped by the module
+# name that `COMMAND DOCS` reports instead.
+MODULE_NAME_GROUPS = {
+    'vectorset': 'vector_set',
+}
 
-def get_module_command_group(name):
+
+def get_module_command_group(name, module):
     """Return the group of a module command, based on its name prefix.
 
-    'name' is the command's full upper-case name. Commands with an unknown
-    prefix keep the generic "module" group."""
+    'name' is the command's full upper-case name and 'module' is the name of
+    the module that registered it. Commands with an unknown prefix are grouped
+    by their module name, or keep the generic "module" group."""
     for prefix in MODULE_COMMAND_PREFIXES:
         if name.startswith(prefix):
             return MODULE_COMMAND_GROUPS[prefix]
-    return 'module'
+    return MODULE_NAME_GROUPS.get(module, 'module')
 
 
 def convert_flags_to_boolean_dict(flags):
@@ -103,14 +110,11 @@ def convert_entry_to_objects_array(cmd, docs):
     value = OrderedDict()
     group = docs.pop('group')
     if group == 'module':
-        # Modules don't declare a group. Public, documented module commands have
-        # a summary and are grouped by their name prefix. Internal and deprecated
-        # commands (no summary) keep the generic "module" group so they stay out
-        # of the per-group command listings and don't get generated command pages.
-        summary = docs.pop('summary', None)
-        if summary:
-            group = get_module_command_group(name)
-        set_if_not_none_or_empty(value, 'summary', summary)
+        # Modules don't declare a group, so module commands are grouped by their
+        # name prefix. This includes internal and deprecated commands, which
+        # have no summary.
+        group = get_module_command_group(name, docs.get('module'))
+        set_if_not_none_or_empty(value, 'summary', docs.pop('summary', None))
         set_if_not_none_or_empty(value, 'since', docs.pop('since', None))
     else:
         # "summary" and "since" are required for all non-module commands
