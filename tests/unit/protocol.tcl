@@ -425,9 +425,10 @@ start_server {tags {"protocol network"}} {
                 set vals {}
                 for {set j 0} {$j < $nkeys} {incr j} {
                     # The same lengths in every round, with different bytes.
+                    # The hash tag keeps the keys in one slot (--cluster-mode).
                     set val [format "%04d:%04d" $i $j]
-                    lappend kv "wide:$j" $val
-                    lappend keys "wide:$j"
+                    lappend kv "{wide}:$j" $val
+                    lappend keys "{wide}:$j"
                     lappend vals $val
                 }
                 append proto [formatCommand mset {*}$kv]
@@ -462,7 +463,8 @@ start_server {tags {"protocol network"}} {
         # from the pool and holds it until the rest arrives, and nothing of that
         # counts in its memory usage.
         set keys {}
-        for {set i 0} {$i < 1000} {incr i} {lappend keys [format "key:%036d" $i]}
+        # 40-byte keys, with a hash tag that keeps them in one slot (--cluster-mode).
+        for {set i 0} {$i < 1000} {incr i} {lappend keys [format "{k}:%036d" $i]}
         set clients {}
         set before [s used_memory]
         for {set i 0} {$i < 20} {incr i} {
