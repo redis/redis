@@ -102,9 +102,20 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
         assert_equal OK [r test.rdbsave bgsave.rdb]
 
         r set k v2
-        r config set rdb-key-save-delay 500000
-        if {$::valgrind} {set loglines [count_log_lines 0]}
+        r config set rdb-key-save-delay 10000000
+        set dir [lindex [r config get dir] 1]
         r bgsave
+
+        # If SIGUSR1 kills the BGSAVE child too early, Redis treats it as a normal cancel,
+        # which makes Valgrind and the test suite complain.
+        # Wait for the temp RDB file to show up first—that means the child has set up its SIGUSR1 handler.
+        set child_pid [get_child_pid 0]
+        set temp_rdb [file join $dir temp-${child_pid}.rdb]
+        wait_for_condition 500 10 {
+            [file exists $temp_rdb]
+        } else {
+            fail "BGSAVE child $child_pid did not create its temporary RDB"
+        }
 
         # RM_RdbLoad() should kill RDB fork
         assert_equal OK [r test.rdbload bgsave.rdb]
@@ -113,15 +124,6 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
             [string match {*Background*saving*terminated*} [exec tail -20 < [srv 0 stdout]]]
         } else {
             fail "Can't find 'Background saving terminated' in recent log lines"
-        }
-        if {$::valgrind} {
-            # The load can send SIGUSR1 before the child installs its handler.
-            # Redis accepts that exit, so ignore valgrind's stack for the child.
-            # Read the PID from the log after the load (without polling, since
-            # BGSAVE already logged it) so we don't synchronize parent and child.
-            lassign [wait_for_log_messages 0 {"*Background saving started by pid *"} $loglines 1 0] started
-            assert {[regexp {Background saving started by pid ([0-9]+)$} $started -> pid]}
-            valgrind_ignore_child_sigusr1 $pid
         }
 
         assert_equal v1 [r get k]
