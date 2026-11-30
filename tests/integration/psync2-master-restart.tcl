@@ -230,3 +230,71 @@ start_server {} {
         assert {$digest eq [$sub_replica debug digest]}
     }
 }}}
+
+# A replica restarted from its RDB builds a cached master from the RDB's replication
+# info. Promoted before it ever reaches its master, it holds that history as its ID2,
+# so the old master rejoining it at the shared offset must get a partial resync. That
+# needs a backlog, which a replica otherwise only gets when it reaches its master.
+start_server {tags {"psync2 external:skip"} overrides {save {3600 1} repl-ping-replica-period 3600 repl-timeout 3600}} {
+start_server {overrides {save {3600 1} repl-ping-replica-period 3600 repl-timeout 3600}} {
+    set master [srv -1 client]
+    set master_host [srv -1 host]
+    set master_port [srv -1 port]
+    set replica [srv 0 client]
+    set replica_host [srv 0 host]
+    set replica_port [srv 0 port]
+
+    proc stop_and_save {level} {
+        set pid [srv $level pid]
+        exec kill -SIGTERM $pid
+        wait_for_condition 100 100 {
+            ![is_alive $pid]
+        } else {
+            fail "server $level did not exit after SIGTERM"
+        }
+    }
+
+    test "PSYNC2: Partial resync onto a replica promoted after restarting from RDB" {
+        $replica replicaof $master_host $master_port
+        wait_for_sync $replica
+        # Non-idempotent writes, so a wrong resume offset shows up as wrong counters.
+        for {set j 0} {$j < 20} {incr j} { $master incr ctr[expr {$j % 4}] }
+        wait_for_ofs_sync $master $replica
+        set idm [status $master master_replid]
+        set off [status $master master_repl_offset]
+
+        # Stop the replica, then the master: both save an RDB with the replication info.
+        stop_and_save 0
+        stop_and_save -1
+
+        # The replica restarts as a replica of the (still down) master, then is promoted.
+        set fh [open [srv 0 config_file] a]
+        puts $fh "replicaof $master_host $master_port"
+        close $fh
+        restart_server 0 true false
+        set replica [srv 0 client]
+        assert_equal $idm [status $replica master_replid]
+        assert_equal $off [status $replica master_repl_offset]
+        $replica replicaof no one
+        assert_equal $idm [status $replica master_replid2]
+        $replica config resetstat
+
+        # The old master restarts as a replica of the promoted one.
+        set fh [open [srv -1 config_file] a]
+        puts $fh "replicaof $replica_host $replica_port"
+        close $fh
+        restart_server -1 true false
+        set master [srv -1 client]
+        wait_for_sync $master
+        wait_for_ofs_sync $replica $master
+
+        wait_for_condition 50 100 {
+            [status $replica sync_partial_ok] == 1
+        } else {
+            fail "no partial resync: spok=[status $replica sync_partial_ok] sfull=[status $replica sync_full] replid2=[status $replica master_replid2] lack-of-backlog=[count_log_message 0 {for lack of backlog}]"
+        }
+        assert_equal 0 [status $replica sync_full]
+        for {set k 0} {$k < 4} {incr k} { assert_equal 5 [$master get ctr$k] }
+        assert_equal [$replica debug digest] [$master debug digest]
+    }
+}}
