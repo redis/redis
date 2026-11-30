@@ -416,6 +416,7 @@ static inline void releasePushBytes(client *c, size_t *buf_push_bytes) {
     debugServerAssert(c->push_pending >= *buf_push_bytes);
     c->push_pending -= *buf_push_bytes;
     *buf_push_bytes = 0;
+    if (c->push_pending == 0) c->push_soft_limit_reached_time = 0;
 }
 
 /* Adds the payload to the reply linked list.

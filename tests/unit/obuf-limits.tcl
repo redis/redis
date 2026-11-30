@@ -568,24 +568,49 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd read
         $rd client setname pushsoft
         $rd read
-        $rd subscribe foo
+        $rd subscribe pushsoft
         $rd read
 
-        set pushed 0
+        set start [clock milliseconds]
+        set max_push 0
         set push 0
-        while {$push != -1 && $push <= 100000} {
-            r publish foo [string repeat x 1000]
-            incr pushed
-            assert_lessthan $pushed 1000000
+        while {$push != -1} {
+            r publish pushsoft [string repeat x 1000]
+            if {$push > $max_push} {set max_push $push}
+            if {$push > 100000} {after 10}
+            assert_lessthan [expr {[clock milliseconds] - $start}] 20000
             set push [obuf_client_field pushsoft omem-push]
         }
-        assert_morethan $push 100000
-        wait_for_condition 50 100 {
-            [obuf_client_field pushsoft omem-push] == -1
-        } else {
-            fail "client was not disconnected by the push soft limit"
-        }
+        assert_morethan $max_push 100000
         assert_equal [expr {$before + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 push soft limit timer is reset after the push backlog drains} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 0 100000 1}
+        set before [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushdrain
+        $rd read
+        $rd subscribe pushdrain
+        $rd read
+
+        set msg [string repeat x 200000]
+        r publish pushdrain $msg
+        assert_equal [list message pushdrain $msg] [$rd read]
+        wait_for_condition 50 10 {
+            [obuf_client_field pushdrain omem-push] == 0
+        } else {
+            fail "push backlog was not drained"
+        }
+
+        after 2000
+        r publish pushdrain $msg
+        assert_equal [list message pushdrain $msg] [$rd read]
+        assert_equal 0 [obuf_client_field pushdrain omem-push]
+        assert_equal $before [s client_push_output_buffer_limit_disconnections]
         $rd close
     }
 
@@ -597,10 +622,10 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd read
         $rd client setname pushbig
         $rd read
-        $rd subscribe foo
+        $rd subscribe pushbig
         $rd read
 
-        r publish foo [string repeat x 200000]
+        r publish pushbig [string repeat x 200000]
         wait_for_condition 100 10 {
             [obuf_client_field pushbig omem-push] == -1
         } else {
