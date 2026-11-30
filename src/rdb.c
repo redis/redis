@@ -3568,6 +3568,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             }
             if (minExpire > EB_EXPIRE_TIME_INVALID) {
                 rdbReportCorruptRDB("Hash read invalid minExpire value");
+                return NULL;
             }
         }
 

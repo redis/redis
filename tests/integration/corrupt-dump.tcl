@@ -1379,4 +1379,27 @@ test {corrupt payload: stream XTRIM with non-minimally encoded flags} {
     }
 }
 
+test {corrupt payload: hash with field TTLs rejects invalid minExpire} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        # RDB_TYPE_HASH_METADATA (24): [minExpire (8 bytes LE)][len=1][ttl]["f"]["v"],
+        # followed by a footer with RDB version 9 and a dummy CRC.
+        # - 2^48+1: just above EB_EXPIRE_TIME_INVALID.
+        # - 2^64-1000 with ttl 2000: ttl + minExpire - 1 wraps around to a small
+        #   value, which used to bypass the later expireAt range check.
+        foreach {name payload} {
+            above_max  18010000000000010001010166017609000000000000000000
+            wraparound 18e8fcffffffffffff0147d0016601760900000000000000000000
+        } {
+            r del key
+            catch {r restore key 0 [binary format H* $payload]} err
+            assert_match "*Bad data format*" $err
+            assert_equal 0 [r exists key]
+            verify_log_message 0 "*Hash read invalid minExpire value*" 0
+        }
+        r ping
+    }
+}
+
 } ;# tags
