@@ -90,3 +90,48 @@ class ComprehensiveReplicationTest(TestCase):
         print(f"\n  Added and maintained {len(added_items)} vectors with dimension {vector_dim}")
         print(f"  Final vector count: {primary_card}")
         print(f"  Final digest: {primary_digest[0].decode()}")
+
+
+class VADDUpdateReplication(TestCase):
+    """An update of an existing member must reach the replica.
+
+    VADD on an existing member replies false but still replaces the vector
+    and attributes, so the command must be propagated to replicas as well.
+    """
+
+    def getname(self):
+        return "[regression] VADD existing member update replication"
+
+    def estimated_runtime(self):
+        return 8.0
+
+    def _replace(self, values, revision):
+        return self.redis.execute_command(
+            'VADD', self.test_key, 'VALUES', 3,
+            *[str(v) for v in values], 'member', 'NOQUANT',
+            'SETATTR', f'{{"revision":{revision}}}')
+
+    def _wait(self):
+        assert self.redis.execute_command('WAIT', 1, 1000) == 1, \
+            "replica did not acknowledge the write"
+
+    def test(self):
+        assert self.setup_replication(), "Failed to setup replication"
+
+        assert self._replace([1, 0, 0], 1) == 1, "first VADD should report growth"
+        self._wait()
+        attrib = self.replica.execute_command('VGETATTR', self.test_key, 'member')
+        assert attrib == b'{"revision":1}', f"replica missed the insert: {attrib}"
+
+        # Replacing an existing member is an update; it must propagate too.
+        assert self._replace([0, 1, 0], 2) == 0, "existing VADD should not report growth"
+        self._wait()
+
+        emb = [float(x) for x in self.replica.execute_command('VEMB', self.test_key, 'member')]
+        attrib = self.replica.execute_command('VGETATTR', self.test_key, 'member')
+        assert emb == [0.0, 1.0, 0.0], f"stale vector on replica: {emb}"
+        assert attrib == b'{"revision":2}', f"stale attribute on replica: {attrib}"
+
+        primary_digest = self.redis.execute_command('DEBUG', 'DIGEST-VALUE', self.test_key)
+        replica_digest = self.replica.execute_command('DEBUG', 'DIGEST-VALUE', self.test_key)
+        assert primary_digest == replica_digest, "digest mismatch between primary and replica"

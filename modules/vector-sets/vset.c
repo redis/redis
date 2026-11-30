@@ -792,11 +792,14 @@ int VADD_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
     /* Insert vector synchronously: we reach this place even
      * if cas was true but thread creation failed. */
+    int existed = RedisModule_DictGet(vset->dict,val,NULL) != NULL;
     int added = vectorSetInsert(vset,vec,NULL,0,val,attrib,1,ef);
     RedisModule_Free(vec);
 
     RedisModule_ReplyWithBool(ctx,added);
-    if (added) RedisModule_ReplicateVerbatim(ctx);
+    /* Existing-member updates also change vectors or attributes, even
+     * though the command reply is false because cardinality did not grow. */
+    if (added || existed) RedisModule_ReplicateVerbatim(ctx);
     return REDISMODULE_OK;
 }
 
