@@ -3775,7 +3775,16 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd, size_t *qblen
         return C_OK;
     }
 
-    /* Still not ready to process the command */
+    /* Still not ready to process the command. Until the rest arrives this
+     * client holds the pending command, and neither the recycled objects it
+     * has not overwritten yet nor its argv array count in the client's memory
+     * usage (maxmemory-clients). So free the former, and cut down an argv
+     * array taken from the pool to what this command needs. */
+    dropPendingCommandKept(pcmd, argc);
+    if (pcmd->argv_len >= 64 && pcmd->argv_len > argc + remaining) {
+        pcmd->argv_len = argc + remaining;
+        pcmd->argv = zrealloc(pcmd->argv, sizeof(robj*) * pcmd->argv_len);
+    }
     pcmd->flags |= PENDING_CMD_FLAG_INCOMPLETE;
     return C_OK;
 

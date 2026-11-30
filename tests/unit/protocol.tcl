@@ -455,4 +455,33 @@ start_server {tags {"protocol network"}} {
         assert_equal OK [r read]
         assert_equal value [r get key]
     }
+
+    test "An incomplete command does not hold the recycled arguments of a pooled command" {
+        # MGET returns its pending command to the pool with 1000 recycled
+        # arguments. A client that sends only the start of a command takes it
+        # from the pool and holds it until the rest arrives, and nothing of that
+        # counts in its memory usage.
+        set keys {}
+        for {set i 0} {$i < 1000} {incr i} {lappend keys [format "key:%036d" $i]}
+        set clients {}
+        set before [s used_memory]
+        for {set i 0} {$i < 20} {incr i} {
+            r mget {*}$keys
+            set fd [socket [srv 0 host] [srv 0 port]]
+            fconfigure $fd -translation binary
+            puts -nonewline $fd "*1\r\n\$4\r\n"
+            flush $fd
+            lappend clients $fd
+            wait_for_condition 50 10 {
+                [s connected_clients] == [expr {$i + 2}]
+            } else {
+                fail "client $i did not connect"
+            }
+        }
+        set delta [expr {[s used_memory] - $before}]
+        foreach fd $clients {close $fd}
+        # A stalled client costs about 15KB (client struct, query buffer).
+        # Holding 1000 recycled 40-byte arguments and their argv array adds 55KB+.
+        assert_lessthan $delta [expr {20 * 30000}]
+    }
 }
