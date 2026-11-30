@@ -47,3 +47,29 @@ start_server {tags {"modules" "bless" "external:skip"}} {
         r module unload keymetanotify
     }
 }
+
+start_cluster 1 0 {tags {modules bless external:skip cluster}} {
+    R 0 module load [file normalize tests/modules/datatype.so]
+    R 0 module load [file normalize tests/modules/keymeta_notify.so]
+    R 0 config set cluster-slot-stats-enabled mem
+
+    foreach type {string module} {
+        test "NEW notification metadata does not inflate slot memory after deletion ($type)" {
+            R 0 flushall
+            # Keep this slot populated so deleting the tested key cannot reset its stats.
+            R 0 set {control{bless_notify}} value
+            set control_memory [R 0 memory usage {control{bless_notify}}]
+            if {$type eq "string"} {
+                R 0 set bless_notify value
+            } else {
+                R 0 datatype.set bless_notify 1 a
+            }
+            assert_equal {notified} [R 0 keymetanotify.get bless_notify]
+            set slot [R 0 cluster keyslot bless_notify]
+            assert_equal 1 [R 0 del bless_notify]
+            set stats [lindex [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0] 1]
+            assert_equal 1 [dict get $stats key-count]
+            assert_equal $control_memory [dict get $stats memory-bytes]
+        }
+    }
+}
