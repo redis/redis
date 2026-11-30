@@ -1519,7 +1519,10 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
     test {RemoveKeyMeta - releases the slot, MEMORY USAGE shrinks back} {
         r set k1 v1
         set mem_before [r memory usage k1]
+        # Attach two classes. Depending on the allocator, a single 8-byte slot
+        # might not be enough to cross a size class.
         r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
         set mem_attached [r memory usage k1]
         assert_morethan $mem_attached $mem_before
         assert_equal 1 [r keymeta.attached [cname 1] k1]
@@ -1527,12 +1530,14 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         assert_equal OK [r keymeta.remove [cname 1] k1]
         assert_equal 0 [r keymeta.attached [cname 1] k1]
         assert_equal "" [r keymeta.get [cname 1] k1]
+        assert_equal OK [r keymeta.remove [cname 2] k1]
         assert_equal $mem_before [r memory usage k1]
         assert_equal v1 [r get k1]
         assert_equal 0 [r keymeta.active]
 
         # Can be attached again after removal
         r keymeta.set [cname 1] k1 "meta1_again"
+        r keymeta.set [cname 2] k1 "meta2_again"
         assert_equal "meta1_again" [r keymeta.get [cname 1] k1]
         assert_equal $mem_attached [r memory usage k1]
 
