@@ -52,6 +52,7 @@ static void streamClearIdmpEntries(stream *s);
 static void idmpInsertEntry(stream *s, idmpProducer *producer, idmpEntry *entry, const streamID *id);
 static int idmpLookupAndReply(stream *s, idmpProducer *producer, idmpEntry *entry, client *c);
 static int idmpLookup(idmpProducer *producer, idmpEntry *entry, streamID *id);
+static idmpProducer *idmpFindProducer(stream *s, const char *pid, size_t pid_len);
 static idmpProducer *idmpGetOrCreateProducer(stream *s, const char *pid, size_t pid_len);
 static int createIdempotencyHash(robj **argv, int64_t numfields, XXH128_hash_t *out_hash);
 static void idmpEvictOldestEntry(stream *s, idmpProducer *producer);
@@ -59,6 +60,7 @@ static void idmpEvictOldestEntry(stream *s, idmpProducer *producer);
 /* Forward declarations for PEL time list functions */
 static void pelListInsertAfter(streamCG *cg, streamNACK *after, streamNACK *nack);
 static void pelListInsertAtTail(streamCG *cg, streamNACK *nack);
+static void pelListInsertChainSorted(streamCG *cg, streamNACK *first, streamNACK *last);
 static void pelListUpdate(streamCG *cg, streamNACK *nack, mstime_t new_delivery_time);
 
 /* Forward declarations for the INFO Streams samplers */
@@ -2250,6 +2252,18 @@ static inline int streamReplyMaxsizeReached(client *c, long long maxsize, size_t
     return maxsize && emitted > 0 && c->net_output_bytes_curr_cmd >= (size_t)maxsize;
 }
 
+/* Return the milliseconds elapsed from 't' to 'now', or 0 if 't' is not in
+ * the past. 't' is later than 'now' after the wall clock goes back. The RDB
+ * loader rejects negative times, but the difference is still saturated at
+ * LLONG_MAX, so it can never overflow. */
+static inline mstime_t streamElapsedTime(mstime_t now, mstime_t t) {
+    mstime_t elapsed;
+    if (t >= now) return 0;
+    /* t < now, so the subtraction can only overflow upwards. */
+    if (sub_overflow_ll(now, t, &elapsed)) return LLONG_MAX;
+    return elapsed;
+}
+
 /* Send the stream items in the specified range to the client 'c'. The range
  * the client will receive is between start and end inclusive, if 'count' is
  * non zero, no more than 'count' elements are sent.
@@ -2357,26 +2371,22 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
     if (group && min_idle_time != -1) {
         arraylen_ptr = addReplyDeferredLen(c);
         /* Scan and process the group's pending entries list (PEL) in a single loop.
-         * To prevent a dead loop caused by pelListUpdate() moving elements from the
-         * beginning to the end of the list, we store the current tail pointer before
-         * processing. We iterate only up to this pre-determined boundary, ensuring we
-         * never process entries that are added or moved during iteration.
+         * Claimed entries are moved to a local chain and put back after the
+         * loop (see below).
          *
          * The iteration can terminate early when:
          * 1. We find an entry that hasn't been idle long enough
          * 2. We've processed enough entries to satisfy the count limit
-         * 3. We reach the pre-stored tail boundary */
-        
-        /* Store the current tail to prevent infinite loops */
-        streamNACK *tail = group->pel_time_tail;
+         * 3. We reach the end of the list */
+        streamNACK *claimed_head = NULL, *claimed_tail = NULL;
         size_t processed = 0;
         
         streamNACK *nack = group->pel_time_head;
         while (nack) {
-            /* Capture next pointer BEFORE modifications (pelListUpdate may reorder) */
-            streamNACK *next = (nack == tail) ? NULL : nack->pel_next;
+            /* Capture next pointer BEFORE unlinking the entry */
+            streamNACK *next = nack->pel_next;
             
-            uint64_t idle = cmd_time_snapshot - nack->delivery_time;
+            uint64_t idle = streamElapsedTime(cmd_time_snapshot, nack->delivery_time);
             if (idle < (uint64_t)min_idle_time) break;
 
             if (streamReplyMaxsizeReached(c, maxsize, emitted_before + arraylen))
@@ -2415,7 +2425,21 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
                     raxInsert(consumer->pel,buf,sizeof(buf),nack,NULL);
                 }
                 nack->delivery_count += nack->delivery_count == LLONG_MAX ? 0 : 1;
-                pelListUpdate(group, nack, cmd_time_snapshot); /* Moves element from beginning to end of list */
+
+                /* Unlink the entry from the time list and append it to a local
+                 * chain of claimed entries, so the walk never visits it again.
+                 * It can't be reinserted right away: if the list ends with
+                 * entries whose delivery time is in the future, it would be
+                 * sorted in front of them, and the walk would reach it again.
+                 * The chain is spliced back in time order after the walk. */
+                pelListUnlink(group, nack);
+                nack->delivery_time = cmd_time_snapshot;
+                nack->pel_prev = claimed_tail;
+                if (claimed_tail)
+                    claimed_tail->pel_next = nack;
+                else
+                    claimed_head = nack;
+                claimed_tail = nack;
 
                 consumer->active_time = cmd_time_snapshot;
 
@@ -2442,10 +2466,9 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
                 (*args->pel_cleanup_budget)--;
             }
             streamIteratorStop(&si);
-            
-            /* Advance to next, stopping if we reached the tail. */
             nack = next;
         }
+        pelListInsertChainSorted(group, claimed_head, claimed_tail);
     }
     /* If the client is asking for some history, we serve it using a
      * different function, so that we return entries *solely* from its
@@ -2863,18 +2886,22 @@ void xaddCommand(client *c) {
      * birth at bin 0, so we only move the sample to its new bin below. */
     int64_t old_entries = (int64_t) s->length;
 
-    /* IDMP: Check if IID already exists, save IID for later insertion */
+    /* IDMP: Check if the IID already exists and save it for later insertion.
+     * The producer is created only after the append succeeds, so a rejected
+     * XADD does not leave an empty producer behind. */
     XXH128_hash_t hash;
     char *iid_str = NULL;
     size_t iid_len = 0;
+    char *pid_str = NULL;
+    size_t pid_len = 0;
     idmpProducer *producer = NULL;
     idmpEntry *entry = NULL;
     
     if (parsed_args.idmp_pid != NULL) {
-        /* Get or create the producer for this pid */
-        char *pid_str = parsed_args.idmp_pid->ptr;
-        size_t pid_len = sdslen((sds)pid_str);
-        producer = idmpGetOrCreateProducer(s, pid_str, pid_len);
+        pid_str = parsed_args.idmp_pid->ptr;
+        pid_len = sdslen((sds)pid_str);
+        /* Look up the producer for this pid, if any */
+        producer = idmpFindProducer(s, pid_str, pid_len);
 
         /* Get IID string based on option */
         if (parsed_args.idmp_auto) {
@@ -2901,7 +2928,7 @@ void xaddCommand(client *c) {
          * append, so it must be applied even if the IID is still tracked here.
          * Duplicates are propagated with *, so they are still filtered here. */
         serverAssert(!parsed_args.id_given || mustObeyClient(c));
-        if (!parsed_args.id_given && idmpLookupAndReply(s, producer, entry, c)) {
+        if (producer && !parsed_args.id_given && idmpLookupAndReply(s, producer, entry, c)) {
             /* IID already exists, free the entry and return */
             idmpEntryFree(entry, &s->alloc_size);
             keyModified(c,c->db,c->argv[1],kv,0);
@@ -2930,9 +2957,10 @@ void xaddCommand(client *c) {
                             "the target stream top item");
         else
             addReplyError(c,"Elements are too large to be stored");
+        /* Free the entry before updating the slot allocation size */
+        idmpEntryFree(entry, &s->alloc_size);
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
-        idmpEntryFree(entry, &s->alloc_size);
         return;
     }
     sds replyid = createStreamIDString(&id);
@@ -2940,6 +2968,8 @@ void xaddCommand(client *c) {
 
     /* IDMP: Insert the entry now that we have the actual ID */
     if (parsed_args.idmp_pid != NULL) {
+        if (producer == NULL)
+            producer = idmpGetOrCreateProducer(s, pid_str, pid_len);
         idmpInsertEntry(s, producer, entry, &id);
         trackStreamIdmpEntries(c, c->argv[1]);
     }
@@ -3353,7 +3383,7 @@ void xreadCommand(client *c) {
                         min_pel_delivery_time = nack->delivery_time;
                     }
 
-                    uint64_t idle = commandTimeSnapshot() - nack->delivery_time;
+                    uint64_t idle = streamElapsedTime(commandTimeSnapshot(), nack->delivery_time);
                     if (idle >= (uint64_t)min_idle_time) {
                         serve_claimed = 1;
                     }
@@ -4613,9 +4643,10 @@ void xackdelCommand(client *c) {
                 deleted++;
             }
 
-            /* If the entry was in the PEL but not found in the stream,
-             * we still consider it successfully deleted. */
-            res = can_delete ? XACKDEL_DELETED : XACKDEL_STILL_REFERENCED;
+            /* Acknowledging an entry that is already gone from the stream
+             * succeeds even if another group still has a pending reference. */
+            res = (can_delete || !streamEntryExists(s, id)) ?
+                  XACKDEL_DELETED : XACKDEL_STILL_REFERENCED;
         }
         addReplyLongLong(c, res);
     }
@@ -4802,7 +4833,7 @@ void xpendingCommand(client *c) {
             streamNACK *nack = ri.data;
 
             if (nack->consumer && minidle) {
-                mstime_t this_idle = now - nack->delivery_time;
+                mstime_t this_idle = streamElapsedTime(now, nack->delivery_time);
                 if (this_idle < minidle) continue;
             }
 
@@ -4826,8 +4857,7 @@ void xpendingCommand(client *c) {
             /* Milliseconds elapsed since last delivery (-1 if unowned / NACKed). */
             mstime_t elapsed;
             if (nack->consumer) {
-                elapsed = now - nack->delivery_time;
-                if (elapsed < 0) elapsed = 0;
+                elapsed = streamElapsedTime(now, nack->delivery_time);
             } else {
                 elapsed = -1;
             }
@@ -4967,7 +4997,7 @@ void xclaimCommand(client *c) {
             if (getLongLongFromObjectOrReply(c,c->argv[j],&deliverytime,
                 "Invalid IDLE option argument for XCLAIM")
                 != C_OK) goto cleanup;
-            deliverytime = now - deliverytime;
+            deliverytime = deliverytime < 0 ? now : now - deliverytime;
         } else if (!strcasecmp(opt,"TIME") && moreargs) {
             j++;
             if (getLongLongFromObjectOrReply(c,c->argv[j],&deliverytime,
@@ -5078,7 +5108,7 @@ void xclaimCommand(client *c) {
              * case there was no pre-existing entry and minidle should
              * be ignored, but in that case nack->consumer is NULL. */
             if (nack->consumer && minidle) {
-                mstime_t this_idle = now - nack->delivery_time;
+                mstime_t this_idle = streamElapsedTime(now, nack->delivery_time);
                 if (this_idle < minidle) continue;
             }
 
@@ -5361,7 +5391,7 @@ void xautoclaimCommand(client *c) {
         }
 
         if (nack->consumer && minidle) {
-            mstime_t this_idle = now - nack->delivery_time;
+            mstime_t this_idle = streamElapsedTime(now, nack->delivery_time);
             if (this_idle < minidle)
                 continue;
         }
@@ -5600,7 +5630,7 @@ void xdelexCommand(client *c) {
                 /* This id doesn't exist. */
             }
         } else {
-            res = XDELEX_STILL_REFERENCED;
+            res = streamEntryExists(s, id) ? XDELEX_STILL_REFERENCED : XDELEX_NO_ID;
         }
 
         if (modified) server.dirty++;
@@ -6003,9 +6033,8 @@ NULL
         mstime_t now = commandTimeSnapshot();
         while(raxNext(&ri)) {
             streamConsumer *consumer = ri.data;
-            mstime_t inactive = consumer->active_time != -1 ? now - consumer->active_time : consumer->active_time;
-            mstime_t idle = now - consumer->seen_time;
-            if (idle < 0) idle = 0;
+            mstime_t inactive = consumer->active_time != -1 ? streamElapsedTime(now, consumer->active_time) : -1;
+            mstime_t idle = streamElapsedTime(now, consumer->seen_time);
 
             addReplyMapLen(c,4);
             addReplyBulkCString(c,"name");
@@ -6327,6 +6356,34 @@ void pelListInsertSorted(streamCG *cg, streamNACK *nack) {
     }
 
     pelListInsertAfter(cg, curr, nack);
+}
+
+/* Insert the chain first..last, linked through pel_prev/pel_next, in sorted
+ * order by delivery_time. All entries in the chain must have the same
+ * delivery_time, so a single scan from the tail finds the insertion point
+ * for the whole chain. Like pelListInsertSorted(), the NACK zone is skipped.
+ * Does nothing if 'first' is NULL. */
+static void pelListInsertChainSorted(streamCG *cg, streamNACK *first, streamNACK *last) {
+    if (!first) return;
+
+    streamNACK *boundary = cg->pel_nack_tail;
+    streamNACK *curr = cg->pel_time_tail;
+    while (curr != boundary && curr->delivery_time > first->delivery_time) {
+        curr = curr->pel_prev;
+    }
+
+    /* Splice the chain after 'curr', or at the head if 'curr' is NULL. */
+    streamNACK *next = curr ? curr->pel_next : cg->pel_time_head;
+    first->pel_prev = curr;
+    last->pel_next = next;
+    if (next)
+        next->pel_prev = last;
+    else
+        cg->pel_time_tail = last;
+    if (curr)
+        curr->pel_next = first;
+    else
+        cg->pel_time_head = first;
 }
 
 /* Insert a NACKed entry at the end of the NACK zone (head region of the PEL
@@ -6662,24 +6719,31 @@ static void idmpInsertEntry(stream *s, idmpProducer *producer, idmpEntry *entry,
     idmpEvictOldestEntry(s, producer);
 }
 
+/* Find the idmpProducer for the given producer ID.
+ * Returns the producer, or NULL if it does not exist. */
+static idmpProducer *idmpFindProducer(stream *s, const char *pid, size_t pid_len) {
+    if (s->idmp_producers == NULL) return NULL;
+    idmpProducer *producer = NULL;
+    if (!raxFind(s->idmp_producers, (unsigned char *)pid, pid_len, (void **)&producer))
+        return NULL;
+    return producer;
+}
+
 /* Get or create an idmpProducer for the given producer ID.
  * Returns the producer, or NULL on allocation failure. */
 static idmpProducer *idmpGetOrCreateProducer(stream *s, const char *pid, size_t pid_len) {
+    idmpProducer *producer = idmpFindProducer(s, pid, pid_len);
+    if (producer) return producer;
+
     /* Create the producers rax tree if it doesn't exist */
     if (s->idmp_producers == NULL) {
         s->idmp_producers = raxNewEx(0, &s->alloc_size, 0);
     }
 
-    idmpProducer *producer = NULL;
-    raxNodeLink link;
-    int found = raxFindLink(s->idmp_producers, (unsigned char *)pid, pid_len, (void **)&producer, &link);
-    if (!found) {
-        /* Create a new producer */
-        producer = idmpProducerCreate(&s->alloc_size);
-        /* Insert into the rax tree - must succeed since we checked it doesn't exist */
-        serverAssert(raxInsertAt(s->idmp_producers, (unsigned char *)pid, pid_len, producer, NULL, &link));
-    }
-
+    /* Create a new producer */
+    producer = idmpProducerCreate(&s->alloc_size);
+    /* Insert into the rax tree - must succeed since we checked it doesn't exist */
+    serverAssert(raxTryInsert(s->idmp_producers, (unsigned char *)pid, pid_len, producer, NULL));
     return producer;
 }
 

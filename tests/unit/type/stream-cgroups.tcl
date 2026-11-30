@@ -1700,6 +1700,103 @@ start_server {
         assert_equal [dict get $consumer seen-time] [dict get $consumer active-time]
     }
 
+    # The payloads below were DUMPed after:
+    # XADD mystream 1-0 f v
+    # XGROUP CREATE mystream mygroup 0
+    # XREADGROUP GROUP mygroup Alice STREAMS mystream >
+    # Then the times named above each one were changed and the checksum
+    # recomputed. -9223372036854775808 is LLONG_MIN, 4102444800000 is
+    # 2100-01-01 (as after the clock went back).
+    # Delivery time of 1-0: -9223372036854775808.
+    set delivery_past_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x01\x05\x41\x6C\x69\x63\x65\x64\x5A\x37\x08\xA2\x01\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\xE8\x05\xCE\x19\x44\xDF\x8C\xEE"
+    # Delivery time of 1-0: 4102444800000.
+    set delivery_future_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x64\x5A\x37\x08\xA2\x01\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\xE5\x5A\x95\x2B\xB2\xF1\x12\x65"
+    # Seen-time of Alice: -9223372036854775808.
+    set seen_past_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x00\x00\x00\x00\x00\x00\x00\x80\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\x39\x47\x9A\x97\x94\x82\xB7\x8D"
+    # Active-time of Alice: -9223372036854775808.
+    set active_past_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x64\x5A\x37\x08\xA2\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\x0A\x8C\x3B\x0E\x4D\xBB\xC6\xF5"
+    # Seen-time and active-time of Alice: 4102444800000.
+    set consumer_future_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\xBD\x05\x85\x2D\xA3\x52\x3B\x92"
+
+    test {XPENDING, XCLAIM, XAUTOCLAIM and XREADGROUP CLAIM with a delivery time in the future} {
+        # The entry is not idle, so no command can claim it.
+        r DEL mystream
+        r RESTORE mystream 0 $delivery_future_payload
+        assert_equal {{1-0 Alice 0 1}} [r XPENDING mystream mygroup - + 10]
+        assert_equal {} [r XPENDING mystream mygroup IDLE 1 - + 10]
+        assert_equal {} [r XCLAIM mystream mygroup Bob 1 1-0 JUSTID]
+        assert_equal {0-0 {} {}} [r XAUTOCLAIM mystream mygroup Bob 1 0-0 JUSTID]
+        assert_equal {} [r XREADGROUP GROUP mygroup Bob CLAIM 1 STREAMS mystream >]
+        assert_equal {{1-0 Alice 0 1}} [r XPENDING mystream mygroup - + 10]
+    }
+
+    test {XINFO CONSUMERS with seen-time and active-time in the future} {
+        # inactive must not go negative, where -1 means the consumer was never active.
+        r DEL mystream
+        r RESTORE mystream 0 $consumer_future_payload
+        set consumer [lindex [r XINFO CONSUMERS mystream mygroup] 0]
+        assert_equal 0 [dict get $consumer idle]
+        assert_equal 0 [dict get $consumer inactive]
+    }
+
+    test {RESTORE rejects negative stream times} {
+        r DEL mystream
+        assert_error "*Bad data format*" {r RESTORE mystream 0 $delivery_past_payload}
+        assert_error "*Bad data format*" {r RESTORE mystream 0 $seen_past_payload}
+        assert_error "*Bad data format*" {r RESTORE mystream 0 $active_past_payload}
+        assert_equal 0 [r EXISTS mystream]
+
+        # Times in the future are valid, the clock can go back.
+        r RESTORE mystream 0 $delivery_future_payload
+        r DEL mystream
+        r RESTORE mystream 0 $consumer_future_payload
+    }
+
+    test {XCLAIM with IDLE -9223372036854775808 sets the delivery time to now} {
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XGROUP CREATE mystream mygroup 0
+        r XREADGROUP GROUP mygroup Alice STREAMS mystream >
+        assert_equal {1-0} [r XCLAIM mystream mygroup Bob 0 1-0 IDLE -9223372036854775808 JUSTID]
+        assert_range [lindex [r XPENDING mystream mygroup - + 10] 0 2] 0 1000
+    }
+
+    # The payload below was DUMPed from an 8.6 instance (RDB version 13), so
+    # that the test also runs on older branches, after:
+    # XADD mystream 1-0 f v
+    # XGROUP CREATE mystream mygroup 0
+    # XREADGROUP GROUP mygroup Alice STREAMS mystream >
+    # Then the delivery time of 1-0 was changed to 4102444800000 (2100-01-01,
+    # as after the clock went back) and the checksum recomputed.
+    set delivery_future_v13_payload "\x1A\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x24\xF6\xC9\x1B\xA2\x01\x00\x00\x24\xF6\xC9\x1B\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x0D\x00\xEF\xE6\x23\x5B\x0D\xFC\xCC\x99"
+
+    test {XREADGROUP CLAIM 0 claims each entry once when a future-dated entry is last} {
+        # XCLAIM ... TIME sorts 2-0 and 3-0 in front of the future-dated 1-0.
+        # A claimed entry gets the current time, which also sorts in front of
+        # 1-0. With COUNT, a walk that revisits entries fails instead of hanging.
+        r DEL mystream
+        r RESTORE mystream 0 $delivery_future_v13_payload
+        r XADD mystream 2-0 f v
+        r XADD mystream 3-0 f v
+        r XREADGROUP GROUP mygroup Alice STREAMS mystream >
+        set past [expr {[clock milliseconds] - 10000}]
+        assert_equal {2-0 3-0} [r XCLAIM mystream mygroup Alice 0 2-0 3-0 TIME $past JUSTID]
+
+        set ids {}
+        foreach entry [lindex [r XREADGROUP GROUP mygroup Bob COUNT 10 CLAIM 0 STREAMS mystream >] 0 1] {
+            lappend ids [lindex $entry 0]
+        }
+        assert_equal {2-0 3-0 1-0} $ids
+
+        # The claimed entries are back in the time list, in the order claimed.
+        after 2
+        set ids {}
+        foreach entry [lindex [r XREADGROUP GROUP mygroup Carol COUNT 10 CLAIM 1 STREAMS mystream >] 0 1] {
+            lappend ids [lindex $entry 0]
+        }
+        assert_equal {2-0 3-0 1-0} $ids
+    }
+
     start_server {tags {"external:skip"}} {
         set master [srv -1 client]
         set master_host [srv -1 host]
@@ -1987,6 +2084,27 @@ start_server {
             assert_equal {1 1} [r XACKDEL mystream group2 KEEPREF IDS 2 1-0 2-0]
             assert_equal {0 {} {} {}} [r XPENDING mystream group1]
             assert_equal {0 {} {} {}} [r XPENDING mystream group2]
+        }
+
+        test "XACKDEL with ACKED option replies 1 for acked entries that are no longer in the stream" {
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            r XADD mystream 2-0 f v
+            r XGROUP CREATE mystream group1 0
+            r XGROUP CREATE mystream group2 0
+            r XREADGROUP GROUP group1 consumer1 STREAMS mystream >
+            r XREADGROUP GROUP group2 consumer2 COUNT 1 STREAMS mystream >
+
+            # Acknowledging either deleted entry succeeds even when another
+            # group still has a pending reference.
+            assert_equal 2 [r XDEL mystream 1-0 2-0]
+            assert_equal {1 1} [r XACKDEL mystream group1 ACKED IDS 2 1-0 2-0]
+            assert_equal {0 {} {} {}} [r XPENDING mystream group1]
+            assert_equal {1 1-0 1-0 {{consumer2 1}}} [r XPENDING mystream group2]
+
+            assert_equal {1} [r XACKDEL mystream group2 ACKED IDS 1 1-0]
+            assert_equal {0 {} {} {}} [r XPENDING mystream group2]
+            assert_equal 0 [r XLEN mystream]
         }
 
         test "XGROUP CREATE with ENTRIESREAD larger than stream entries should cap the value" {

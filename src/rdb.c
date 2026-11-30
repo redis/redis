@@ -2737,8 +2737,7 @@ static sds *rdbLoadSdsArray(rio *rdb, uint64_t count, const char *ctx) {
 static dict *rdb_tmpls = NULL;
 
 static uint64_t rdbTmplIdHash(const void *key) {
-    uint64_t id = (uint64_t)(uintptr_t)key;
-    return dictGenHashFunction(&id, sizeof(id));
+    return dictIdHash((uint64_t)(uintptr_t)key);
 }
 
 static int rdbTmplIdCompare(dictCmpCache *cache, const void *k1, const void *k2) {
@@ -4362,6 +4361,13 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     decrRefCount(o);
                     return NULL;
                 }
+                /* The server never sets a negative delivery time. */
+                if (nack->delivery_time < 0) {
+                    rdbReportCorruptRDB("Stream PEL entry with a negative delivery time");
+                    streamFreeNACK(s, nack);
+                    decrRefCount(o);
+                    return NULL;
+                }
                 if (!raxTryInsert(cgroup->pel,rawid,sizeof(rawid),nack,NULL)) {
                     rdbReportCorruptRDB("Duplicated global PEL entry "
                                             "loading stream consumer group");
@@ -4405,11 +4411,22 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     decrRefCount(o);
                     return NULL;
                 }
+                if (consumer->seen_time < 0) {
+                    rdbReportCorruptRDB("Stream consumer with a negative seen time");
+                    decrRefCount(o);
+                    return NULL;
+                }
 
                 if (rdbtype >= RDB_TYPE_STREAM_LISTPACKS_3) {
                     consumer->active_time = rdbLoadMillisecondTime(rdb,RDB_VERSION);
                     if (rioGetReadError(rdb)) {
                         rdbReportReadError("Stream short read reading active time.");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    /* -1 means the consumer was never active. */
+                    if (consumer->active_time < -1) {
+                        rdbReportCorruptRDB("Stream consumer with an invalid active time");
                         decrRefCount(o);
                         return NULL;
                     }
