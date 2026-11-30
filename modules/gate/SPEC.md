@@ -3,8 +3,10 @@
 Version 0.3 (simplified). Supersedes the 0.2 RFC. Status: implemented as a
 loadable module, experimental; see section 7.
 
-Reference design: <https://strangechances.com/writings/conformal-gate/>.
-Statistical background: Learn then Test, <https://arxiv.org/abs/2110.01052>.
+Reference design: "conformal gates" by Graeme Boy,
+<https://strangechances.com/writings/conformal-gate/>.
+Statistical background: Learn then Test (Angelopoulos, Bates, Candès,
+Jordan, Lei), <https://arxiv.org/abs/2110.01052>.
 
 ## 1. What a gate is
 

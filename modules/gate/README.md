@@ -164,3 +164,14 @@ restart the sequence.
 ## Status
 
 See the end of `SPEC.md`.
+
+## Credits
+
+The design follows Graeme Boy's article
+[conformal gates](https://strangechances.com/writings/conformal-gate/)
+(November 2026): the idea of a gate that proves its error rate on
+spot-checked requests before it answers, and the default rules, are his.
+Thank you. The statistics rest on *Learn then Test* by Angelopoulos, Bates,
+Candès, Jordan and Lei (<https://arxiv.org/abs/2110.01052>). `SPEC.md`
+section 5 lists where this implementation differs from the article; the
+differences, and any mistakes, are this module's own.
