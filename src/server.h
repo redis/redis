@@ -568,9 +568,6 @@ typedef enum blocking_type {
                                     buffer configuration. Just the first
                                     three: normal, slave, pubsub. */
 
-#define CLIENT_OBUF_LIMIT_PUSH 3
-#define CLIENT_OBUF_LIMIT_COUNT 4
-
 /* Slave replication state. Used in server.repl_state for slaves to remember
  * what to do next. */
 typedef enum {
@@ -1944,7 +1941,7 @@ typedef struct clientBufferLimitsConfig {
     time_t soft_limit_seconds;
 } clientBufferLimitsConfig;
 
-extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_OBUF_LIMIT_COUNT];
+extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT];
 
 /* The redisOp structure defines a Redis Operation, that is an instance of
  * a command with an argument vector, database ID, propagation target
@@ -2442,7 +2439,7 @@ struct redisServer {
     char *preload_file;             /* [aof|rdb]:[filename] to preload on startup */
     int set_proc_title;             /* True if change proc title */
     char *proc_title_template;      /* Process title template format */
-    clientBufferLimitsConfig client_obuf_limits[CLIENT_OBUF_LIMIT_COUNT];
+    clientBufferLimitsConfig client_obuf_limits[CLIENT_TYPE_OBUF_COUNT];
     int pause_cron;                 /* Don't run cron tasks (debug) */
     int dict_resizing;              /* Whether to allow main dict and expired dict to be resized (debug) */
     int latency_tracking_enabled;   /* 1 if extended latency tracking is enabled, 0 otherwise. */
@@ -3587,8 +3584,6 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int class);
-int getObufLimitClassByName(char *name);
-char *getObufLimitClassName(int class);
 void flushSlavesOutputBuffers(void);
 void flushSlavesOutputBuffersIfNeeded(void);
 void disconnectSlaves(void);

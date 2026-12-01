@@ -5602,7 +5602,14 @@ int checkClientOutputBufferLimits(client *c) {
     /* For the purpose of output buffer limiting, masters are handled
      * like normal clients. */
     if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
-    if (class == CLIENT_TYPE_PUBSUB && c->resp >= 3) class = CLIENT_TYPE_NORMAL;
+
+    unsigned long long push_pending = 0;
+    int check_push = c->resp >= 3 && !clientTypeIsSlave(c);
+    if (check_push) {
+        class = CLIENT_TYPE_NORMAL;
+        push_pending = getClientPushPending(c);
+        used_mem = used_mem > push_pending ? used_mem - push_pending : 0;
+    }
 
     /* Note that neither the soft nor the hard output buffer limit for replica
      * clients should be set below repl-backlog-size. Otherwise, the replica may
@@ -5624,9 +5631,9 @@ int checkClientOutputBufferLimits(client *c) {
                          &c->obuf_soft_limit_reached_time))
         return OBUF_LIMIT_REACHED;
 
-    if (c->resp >= 3 && !clientTypeIsSlave(c)) {
-        clientBufferLimitsConfig *push = &server.client_obuf_limits[CLIENT_OBUF_LIMIT_PUSH];
-        if (obufLimitReached(getClientPushPending(c), push->hard_limit_bytes,
+    if (check_push) {
+        clientBufferLimitsConfig *push = &server.client_obuf_limits[CLIENT_TYPE_PUBSUB];
+        if (obufLimitReached(push_pending, push->hard_limit_bytes,
                              push->soft_limit_bytes, push->soft_limit_seconds,
                              &c->push_soft_limit_reached_time))
             return OBUF_PUSH_LIMIT_REACHED;

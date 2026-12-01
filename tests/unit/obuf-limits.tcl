@@ -26,32 +26,20 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         catch {r config set client-output-buffer-limit "pubsub 10mb 10mb 60s"} e
         assert_match {*Error*soft_seconds*} $e
 
-        catch {r config set client-output-buffer-limit "push 10mb 10mb 60s"} e
-        assert_match {*Error*soft_seconds*} $e
-
         r config set client-output-buffer-limit "normal 1mb 2mb 60 replica 3mb 4mb 70 pubsub 5mb 6mb 80"
         set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 1048576 2097152 60 slave 3145728 4194304 70 pubsub 5242880 6291456 80 push 33554432 8388608 60"
+        assert_equal $res "normal 1048576 2097152 60 slave 3145728 4194304 70 pubsub 5242880 6291456 80"
 
         r config set client-output-buffer-limit "normal 18014398509481985kb 0 0 replica 0 0 0 pubsub 0 0 0"
         set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 18446744073709551615 0 0 slave 0 0 0 pubsub 0 0 0 push 33554432 8388608 60"
-
-        r config set client-output-buffer-limit "push 7mb 8mb 90"
-        set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 18446744073709551615 0 0 slave 0 0 0 pubsub 0 0 0 push 7340032 8388608 90"
-
-        r config set client-output-buffer-limit "replica 3mb 4mb 70"
-        r config set client-output-buffer-limit "normal 1mb 2mb 60 pubsub 5mb 6mb 80"
-        set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 1048576 2097152 60 slave 3145728 4194304 70 pubsub 5242880 6291456 80 push 7340032 8388608 90"
+        assert_equal $res "normal 18446744073709551615 0 0 slave 0 0 0 pubsub 0 0 0"
 
         # Set back to the original value.
         r config set client-output-buffer-limit $oldval
     }
 
     test {Client output buffer hard limit is enforced} {
-        r config set client-output-buffer-limit {pubsub 100000 0 0 push 100000 0 0}
+        r config set client-output-buffer-limit {pubsub 100000 0 0}
         set rd1 [redis_deferring_client]
 
         $rd1 subscribe foo
@@ -81,7 +69,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
 
         test $test_name {
-            r config set client-output-buffer-limit "pubsub 0 100000 $soft_limit_time push 0 100000 $soft_limit_time"
+            r config set client-output-buffer-limit "pubsub 0 100000 $soft_limit_time"
             set soft_limit_time [expr $soft_limit_time*1000]
             set rd1 [redis_deferring_client]
 
@@ -336,7 +324,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
 
     test {RESP3 subscriber with large replies uses the normal limit and counts only push bytes} {
         r flushdb
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0 push 1mb 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
         r set bigkey [string repeat x 1000000]
         set msg [string repeat m 1000]
         set push_len 1035
@@ -390,8 +378,8 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r del bigkey
     }
 
-    test {RESP3 subscriber is disconnected by the push hard limit} {
-        r config set client-output-buffer-limit {pubsub 0 0 0 push 100000 0 0}
+    test {RESP3 subscriber is disconnected by the pubsub hard limit on push bytes} {
+        r config set client-output-buffer-limit {pubsub 100000 0 0}
         set before [s client_push_output_buffer_limit_disconnections]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -411,9 +399,9 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd close
     }
 
-    test {RESP3 client tracking BCAST client is disconnected by the push limit} {
+    test {RESP3 client tracking BCAST client is disconnected by the pubsub limit} {
         r flushdb
-        r config set client-output-buffer-limit {normal 0 0 0 push 100000 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
         set before [s client_push_output_buffer_limit_disconnections]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -438,9 +426,61 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r flushdb
     }
 
+    test {RESP3 push bytes are not counted against the normal limit} {
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 1mb 0 0}
+        set before [s client_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushnotnormal
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set msg [string repeat x 10000]
+        for {set i 0} {$i < 50} {incr i} {
+            r publish foo $msg
+        }
+        assert_morethan [obuf_client_field pushnotnormal omem-push] 400000
+        assert_equal $before [s client_output_buffer_limit_disconnections]
+        for {set i 0} {$i < 50} {incr i} {
+            assert_equal [list message foo $msg] [$rd read]
+        }
+        $rd close
+    }
+
+    test {RESP3 subscriber replies are checked against the normal limit} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 1mb 0 0}
+        r set bigkey [string repeat x 1000000]
+        set before [s client_output_buffer_limit_disconnections]
+        set before_push [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname repliesnormal
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd flush
+        wait_for_condition 100 50 {
+            [obuf_client_field repliesnormal omem] == -1
+        } else {
+            fail "client was not disconnected by the normal limit"
+        }
+        assert_equal [expr {$before + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal $before_push [s client_push_output_buffer_limit_disconnections]
+        $rd close
+        r del bigkey
+    }
+
     test {RESP3 pushes to a blocked client are counted and released} {
         r del mylist
-        r config set client-output-buffer-limit {normal 0 0 0 push 1mb 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1mb 0 0}
         r set bigkey [string repeat x 1000000]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -477,7 +517,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {RESP3 self publish inside MULTI is counted after EXEC} {
-        r config set client-output-buffer-limit {normal 0 0 0 push 1mb 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1mb 0 0}
         r set bigkey [string repeat x 1000000]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -519,7 +559,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
 
     test {Push bytes queued before HELLO 2 are released} {
         r flushdb
-        r config set client-output-buffer-limit {normal 0 0 0 push 1mb 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1mb 0 0}
         r set bigkey [string repeat x 1000000]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -560,8 +600,8 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r flushdb
     }
 
-    test {RESP3 subscriber is disconnected by the push soft limit} {
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 0 100000 1}
+    test {RESP3 subscriber is disconnected by the pubsub soft limit on push bytes} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 100000 1}
         set before [s client_push_output_buffer_limit_disconnections]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -587,7 +627,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {RESP3 push soft limit timer is reset after the push backlog drains} {
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 0 100000 1}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 100000 1}
         set before [s client_push_output_buffer_limit_disconnections]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -614,8 +654,8 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd close
     }
 
-    test {RESP3 push larger than the push hard limit disconnects the client} {
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 100000 0 0}
+    test {RESP3 push larger than the pubsub hard limit disconnects the client} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
         set before [s client_push_output_buffer_limit_disconnections]
         set rd [redis_deferring_client]
         $rd hello 3
@@ -636,7 +676,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {RESP3 omem-push excludes the sent part of a partly written push} {
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 0 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
         set rd [redis_deferring_client]
         $rd hello 3
         $rd read
@@ -669,7 +709,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {Push bytes counted in RESP2 are released after RESET and HELLO 3} {
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 0 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
         set rd [redis_deferring_client]
         $rd client setname resetpush
         $rd read
@@ -702,7 +742,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
 
     test {RESP3 deferred length replies mixed with pushes release all push bytes} {
         r flushdb
-        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0 push 0 0 0}
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
         for {set i 0} {$i < 100} {incr i} {
             r set key$i [string repeat v 100]
         }
@@ -742,31 +782,5 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
         $rd close
         r flushdb
-    }
-}
-
-start_server {tags {"obuf-limits external:skip"} overrides {client-output-buffer-limit {normal 0 0 0 replica 256mb 64mb 60 pubsub 32mb 8mb 60}}} {
-    test {Config file without a push class keeps the push default} {
-        set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60 push 33554432 8388608 60"
-    }
-
-    test {CONFIG REWRITE does not add a default push class} {
-        r config rewrite
-        set contents [read_file [srv 0 config_file]]
-        assert_equal 0 [regexp -line {^client-output-buffer-limit push } $contents]
-        restart_server 0 true false
-        set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60 push 33554432 8388608 60"
-    }
-
-    test {CONFIG REWRITE persists a non default push class} {
-        r config set client-output-buffer-limit {push 1mb 512kb 10}
-        r config rewrite
-        set contents [read_file [srv 0 config_file]]
-        assert_equal 1 [regexp -line {^client-output-buffer-limit push 1mb 512kb 10$} $contents]
-        restart_server 0 true false
-        set res [lindex [r config get client-output-buffer-limit] 1]
-        assert_equal $res "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60 push 1048576 524288 10"
     }
 }

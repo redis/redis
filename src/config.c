@@ -181,25 +181,11 @@ configEnum propagation_error_behavior_enum[] = {
 };
 
 /* Output buffer limits presets. */
-clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_OBUF_LIMIT_COUNT] = {
+clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
     {0, 0, 0}, /* normal */
     {1024*1024*256, 1024*1024*64, 60}, /* slave */
-    {1024*1024*32, 1024*1024*8, 60},  /* pubsub */
-    {1024*1024*32, 1024*1024*8, 60}  /* push */
+    {1024*1024*32, 1024*1024*8, 60}  /* pubsub */
 };
-
-int getObufLimitClassByName(char *name) {
-    if (!strcasecmp(name,"push")) return CLIENT_OBUF_LIMIT_PUSH;
-    int class = getClientTypeByName(name);
-    if (class == CLIENT_TYPE_MASTER) return -1;
-    return class;
-}
-
-char *getObufLimitClassName(int class) {
-    if (class == CLIENT_OBUF_LIMIT_PUSH) return "push";
-    if (class < 0 || class >= CLIENT_TYPE_OBUF_COUNT) return NULL;
-    return getClientTypeName(class);
-}
 
 /* OOM Score defaults */
 int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT] = { 0, 200, 800 };
@@ -453,8 +439,8 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
     int hard_err, soft_err;
     int soft_seconds;
     char *soft_seconds_eptr;
-    clientBufferLimitsConfig values[CLIENT_OBUF_LIMIT_COUNT];
-    int classes[CLIENT_OBUF_LIMIT_COUNT] = {0};
+    clientBufferLimitsConfig values[CLIENT_TYPE_OBUF_COUNT];
+    int classes[CLIENT_TYPE_OBUF_COUNT] = {0};
 
     /* We need a multiple of 4: <class> <hard> <soft> <soft_seconds> */
     if (arg_len % 4) {
@@ -467,8 +453,8 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
      * whole configuration string or accept it all, even if a single
      * error in a single client class is present. */
     for (j = 0; j < arg_len; j += 4) {
-        class = getObufLimitClassByName(args[j]);
-        if (class == -1) {
+        class = getClientTypeByName(args[j]);
+        if (class == -1 || class == CLIENT_TYPE_MASTER) {
             if (err) *err = "Invalid client class specified in "
                             "buffer limit configuration.";
             return 0;
@@ -492,7 +478,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
     }
 
     /* Finally set the new config. */
-    for (j = 0; j < CLIENT_OBUF_LIMIT_COUNT; j++) {
+    for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) {
         if (classes[j]) server.client_obuf_limits[j] = values[j];
     }
 
@@ -1770,7 +1756,7 @@ void rewriteConfigNotifyKeyspaceEventsOption(standardConfig *config, const char 
 void rewriteConfigClientOutputBufferLimitOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     UNUSED(config);
     int j;
-    for (j = 0; j < CLIENT_OBUF_LIMIT_COUNT; j++) {
+    for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) {
         int force = (server.client_obuf_limits[j].hard_limit_bytes !=
                     clientBufferLimitsDefaults[j].hard_limit_bytes) ||
                     (server.client_obuf_limits[j].soft_limit_bytes !=
@@ -1785,7 +1771,7 @@ void rewriteConfigClientOutputBufferLimitOption(standardConfig *config, const ch
         rewriteConfigFormatMemory(soft,sizeof(soft),
                 server.client_obuf_limits[j].soft_limit_bytes);
 
-        char *typename = getObufLimitClassName(j);
+        char *typename = getClientTypeName(j);
         if (!strcmp(typename,"slave")) typename = "replica";
         line = sdscatprintf(sdsempty(),"%s %s %s %s %ld",
                 name, typename, hard, soft,
@@ -2671,7 +2657,7 @@ static sds rewriteConfigNormalizeFileArgs(standardConfig *config, sds *argv, int
     if (!strcasecmp(config->name, "client-output-buffer-limit")) {
         /* Each directive updates limits for one or more client classes. Build
          * the complete effective value so it can be compared with CONFIG GET. */
-        clientBufferLimitsConfig limits[CLIENT_OBUF_LIMIT_COUNT];
+        clientBufferLimitsConfig limits[CLIENT_TYPE_OBUF_COUNT];
         memcpy(limits, clientBufferLimitsDefaults, sizeof(limits));
 
         /* Restore the aggregate built from earlier directives. */
@@ -2683,10 +2669,10 @@ static sds rewriteConfigNormalizeFileArgs(standardConfig *config, sds *argv, int
                 return NULL;
             }
             for (int i = 0; i < old_argc; i += 4) {
-                int class = getObufLimitClassByName(old_argv[i]);
+                int class = getClientTypeByName(old_argv[i]);
                 int hard_err, soft_err;
                 char *endptr;
-                if (class < 0) {
+                if (class < 0 || class >= CLIENT_TYPE_OBUF_COUNT) {
                     sdsfreesplitres(old_argv, old_argc);
                     return NULL;
                 }
@@ -2703,13 +2689,13 @@ static sds rewriteConfigNormalizeFileArgs(standardConfig *config, sds *argv, int
 
         if (nargs % 4) return NULL;
         for (int i = 1; i < argc; i += 4) {
-            int class = getObufLimitClassByName(argv[i]);
+            int class = getClientTypeByName(argv[i]);
             int hard_err, soft_err;
             char *endptr;
             long long seconds = strtoll(argv[i+3], &endptr, 10);
             /* Only the configured client classes are accepted; master clients
              * share the normal client's output-buffer limit. */
-            if (class < 0 ||
+            if (class < 0 || class >= CLIENT_TYPE_OBUF_COUNT ||
                 !*argv[i+3] || *endptr != '\0' || seconds < 0)
                 return NULL;
             limits[class].hard_limit_bytes = memtoull(argv[i+1], &hard_err);
@@ -2719,9 +2705,9 @@ static sds rewriteConfigNormalizeFileArgs(standardConfig *config, sds *argv, int
         }
 
         value = sdsempty();
-        for (int i = 0; i < CLIENT_OBUF_LIMIT_COUNT; i++) {
+        for (int i = 0; i < CLIENT_TYPE_OBUF_COUNT; i++) {
             value = sdscatprintf(value, "%s%s %llu %llu %ld", i ? " " : "",
-                                 getObufLimitClassName(i), limits[i].hard_limit_bytes,
+                                 getClientTypeName(i), limits[i].hard_limit_bytes,
                                  limits[i].soft_limit_bytes,
                                  (long)limits[i].soft_limit_seconds);
         }
@@ -2806,9 +2792,9 @@ static sds rewriteConfigGetDefaultValue(standardConfig *config) {
         }
         if (!strcasecmp(config->name, "client-output-buffer-limit")) {
             sds defaults = sdsempty();
-            for (int i = 0; i < CLIENT_OBUF_LIMIT_COUNT; i++) {
+            for (int i = 0; i < CLIENT_TYPE_OBUF_COUNT; i++) {
                 defaults = sdscatprintf(defaults, "%s%s %llu %llu %ld", i ? " " : "",
-                                        getObufLimitClassName(i),
+                                        getClientTypeName(i),
                                         clientBufferLimitsDefaults[i].hard_limit_bytes,
                                         clientBufferLimitsDefaults[i].soft_limit_bytes,
                                         (long)clientBufferLimitsDefaults[i].soft_limit_seconds);
@@ -3916,13 +3902,13 @@ static sds getConfigClientOutputBufferLimitOption(standardConfig *config) {
     UNUSED(config);
     sds buf = sdsempty();
     int j;
-    for (j = 0; j < CLIENT_OBUF_LIMIT_COUNT; j++) {
+    for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) {
         buf = sdscatprintf(buf,"%s %llu %llu %ld",
-                           getObufLimitClassName(j),
+                           getClientTypeName(j),
                            server.client_obuf_limits[j].hard_limit_bytes,
                            server.client_obuf_limits[j].soft_limit_bytes,
                            (long) server.client_obuf_limits[j].soft_limit_seconds);
-        if (j != CLIENT_OBUF_LIMIT_COUNT-1)
+        if (j != CLIENT_TYPE_OBUF_COUNT-1)
             buf = sdscatlen(buf," ",1);
     }
     return buf;
