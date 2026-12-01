@@ -4862,6 +4862,67 @@ void zscanCommand(client *c) {
         updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
 }
 
+/* Reply with the 'count' lowest (ZSET_MIN) or highest (ZSET_MAX) ranked
+ * members and their scores, in pop order, without removing them. Each reply
+ * is a copy, so the members can be deleted afterwards. */
+static void zsetReplyEdge(client *c, robj *zobj, int where, long count,
+                          int use_nested_array)
+{
+    if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
+        unsigned char *lp = zobj->ptr;
+        unsigned char *eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
+        serverAssertWithInfo(c,zobj,eptr != NULL);
+        unsigned char *sptr = lpNext(lp,eptr);
+        serverAssertWithInfo(c,zobj,sptr != NULL);
+        for (long i = 0; i < count; i++) {
+            zzlAddReply(c,eptr,sptr,use_nested_array);
+            if (i == count - 1) break;
+            if (where == ZSET_MAX)
+                zzlPrev(lp,&eptr,&sptr);
+            else
+                zzlNext(lp,&eptr,&sptr);
+        }
+    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
+        zbtreeIterator iter;
+        serverAssert(zbtreeIteratorStart(zobj->ptr, where == ZSET_MAX, &iter));
+        for (long i = 0; i < count; i++) {
+            const unsigned char *raw;
+            size_t len;
+            double score;
+            serverAssert(zbtreeIteratorNext(&iter, where == ZSET_MAX, &raw, &len, &score));
+            if (use_nested_array) addReplyArrayLen(c, 2);
+            addReplyBulkCBuffer(c, raw, len);
+            addReplyDouble(c, score);
+        }
+    } else {
+        serverPanic("Unknown sorted set encoding");
+    }
+}
+
+/* Delete the 'count' lowest (ZSET_MIN) or highest (ZSET_MAX) ranked members,
+ * editing the listpack, or each B+tree leaf, once for the whole range. */
+static void zsetDeleteEdge(robj *zobj, int where, long count) {
+    unsigned long len = zsetLength(zobj);
+
+    if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
+        /* Listpack ranks are 1-based. */
+        unsigned int start = where == ZSET_MAX ? len - count + 1 : 1;
+        zobj->ptr = zzlDeleteRangeByRank(zobj->ptr,start,start+count-1,NULL);
+    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
+        if (count == 1) {
+            /* Reach the first or last leaf directly, without a rank lookup. */
+            zbtreeDeleteEdge(zobj->ptr, where == ZSET_MAX);
+        } else {
+            /* B+tree ranks are 0-based. */
+            unsigned long start = where == ZSET_MAX ? len - count : 0;
+            serverAssert(zbtreeDeleteRangeByRank(zobj->ptr, start,
+                start + count - 1) == (unsigned long)count);
+        }
+    } else {
+        serverPanic("Unknown sorted set encoding");
+    }
+}
+
 /* This command implements the generic zpop operation, used by:
  * ZPOPMIN, ZPOPMAX, BZPOPMIN, BZPOPMAX and ZMPOP. This function is also used
  * inside blocked.c in the unblocking stage of BZPOPMIN, BZPOPMAX and BZMPOP.
@@ -4943,82 +5004,20 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
         addReplyArrayLen(c, rangelen);
     }
 
-    /* Pop the first element on its own, so the keyspace event below fires
-     * after one element is gone, as it always has. Keyspace zsets are only
-     * LISTPACK or BTREE, SKIPLIST is a temporary encoding. */
-    if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
-        unsigned char *lp = zobj->ptr;
-        unsigned char *eptr, *sptr;
-
-        /* Get the first or last element in the sorted set. */
-        eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
-        serverAssertWithInfo(c,zobj,eptr != NULL);
-        sptr = lpNext(lp,eptr);
-        serverAssertWithInfo(c,zobj,sptr != NULL);
-
-        /* Reply from the listpack before deletion overwrites the entry,
-         * then delete the entry we already point at. */
-        zzlAddReply(c,eptr,sptr,use_nested_array);
-        zobj->ptr = zzlDelete(lp,eptr);
-    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
-        zbtreeIterator iter;
-        const unsigned char *raw;
-        size_t len;
-        double score;
-        serverAssert(zbtreeIteratorStart(zobj->ptr, where == ZSET_MAX, &iter));
-        serverAssert(zbtreeIteratorNext(&iter, where == ZSET_MAX, &raw, &len, &score));
-        /* Copy the reply before deletion invalidates the leaf bytes. */
-        if (use_nested_array) addReplyArrayLen(c, 2);
-        addReplyBulkCBuffer(c, raw, len);
-        addReplyDouble(c, score);
-        zbtreeDeleteEdge(zobj->ptr, where == ZSET_MAX);
-    } else {
-        serverPanic("Unknown sorted set encoding");
-    }
+    /* Reply with all the popped members first, then delete them. The first
+     * one is deleted on its own, so the keyspace event fires after one member
+     * is gone, as it always has, and the rest as one rank range. Keyspace
+     * zsets are only LISTPACK or BTREE, SKIPLIST is a temporary encoding. */
+    zsetReplyEdge(c,zobj,where,rangelen,use_nested_array);
+    zsetDeleteEdge(zobj,where,1);
     server.dirty++;
 
     char *events[2] = {"zpopmin","zpopmax"};
     notifyKeyspaceEvent(NOTIFY_ZSET,events[where],key,c->db->id);
 
-    /* Read the rest before deleting their rank range, so the listpack, or
-     * each B+tree leaf, is edited once instead of shifting its packed
-     * entries for every item. */
-    long remaining = rangelen - 1;
-    if (zobj->encoding == OBJ_ENCODING_LISTPACK && remaining > 0) {
-        unsigned char *lp = zobj->ptr;
-        unsigned char *eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
-        serverAssertWithInfo(c,zobj,eptr != NULL);
-        unsigned char *sptr = lpNext(lp,eptr);
-        serverAssertWithInfo(c,zobj,sptr != NULL);
-        for (long i = 0; i < remaining; i++) {
-            zzlAddReply(c,eptr,sptr,use_nested_array);
-            if (i == remaining - 1) break;
-            if (where == ZSET_MAX)
-                zzlPrev(lp,&eptr,&sptr);
-            else
-                zzlNext(lp,&eptr,&sptr);
-        }
-        /* The listpack now holds llen - 1 elements, and ranks are 1-based. */
-        unsigned int start = where == ZSET_MAX ? llen - rangelen + 1 : 1;
-        zobj->ptr = zzlDeleteRangeByRank(lp,start,start+remaining-1,NULL);
-        server.dirty += remaining;
-    } else if (zobj->encoding == OBJ_ENCODING_BTREE && remaining > 0) {
-        zbtreeSet *zs = zobj->ptr;
-        zbtreeIterator iter;
-        serverAssert(zbtreeIteratorStart(zs, where == ZSET_MAX, &iter));
-        for (long i = 0; i < remaining; i++) {
-            const unsigned char *raw;
-            size_t len;
-            double score;
-            serverAssert(zbtreeIteratorNext(&iter, where == ZSET_MAX, &raw, &len, &score));
-            if (use_nested_array) addReplyArrayLen(c, 2);
-            addReplyBulkCBuffer(c, raw, len);
-            addReplyDouble(c, score);
-        }
-        unsigned long start = where == ZSET_MAX ? zbtreeLength(zs) - remaining : 0;
-        serverAssert(zbtreeDeleteRangeByRank(zs, start,
-            start + remaining - 1) == (unsigned long)remaining);
-        server.dirty += remaining;
+    if (rangelen > 1) {
+        zsetDeleteEdge(zobj,where,rangelen-1);
+        server.dirty += rangelen-1;
     }
 
     if (server.memory_tracking_enabled)
