@@ -575,3 +575,32 @@ start_server {tags {"dump"} overrides {list-max-listpack-size -4}} {
         assert_equal 0 [r exists l]
     }
 }
+
+# XTRIM MINID before Redis 8.12 (#15815) could leave a stream node whose
+# entries are all deleted. Such a node holds nothing visible, so it is
+# discarded when loaded instead of failing the load.
+
+# Written by 7.2.17 (RDB 11): with stream-node-max-entries 2, XADD 1-0 2-0 3-0,
+# XGROUP CREATE mystream mygroup 0, XREADGROUP of 1-0 by alice, XDEL 2-0 and
+# XTRIM MINID 2-0. The first node holds only the 2-0 tombstone, and the PEL
+# still holds the trimmed 1-0.
+set stream_zero_live_payload "\x15\x02\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x28\x28\x00\x00\x00\x0F\x00\x00\x01\x02\x01\x01\x01\x81\x66\x02\x00\x01\x03\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\x03\x01\x01\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x10\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x03\x00\x03\x00\x02\x00\x03\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x44\xE8\xC5\x30\xA2\x01\x00\x00\x01\x01\x05\x61\x6C\x69\x63\x65\x44\xE8\xC5\x30\xA2\x01\x00\x00\x44\xE8\xC5\x30\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x0B\x00\xD5\x8B\x64\x33\x26\x3B\x77\x82"
+
+start_server {tags {"dump"}} {
+    foreach sanitize {yes no} {
+        test "RESTORE stream with a node that has no live entries written by 7.2.17 (sanitize-dump-payload $sanitize)" {
+            r config set sanitize-dump-payload $sanitize
+            r del mystream
+            r restore mystream 0 $stream_zero_live_payload
+            assert_equal 1 [r xlen mystream]
+            assert_equal 1 [dict get [r xinfo stream mystream] radix-tree-keys]
+            assert_equal {{3-0 {f v}}} [r xrange mystream - +]
+            assert_equal {1 1-0 1-0 {{alice 1}}} [r xpending mystream mygroup]
+            assert_equal 2-0 [dict get [r xinfo stream mystream] max-deleted-entry-id]
+
+            r debug reload
+            assert_equal {{3-0 {f v}}} [r xrange mystream - +]
+            assert_equal 1 [dict get [r xinfo stream mystream] radix-tree-keys]
+        } {} {needs:debug}
+    }
+}
