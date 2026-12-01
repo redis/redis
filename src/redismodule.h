@@ -1536,6 +1536,7 @@ REDISMODULE_API RedisModuleKeyMetaClassId (*RedisModule_CreateKeyMetaClass)(Redi
 REDISMODULE_API int (*RedisModule_ReleaseKeyMetaClass)(RedisModuleKeyMetaClassId id) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_SetKeyMeta)(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t metadata) REDISMODULE_ATTR;
 REDISMODULE_API int (*RedisModule_GetKeyMeta)(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *metadata) REDISMODULE_ATTR;
+REDISMODULE_API int (*RedisModule_RemoveKeyMeta)(RedisModuleKeyMetaClassId id, RedisModuleKey *key) REDISMODULE_ATTR;
 
 #define RedisModule_IsAOFClient(id) ((id) == UINT64_MAX)
 
@@ -1947,6 +1948,7 @@ static int RedisModule_Init(RedisModuleCtx *ctx, const char *name, int ver, int 
 
     REDISMODULE_GET_API(SetKeyMeta);
     REDISMODULE_GET_API(GetKeyMeta);
+    REDISMODULE_GET_API(RemoveKeyMeta);
 
     if (RedisModule_IsModuleNameBusy && RedisModule_IsModuleNameBusy(name)) return REDISMODULE_ERR;
     RedisModule_SetModuleAttribs(ctx,name,ver,apiver);

@@ -1503,6 +1503,280 @@ test "RESTORE-based AOF payload omits KeyMeta" {
     }
 } {} {external:skip}
 
+# ============================================================================
+# RM_RemoveKeyMeta
+# ============================================================================
+start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command yes key-memory-histograms yes}} {
+    r module load $testmodule
+    r debug enable-keymeta-runtime-registration 1
+    # Verify per-slot allocation size tracking stays consistent along the way
+    r debug ALLOCSIZE-SLOTS-ASSERT 1
+
+    for {set cid 1} {$cid <= 3} {incr cid} {
+        r keymeta.register [cname $cid] 1 "KEEPONCOPY:KEEPONRENAME:ALLOWIGNORE:RDBLOAD:RDBSAVE"
+    }
+
+    test {RemoveKeyMeta - releases the slot, MEMORY USAGE shrinks back} {
+        r set k1 v1
+        set mem_before [r memory usage k1]
+        # Attach two classes. Depending on the allocator, a single 8-byte slot
+        # might not be enough to cross a size class.
+        r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
+        set mem_attached [r memory usage k1]
+        assert_morethan $mem_attached $mem_before
+        assert_equal 1 [r keymeta.attached [cname 1] k1]
+
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal 0 [r keymeta.attached [cname 1] k1]
+        assert_equal "" [r keymeta.get [cname 1] k1]
+        assert_equal OK [r keymeta.remove [cname 2] k1]
+        assert_equal $mem_before [r memory usage k1]
+        assert_equal v1 [r get k1]
+        assert_equal 0 [r keymeta.active]
+
+        # Can be attached again after removal
+        r keymeta.set [cname 1] k1 "meta1_again"
+        r keymeta.set [cname 2] k1 "meta2_again"
+        assert_equal "meta1_again" [r keymeta.get [cname 1] k1]
+        assert_equal $mem_attached [r memory usage k1]
+
+        flushallAndVerifyCleanup
+    }
+
+    test {RemoveKeyMeta - free callback is invoked on the removed value} {
+        r set k1 v1
+        r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
+        set freecalls [r keymeta.freecalls]
+
+        # Invoked once, only for the removed class
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal [expr {$freecalls + 1}] [r keymeta.freecalls]
+        assert_equal 1 [r keymeta.active]
+        assert_equal "meta2" [r keymeta.get [cname 2] k1]
+
+        # Not invoked if the class is not attached
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal [expr {$freecalls + 1}] [r keymeta.freecalls]
+
+        # Not invoked again for the removed class once the key is deleted
+        r del k1
+        assert_equal [expr {$freecalls + 2}] [r keymeta.freecalls]
+        assert_equal 0 [r keymeta.active]
+    }
+
+    test {RemoveKeyMeta - class not attached, missing key, read-only key} {
+        r set k1 v1
+        set mem_before [r memory usage k1]
+
+        # Not attached: no-op that returns REDISMODULE_OK
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal $mem_before [r memory usage k1]
+
+        r keymeta.set [cname 1] k1 "meta1"
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal $mem_before [r memory usage k1]
+
+        # Key not opened for writing
+        r keymeta.set [cname 1] k1 "meta1"
+        assert_error {*failed to remove metadata*} {r keymeta.remove [cname 1] k1 READONLY}
+        assert_equal "meta1" [r keymeta.get [cname 1] k1]
+
+        # Missing key
+        assert_equal "" [r keymeta.remove [cname 1] nosuchkey]
+
+        flushallAndVerifyCleanup
+    }
+
+    foreach ttl_first {1 0} {
+        test "RemoveKeyMeta - key with TTL (TTL set before metadata: $ttl_first)" {
+            r set k1 v1
+            if {$ttl_first} { r pexpire k1 100000 }
+            r keymeta.set [cname 1] k1 "meta1"
+            r keymeta.set [cname 2] k1 "meta2"
+            if {!$ttl_first} { r pexpire k1 100000 }
+            set expiretime [r pexpiretime k1]
+
+            assert_equal OK [r keymeta.remove [cname 1] k1]
+            assert_equal $expiretime [r pexpiretime k1]
+            assert_equal "meta2" [r keymeta.get [cname 2] k1]
+            assert_equal OK [r keymeta.remove [cname 2] k1]
+            assert_equal $expiretime [r pexpiretime k1]
+            assert_equal v1 [r get k1]
+            assert_equal 0 [r keymeta.active]
+
+            # Still registered in db->expires
+            r pexpire k1 1
+            wait_for_condition 50 20 {
+                [r dbsize] == 0
+            } else {
+                fail "Key was not expired after metadata removal"
+            }
+            assert_equal 0 [r keymeta.active]
+        }
+    }
+
+    test {RemoveKeyMeta - remaining classes keep their values} {
+        r set k1 v1
+        set mem_before [r memory usage k1]
+        for {set cid 1} {$cid <= 3} {incr cid} {
+            r keymeta.set [cname $cid] k1 "meta$cid"
+        }
+
+        # Remove the middle, then the first, then the last one
+        assert_equal OK [r keymeta.remove [cname 2] k1]
+        assert_equal {1 0 1} [list [r keymeta.attached [cname 1] k1] \
+            [r keymeta.attached [cname 2] k1] [r keymeta.attached [cname 3] k1]]
+        assert_equal "meta1" [r keymeta.get [cname 1] k1]
+        assert_equal "meta3" [r keymeta.get [cname 3] k1]
+        assert_equal 2 [r keymeta.active]
+
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal "meta3" [r keymeta.get [cname 3] k1]
+        assert_equal 1 [r keymeta.active]
+
+        assert_equal OK [r keymeta.remove [cname 3] k1]
+        assert_equal 0 [r keymeta.active]
+        assert_equal $mem_before [r memory usage k1]
+        assert_equal v1 [r get k1]
+
+        flushallAndVerifyCleanup
+    }
+
+    test {RemoveKeyMeta - string encodings are preserved} {
+        foreach {val enc} [list short embstr [string repeat x 100] raw 12345 int] {
+            r set k1 $val
+            r keymeta.set [cname 1] k1 "meta1"
+            r keymeta.set [cname 2] k1 "meta2"
+            assert_equal OK [r keymeta.remove [cname 1] k1]
+            assert_equal $val [r get k1]
+            assert_encoding $enc k1
+            assert_equal "meta2" [r keymeta.get [cname 2] k1]
+            assert_equal OK [r keymeta.remove [cname 2] k1]
+            assert_equal $val [r get k1]
+            assert_encoding $enc k1
+            assert_equal 0 [r keymeta.active]
+        }
+        flushallAndVerifyCleanup
+    }
+
+    foreach with_ttl {0 1} {
+        test "RemoveKeyMeta - hash with field expiration (key TTL: $with_ttl)" {
+            r hset h1 f1 v1 f2 v2
+            r hpexpire h1 100000 FIELDS 1 f1
+            if {$with_ttl} { r pexpire h1 100000 }
+            set expiretime [r pexpiretime h1]
+            set fexpiretime [r hpexpiretime h1 FIELDS 2 f1 f2]
+            r keymeta.set [cname 1] h1 "meta1"
+            r keymeta.set [cname 2] h1 "meta2"
+
+            assert_equal OK [r keymeta.remove [cname 1] h1]
+            assert_equal "meta2" [r keymeta.get [cname 2] h1]
+            assert_equal $expiretime [r pexpiretime h1]
+            assert_equal $fexpiretime [r hpexpiretime h1 FIELDS 2 f1 f2]
+            assert_equal {f1 f2 v1 v2} [lsort [r hgetall h1]]
+
+            # Still registered in db->subexpires: field gets actively expired
+            r hpexpire h1 1 FIELDS 1 f1
+            wait_for_condition 50 20 {
+                [r hlen h1] == 1
+            } else {
+                fail "Hash field was not expired after metadata removal"
+            }
+            assert_equal "meta2" [r keymeta.get [cname 2] h1]
+
+            # Last field expires, key gets deleted along with remaining metadata
+            assert_equal OK [r keymeta.remove [cname 2] h1]
+            r keymeta.set [cname 3] h1 "meta3"
+            r hpexpire h1 1 FIELDS 1 f2
+            wait_for_condition 50 20 {
+                [r dbsize] == 0
+            } else {
+                fail "Hash was not deleted after metadata removal"
+            }
+            assert_equal 0 [r keymeta.active]
+        }
+    }
+
+    foreach enc {listpack quicklist} {
+        test "SetKeyMeta / RemoveKeyMeta - cached list iterator survives realloc ($enc)" {
+            if {$enc eq "quicklist"} {
+                r config set list-max-listpack-size 4
+            }
+            r rpush l1 a b c d e f g h
+            assert_encoding $enc l1
+
+            # Attaching a new class and detaching it both reallocate the key
+            assert_equal {a b} [r keymeta.listiter [cname 1] l1 SET]
+            assert_equal "listiter" [r keymeta.get [cname 1] l1]
+            assert_equal {a b} [r keymeta.listiter [cname 1] l1 REMOVE]
+            assert_equal 0 [r keymeta.attached [cname 1] l1]
+            assert_equal {a b c d e f g h} [r lrange l1 0 -1]
+
+            r config set list-max-listpack-size -2
+            flushallAndVerifyCleanup
+        }
+    }
+
+    test {RemoveKeyMeta - DEBUG RELOAD after removal} {
+        r set k1 v1
+        r set k2 v2
+        r pexpire k2 100000
+        set expiretime [r pexpiretime k2]
+        foreach key {k1 k2} {
+            r keymeta.set [cname 1] $key "meta1"
+            r keymeta.set [cname 2] $key "meta2"
+            assert_equal OK [r keymeta.remove [cname 1] $key]
+        }
+        assert_equal OK [r keymeta.remove [cname 2] k2]
+
+        r debug reload
+
+        assert_equal 0 [r keymeta.attached [cname 1] k1]
+        assert_equal "meta2" [r keymeta.get [cname 2] k1]
+        assert_equal v1 [r get k1]
+        assert_equal 0 [r keymeta.attached [cname 1] k2]
+        assert_equal 0 [r keymeta.attached [cname 2] k2]
+        assert_equal v2 [r get k2]
+        assert_equal $expiretime [r pexpiretime k2]
+        assert_equal 1 [r keymeta.active]
+
+        flushallAndVerifyCleanup
+    } {} {needs:debug}
+
+    test {RemoveKeyMeta - COPY and RENAME after removal} {
+        r set k1 v1
+        r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+
+        r copy k1 k2
+        assert_equal 0 [r keymeta.attached [cname 1] k2]
+        assert_equal "meta2" [r keymeta.get [cname 2] k2]
+        assert_equal 2 [r keymeta.active]
+
+        r rename k1 k3
+        assert_equal 0 [r keymeta.attached [cname 1] k3]
+        assert_equal "meta2" [r keymeta.get [cname 2] k3]
+        assert_equal v1 [r get k3]
+
+        # No metadata left at all
+        assert_equal OK [r keymeta.remove [cname 2] k3]
+        r copy k3 k4
+        r rename k3 k5
+        foreach key {k4 k5} {
+            assert_equal 0 [r keymeta.attached [cname 1] $key]
+            assert_equal 0 [r keymeta.attached [cname 2] $key]
+            assert_equal v1 [r get $key]
+        }
+        assert_equal 1 [r keymeta.active]
+
+        flushallAndVerifyCleanup
+    }
+}
+
 test "Creating key metadata not during OnLoad should fail" {
     # Start server without enabling keymeta runtime registration debug flag
     start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command no}} {

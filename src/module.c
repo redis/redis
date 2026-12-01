@@ -782,6 +782,14 @@ static void moduleFreeKeyIterator(RedisModuleKey *key) {
     key->iter = NULL;
 }
 
+/* Updates key->kv after an operation that might have reallocated the kvobj.
+ * A cached iterator refers to the old kvobj, so it is freed as well. */
+static void moduleKeyUpdateKv(RedisModuleKey *key, kvobj *kv) {
+    if (kv == key->kv) return;
+    key->kv = kv;
+    if (key->iter) moduleFreeKeyIterator(key);
+}
+
 /* Callback for listTypeTryConversion().
  * Frees list iterator and sets it to NULL. */
 static void moduleFreeListIterator(void *data) {
@@ -4449,14 +4457,18 @@ mstime_t RM_GetExpire(RedisModuleKey *key) {
  * the number of milliseconds of TTL the key should have.
  *
  * The function returns REDISMODULE_OK on success or REDISMODULE_ERR if
- * the key was not open for writing or is an empty key. */
+ * the key was not open for writing or is an empty key.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_SetExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
     if (expire != REDISMODULE_NO_EXPIRE) {
         expire += commandTimeSnapshot();
-        /* setExpire() might realloc kvobj */ 
-        key->kv = setExpire(key->ctx->client,key->db,key->key,expire);
+        /* setExpire() might realloc kvobj */
+        moduleKeyUpdateKv(key, setExpire(key->ctx->client,key->db,key->key,expire));
     } else {
         removeExpire(key->db,key->key);
     }
@@ -4481,12 +4493,17 @@ mstime_t RM_GetAbsExpire(RedisModuleKey *key) {
  * the absolute Unix timestamp the key should have.
  *
  * The function returns REDISMODULE_OK on success or REDISMODULE_ERR if
- * the key was not open for writing or is an empty key. */
+ * the key was not open for writing or is an empty key.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_SetAbsExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
     if (expire != REDISMODULE_NO_EXPIRE) {
-        key->kv = setExpire(key->ctx->client,key->db,key->key,expire);
+        /* setExpire() might realloc kvobj */
+        moduleKeyUpdateKv(key, setExpire(key->ctx->client,key->db,key->key,expire));
     } else {
         removeExpire(key->db,key->key);
     }
@@ -4741,7 +4758,10 @@ int RM_ReleaseKeyMetaClass(RedisModuleKeyMetaClassId id) {
 
 /* Set metadata of class id on an opened key. If metadata is already attached,
  * it will be overwritten. The caller is responsible for retrieving and freeing
- * any existing pointer-based metadata before setting a new value. */
+ * any existing pointer-based metadata before setting a new value.
+ *
+ * Note that attaching a class to a key for the first time may reallocate the
+ * key. Other open handles of the same key become invalid. */
 int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t metadata) {
     if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
         return REDISMODULE_ERR;
@@ -4751,7 +4771,7 @@ int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t me
         return REDISMODULE_ERR;
 
     /* Update the key->kv pointer in case it was reallocated */
-    key->kv = new_kv;
+    moduleKeyUpdateKv(key, new_kv);
 
     return REDISMODULE_OK;
 }
@@ -4764,6 +4784,38 @@ int RM_GetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *m
     if (keyMetaGetMetadata(id, key->kv, metadata) == 0)
         return REDISMODULE_ERR;
     
+    return REDISMODULE_OK;
+}
+
+/* Detach metadata of class id from an opened key and release the 8-byte slot
+ * it occupies in the key. Unlike RM_SetKeyMeta() with the class `reset_value`,
+ * which keeps the slot allocated until the key is deleted, this reclaims the
+ * memory right away. After removal, RM_GetKeyMeta() returns REDISMODULE_ERR
+ * for this class and key until metadata is set again.
+ *
+ * Unlike RM_SetKeyMeta(), the removed value is released by Redis: the class
+ * `free` callback is invoked on it, unless it equals the class `reset_value`.
+ * The caller must not free it beforehand. To detach metadata while keeping
+ * ownership of the value, set it to `reset_value` with RM_SetKeyMeta() first.
+ *
+ * The key must be opened for writing and the class must not be released.
+ * Otherwise REDISMODULE_ERR is returned. If the class is not attached to the
+ * key, nothing is done and REDISMODULE_OK is returned.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
+int RM_RemoveKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key) {
+    if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
+        return REDISMODULE_ERR;
+
+    kvobj *new_kv = keyMetaRemoveMetadata(key->db, key->kv, id);
+    if (new_kv == NULL)
+        return REDISMODULE_ERR;
+
+    /* Update the key->kv pointer in case it was reallocated */
+    moduleKeyUpdateKv(key, new_kv);
+
     return REDISMODULE_OK;
 }
 
@@ -16149,6 +16201,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(CreateKeyMetaClass);
     REGISTER_API(SetKeyMeta);
     REGISTER_API(GetKeyMeta);
+    REGISTER_API(RemoveKeyMeta);
     REGISTER_API(ReplyWithCString);
     REGISTER_API(ReplyWithNull);
     REGISTER_API(ReplyWithBool);
