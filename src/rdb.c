@@ -3283,6 +3283,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error)
                 decrRefCount(o);
                 return NULL;
             }
+            uint64_t pel_owned = 0; /* Global PEL entries owned by a consumer. */
             while(consumers_num--) {
                 sds cname = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL);
                 if (cname == NULL) {
@@ -3364,24 +3365,30 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error)
                         decrRefCount(o);
                         return NULL;
                     }
+                    pel_owned++;
                 }
             }
 
-            /* Verify that each PEL eventually got a consumer assigned to it. */
-            if (deep_integrity_validation) {
-                raxIterator ri_cg_pel;
-                raxStart(&ri_cg_pel,cgroup->pel);
-                raxSeek(&ri_cg_pel,"^",NULL,0);
-                while(raxNext(&ri_cg_pel)) {
-                    streamNACK *nack = ri_cg_pel.data;
-                    if (!nack->consumer) {
-                        raxStop(&ri_cg_pel);
-                        rdbReportCorruptRDB("Stream CG PEL entry without consumer");
-                        decrRefCount(o);
-                        return NULL;
-                    }
+            /* Each entry of the global PEL must be owned by one of the
+             * consumers: no command leaves a pending entry without a
+             * consumer, and all of them rely on that. Since an entry can't
+             * be owned twice, it is enough to compare the two counts.
+             *
+             * When the payload is being sanitized we report it as corrupted.
+             * Otherwise we drop the entries without a consumer, like the
+             * pending entries of a consumer that gets deleted, instead of
+             * refusing to load a dataset that is otherwise fine. */
+            if (pel_owned != raxSize(cgroup->pel)) {
+                if (deep_integrity_validation) {
+                    rdbReportCorruptRDB("Stream CG PEL entry without consumer");
+                    decrRefCount(o);
+                    return NULL;
                 }
-                raxStop(&ri_cg_pel);
+                size_t dropped = streamDeleteNACKsWithoutConsumer(s,cgroup);
+                serverLog(LL_WARNING,
+                    "Stream '%s': dropped %zu pending entries of a consumer "
+                    "group that are not owned by any consumer",
+                    redactLogCstr(key), dropped);
             }
         }
 

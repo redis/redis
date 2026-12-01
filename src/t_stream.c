@@ -3222,6 +3222,32 @@ void streamDestroyNACK(stream *s, streamNACK *na, unsigned char *key) {
     s->alloc_size -= usable;
 }
 
+/* Remove from the PEL of the consumer group 'cg' the entries that are not
+ * owned by any consumer, and return how many of them were removed.
+ *
+ * No command leaves a pending entry without a consumer, and all of them rely
+ * on that. Such an entry can only come from a serialized stream in which the
+ * PEL of the group lists an ID that is in the PEL of none of its consumers,
+ * so this is called after loading a consumer group. The entries are dropped,
+ * like the pending entries of a consumer that gets deleted. */
+size_t streamDeleteNACKsWithoutConsumer(stream *s, streamCG *cg) {
+    size_t deleted = 0;
+    streamNACK *nack = cg->pel_time_head;
+    while (nack) {
+        streamNACK *next = nack->pel_next;
+        if (nack->consumer == NULL) {
+            unsigned char buf[sizeof(streamID)];
+            streamEncodeID(buf, &nack->id);
+            pelListUnlink(cg, nack);
+            raxRemove(cg->pel, buf, sizeof(buf), NULL);
+            streamDestroyNACK(s, nack, buf);
+            deleted++;
+        }
+        nack = next;
+    }
+    return deleted;
+}
+
 /* Context for streamFreeNACKGeneric callback. */
 typedef struct {
     stream *s;
