@@ -102,8 +102,20 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
         assert_equal OK [r test.rdbsave bgsave.rdb]
 
         r set k v2
-        r config set rdb-key-save-delay 500000
+        r config set rdb-key-save-delay 10000000
+        set dir [lindex [r config get dir] 1]
         r bgsave
+
+        # If SIGUSR1 kills the BGSAVE child too early, Redis treats it as a normal cancel,
+        # which makes Valgrind and the test suite complain.
+        # Wait for the temp RDB file to show up first—that means the child has set up its SIGUSR1 handler.
+        set child_pid [get_child_pid 0]
+        set temp_rdb [file join $dir temp-${child_pid}.rdb]
+        wait_for_condition 500 10 {
+            [file exists $temp_rdb]
+        } else {
+            fail "BGSAVE child $child_pid did not create its temporary RDB"
+        }
 
         # RM_RdbLoad() should kill RDB fork
         assert_equal OK [r test.rdbload bgsave.rdb]
