@@ -37,7 +37,7 @@
 
 void streamFreeCGGeneric(void *cg, void *s);
 void streamFreeNACK(stream *s, streamNACK *na);
-size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start, streamID *end, size_t count, streamCG *group, streamConsumer *consumer, long long maxsize, size_t emitted_before, streamPropInfo *spi, unsigned long *propCount);
+size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, const streamReplyRangeArgs *args, robj *consumername, robj *delivery_time, robj *group_last_id);
 int streamParseStrictIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq, int *seq_given);
 int streamParseIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq);
 
@@ -2430,15 +2430,14 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
      * the history of messages delivered to it and not yet confirmed
      * as delivered. */
     if (group && (flags & STREAM_RWR_HISTORY)) {
+        size_t emitted = streamReplyWithRangeFromConsumerPEL(c,s,args,consumername,
+                                                             delivery_time,group_last_id);
         if (spi && consumer) {
             decrRefCount(delivery_time);
             decrRefCount(consumername);
             decrRefCount(group_last_id);
         }
-        return streamReplyWithRangeFromConsumerPEL(c,s,start,end,count,
-                                                   group, consumer,
-                                                   maxsize, emitted_before,
-                                                   spi, propCount);
+        return emitted;
     }
 
     /* Stop here if client only wants claimed entries or count is satisfied. */
@@ -2602,24 +2601,28 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
  * to the client. However clients only reach this code path when they are
  * fetching the history of already retrieved messages, which is rare.
  *
+ * 'args' are the arguments streamReplyWithRange() was called with.
+ *
  * Every entry served whose message still exists gets a new delivery count and
- * time, which are propagated as XCLAIM when 'spi' is set, counting them in
- * 'propCount'. */
-size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start, streamID *end, size_t count, streamCG *group, streamConsumer *consumer, long long maxsize, size_t emitted_before, streamPropInfo *spi, unsigned long *propCount) {
+ * time, which are propagated as XCLAIM when 'args->spi' is set, counting them
+ * in 'args->propCount'. All the entries share the same 'consumername',
+ * 'delivery_time' and 'group_last_id' XCLAIM arguments, which the caller
+ * creates and frees. */
+size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, const streamReplyRangeArgs *args, robj *consumername, robj *delivery_time, robj *group_last_id) {
+    streamID *start = args->start;
+    streamID *end = args->end;
+    size_t count = args->count;
+    streamCG *group = args->group;
+    streamConsumer *consumer = args->consumer;
+    streamPropInfo *spi = args->spi;
+    unsigned long *propCount = args->propCount;
+    long long maxsize = args->maxsize;
+    size_t emitted_before = args->emitted_before;
     raxIterator ri;
     unsigned char startkey[sizeof(streamID)];
     unsigned char endkey[sizeof(streamID)];
     streamEncodeID(startkey,start);
     if (end) streamEncodeID(endkey,end);
-
-    /* All the entries served get the same consumer, delivery time and
-     * group last ID, so create them once for the XCLAIMs. */
-    robj *consumername = NULL, *delivery_time = NULL, *group_last_id = NULL;
-    if (spi) {
-        consumername = createStringObject(consumer->name,sdslen(consumer->name));
-        delivery_time = createStringObjectFromLongLong(commandTimeSnapshot());
-        group_last_id = createObjectFromStreamID(&group->last_id);
-    }
 
     size_t arraylen = 0;
     void *arraylen_ptr = addReplyDeferredLen(c);
@@ -2660,11 +2663,6 @@ size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start
             }
         }
         arraylen++;
-    }
-    if (spi) {
-        decrRefCount(consumername);
-        decrRefCount(delivery_time);
-        decrRefCount(group_last_id);
     }
     raxStop(&ri);
     setDeferredArrayLen(c,arraylen_ptr,arraylen);
