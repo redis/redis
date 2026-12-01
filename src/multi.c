@@ -195,10 +195,17 @@ void execCommand(client *c) {
          * its keys and not against the EXEC command we are currently running. */
         int acl_errpos;
         int acl_retval = ACL_OK;
-        if (!skip_acl_check) {
+        /* The client may need to AUTH again, e.g. if an earlier command in
+         * this transaction deleted its user. Reply -NOAUTH, as
+         * processCommand() does. */
+        int auth_required = !skip_acl_check && authRequired(c) &&
+                            !(c->cmd->flags & CMD_NO_AUTH);
+        if (!skip_acl_check && !auth_required) {
             acl_retval = ACLCheckAllPerm(c,c->mstate.commands[j],&acl_errpos);
         }
-        if (acl_retval != ACL_OK) {
+        if (auth_required) {
+            addReplyErrorObject(c,shared.noautherr);
+        } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
             case ACL_DENIED_CMD:
@@ -229,6 +236,15 @@ void execCommand(client *c) {
                 call(c,CMD_CALL_FULL);
 
             serverAssert((c->flags & CLIENT_BLOCKED) == 0);
+
+            /* This command may have set CLIENT_CLOSE_AFTER_REPLY (e.g. CLIENT
+             * KILL of itself). That flag discards every later reply, so the
+             * replies of the next queued commands would be missing from the
+             * EXEC reply. Close the client after EXEC instead. */
+            if (c->flags & CLIENT_CLOSE_AFTER_REPLY) {
+                c->flags &= ~CLIENT_CLOSE_AFTER_REPLY;
+                c->flags |= CLIENT_CLOSE_AFTER_COMMAND;
+            }
 
             /* Drain per-key jobs queued by this sub-command so modules observe
              * per-key effects between MULTI/EXEC sub-commands. Done here rather

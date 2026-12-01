@@ -247,28 +247,6 @@ start_server {tags {"acl external:skip"}} {
         set e
     } {*NOPERM*channel*}
 
-    test {Deleting the user of a client inside MULTI/EXEC returns the whole EXEC reply} {
-        r ACL setuser execuser on >execpass ~* &* +@all
-        set rd [redis_deferring_client]
-        $rd AUTH execuser execpass
-        assert_equal OK [$rd read]
-        $rd SET execkey execval
-        assert_equal OK [$rd read]
-        $rd MULTI
-        assert_equal OK [$rd read]
-        $rd ACL DELUSER execuser
-        assert_equal QUEUED [$rd read]
-        $rd GET execkey
-        assert_equal QUEUED [$rd read]
-        $rd EXEC
-        # The client is closed after the EXEC reply, not after the reply of
-        # ACL DELUSER inside it.
-        assert_equal {1 execval} [$rd read]
-        catch {$rd read} e
-        assert_match {*I/O error*} $e
-        $rd close
-    }
-
     test {Subscribers are killed when revoked of channel permission} {
         # This test covers the case that the SETUSER is requested over the subscriber
         set rd [redis_deferring_client]
@@ -2026,4 +2004,33 @@ tags {modules external:skip cluster} {
     }
 
     file delete $::aclpath
+}
+
+start_server {tags {"acl external:skip"}} {
+    test {Queued commands need AUTH after the client's user is deleted inside MULTI/EXEC} {
+        r ACL setuser execuser on >execpass ~* &* +@all
+        set rd [redis_deferring_client]
+        $rd AUTH execuser execpass
+        assert_equal OK [$rd read]
+        # The default user has a password, so a client that lost its user
+        # must authenticate again.
+        r ACL setuser default resetpass >defpass
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd ACL DELUSER execuser
+        assert_equal QUEUED [$rd read]
+        $rd GET execkey
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        $rd readraw 1
+        assert_equal {*2} [$rd read]
+        assert_equal {:1} [$rd read]
+        assert_match {-NOAUTH*} [$rd read]
+        $rd readraw 0
+        r ACL setuser default nopass
+        # The client is closed after the EXEC reply.
+        catch {$rd read} e
+        assert_match {*I/O error*} $e
+        $rd close
+    }
 }
