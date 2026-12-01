@@ -1395,6 +1395,24 @@ static unsigned char *zzlDeleteRangeByRank(unsigned char *zl, unsigned int start
     return zl;
 }
 
+/* Reply with the listpack member at 'eptr' and its score at 'sptr', reading
+ * both in place. When 'use_nested_array' is set, the pair is sent as a
+ * two-element array. */
+static void zzlAddReply(client *c, unsigned char *eptr, unsigned char *sptr,
+                        int use_nested_array)
+{
+    unsigned int vlen;
+    long long vlong;
+    unsigned char *vstr = lpGetValue(eptr,&vlen,&vlong);
+
+    if (use_nested_array) addReplyArrayLen(c,2);
+    if (vstr)
+        addReplyBulkCBuffer(c,vstr,vlen);
+    else
+        addReplyBulkLongLong(c,vlong);
+    addReplyDouble(c,zzlGetScore(sptr));
+}
+
 /*-----------------------------------------------------------------------------
  * Common sorted set API
  *----------------------------------------------------------------------------*/
@@ -4844,22 +4862,6 @@ void zscanCommand(client *c) {
         updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
 }
 
-/* Reply with the listpack member at 'eptr' and its score at 'sptr' as one
- * popped element, reading both in place. */
-static void zzlAddReplyPopped(client *c, unsigned char *eptr, unsigned char *sptr,
-                              int use_nested_array) {
-    unsigned int vlen;
-    long long vlong;
-    unsigned char *vstr = lpGetValue(eptr,&vlen,&vlong);
-
-    if (use_nested_array) addReplyArrayLen(c,2);
-    if (vstr)
-        addReplyBulkCBuffer(c,vstr,vlen);
-    else
-        addReplyBulkLongLong(c,vlong);
-    addReplyDouble(c,zzlGetScore(sptr));
-}
-
 /* This command implements the generic zpop operation, used by:
  * ZPOPMIN, ZPOPMAX, BZPOPMIN, BZPOPMAX and ZMPOP. This function is also used
  * inside blocked.c in the unblocking stage of BZPOPMIN, BZPOPMAX and BZMPOP.
@@ -4945,19 +4947,19 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
      * after one element is gone, as it always has. Keyspace zsets are only
      * LISTPACK or BTREE, SKIPLIST is a temporary encoding. */
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
-        unsigned char *zl = zobj->ptr;
+        unsigned char *lp = zobj->ptr;
         unsigned char *eptr, *sptr;
 
         /* Get the first or last element in the sorted set. */
-        eptr = lpSeek(zl,where == ZSET_MAX ? -2 : 0);
+        eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
         serverAssertWithInfo(c,zobj,eptr != NULL);
-        sptr = lpNext(zl,eptr);
+        sptr = lpNext(lp,eptr);
         serverAssertWithInfo(c,zobj,sptr != NULL);
 
         /* Reply from the listpack before deletion overwrites the entry,
          * then delete the entry we already point at. */
-        zzlAddReplyPopped(c,eptr,sptr,use_nested_array);
-        zobj->ptr = zzlDelete(zl,eptr);
+        zzlAddReply(c,eptr,sptr,use_nested_array);
+        zobj->ptr = zzlDelete(lp,eptr);
     } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
         zbtreeIterator iter;
         const unsigned char *raw;
@@ -4983,22 +4985,22 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
      * entries for every item. */
     long remaining = rangelen - 1;
     if (zobj->encoding == OBJ_ENCODING_LISTPACK && remaining > 0) {
-        unsigned char *zl = zobj->ptr;
-        unsigned char *eptr = lpSeek(zl,where == ZSET_MAX ? -2 : 0);
+        unsigned char *lp = zobj->ptr;
+        unsigned char *eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
         serverAssertWithInfo(c,zobj,eptr != NULL);
-        unsigned char *sptr = lpNext(zl,eptr);
+        unsigned char *sptr = lpNext(lp,eptr);
         serverAssertWithInfo(c,zobj,sptr != NULL);
         for (long i = 0; i < remaining; i++) {
-            zzlAddReplyPopped(c,eptr,sptr,use_nested_array);
+            zzlAddReply(c,eptr,sptr,use_nested_array);
             if (i == remaining - 1) break;
             if (where == ZSET_MAX)
-                zzlPrev(zl,&eptr,&sptr);
+                zzlPrev(lp,&eptr,&sptr);
             else
-                zzlNext(zl,&eptr,&sptr);
+                zzlNext(lp,&eptr,&sptr);
         }
         /* The listpack now holds llen - 1 elements, and ranks are 1-based. */
         unsigned int start = where == ZSET_MAX ? llen - rangelen + 1 : 1;
-        zobj->ptr = zzlDeleteRangeByRank(zl,start,start+remaining-1,NULL);
+        zobj->ptr = zzlDeleteRangeByRank(lp,start,start+remaining-1,NULL);
         server.dirty += remaining;
     } else if (zobj->encoding == OBJ_ENCODING_BTREE && remaining > 0) {
         zbtreeSet *zs = zobj->ptr;
