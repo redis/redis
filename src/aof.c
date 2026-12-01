@@ -12,6 +12,7 @@
 #include "rio.h"
 #include "functions.h"
 #include "cluster_asm.h"
+#include "zset_btree.h"
 
 #include <signal.h>
 #include <fcntl.h>
@@ -32,6 +33,7 @@ int rewriteAppendOnlyFile(char *filename);
 aofManifest *aofLoadManifestFromFile(sds am_filepath);
 void aofManifestFreeAndUpdate(aofManifest *am);
 void aof_background_fsync_and_close(int fd);
+static int aofManifestReferencesFile(aofManifest *am, char *name);
 
 /* When we call 'startAppendOnly', we will create a temp INCR AOF, and rename
  * it to the real INCR AOF name when the AOFRW is done, so if want to know the
@@ -472,8 +474,11 @@ sds getNewBaseFileNameAndMarkPreAsHistory(aofManifest *am) {
 sds getNewIncrAofName(aofManifest *am, long long start_reploff) {
     aofInfo *ai = aofInfoCreate();
     ai->file_type = AOF_FILE_TYPE_INCR;
-    ai->file_name = sdscatprintf(sdsempty(), "%s.%lld%s%s", server.aof_filename,
-                        ++am->curr_incr_file_seq, INCR_FILE_SUFFIX, AOF_FORMAT_SUFFIX);
+    do {
+        sdsfree(ai->file_name);
+        ai->file_name = sdscatprintf(sdsempty(), "%s.%lld%s%s", server.aof_filename,
+                            ++am->curr_incr_file_seq, INCR_FILE_SUFFIX, AOF_FORMAT_SUFFIX);
+    } while (aofManifestReferencesFile(am, ai->file_name));
     ai->file_seq = am->curr_incr_file_seq;
     ai->start_offset = start_reploff;
     listAddNodeTail(am->incr_aof_list, ai);
@@ -765,12 +770,20 @@ void aofOpenIfNeededOnServerStart(void) {
      * we don't need atomic modification here. */
     sds aof_name = getLastIncrAofName(server.aof_manifest);
 
-    /* Here we should use 'O_APPEND' flag. */
+    /* Here we should use 'O_APPEND' flag. A new INCR's name may still hold a
+     * leftover file the manifest doesn't list: truncate it. */
     sds aof_filepath = makePath(server.aof_dirname, aof_name);
-    server.aof_fd = open(aof_filepath, O_WRONLY|O_APPEND|O_CREAT, 0644);
+    server.aof_fd = open(aof_filepath, O_WRONLY|O_APPEND|O_CREAT|(incr_aof_len ? 0 : O_TRUNC), 0644);
     sdsfree(aof_filepath);
     if (server.aof_fd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s",
+            aof_name, strerror(errno));
+        exit(1);
+    }
+
+    /* Make the truncation durable before the manifest names the new INCR. */
+    if (!incr_aof_len && redis_fsync(server.aof_fd) == -1) {
+        serverLog(LL_WARNING, "Can't fsync the append-only file %s: %s",
             aof_name, strerror(errno));
         exit(1);
     }
@@ -886,18 +899,21 @@ cleanup:
     return ret;
 }
 
-/* Return whether name is referenced by the manifest's BASE or INCR entries. */
+/* Return whether name is referenced by the manifest's BASE, INCR or HISTORY entries. */
 static int aofManifestReferencesFile(aofManifest *am, char *name) {
     if (am->base_aof_info && !strcmp(am->base_aof_info->file_name, name))
         return 1;
 
-    listIter li;
-    listNode *ln;
-    listRewind(am->incr_aof_list, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        aofInfo *ai = listNodeValue(ln);
-        if (!strcmp(ai->file_name, name))
-            return 1;
+    list *lists[] = {am->incr_aof_list, am->history_aof_list};
+    for (size_t i = 0; i < sizeof(lists)/sizeof(lists[0]); i++) {
+        listIter li;
+        listNode *ln;
+        listRewind(lists[i], &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aofInfo *ai = listNodeValue(ln);
+            if (!strcmp(ai->file_name, name))
+                return 1;
+        }
     }
     return 0;
 }
@@ -1386,6 +1402,37 @@ ssize_t aofWrite(int fd, const char *buf, size_t len) {
     return totwritten;
 }
 
+/* Test-only fault injection for flushAppendOnlyFile(), gating on the DEBUG
+ * AOF-FLUSH-FORCE-* flags below. Returns 1 if a fault was injected -- the
+ * caller must bail out immediately without touching the AOF -- or 0 to
+ * proceed with the real flush. */
+static int aofFlushFaultInjection(int force) {
+    UNUSED(force);
+
+    /* Simulate a main-thread AOF write failure (e.g. ENOSPC). We set the
+     * error status and bail before writing/fsyncing, so the buffered
+     * commands stay in aof_buf and fsynced_reploff stalls. Clearing the
+     * flag lets the next flush write the buffered data and recover to C_OK.
+     * Like a real write failure, only fail when there is something to write,
+     * otherwise the error could never be cleared, since an empty buffer never
+     * reaches the recovery path and writes are denied while in error. */
+    if (server.aof_flush_force_error && sdslen(server.aof_buf)) {
+        if (server.aof_last_write_status == C_OK)
+            serverLog(LL_WARNING,"Simulating an AOF write error (debug aof-flush-force error).");
+        server.aof_last_write_status = C_ERR;
+        server.aof_last_write_errno = ENOSPC;
+        return 1;
+    }
+
+    /* Stall the durable offset (skip write+fsync) without flagging an
+     * error, so the buffered commands stay in aof_buf while new writes are
+     * still accepted. */
+    if (server.aof_flush_force_stall)
+        return 1;
+
+    return 0;
+}
+
 /* Write the append only file buffer on disk.
  *
  * Since we are required to write the AOF before replying to the client,
@@ -1409,6 +1456,9 @@ void flushAppendOnlyFile(int force) {
     ssize_t nwritten;
     int sync_in_progress = 0;
     mstime_t latency;
+
+    /* Test-only: DEBUG AOF-FLUSH-FORCE-* fault injection. */
+    if (aofFlushFaultInjection(force)) return;
 
     if (sdslen(server.aof_buf) == 0) {
         if (server.aof_last_incr_fsync_offset == server.aof_last_incr_size) {
@@ -2307,8 +2357,20 @@ int rewriteSetObject(rio *r, robj *key, robj *o) {
     char *str;
     size_t len;
     int64_t llval;
-    setTypeInitIterator(&si, o);
+
+    /* The members with an expiration are written one by one with SADDEX, after
+     * the ones without it, which are written in batches by SADD. */
+    int has_expire = setTypeGetMinExpire(o, 0) != EB_EXPIRE_TIME_INVALID;
+    if (has_expire) {
+        setTypeInitIterator(&si, o, SET_ITER_RAW);
+        while (setTypeNext(&si, &str, &len, &llval) != -1)
+            if (si.expire != EB_EXPIRE_TIME_INVALID) items--;
+        setTypeResetIterator(&si);
+    }
+
+    setTypeInitIterator(&si, o, SET_ITER_RAW);
     while (setTypeNext(&si, &str, &len, &llval) != -1) {
+        if (si.expire != EB_EXPIRE_TIME_INVALID) continue; /* see below */
         if (count == 0) {
             int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ?
                 AOF_REWRITE_ITEMS_PER_CMD : items;
@@ -2328,6 +2390,25 @@ int rewriteSetObject(rio *r, robj *key, robj *o) {
         }
         if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
         items--;
+    }
+    setTypeResetIterator(&si);
+
+    if (!has_expire) return 1;
+    setTypeInitIterator(&si, o, SET_ITER_RAW);
+    while (setTypeNext(&si, &str, &len, &llval) != -1) {
+        if (si.expire == EB_EXPIRE_TIME_INVALID) continue;
+        if (!rioWriteBulkCount(r,'*',7) ||
+            !rioWriteBulkString(r,"SADDEX",6) ||
+            !rioWriteBulkObject(r,key) ||
+            !rioWriteBulkString(r,"PXAT",4) ||
+            !rioWriteBulkLongLong(r,si.expire) ||
+            !rioWriteBulkString(r,"MEMBERS",7) ||
+            !rioWriteBulkString(r,"1",1) ||
+            !(str ? rioWriteBulkString(r, str, len) : rioWriteBulkLongLong(r, llval)))
+        {
+            setTypeResetIterator(&si);
+            return 0;
+        }
     }
     setTypeResetIterator(&si);
     return 1;
@@ -2409,6 +2490,27 @@ int rewriteSortedSetObject(rio *r, robj *key, robj *o) {
             items--;
         }
         dictResetIterator(&di);
+    } else if (o->encoding == OBJ_ENCODING_BTREE) {
+        zbtreeIterator iter;
+        const unsigned char *ele;
+        size_t len;
+        double score;
+        zbtreeIteratorStart(o->ptr, 0, &iter);
+        while (zbtreeIteratorNext(&iter, 0, &ele, &len, &score)) {
+            if (count == 0) {
+                int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ?
+                    AOF_REWRITE_ITEMS_PER_CMD : items;
+                if (!rioWriteBulkCount(r,'*',2+cmd_items*2) ||
+                    !rioWriteBulkString(r,"ZADD",4) ||
+                    !rioWriteBulkObject(r,key))
+                    return 0;
+            }
+            if (!rioWriteBulkDouble(r,score) ||
+                !rioWriteBulkString(r,(char *)ele,len))
+                return 0;
+            if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
+            items--;
+        }
     } else {
         serverPanic("Unknown sorted zset encoding");
     }
@@ -2854,6 +2956,22 @@ int rewriteModuleObject(rio *r, robj *key, robj *o, int dbid) {
     return io.error ? 0 : 1;
 }
 
+int rewriteBitmapObject(rio *r, robj *key, robj *o, int dbid) {
+    rio payload;
+    /* KeyMeta is emitted below through its AOF callbacks, so the RESTORE
+     * payload must not contain another copy. */
+    createDumpPayload(&payload, o, key, dbid, DUMP_PAYLOAD_SKIP_KEY_META, 0);
+
+    int ok = rioWriteBulkCount(r,'*',5) &&
+             rioWriteBulkString(r,"RESTORE",7) &&
+             rioWriteBulkObject(r,key) &&
+             rioWriteBulkString(r,"0",1) &&
+             rioWriteBulkString(r,payload.io.buffer.ptr,sdslen(payload.io.buffer.ptr)) &&
+             rioWriteBulkString(r,"REPLACE",7);
+    sdsfree(payload.io.buffer.ptr);
+    return ok;
+}
+
 static int rewriteFunctions(rio *aof) {
     dict *functions = functionsLibGet();
     dictIterator iter;
@@ -3009,6 +3127,8 @@ int rewriteObject(rio *r, robj *key, robj *o, int dbid, long long expiretime) {
 #endif
     } else if (o->type == OBJ_ARRAY) {
         if (rewriteArrayObject(r,key,o) == 0) return C_ERR;
+    } else if (o->type == OBJ_BITMAP) {
+        if (rewriteBitmapObject(r,key,o,dbid) == 0) return C_ERR;
     } else if (o->type == OBJ_MODULE) {
         if (rewriteModuleObject(r,key,o,dbid) == 0) return C_ERR;
     } else {
@@ -3059,6 +3179,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
         if (rioWriteBulkLongLong(aof,j) == 0) goto werr;
 
         kvstoreIteratorInit(&kvs_it, db->keys);
+        kvstoreIteratorEnablePrefetch(&kvs_it);
         int last_slot = -1;
         /* Iterate this DB writing every entry */
         while((de = kvstoreIteratorNext(&kvs_it)) != NULL) {
@@ -3237,6 +3358,25 @@ int rewriteAppendOnlyFileBackground(void) {
      * feedAppendOnlyFile() to issue a SELECT command. */
     server.aof_selected_db = -1;
     flushAppendOnlyFile(1);
+
+    /* If the AOF buffer could not be fully written (write error or short
+     * write), its commands are already reflected in the dataset the child is
+     * about to snapshot. Switching to a new INCR file now would later write
+     * them there too, so they would be replayed twice on load (and a partial
+     * write could leave a command split across two files). Refuse to start
+     * the rewrite: the buffer stays bound to the current INCR file and the
+     * rewrite can be retried once the write error is resolved. */
+    if (sdslen(server.aof_buf) != 0) {
+        serverLog(LL_WARNING,
+            "Can't flush the AOF buffer to disk. Background AOF rewrite aborted.");
+        server.aof_lastbgrewrite_status = C_ERR;
+        /* Count it as a failure so that scheduled / automatic rewrites back
+         * off via aofRewriteLimited() instead of retrying on every cron tick
+         * while the write error persists. */
+        server.stat_aofrw_consecutive_failures++;
+        return C_ERR;
+    }
+
     if (openNewIncrAofForAppend() != C_OK) {
         server.aof_lastbgrewrite_status = C_ERR;
         return C_ERR;

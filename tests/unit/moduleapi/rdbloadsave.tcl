@@ -69,16 +69,19 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
 
         r set k v2
         r config set rdb-key-save-delay 10000000
+        set loglines [count_log_lines 0]
         r bgrewriteaof
-
-        # RM_RdbLoad() should kill aof fork
-        assert_equal OK [r test.rdbload aoftest.rdb]
-
         wait_for_condition 50 100 {
-            [string match {*Killing*AOF*child*} [exec tail -20 < [srv 0 stdout]]]
+            [s aof_rewrite_in_progress] == 1
         } else {
-            fail "Can't find 'Killing AOF child' in recent log lines"
+            fail "AOF rewrite didn't start"
         }
+        set child_pid [get_child_pid 0]
+
+        # RM_RdbLoad() should kill aof fork, and wait for it before returning
+        assert_equal OK [r test.rdbload aoftest.rdb]
+        assert_equal 0 [process_is_alive $child_pid]
+        wait_for_log_messages 0 [list "*Killing running AOF rewrite child: $child_pid*"] $loglines 1 0
 
         # Verify the value in the loaded rdb
         assert_equal v1 [r get k]
@@ -99,8 +102,20 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
         assert_equal OK [r test.rdbsave bgsave.rdb]
 
         r set k v2
-        r config set rdb-key-save-delay 500000
+        r config set rdb-key-save-delay 10000000
+        set dir [lindex [r config get dir] 1]
         r bgsave
+
+        # If SIGUSR1 kills the BGSAVE child too early, Redis treats it as a normal cancel,
+        # which makes Valgrind and the test suite complain.
+        # Wait for the temp RDB file to show up first—that means the child has set up its SIGUSR1 handler.
+        set child_pid [get_child_pid 0]
+        set temp_rdb [file join $dir temp-${child_pid}.rdb]
+        wait_for_condition 500 10 {
+            [file exists $temp_rdb]
+        } else {
+            fail "BGSAVE child $child_pid did not create its temporary RDB"
+        }
 
         # RM_RdbLoad() should kill RDB fork
         assert_equal OK [r test.rdbload bgsave.rdb]
@@ -195,6 +210,51 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
                         [$replica get x] == 10000
                     } else {
                         fail "Replica didn't get the update"
+                    }
+                }
+            }
+        }
+
+        # RM_RdbLoad() replaces the dataset and frees the backlog, but keeps the replid
+        # and offset. If the master is then demoted (caching itself as its master) and
+        # promoted again before it reaches a master, that cached master must not make it
+        # vouch for the old history: a former replica at that offset must full sync,
+        # not get a partial resync onto the loaded dataset.
+        test {Module rdbload, then demote and promote: a former replica full syncs} {
+            start_server [list overrides [list loadmodule "$testmodule"] tags {"external:skip"}] {
+                set replica [srv 0 client]
+                set replica_pid [srv 0 pid]
+                start_server [list overrides [list loadmodule "$testmodule" repl-ping-replica-period 3600] tags {"external:skip"}] {
+                    set master [srv 0 client]
+                    set master_host [srv 0 host]
+                    set master_port [srv 0 port]
+
+                    $master set x 10000
+                    assert_equal OK [$master test.rdbsave demote.rdb]
+                    $replica replicaof $master_host $master_port
+                    wait_for_sync $replica
+                    $master set x 20000
+                    wait_for_ofs_sync $master $replica
+
+                    # Keep the replica away while the master loads, demotes and promotes.
+                    pause_process $replica_pid
+                    assert_equal OK [$master test.rdbload demote.rdb]
+                    $master replicaof 127.0.0.1 [find_available_port $::baseport $::portcount]
+                    $master replicaof no one
+                    $master config resetstat
+                    resume_process $replica_pid
+
+                    wait_for_condition 100 100 {
+                        [status $master sync_full] == 1
+                    } else {
+                        fail "Former replica didn't full sync: spok=[status $master sync_partial_ok] sfull=[status $master sync_full]"
+                    }
+                    assert_equal 0 [status $master sync_partial_ok]
+                    wait_for_sync $replica
+                    wait_for_condition 100 100 {
+                        [$replica get x] == 10000
+                    } else {
+                        fail "Replica didn't get the loaded dataset"
                     }
                 }
             }

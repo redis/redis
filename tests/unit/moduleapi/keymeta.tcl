@@ -124,26 +124,77 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         assert_range $classes($cid) 1 7
     }
 
-    test {NO-EVICT coexists with all seven module metadata classes} {
+    test {KEYMETA - bitmap auto-conversion preserves metadata, expiration, and NO-EVICT} {
         assert_equal 7 $maxClasses
-        r set blessed value
-        r bless set blessed no-evict
-        setupKeyMeta blessed $maxClasses 0 1
-        assert_equal {NO-EVICT} [r bless get blessed]
-        r debug reload
-        assert_range [r ttl blessed] 9990 10000
-        assert_equal {NO-EVICT} [r bless get blessed]
-        for {set i 1} {$i <= $maxClasses} {incr i} {
-            assert_equal "meta$i" [r keymeta.get [cname $i] blessed]
+        r config set bitmap-default-roaring no
+        r set bitmap:meta:setbit [binary format H* 80]
+        r bless set bitmap:meta:setbit no-evict
+        setupKeyMeta bitmap:meta:setbit $maxClasses 1 0
+        set setbit_expire [r pexpiretime bitmap:meta:setbit]
+
+        r set bitmap:meta:bitfield [binary format H* 80]
+        r bless set bitmap:meta:bitfield no-evict
+        setupKeyMeta bitmap:meta:bitfield $maxClasses 1 0
+        set bitfield_expire [r pexpiretime bitmap:meta:bitfield]
+
+        r config set bitmap-default-roaring yes
+        assert_equal 1 [r setbit bitmap:meta:setbit 0 0]
+        assert_equal {1} [r bitfield bitmap:meta:bitfield SET u1 0 0]
+        r config set bitmap-default-roaring no
+
+        foreach {key expire_at} [list \
+            bitmap:meta:setbit $setbit_expire \
+            bitmap:meta:bitfield $bitfield_expire] {
+            assert_equal bitmap [r type $key]
+            assert_equal bitmap-roaring [r object encoding $key]
+            assert_equal $expire_at [r pexpiretime $key]
+            assert_equal {NO-EVICT} [r bless get $key]
+            for {set cid 1} {$cid <= $maxClasses} {incr cid} {
+                assert_equal "meta$cid" [r keymeta.get [cname $cid] $key]
+            }
         }
-        r set destination old
-        r bless set destination no-evict
-        r restore destination 0 [r dump blessed] replace
-        assert_equal {NO-EVICT} [r bless get destination]
-        for {set i 1} {$i <= $maxClasses} {incr i} {
-            assert_equal "meta$i" [r keymeta.get [cname $i] destination]
+
+        flushallAndVerifyCleanup
+    }
+
+    # A module-type value is saved and loaded after the same opcodes as a
+    # string, and an LRU/LFU policy adds an IDLE/FREQ opcode before NO-EVICT.
+    r module load [file normalize tests/modules/datatype.so]
+    foreach policy {noeviction allkeys-lfu} {
+        foreach type {string module} {
+            test "NO-EVICT coexists with all seven module metadata classes ($type key, $policy)" {
+                assert_equal 7 $maxClasses
+                r config set maxmemory-policy $policy
+                if {$type eq "string"} {
+                    r set blessed value
+                } else {
+                    r datatype.set blessed 1 a
+                }
+                r bless set blessed no-evict
+                setupKeyMeta blessed $maxClasses 0 1
+                assert_equal {NO-EVICT} [r bless get blessed]
+                r debug reload
+                if {$type eq "string"} {
+                    assert_equal value [r get blessed]
+                } else {
+                    assert_equal {1 a} [r datatype.get blessed]
+                }
+                assert_range [r ttl blessed] 9990 10000
+                assert_equal {NO-EVICT} [r bless get blessed]
+                for {set i 1} {$i <= $maxClasses} {incr i} {
+                    assert_equal "meta$i" [r keymeta.get [cname $i] blessed]
+                }
+                r set destination old
+                r bless set destination no-evict
+                r restore destination 0 [r dump blessed] replace
+                assert_equal {NO-EVICT} [r bless get destination]
+                for {set i 1} {$i <= $maxClasses} {incr i} {
+                    assert_equal "meta$i" [r keymeta.get [cname $i] destination]
+                }
+                r flushdb
+                r config set maxmemory-policy noeviction
+            }
         }
-        r flushdb
     }
 
     assert_equal 7 $maxClasses
@@ -409,6 +460,10 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         r hset hashkey field1 val1
         r keymeta.set [cname 4] hashkey "hash_meta"
 
+        r set bitmapkey [binary format H* 80400100080000]
+        convert_string_bitmap_to_roaring r bitmapkey
+        r keymeta.set [cname 1] bitmapkey "bitmap_meta"
+
         # Trigger AOF rewrite
         r bgrewriteaof
         waitForBgrewriteaof r
@@ -432,13 +487,22 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         assert_match "*KEYMETA.SET*[cname 2]*key2*metadata_c2*" $aof_content
         assert_match "*KEYMETA.SET*[cname 3]*key2*metadata_c3*" $aof_content
         assert_match "*KEYMETA.SET*[cname 4]*hashkey*hash_meta*" $aof_content
+        assert_match "*KEYMETA.SET*[cname 1]*bitmapkey*bitmap_meta*" $aof_content
+        assert_match "*RESTORE*bitmapkey*" $aof_content
 
         # Verify the RESP format is correct by checking for the command structure
         # The AOF should contain: *4 (array of 4 elements)
         assert_match "*\$11*KEYMETA.SET*" $aof_content
-        # Count how many KEYMETA.SET commands are in the AOF
+        # Bitmap RESTORE omits metadata so every class uses its AOF callback.
         set keymeta_count [regexp -all {KEYMETA\.SET} $aof_content]
-        assert_equal $keymeta_count 4
+        assert_equal $keymeta_count 5
+
+        # Load the rewritten AOF back. The module stays loaded, so class
+        # registration survives and KEYMETA.SET can restore the metadata.
+        r debug loadaof
+        assert_equal bitmap [r type bitmapkey]
+        assert_equal "bitmap_meta" [r keymeta.get [cname 1] bitmapkey]
+        assert_equal "metadata_c1" [r keymeta.get [cname 1] key1]
     } {} {external:skip}
 
     # ========================================================================
@@ -717,6 +781,63 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         flushallAndVerifyCleanup
     }
 
+    test {DUMP/RESTORE: unknown modifiers are rejected and REPLACE drops target metadata} {
+        r set restore:plain:source replacement
+        set encoded [r dump restore:plain:source]
+
+        r set restore:plain:target original
+        r keymeta.set [cname 1] restore:plain:target target_meta
+
+        assert_error {ERR syntax error*} {
+            r restore restore:plain:target 0 $encoded replace keepmetadata
+        }
+        assert_equal original [r get restore:plain:target]
+        assert_equal target_meta \
+            [r keymeta.get [cname 1] restore:plain:target]
+
+        r restore restore:plain:target 0 $encoded replace
+        assert_equal replacement [r get restore:plain:target]
+        assert_equal {} [r keymeta.get [cname 1] restore:plain:target]
+
+        flushallAndVerifyCleanup
+    }
+
+    test {DUMP/RESTORE: duplicate metadata class is rejected} {
+        # Payload layout: KEY_META opcode, numClasses, class records, then
+        # type+value+version+crc. A plain DUMP of the same value gives the
+        # tail length, which lets us cut out the single class record.
+        r set plain v
+        r set withmeta v
+        r keymeta.set [cname 1] withmeta "dupmeta"
+        set plain [r dump plain]
+        set withmeta [r dump withmeta]
+        assert_equal [format %c 243] [string index $withmeta 0]
+        assert_equal [format %c 1] [string index $withmeta 1]
+        set tailLen [string length $plain]
+        set record [string range $withmeta 2 end-$tailLen]
+        set tail [string range $withmeta end-[expr {$tailLen - 1}] end]
+        r del plain withmeta
+
+        r debug set-skip-checksum-validation 1
+        foreach n {1 2 7} {
+            set payload "[string index $withmeta 0][format %c $n][string repeat $record $n]$tail"
+            if {$n == 1} {
+                # Sanity: the rebuilt payload restores fine with one record
+                r restore k 0 $payload
+                assert_equal dupmeta [r keymeta.get [cname 1] k]
+                r del k
+            } else {
+                set loglines [count_log_lines 0]
+                assert_error {*Bad data format*} {r restore k 0 $payload}
+                assert_equal 0 [r exists k]
+                verify_log_message 0 "*Duplicate key metadata class '[cname 1]'*" $loglines
+            }
+        }
+        r debug set-skip-checksum-validation 0
+
+        flushallAndVerifyCleanup
+    }
+
 
     # Test all combinations except the error case (ALLOW_IGNORE=0, RDBLOAD=0, RDBSAVE=1)
     foreach RDBLOAD {0 1} {
@@ -785,6 +906,273 @@ start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-
         assert_match "*Bad data format*" $err
 
         flushallAndVerifyCleanup
+    }
+}
+
+start_server {tags {"modules" "bitmap" "external:skip" "cluster:skip" "logreqres:skip"} overrides {appendonly yes appendfsync always save {} aof-use-rdb-preamble no enable-debug-command yes}} {
+    test {AOF: bitmap conversion does not serialize NOAOF metadata} {
+        r module load $testmodule
+        r debug enable-keymeta-runtime-registration 1
+        assert_equal 1 [r keymeta.register [cname 1] 1 \
+            "ALLOWIGNORE:RDBLOAD:RDBSAVE:NOAOF"]
+        set aof [get_last_incr_aof_path r]
+
+        r set bitmap:aof-convert-meta [binary format H* 80]
+        r keymeta.set [cname 1] bitmap:aof-convert-meta "conversion_meta"
+        r pexpire bitmap:aof-convert-meta 600000
+        set expire_at [r pexpiretime bitmap:aof-convert-meta]
+
+        r config set bitmap-default-roaring yes
+        assert_equal 1 [r setbit bitmap:aof-convert-meta 0 0]
+        r config set bitmap-default-roaring no
+        assert_equal bitmap [r type bitmap:aof-convert-meta]
+        assert_equal "conversion_meta" \
+            [r keymeta.get [cname 1] bitmap:aof-convert-meta]
+
+        set fp [open $aof r]
+        fconfigure $fp -translation binary
+        set bitconvert_count 0
+        set setbit_count 0
+        set restore_count 0
+        set keymeta_set_count 0
+        while {1} {
+            set cmd [read_from_aof $fp]
+            if {$cmd eq ""} break
+            if {[lindex $cmd 0] eq "bitconvert" &&
+                [lindex $cmd 1] eq "bitmap:aof-convert-meta"} {
+                incr bitconvert_count
+            } elseif {[lindex $cmd 0] eq "setbit" &&
+                [lindex $cmd 1] eq "bitmap:aof-convert-meta"} {
+                incr setbit_count
+            } elseif {[lindex $cmd 0] eq "restore" &&
+                [lindex $cmd 1] eq "bitmap:aof-convert-meta"} {
+                incr restore_count
+            } elseif {[lindex $cmd 0] eq "keymeta.set"} {
+                incr keymeta_set_count
+            }
+        }
+        close $fp
+        assert_equal 1 $bitconvert_count
+        assert_equal 1 $setbit_count
+        assert_equal 0 $restore_count
+        assert_equal 0 $keymeta_set_count
+
+        # The class deliberately has neither an AOF callback nor a persisted
+        # command. In-place conversion preserves it while the key exists, but
+        # does not invent an AOF representation for module-owned metadata.
+        r debug loadaof
+        assert_equal bitmap [r type bitmap:aof-convert-meta]
+        assert_equal bitmap-roaring [r object encoding bitmap:aof-convert-meta]
+        assert_equal $expire_at [r pexpiretime bitmap:aof-convert-meta]
+        assert_equal {} \
+            [r keymeta.get [cname 1] bitmap:aof-convert-meta]
+        flushallAndVerifyCleanup
+    }
+
+    test {AOF: bitmap conversion retains AOF metadata recreated by the base file} {
+        assert_equal 2 [r keymeta.register [cname 2] 1 "ALLOWIGNORE"]
+        r config set auto-aof-rewrite-percentage 0
+
+        set key bitmap:aof-convert-stale-meta
+        r set $key [binary format H* 80]
+        r keymeta.set [cname 2] $key "base_meta"
+        r pexpire $key 600000
+        set expire_at [r pexpiretime $key]
+
+        # The base AOF contains an older serialized value. The later KEYMETA.SET
+        # is intentionally not persisted, so replay reconstructs the base value
+        # and BITCONVERT retains it in place.
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        set incr_aof [get_last_incr_aof_path r]
+        r keymeta.set [cname 2] $key "conversion_meta"
+
+        r config set bitmap-default-roaring yes
+        assert_equal 1 [r setbit $key 0 0]
+        r config set bitmap-default-roaring no
+        assert_equal "conversion_meta" [r keymeta.get [cname 2] $key]
+
+        set fp [open $incr_aof r]
+        fconfigure $fp -translation binary
+        set conversion_bitconvert 0
+        set conversion_restore 0
+        set keymeta_set_count 0
+        while {1} {
+            set cmd [read_from_aof $fp]
+            if {$cmd eq ""} break
+            if {[lindex $cmd 0] eq "bitconvert" && [lindex $cmd 1] eq $key} {
+                incr conversion_bitconvert
+            } elseif {[lindex $cmd 0] eq "restore" && [lindex $cmd 1] eq $key} {
+                incr conversion_restore
+            } elseif {[lindex $cmd 0] eq "keymeta.set"} {
+                incr keymeta_set_count
+            }
+        }
+        close $fp
+        assert_equal 1 $conversion_bitconvert
+        assert_equal 0 $conversion_restore
+        assert_equal 0 $keymeta_set_count
+
+        set active_before [r keymeta.active]
+        r debug loadaof
+        assert_equal bitmap [r type $key]
+        assert_equal bitmap-roaring [r object encoding $key]
+        assert_equal $expire_at [r pexpiretime $key]
+        assert_equal "base_meta" [r keymeta.get [cname 2] $key]
+        assert_equal $active_before [r keymeta.active]
+        flushallAndVerifyCleanup
+    }
+
+    test {AOF: bitmap auto-conversion retains AOF-only metadata from the base file} {
+        r config set auto-aof-rewrite-percentage 0
+
+        set key bitmap:aof-convert-aof-only-meta
+        r set $key [binary format H* 80]
+        r keymeta.set [cname 2] $key "aof_only_conversion_meta"
+        r pexpire $key 600000
+        set expire_at [r pexpiretime $key]
+
+        # The base AOF recreates this non-RDB class through its AOF callback.
+        # The following incremental conversion must retain that attached value.
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        set incr_aof [get_last_incr_aof_path r]
+
+        r config set bitmap-default-roaring yes
+        assert_equal 1 [r setbit $key 0 0]
+        r config set bitmap-default-roaring no
+        assert_equal "aof_only_conversion_meta" \
+            [r keymeta.get [cname 2] $key]
+
+        set fp [open $incr_aof r]
+        fconfigure $fp -translation binary
+        set conversion_bitconvert 0
+        set conversion_restore 0
+        while {1} {
+            set cmd [read_from_aof $fp]
+            if {$cmd eq ""} break
+            if {[lindex $cmd 0] eq "bitconvert" && [lindex $cmd 1] eq $key} {
+                incr conversion_bitconvert
+            } elseif {[lindex $cmd 0] eq "restore" && [lindex $cmd 1] eq $key} {
+                incr conversion_restore
+            }
+        }
+        close $fp
+        assert_equal 1 $conversion_bitconvert
+        assert_equal 0 $conversion_restore
+
+        set active_before [r keymeta.active]
+        r debug loadaof
+        assert_equal bitmap [r type $key]
+        assert_equal bitmap-roaring [r object encoding $key]
+        assert_equal $expire_at [r pexpiretime $key]
+        assert_equal "aof_only_conversion_meta" \
+            [r keymeta.get [cname 2] $key]
+        assert_equal $active_before [r keymeta.active]
+        flushallAndVerifyCleanup
+    }
+}
+
+start_server [list overrides [list loadmodule "$testmodule" enable-debug-command yes] tags {"modules" "bitmap" "repl" "external:skip" "cluster:skip"}] {
+    set master [srv 0 client]
+    set master_host [srv 0 host]
+    set master_port [srv 0 port]
+
+    start_server [list overrides [list loadmodule "$testmodule" enable-debug-command yes] tags {"modules" "bitmap" "repl" "external:skip" "cluster:skip"}] {
+        set replica [srv 0 client]
+
+        foreach client [list $master $replica] {
+            $client debug enable-keymeta-runtime-registration 1
+            # UNLINKFREE makes an accidental replay-side metadata unlink
+            # observable: its callback frees the value immediately.
+            assert_equal 1 [$client keymeta.register [cname 1] 1 \
+                "UNLINKFREE:ALLOWIGNORE"]
+            assert_equal 2 [$client keymeta.register [cname 2] 1 \
+                "ALLOWIGNORE:RDBLOAD:RDBSAVE:NOAOF"]
+            # Leave an unused class between two attached classes so in-place
+            # conversion also covers gaps in the metadata bitmask.
+            assert_equal 3 [$client keymeta.register [cname 3] 1 "ALLOWIGNORE"]
+            assert_equal 4 [$client keymeta.register [cname 4] 1 \
+                "ALLOWIGNORE:RDBLOAD:RDBSAVE:NOAOF"]
+        }
+
+        $replica replicaof $master_host $master_port
+        wait_for_sync $replica
+        $replica config set replica-read-only no
+
+        test {Replication: bitmap conversion preserves metadata attached on each node} {
+            set keys [list bitmap:repl-meta:setbit bitmap:repl-meta:bitfield]
+            foreach key $keys {
+                $master set $key [binary format H* 80]
+                $master pexpire $key 600000
+            }
+            wait_for_ofs_sync $master $replica
+
+            foreach key $keys {
+                # Non-RDB metadata exists independently on both targets.
+                $master keymeta.set [cname 1] $key "local_only_meta"
+                $replica keymeta.set [cname 1] $key "local_only_meta"
+
+                # The primary carries two non-contiguous local classes.
+                $master keymeta.set [cname 2] $key "primary_meta_2"
+                $master keymeta.set [cname 4] $key "primary_meta_4"
+            }
+
+            # Each replica key has one different local class and is missing the
+            # other. BITCONVERT must preserve this node-local state rather than
+            # replacing it from a serialized primary payload.
+            $replica keymeta.set [cname 2] [lindex $keys 0] \
+                "replica_meta_2"
+            $replica keymeta.set [cname 4] [lindex $keys 1] \
+                "replica_meta_4"
+            assert_equal 6 [$master keymeta.active]
+            assert_equal 4 [$replica keymeta.active]
+
+            set expires {}
+            foreach key $keys {
+                lappend expires [$master pexpiretime $key]
+            }
+
+            $master config set bitmap-default-roaring yes
+            assert_equal 1 [$master setbit [lindex $keys 0] 0 0]
+            assert_equal {1} [$master bitfield [lindex $keys 1] SET u1 0 0]
+            $master config set bitmap-default-roaring no
+            wait_for_ofs_sync $master $replica
+
+            foreach client [list $master $replica] {
+                for {set i 0} {$i < [llength $keys]} {incr i} {
+                    set key [lindex $keys $i]
+                    assert_equal bitmap [$client type $key]
+                    assert_equal bitmap-roaring [$client object encoding $key]
+                    assert_equal [lindex $expires $i] [$client pexpiretime $key]
+                    assert_equal "local_only_meta" \
+                        [$client keymeta.get [cname 1] $key]
+                    assert_equal {} [$client keymeta.get [cname 3] $key]
+                }
+            }
+
+            foreach key $keys {
+                assert_equal "primary_meta_2" \
+                    [$master keymeta.get [cname 2] $key]
+                assert_equal "primary_meta_4" \
+                    [$master keymeta.get [cname 4] $key]
+            }
+            assert_equal "replica_meta_2" \
+                [$replica keymeta.get [cname 2] [lindex $keys 0]]
+            assert_equal {} \
+                [$replica keymeta.get [cname 4] [lindex $keys 0]]
+            assert_equal {} \
+                [$replica keymeta.get [cname 2] [lindex $keys 1]]
+            assert_equal "replica_meta_4" \
+                [$replica keymeta.get [cname 4] [lindex $keys 1]]
+            assert_equal 6 [$master keymeta.active]
+            assert_equal 4 [$replica keymeta.active]
+
+            $master flushall
+            wait_for_ofs_sync $master $replica
+            assert_equal 0 [$master keymeta.active]
+            assert_equal 0 [$replica keymeta.active]
+        }
     }
 }
 
@@ -926,6 +1314,157 @@ test "RDB: File size same with/without metadata when no rdb_save callback" {
     }
 } {} {external:skip needs:save}
 
+test "AOF: Roaring bitmap rewrite preserves AOF-only metadata" {
+    start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command yes}} {
+        r module load $testmodule
+        r debug enable-keymeta-runtime-registration 1
+
+        # The test module always installs an AOF callback. Omitting RDBSAVE and
+        # RDBLOAD makes this metadata class intentionally AOF-only.
+        assert_equal 1 [r keymeta.register [cname 1] 1 "ALLOWIGNORE"]
+
+        r config set appendonly yes
+        r config set auto-aof-rewrite-percentage 0
+        r config set aof-use-rdb-preamble no
+        waitForBgrewriteaof r
+
+        r config set bitmap-default-roaring yes
+        r setbit bitmap:aof-only-meta 1000 1
+        r config set bitmap-default-roaring no
+        r keymeta.set [cname 1] bitmap:aof-only-meta "aof_only_meta"
+
+        r bgrewriteaof
+        waitForBgrewriteaof r
+
+        set aof_dir [lindex [r config get dir] 1]
+        set aof_base_filename [lindex [r config get appendfilename] 1]
+        set aof_files [glob -nocomplain -directory $aof_dir appendonlydir/${aof_base_filename}.*.base.aof]
+        assert {[llength $aof_files] > 0}
+        set fp [open [lindex [lsort $aof_files] end] r]
+        set aof_content [read $fp]
+        close $fp
+
+        assert_match "*RESTORE*bitmap:aof-only-meta*" $aof_content
+        assert_match "*KEYMETA.SET*[cname 1]*bitmap:aof-only-meta*aof_only_meta*" $aof_content
+        assert_equal 1 [regexp -all {KEYMETA\.SET} $aof_content]
+
+        r debug loadaof
+        assert_equal bitmap [r type bitmap:aof-only-meta]
+        assert_equal "aof_only_meta" \
+            [r keymeta.get [cname 1] bitmap:aof-only-meta]
+    }
+} {} {external:skip}
+
+test "AOF: Roaring bitmap rewrite omits metadata without an AOF callback" {
+    start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command yes}} {
+        r module load $testmodule
+        r debug enable-keymeta-runtime-registration 1
+
+        assert_equal 1 [r keymeta.register [cname 1] 1 \
+            "ALLOWIGNORE:RDBLOAD:RDBSAVE:NOAOF"]
+
+        r config set appendonly yes
+        r config set auto-aof-rewrite-percentage 0
+        r config set aof-use-rdb-preamble no
+        waitForBgrewriteaof r
+
+        r config set bitmap-default-roaring yes
+        r setbit bitmap:rdb-only-meta 1000 1
+        r config set bitmap-default-roaring no
+        r keymeta.set [cname 1] bitmap:rdb-only-meta "rdb_only_meta"
+
+        r bgrewriteaof
+        waitForBgrewriteaof r
+
+        set aof_dir [lindex [r config get dir] 1]
+        set aof_base_filename [lindex [r config get appendfilename] 1]
+        set aof_files [glob -nocomplain -directory $aof_dir appendonlydir/${aof_base_filename}.*.base.aof]
+        assert {[llength $aof_files] > 0}
+        set fp [open [lindex [lsort $aof_files] end] r]
+        set aof_content [read $fp]
+        close $fp
+
+        assert_match "*RESTORE*bitmap:rdb-only-meta*" $aof_content
+        assert_no_match "*KEYMETA.SET*" $aof_content
+
+        r debug loadaof
+        assert_equal bitmap [r type bitmap:rdb-only-meta]
+        assert_equal "" [r keymeta.get [cname 1] bitmap:rdb-only-meta]
+    }
+} {} {external:skip}
+
+test "AOF: Roaring bitmap rewrite persists AOF-capable KeyMeta once" {
+    start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command yes}} {
+        r module load $testmodule
+        r debug enable-keymeta-runtime-registration 1
+
+        assert_equal 1 [r keymeta.register [cname 1] 1 \
+            "ALLOWIGNORE:RDBLOAD:RDBSAVE"]
+        assert_equal 2 [r keymeta.register [cname 2] 1 \
+            "ALLOWIGNORE:RDBLOAD:RDBSAVE:NOAOF"]
+        assert_equal 3 [r keymeta.register [cname 3] 1 "ALLOWIGNORE"]
+
+        r config set appendonly yes
+        r config set auto-aof-rewrite-percentage 0
+        r config set aof-use-rdb-preamble no
+        waitForBgrewriteaof r
+
+        set key bitmap:all-meta-paths
+        r config set bitmap-default-roaring yes
+        r setbit $key 1000 1
+        r config set bitmap-default-roaring no
+        r keymeta.set [cname 1] $key dual-path
+        r keymeta.set [cname 2] $key rdb-only
+        r keymeta.set [cname 3] $key aof-only
+
+        r bgrewriteaof
+        waitForBgrewriteaof r
+
+        set aof_dir [lindex [r config get dir] 1]
+        set aof_base_filename [lindex [r config get appendfilename] 1]
+        set aof_files [glob -nocomplain -directory $aof_dir \
+            appendonlydir/${aof_base_filename}.*.base.aof]
+        assert {[llength $aof_files] > 0}
+
+        set fp [open [lindex [lsort $aof_files] end] r]
+        fconfigure $fp -translation binary
+        set restore_count 0
+        set restore_payload ""
+        set callback_classes {}
+        while {1} {
+            set cmd [read_from_aof $fp]
+            if {$cmd eq ""} break
+            if {[lindex $cmd 0] eq "restore" && [lindex $cmd 1] eq $key} {
+                incr restore_count
+                set restore_payload [lindex $cmd 3]
+            } elseif {[lindex $cmd 0] eq "keymeta.set" &&
+                      [lindex $cmd 2] eq $key} {
+                lappend callback_classes [lindex $cmd 1]
+            }
+        }
+        close $fp
+
+        assert_equal 1 $restore_count
+        assert {$restore_payload ne ""}
+        assert_equal [lsort [list [cname 1] [cname 3]]] \
+            [lsort $callback_classes]
+
+        # Full replay restores only the two classes with AOF callbacks.
+        r debug loadaof
+        assert_equal bitmap [r type $key]
+        assert_equal dual-path [r keymeta.get [cname 1] $key]
+        assert_equal "" [r keymeta.get [cname 2] $key]
+        assert_equal aof-only [r keymeta.get [cname 3] $key]
+
+        # Replaying the RESTORE payload alone proves that it contains no
+        # KeyMeta from any class.
+        r restore bitmap:payload-only 0 $restore_payload
+        assert_equal "" [r keymeta.get [cname 1] bitmap:payload-only]
+        assert_equal "" [r keymeta.get [cname 2] bitmap:payload-only]
+        assert_equal "" [r keymeta.get [cname 3] bitmap:payload-only]
+    }
+} {} {external:skip}
+
 test "RESTORE-based AOF payload omits KeyMeta" {
     start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command yes}} {
         r module load $testmodule
@@ -963,6 +1502,280 @@ test "RESTORE-based AOF payload omits KeyMeta" {
         assert_equal "" [r keymeta.get [cname 3] aof-copy]
     }
 } {} {external:skip}
+
+# ============================================================================
+# RM_RemoveKeyMeta
+# ============================================================================
+start_server {tags {"modules" "external:skip" "cluster:skip"} overrides {enable-debug-command yes key-memory-histograms yes}} {
+    r module load $testmodule
+    r debug enable-keymeta-runtime-registration 1
+    # Verify per-slot allocation size tracking stays consistent along the way
+    r debug ALLOCSIZE-SLOTS-ASSERT 1
+
+    for {set cid 1} {$cid <= 3} {incr cid} {
+        r keymeta.register [cname $cid] 1 "KEEPONCOPY:KEEPONRENAME:ALLOWIGNORE:RDBLOAD:RDBSAVE"
+    }
+
+    test {RemoveKeyMeta - releases the slot, MEMORY USAGE shrinks back} {
+        r set k1 v1
+        set mem_before [r memory usage k1]
+        # Attach two classes. Depending on the allocator, a single 8-byte slot
+        # might not be enough to cross a size class.
+        r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
+        set mem_attached [r memory usage k1]
+        assert_morethan $mem_attached $mem_before
+        assert_equal 1 [r keymeta.attached [cname 1] k1]
+
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal 0 [r keymeta.attached [cname 1] k1]
+        assert_equal "" [r keymeta.get [cname 1] k1]
+        assert_equal OK [r keymeta.remove [cname 2] k1]
+        assert_equal $mem_before [r memory usage k1]
+        assert_equal v1 [r get k1]
+        assert_equal 0 [r keymeta.active]
+
+        # Can be attached again after removal
+        r keymeta.set [cname 1] k1 "meta1_again"
+        r keymeta.set [cname 2] k1 "meta2_again"
+        assert_equal "meta1_again" [r keymeta.get [cname 1] k1]
+        assert_equal $mem_attached [r memory usage k1]
+
+        flushallAndVerifyCleanup
+    }
+
+    test {RemoveKeyMeta - free callback is invoked on the removed value} {
+        r set k1 v1
+        r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
+        set freecalls [r keymeta.freecalls]
+
+        # Invoked once, only for the removed class
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal [expr {$freecalls + 1}] [r keymeta.freecalls]
+        assert_equal 1 [r keymeta.active]
+        assert_equal "meta2" [r keymeta.get [cname 2] k1]
+
+        # Not invoked if the class is not attached
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal [expr {$freecalls + 1}] [r keymeta.freecalls]
+
+        # Not invoked again for the removed class once the key is deleted
+        r del k1
+        assert_equal [expr {$freecalls + 2}] [r keymeta.freecalls]
+        assert_equal 0 [r keymeta.active]
+    }
+
+    test {RemoveKeyMeta - class not attached, missing key, read-only key} {
+        r set k1 v1
+        set mem_before [r memory usage k1]
+
+        # Not attached: no-op that returns REDISMODULE_OK
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal $mem_before [r memory usage k1]
+
+        r keymeta.set [cname 1] k1 "meta1"
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal $mem_before [r memory usage k1]
+
+        # Key not opened for writing
+        r keymeta.set [cname 1] k1 "meta1"
+        assert_error {*failed to remove metadata*} {r keymeta.remove [cname 1] k1 READONLY}
+        assert_equal "meta1" [r keymeta.get [cname 1] k1]
+
+        # Missing key
+        assert_equal "" [r keymeta.remove [cname 1] nosuchkey]
+
+        flushallAndVerifyCleanup
+    }
+
+    foreach ttl_first {1 0} {
+        test "RemoveKeyMeta - key with TTL (TTL set before metadata: $ttl_first)" {
+            r set k1 v1
+            if {$ttl_first} { r pexpire k1 100000 }
+            r keymeta.set [cname 1] k1 "meta1"
+            r keymeta.set [cname 2] k1 "meta2"
+            if {!$ttl_first} { r pexpire k1 100000 }
+            set expiretime [r pexpiretime k1]
+
+            assert_equal OK [r keymeta.remove [cname 1] k1]
+            assert_equal $expiretime [r pexpiretime k1]
+            assert_equal "meta2" [r keymeta.get [cname 2] k1]
+            assert_equal OK [r keymeta.remove [cname 2] k1]
+            assert_equal $expiretime [r pexpiretime k1]
+            assert_equal v1 [r get k1]
+            assert_equal 0 [r keymeta.active]
+
+            # Still registered in db->expires
+            r pexpire k1 1
+            wait_for_condition 50 20 {
+                [r dbsize] == 0
+            } else {
+                fail "Key was not expired after metadata removal"
+            }
+            assert_equal 0 [r keymeta.active]
+        }
+    }
+
+    test {RemoveKeyMeta - remaining classes keep their values} {
+        r set k1 v1
+        set mem_before [r memory usage k1]
+        for {set cid 1} {$cid <= 3} {incr cid} {
+            r keymeta.set [cname $cid] k1 "meta$cid"
+        }
+
+        # Remove the middle, then the first, then the last one
+        assert_equal OK [r keymeta.remove [cname 2] k1]
+        assert_equal {1 0 1} [list [r keymeta.attached [cname 1] k1] \
+            [r keymeta.attached [cname 2] k1] [r keymeta.attached [cname 3] k1]]
+        assert_equal "meta1" [r keymeta.get [cname 1] k1]
+        assert_equal "meta3" [r keymeta.get [cname 3] k1]
+        assert_equal 2 [r keymeta.active]
+
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+        assert_equal "meta3" [r keymeta.get [cname 3] k1]
+        assert_equal 1 [r keymeta.active]
+
+        assert_equal OK [r keymeta.remove [cname 3] k1]
+        assert_equal 0 [r keymeta.active]
+        assert_equal $mem_before [r memory usage k1]
+        assert_equal v1 [r get k1]
+
+        flushallAndVerifyCleanup
+    }
+
+    test {RemoveKeyMeta - string encodings are preserved} {
+        foreach {val enc} [list short embstr [string repeat x 100] raw 12345 int] {
+            r set k1 $val
+            r keymeta.set [cname 1] k1 "meta1"
+            r keymeta.set [cname 2] k1 "meta2"
+            assert_equal OK [r keymeta.remove [cname 1] k1]
+            assert_equal $val [r get k1]
+            assert_encoding $enc k1
+            assert_equal "meta2" [r keymeta.get [cname 2] k1]
+            assert_equal OK [r keymeta.remove [cname 2] k1]
+            assert_equal $val [r get k1]
+            assert_encoding $enc k1
+            assert_equal 0 [r keymeta.active]
+        }
+        flushallAndVerifyCleanup
+    }
+
+    foreach with_ttl {0 1} {
+        test "RemoveKeyMeta - hash with field expiration (key TTL: $with_ttl)" {
+            r hset h1 f1 v1 f2 v2
+            r hpexpire h1 100000 FIELDS 1 f1
+            if {$with_ttl} { r pexpire h1 100000 }
+            set expiretime [r pexpiretime h1]
+            set fexpiretime [r hpexpiretime h1 FIELDS 2 f1 f2]
+            r keymeta.set [cname 1] h1 "meta1"
+            r keymeta.set [cname 2] h1 "meta2"
+
+            assert_equal OK [r keymeta.remove [cname 1] h1]
+            assert_equal "meta2" [r keymeta.get [cname 2] h1]
+            assert_equal $expiretime [r pexpiretime h1]
+            assert_equal $fexpiretime [r hpexpiretime h1 FIELDS 2 f1 f2]
+            assert_equal {f1 f2 v1 v2} [lsort [r hgetall h1]]
+
+            # Still registered in db->subexpires: field gets actively expired
+            r hpexpire h1 1 FIELDS 1 f1
+            wait_for_condition 50 20 {
+                [r hlen h1] == 1
+            } else {
+                fail "Hash field was not expired after metadata removal"
+            }
+            assert_equal "meta2" [r keymeta.get [cname 2] h1]
+
+            # Last field expires, key gets deleted along with remaining metadata
+            assert_equal OK [r keymeta.remove [cname 2] h1]
+            r keymeta.set [cname 3] h1 "meta3"
+            r hpexpire h1 1 FIELDS 1 f2
+            wait_for_condition 50 20 {
+                [r dbsize] == 0
+            } else {
+                fail "Hash was not deleted after metadata removal"
+            }
+            assert_equal 0 [r keymeta.active]
+        }
+    }
+
+    foreach enc {listpack quicklist} {
+        test "SetKeyMeta / RemoveKeyMeta - cached list iterator survives realloc ($enc)" {
+            if {$enc eq "quicklist"} {
+                r config set list-max-listpack-size 4
+            }
+            r rpush l1 a b c d e f g h
+            assert_encoding $enc l1
+
+            # Attaching a new class and detaching it both reallocate the key
+            assert_equal {a b} [r keymeta.listiter [cname 1] l1 SET]
+            assert_equal "listiter" [r keymeta.get [cname 1] l1]
+            assert_equal {a b} [r keymeta.listiter [cname 1] l1 REMOVE]
+            assert_equal 0 [r keymeta.attached [cname 1] l1]
+            assert_equal {a b c d e f g h} [r lrange l1 0 -1]
+
+            r config set list-max-listpack-size -2
+            flushallAndVerifyCleanup
+        }
+    }
+
+    test {RemoveKeyMeta - DEBUG RELOAD after removal} {
+        r set k1 v1
+        r set k2 v2
+        r pexpire k2 100000
+        set expiretime [r pexpiretime k2]
+        foreach key {k1 k2} {
+            r keymeta.set [cname 1] $key "meta1"
+            r keymeta.set [cname 2] $key "meta2"
+            assert_equal OK [r keymeta.remove [cname 1] $key]
+        }
+        assert_equal OK [r keymeta.remove [cname 2] k2]
+
+        r debug reload
+
+        assert_equal 0 [r keymeta.attached [cname 1] k1]
+        assert_equal "meta2" [r keymeta.get [cname 2] k1]
+        assert_equal v1 [r get k1]
+        assert_equal 0 [r keymeta.attached [cname 1] k2]
+        assert_equal 0 [r keymeta.attached [cname 2] k2]
+        assert_equal v2 [r get k2]
+        assert_equal $expiretime [r pexpiretime k2]
+        assert_equal 1 [r keymeta.active]
+
+        flushallAndVerifyCleanup
+    } {} {needs:debug}
+
+    test {RemoveKeyMeta - COPY and RENAME after removal} {
+        r set k1 v1
+        r keymeta.set [cname 1] k1 "meta1"
+        r keymeta.set [cname 2] k1 "meta2"
+        assert_equal OK [r keymeta.remove [cname 1] k1]
+
+        r copy k1 k2
+        assert_equal 0 [r keymeta.attached [cname 1] k2]
+        assert_equal "meta2" [r keymeta.get [cname 2] k2]
+        assert_equal 2 [r keymeta.active]
+
+        r rename k1 k3
+        assert_equal 0 [r keymeta.attached [cname 1] k3]
+        assert_equal "meta2" [r keymeta.get [cname 2] k3]
+        assert_equal v1 [r get k3]
+
+        # No metadata left at all
+        assert_equal OK [r keymeta.remove [cname 2] k3]
+        r copy k3 k4
+        r rename k3 k5
+        foreach key {k4 k5} {
+            assert_equal 0 [r keymeta.attached [cname 1] $key]
+            assert_equal 0 [r keymeta.attached [cname 2] $key]
+            assert_equal v1 [r get $key]
+        }
+        assert_equal 1 [r keymeta.active]
+
+        flushallAndVerifyCleanup
+    }
+}
 
 test "Creating key metadata not during OnLoad should fail" {
     # Start server without enabling keymeta runtime registration debug flag

@@ -1,6 +1,9 @@
 start_server {
     tags {"stream"}
 } {
+    # Also cover the INFO Streams bookkeeping: every consumer-group command.
+    arm_stream_stats_assert
+
     test {XGROUP CREATE: creation and duplicate group name detection} {
         r DEL mystream
         r XADD mystream * foo bar
@@ -1346,6 +1349,44 @@ start_server {
     }
 
     start_server {tags {"stream needs:debug"} overrides {appendonly yes aof-use-rdb-preamble no appendfsync always}} {
+        foreach unowned {0 1} {
+            foreach mixed {0 1} {
+                test "XREADGROUP CLAIM cleanup survives AOF replay (unowned=$unowned, mixed=$mixed)" {
+                    r DEL mystream
+                    foreach id {1-0 2-0 3-0} {r XADD mystream $id f v}
+                    r XGROUP CREATE mystream mygroup 0
+                    r XREADGROUP GROUP mygroup Alice STREAMS mystream >
+                    if {$unowned} {r XNACK mystream mygroup SILENT IDS 3 1-0 2-0 3-0}
+                    if {$mixed} {
+                        # Exercise cleanup in both the precheck and the claim loop.
+                        r XDEL mystream 1-0 3-0
+                        set count 3
+                        set remaining {1}
+                    } else {
+                        # Cleanup-only reads must create Bob even when capped.
+                        r XDEL mystream 1-0 2-0 3-0
+                        set count 1
+                        set remaining {2 1 0}
+                    }
+                    foreach pending $remaining {
+                        r XREADGROUP GROUP mygroup Bob CLAIM 0 COUNT $count STREAMS mystream >
+                        set expected [r XPENDING mystream mygroup]
+                        assert_equal [lindex $expected 0] $pending
+                        if {$mixed} {assert_equal $expected {1 2-0 2-0 {{Bob 1}}}}
+                        r DEBUG LOADAOF
+                        assert_equal [r XPENDING mystream mygroup] $expected
+                        set names {}
+                        foreach consumer [r XINFO CONSUMERS mystream mygroup] {
+                            lappend names [dict get $consumer name]
+                            if {$pending == 0} {assert_equal [dict get $consumer pending] 0}
+                        }
+                        assert_equal [lsort $names] {Alice Bob}
+                        if {$mixed} {assert_equal [r XPENDING mystream mygroup - + 10 Alice] {}}
+                    }
+                }
+            }
+        }
+
         test {XREADGROUP with NOACK creates consumer} {
             r del mystream
             r XGROUP CREATE mystream mygroup $ MKSTREAM
@@ -1390,6 +1431,29 @@ start_server {
             # to read any entries or not
             assert_equal $n_consumers 3
             $rd close
+        }
+
+        test {XCLAIM and XAUTOCLAIM that claim no entry create the consumer in AOF} {
+            r del mystream
+            r XADD mystream 1-0 f v
+            r XADD mystream 2-0 f v
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup Alice STREAMS mystream ">"
+
+            # No entry is idle for that long, so nothing is claimed.
+            assert_equal {} [r XCLAIM mystream mygroup Bob 3600000 1-0]
+            assert_equal {0-0 {} {}} [r XAUTOCLAIM mystream mygroup Charlie 3600000 0]
+
+            # The entries were deleted, so they are only dropped from the PEL.
+            r XDEL mystream 1-0 2-0
+            assert_equal {} [r XCLAIM mystream mygroup Dave 0 1-0]
+            assert_equal {0-0 {} 2-0} [r XAUTOCLAIM mystream mygroup Eve 0 0]
+            set grpinfo [r xinfo groups mystream]
+
+            r debug loadaof
+            assert_equal $grpinfo [r xinfo groups mystream]
+            set names [lmap c [r xinfo consumers mystream mygroup] {dict get $c name}]
+            assert_equal {Alice Bob Charlie Dave Eve} [lsort $names]
         }
     }
 
@@ -1636,6 +1700,103 @@ start_server {
         assert_equal [dict get $consumer seen-time] [dict get $consumer active-time]
     }
 
+    # The payloads below were DUMPed after:
+    # XADD mystream 1-0 f v
+    # XGROUP CREATE mystream mygroup 0
+    # XREADGROUP GROUP mygroup Alice STREAMS mystream >
+    # Then the times named above each one were changed and the checksum
+    # recomputed. -9223372036854775808 is LLONG_MIN, 4102444800000 is
+    # 2100-01-01 (as after the clock went back).
+    # Delivery time of 1-0: -9223372036854775808.
+    set delivery_past_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x01\x05\x41\x6C\x69\x63\x65\x64\x5A\x37\x08\xA2\x01\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\xE8\x05\xCE\x19\x44\xDF\x8C\xEE"
+    # Delivery time of 1-0: 4102444800000.
+    set delivery_future_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x64\x5A\x37\x08\xA2\x01\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\xE5\x5A\x95\x2B\xB2\xF1\x12\x65"
+    # Seen-time of Alice: -9223372036854775808.
+    set seen_past_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x00\x00\x00\x00\x00\x00\x00\x80\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\x39\x47\x9A\x97\x94\x82\xB7\x8D"
+    # Active-time of Alice: -9223372036854775808.
+    set active_past_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x64\x5A\x37\x08\xA2\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\x0A\x8C\x3B\x0E\x4D\xBB\xC6\xF5"
+    # Seen-time and active-time of Alice: 4102444800000.
+    set consumer_future_payload "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x64\x5A\x37\x08\xA2\x01\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\xBD\x05\x85\x2D\xA3\x52\x3B\x92"
+
+    test {XPENDING, XCLAIM, XAUTOCLAIM and XREADGROUP CLAIM with a delivery time in the future} {
+        # The entry is not idle, so no command can claim it.
+        r DEL mystream
+        r RESTORE mystream 0 $delivery_future_payload
+        assert_equal {{1-0 Alice 0 1}} [r XPENDING mystream mygroup - + 10]
+        assert_equal {} [r XPENDING mystream mygroup IDLE 1 - + 10]
+        assert_equal {} [r XCLAIM mystream mygroup Bob 1 1-0 JUSTID]
+        assert_equal {0-0 {} {}} [r XAUTOCLAIM mystream mygroup Bob 1 0-0 JUSTID]
+        assert_equal {} [r XREADGROUP GROUP mygroup Bob CLAIM 1 STREAMS mystream >]
+        assert_equal {{1-0 Alice 0 1}} [r XPENDING mystream mygroup - + 10]
+    }
+
+    test {XINFO CONSUMERS with seen-time and active-time in the future} {
+        # inactive must not go negative, where -1 means the consumer was never active.
+        r DEL mystream
+        r RESTORE mystream 0 $consumer_future_payload
+        set consumer [lindex [r XINFO CONSUMERS mystream mygroup] 0]
+        assert_equal 0 [dict get $consumer idle]
+        assert_equal 0 [dict get $consumer inactive]
+    }
+
+    test {RESTORE rejects negative stream times} {
+        r DEL mystream
+        assert_error "*Bad data format*" {r RESTORE mystream 0 $delivery_past_payload}
+        assert_error "*Bad data format*" {r RESTORE mystream 0 $seen_past_payload}
+        assert_error "*Bad data format*" {r RESTORE mystream 0 $active_past_payload}
+        assert_equal 0 [r EXISTS mystream]
+
+        # Times in the future are valid, the clock can go back.
+        r RESTORE mystream 0 $delivery_future_payload
+        r DEL mystream
+        r RESTORE mystream 0 $consumer_future_payload
+    }
+
+    test {XCLAIM with IDLE -9223372036854775808 sets the delivery time to now} {
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XGROUP CREATE mystream mygroup 0
+        r XREADGROUP GROUP mygroup Alice STREAMS mystream >
+        assert_equal {1-0} [r XCLAIM mystream mygroup Bob 0 1-0 IDLE -9223372036854775808 JUSTID]
+        assert_range [lindex [r XPENDING mystream mygroup - + 10] 0 2] 0 1000
+    }
+
+    # The payload below was DUMPed from an 8.6 instance (RDB version 13), so
+    # that the test also runs on older branches, after:
+    # XADD mystream 1-0 f v
+    # XGROUP CREATE mystream mygroup 0
+    # XREADGROUP GROUP mygroup Alice STREAMS mystream >
+    # Then the delivery time of 1-0 was changed to 4102444800000 (2100-01-01,
+    # as after the clock went back) and the checksum recomputed.
+    set delivery_future_v13_payload "\x1A\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x01\x00\x01\x00\x00\x00\x01\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xD8\xC3\x2C\xBB\x03\x00\x00\x01\x01\x05\x41\x6C\x69\x63\x65\x24\xF6\xC9\x1B\xA2\x01\x00\x00\x24\xF6\xC9\x1B\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x40\x64\x40\x64\x00\x00\x00\x0D\x00\xEF\xE6\x23\x5B\x0D\xFC\xCC\x99"
+
+    test {XREADGROUP CLAIM 0 claims each entry once when a future-dated entry is last} {
+        # XCLAIM ... TIME sorts 2-0 and 3-0 in front of the future-dated 1-0.
+        # A claimed entry gets the current time, which also sorts in front of
+        # 1-0. With COUNT, a walk that revisits entries fails instead of hanging.
+        r DEL mystream
+        r RESTORE mystream 0 $delivery_future_v13_payload
+        r XADD mystream 2-0 f v
+        r XADD mystream 3-0 f v
+        r XREADGROUP GROUP mygroup Alice STREAMS mystream >
+        set past [expr {[clock milliseconds] - 10000}]
+        assert_equal {2-0 3-0} [r XCLAIM mystream mygroup Alice 0 2-0 3-0 TIME $past JUSTID]
+
+        set ids {}
+        foreach entry [lindex [r XREADGROUP GROUP mygroup Bob COUNT 10 CLAIM 0 STREAMS mystream >] 0 1] {
+            lappend ids [lindex $entry 0]
+        }
+        assert_equal {2-0 3-0 1-0} $ids
+
+        # The claimed entries are back in the time list, in the order claimed.
+        after 2
+        set ids {}
+        foreach entry [lindex [r XREADGROUP GROUP mygroup Carol COUNT 10 CLAIM 1 STREAMS mystream >] 0 1] {
+            lappend ids [lindex $entry 0]
+        }
+        assert_equal {2-0 3-0 1-0} $ids
+    }
+
     start_server {tags {"external:skip"}} {
         set master [srv -1 client]
         set master_host [srv -1 host]
@@ -1722,6 +1883,50 @@ start_server {
                     assert_equal [$master XCLAIM x grp Bob 0 1-0 2-0 3-0 4-0] {{1-0 {f v}} {3-0 {f v}}}
                     wait_for_ofs_sync $master $replica
                     assert_equal [llength [$replica XPENDING x grp - + 10 Alice]] 1
+                }
+            }
+        }
+
+        foreach unowned {0 1} {
+            foreach mixed {0 1} {
+                test "XREADGROUP CLAIM propagates cleanup (unowned=$unowned, mixed=$mixed)" {
+                    $replica replicaof $master_host $master_port
+                    wait_for_condition 50 100 {[s 0 master_link_status] eq {up}} else {
+                        fail "Replication not started."
+                    }
+                    $master DEL x
+                    foreach id {1-0 2-0 3-0} {$master XADD x $id f v}
+                    $master XGROUP CREATE x grp 0
+                    $master XREADGROUP GROUP grp Alice STREAMS x >
+                    if {$unowned} {$master XNACK x grp SILENT IDS 3 1-0 2-0 3-0}
+                    if {$mixed} {
+                        $master XDEL x 1-0 3-0
+                        set count 3
+                        set remaining {1}
+                    } else {
+                        $master XDEL x 1-0 2-0 3-0
+                        set count 1
+                        set remaining {2 1 0}
+                    }
+                    wait_for_ofs_sync $master $replica
+                    assert_equal [lindex [$replica XPENDING x grp] 0] 3
+                    foreach pending $remaining {
+                        $master XREADGROUP GROUP grp Bob CLAIM 0 COUNT $count STREAMS x >
+                        wait_for_ofs_sync $master $replica
+                        set expected [$master XPENDING x grp]
+                        assert_equal [lindex $expected 0] $pending
+                        if {$mixed} {assert_equal $expected {1 2-0 2-0 {{Bob 1}}}}
+                        foreach client [list $master $replica] {
+                            assert_equal [$client XPENDING x grp] $expected
+                            set names {}
+                            foreach consumer [$client XINFO CONSUMERS x grp] {
+                                lappend names [dict get $consumer name]
+                                if {$pending == 0} {assert_equal [dict get $consumer pending] 0}
+                            }
+                            assert_equal [lsort $names] {Alice Bob}
+                            if {$mixed} {assert_equal [$client XPENDING x grp - + 10 Alice] {}}
+                        }
+                    }
                 }
             }
         }
@@ -1879,6 +2084,27 @@ start_server {
             assert_equal {1 1} [r XACKDEL mystream group2 KEEPREF IDS 2 1-0 2-0]
             assert_equal {0 {} {} {}} [r XPENDING mystream group1]
             assert_equal {0 {} {} {}} [r XPENDING mystream group2]
+        }
+
+        test "XACKDEL with ACKED option replies 1 for acked entries that are no longer in the stream" {
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            r XADD mystream 2-0 f v
+            r XGROUP CREATE mystream group1 0
+            r XGROUP CREATE mystream group2 0
+            r XREADGROUP GROUP group1 consumer1 STREAMS mystream >
+            r XREADGROUP GROUP group2 consumer2 COUNT 1 STREAMS mystream >
+
+            # Acknowledging either deleted entry succeeds even when another
+            # group still has a pending reference.
+            assert_equal 2 [r XDEL mystream 1-0 2-0]
+            assert_equal {1 1} [r XACKDEL mystream group1 ACKED IDS 2 1-0 2-0]
+            assert_equal {0 {} {} {}} [r XPENDING mystream group1]
+            assert_equal {1 1-0 1-0 {{consumer2 1}}} [r XPENDING mystream group2]
+
+            assert_equal {1} [r XACKDEL mystream group2 ACKED IDS 1 1-0]
+            assert_equal {0 {} {} {}} [r XPENDING mystream group2]
+            assert_equal 0 [r XLEN mystream]
         }
 
         test "XGROUP CREATE with ENTRIESREAD larger than stream entries should cap the value" {
@@ -2051,6 +2277,101 @@ start_server {
                 if {[lsearch $replica_names "c3"] < 0} {
                     fail "Consumer 'c3' not found on replica (have: $replica_names)"
                 }
+            }
+        }
+    }
+
+    start_server {tags {"repl external:skip" "stream"}} {
+        # XCLAIM and XAUTOCLAIM create the consumer even when they claim no
+        # entry. The XCLAIM generated for a claimed entry implicitly creates
+        # the consumer on the replica, so explicit propagation is needed only
+        # when no entry is claimed, and only for a consumer that is new.
+        test "XCLAIM and XAUTOCLAIM propagate a new consumer that claims no entry" {
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            r XADD mystream 2-0 f v
+            r XGROUP CREATE mystream grp 0
+            r XREADGROUP GROUP grp c0 STREAMS mystream >
+
+            set repl [attach_to_replication_stream]
+
+            # New consumers that claim nothing since no entry is idle for
+            # that long, then the same consumers again.
+            assert_equal {} [r XCLAIM mystream grp c1 3600000 1-0]
+            assert_equal {} [r XCLAIM mystream grp c1 3600000 1-0]
+            assert_equal {0-0 {} {}} [r XAUTOCLAIM mystream grp c2 3600000 0]
+            assert_equal {0-0 {} {}} [r XAUTOCLAIM mystream grp c2 3600000 0]
+
+            # New consumers that claim an entry.
+            assert_equal {1-0} [r XCLAIM mystream grp c3 0 1-0 JUSTID]
+            assert_equal {2-0 1-0 {}} [r XAUTOCLAIM mystream grp c4 0 0 COUNT 1 JUSTID]
+
+            # New consumers that only drop a deleted entry from the PEL: the
+            # XCLAIM generated for it names the previous owner of the entry.
+            r XDEL mystream 1-0 2-0
+            assert_equal {} [r XCLAIM mystream grp c5 0 1-0]
+            assert_equal {0-0 {} 2-0} [r XAUTOCLAIM mystream grp c6 0 0]
+
+            assert_replication_stream $repl {
+                {select *}
+                {xgroup CREATECONSUMER mystream grp c1}
+                {xgroup CREATECONSUMER mystream grp c2}
+                {xclaim mystream grp c3 0 1-0 TIME * RETRYCOUNT 1 FORCE JUSTID LASTID 2-0}
+                {xclaim mystream grp c4 0 1-0 TIME * RETRYCOUNT 1 FORCE JUSTID LASTID 2-0}
+                {xdel mystream 1-0 2-0}
+                {multi}
+                {xclaim mystream grp c4 0 1-0 TIME * RETRYCOUNT 1 FORCE JUSTID LASTID 2-0}
+                {xgroup CREATECONSUMER mystream grp c5}
+                {exec}
+                {multi}
+                {xclaim mystream grp c0 0 2-0 TIME * RETRYCOUNT 1 FORCE JUSTID LASTID 2-0}
+                {xgroup CREATECONSUMER mystream grp c6}
+                {exec}
+            }
+            close_replication_stream $repl
+        }
+
+        # Same as above, as seen from a replica. Two cases are tested:
+        #   1. Nothing is pending, so nothing else is propagated.
+        #   2. The pending entries were deleted, so an XCLAIM that names
+        #      their previous owner is propagated.
+        test "XCLAIM and XAUTOCLAIM propagate new consumer to replica" {
+            set master [srv 0 client]
+            set master_host [srv 0 host]
+            set master_port [srv 0 port]
+
+            start_server {tags {"stream"}} {
+                set replica [srv 0 client]
+
+                $replica replicaof $master_host $master_port
+                wait_for_sync $replica
+
+                $master DEL mystream
+                $master XADD mystream 1-0 f v
+                $master XADD mystream 2-0 f v
+                $master XGROUP CREATE mystream grp 0
+
+                # Case 1: nothing is pending.
+                assert_equal {} [$master XCLAIM mystream grp c1 0 1-0]
+                assert_equal {0-0 {} {}} [$master XAUTOCLAIM mystream grp c2 0 0]
+
+                wait_for_ofs_sync $master $replica
+
+                set replica_consumers [$replica XINFO CONSUMERS mystream grp]
+                set replica_names [lmap c $replica_consumers {dict get $c name}]
+                assert_equal [lsort $replica_names] {c1 c2}
+
+                # Case 2: both entries are pending for c0, and deleted.
+                $master XREADGROUP GROUP grp c0 STREAMS mystream >
+                $master XDEL mystream 1-0 2-0
+                assert_equal {} [$master XCLAIM mystream grp c3 0 1-0]
+                assert_equal {0-0 {} 2-0} [$master XAUTOCLAIM mystream grp c4 0 0]
+
+                wait_for_ofs_sync $master $replica
+
+                set replica_consumers [$replica XINFO CONSUMERS mystream grp]
+                set replica_names [lmap c $replica_consumers {dict get $c name}]
+                assert_equal [lsort $replica_names] {c0 c1 c2 c3 c4}
             }
         }
     }
@@ -3041,11 +3362,11 @@ start_server {
             r XREADGROUP GROUP group1 consumer1 STREAMS mystream >
             
             set rd [redis_deferring_client]
-            $rd XREADGROUP GROUP group1 consumer2 BLOCK 5000 CLAIM 1000 STREAMS mystream >
+            $rd XREADGROUP GROUP group1 consumer2 BLOCK 20000 CLAIM 10000 STREAMS mystream >
             
             wait_for_blocked_client
             
-            after 100  # Before min-idle-time
+            after 100 ;# Before min-idle-time
             r XADD mystream 2-0 f v2
             
             set result [$rd read]
@@ -3053,6 +3374,7 @@ start_server {
             # Unblock with new message immediately, not wait for CLAIM threshold
             lassign [lindex $result 0] stream_name messages
             assert_equal [llength $messages] 1
+            assert_equal [lindex $messages 0 0] 2-0
             
             $rd close
         }
@@ -3231,6 +3553,96 @@ start_server {
             # Pending list still references trimmed messages but they don't exist. We can't return them.
             set claim_result [r XREADGROUP GROUP group1 consumer2 CLAIM 50 STREAMS mystream >]
             assert_equal [llength $claim_result] 0
+            assert_equal [r XPENDING mystream group1] {0 {} {} {}}
+            foreach consumer [r XINFO CONSUMERS mystream group1] {
+                assert_equal [dict get $consumer pending] 0
+            }
+        }
+
+        foreach unowned {0 1} {
+            foreach prefix {0 1 5} {
+                test "XREADGROUP CLAIM shares cleanup budget between PEL walks (prefix=$prefix, unowned=$unowned)" {
+                    r DEL mystream
+                    set deleted {}
+                    for {set i 1} {$i <= 8} {incr i} {
+                        r XADD mystream $i-0 f v
+                        if {$i != $prefix + 1 && $i != $prefix + 2} {
+                            lappend deleted $i-0
+                        }
+                    }
+                    r XGROUP CREATE mystream group1 0
+                    r XREADGROUP GROUP group1 consumer1 STREAMS mystream >
+                    if {$unowned} {r XNACK mystream group1 SILENT IDS 8 1-0 2-0 3-0 4-0 5-0 6-0 7-0 8-0}
+                    r XDEL mystream {*}$deleted
+
+                    # Cleanup does not consume the delivery count or hide live entries
+                    # beyond the budget, including when BLOCK is requested.
+                    set result [r XREADGROUP GROUP group1 consumer2 CLAIM 0 COUNT 3 BLOCK 1 STREAMS mystream >]
+                    assert_equal [llength [lindex $result 0 1]] 2
+                    assert_equal [lindex $result 0 1 0 0] [expr {$prefix + 1}]-0
+                    assert_equal [lindex $result 0 1 1 0] [expr {$prefix + 2}]-0
+                    assert_equal [lindex [r XPENDING mystream group1] 0] 5
+
+                    # A subsequent read makes progress on the remaining tombstones.
+                    r XREADGROUP GROUP group1 consumer2 CLAIM 0 COUNT 3 STREAMS mystream >
+                    assert_equal [lindex [r XPENDING mystream group1] 0] 2
+                    assert_equal [r XPENDING mystream group1 - + 10 consumer1] {}
+                    # The time list must remain usable after removing the survivors.
+                    assert_equal [r XACK mystream group1 [expr {$prefix + 1}]-0 [expr {$prefix + 2}]-0] 2
+                    assert_equal [r XREADGROUP GROUP group1 consumer2 CLAIM 0 STREAMS mystream >] {}
+                }
+            }
+        }
+
+        foreach count_args {{} {COUNT 1000}} {
+            test "XREADGROUP CLAIM has a finite cleanup cap (options=$count_args)" {
+                r DEL mystream
+                for {set i 1} {$i <= 120} {incr i} {r XADD mystream $i-0 f v}
+                r XGROUP CREATE mystream group1 0
+                r XREADGROUP GROUP group1 consumer1 STREAMS mystream >
+                r XTRIM mystream MAXLEN 0
+                assert_equal [r XREADGROUP GROUP group1 consumer2 CLAIM 0 {*}$count_args STREAMS mystream >] {}
+                assert_equal [lindex [r XPENDING mystream group1] 0] 20
+                r XREADGROUP GROUP group1 consumer2 CLAIM 0 {*}$count_args STREAMS mystream >
+                assert_equal [lindex [r XPENDING mystream group1] 0] 0
+            }
+        }
+
+        test "XREADGROUP CLAIM shares cleanup budget across streams" {
+            foreach key {cleanup{t}1 cleanup{t}2} {
+                r DEL $key
+                foreach id {1-0 2-0 3-0} {r XADD $key $id f v}
+                r XGROUP CREATE $key group1 0
+                r XREADGROUP GROUP group1 consumer1 STREAMS $key >
+                r XTRIM $key MAXLEN 0
+            }
+            r XREADGROUP GROUP group1 consumer2 CLAIM 0 COUNT 2 STREAMS cleanup{t}1 cleanup{t}2 > >
+            assert_equal [lindex [r XPENDING cleanup{t}1 group1] 0] 1
+            assert_equal [lindex [r XPENDING cleanup{t}2 group1] 0] 3
+            r DEL cleanup{t}1 cleanup{t}2
+        }
+
+        test "XREADGROUP CLAIM cleanup preserves history and blocking behavior" {
+            foreach entries {1 3} {
+                r DEL mystream
+                for {set i 1} {$i <= $entries} {incr i} {r XADD mystream $i-0 f v}
+                r XGROUP CREATE mystream group1 0
+                r XREADGROUP GROUP group1 consumer1 STREAMS mystream >
+                r XTRIM mystream MAXLEN 0
+                # History reads must not clean dangling references.
+                r XREADGROUP GROUP group1 consumer1 CLAIM 0 STREAMS mystream 0
+                assert_equal [lindex [r XPENDING mystream group1] 0] $entries
+
+                set rd [redis_deferring_client]
+                $rd XREADGROUP GROUP group1 consumer2 CLAIM 60000 COUNT 1 BLOCK 0 STREAMS mystream >
+                wait_for_blocked_clients_count 1
+                assert_equal [lindex [r XPENDING mystream group1] 0] [expr {$entries - 1}]
+                if {$entries == 1} {assert_equal [r XPENDING mystream group1] {0 {} {} {}}}
+                # New data wakes the client whether cleanup emptied the PEL or not.
+                r XADD mystream 4-0 f v
+                assert_equal [lindex [$rd read] 0 1 0 0] 4-0
+                $rd close
+            }
         }
 
         test "XREADGROUP CLAIM state persists across RDB save/load" {
@@ -4145,9 +4557,9 @@ start_server {
         r XGROUP CREATE mystream grp 0
         r XREADGROUP GROUP grp c1 STREAMS mystream >
 
-        # c2 blocks waiting for claimable entries with min-idle 1000ms
+        # c2 blocks waiting for claimable entries with min-idle 10000ms
         set rd [redis_deferring_client]
-        $rd XREADGROUP GROUP grp c2 BLOCK 5000 CLAIM 1000 STREAMS mystream >
+        $rd XREADGROUP GROUP grp c2 BLOCK 20000 CLAIM 10000 STREAMS mystream >
         wait_for_blocked_client
 
         # XNACK makes entries immediately claimable, waking c2

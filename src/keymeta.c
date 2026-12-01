@@ -447,6 +447,7 @@ int rdbLoadKeyMetadata(rio *rdb, int dbid, int numClasses, kvSpec *spec) {
         return -1;
     }
 
+    uint32_t seen = 0; /* Classes whose rdb_load was already called */
     for (int i = 0; i < numClasses; i++) {
         /* Read 32-bit encoded class spec */
         uint32_t encClassSpec;
@@ -480,6 +481,16 @@ int rdbLoadKeyMetadata(rio *rdb, int dbid, int numClasses, kvSpec *spec) {
             if (rc == -1) goto error;
             continue;
         }
+
+        /* Reject a class that appears more than once, whatever its rdb_load
+         * returned for the earlier record. Otherwise numMeta could exceed the
+         * number of bits in metabits, and the metadata copied into the kvobj
+         * would overflow its metadata prefix. */
+        if (seen & (1 << classId)) {
+            serverLog(LL_WARNING, "Duplicate key metadata class '%s'", name);
+            goto error;
+        }
+        seen |= 1 << classId;
 
         RedisModuleIO io;
         /* We don't have the key yet, so pass NULL for now */
@@ -788,34 +799,21 @@ int keyMetaClassRelease(KeyMetaClassId id) {
     return 1;
 }
 
-/* Set a module metadata value on an opened key. Returns the new kvobj pointer (may be reallocated).
- * Returns NULL on failure. The caller must update any references to the old kv pointer. */
-kvobj *keyMetaSetMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id, uint64_t metadata) {
-    serverAssert(id >= KEY_META_ID_MODULE_FIRST && id <= KEY_META_ID_MODULE_LAST);
-
-    /* Class must be active */
-    if (keyMetaClass[id].state != CLASS_STATE_INUSE)
-        return NULL;
-
-    /* If metadata already attached, just update it in place. */
-    if (kv->metabits & (1u << id)) {
-        *kvobjMetaRef(kv, id) = metadata;
-        return kv;
-    }
-
-    /* We need to grow kv to add a new 8-byte metadata slot. This may reallocate
-     * the object, so we must carefully preserve and restore:
-     * - The key's expires dictionary entry (if TTL is set)
-     * - The global Hash Field Expires (HFE) registration for hash objects
-     * - All existing metadata values (including expire value)
-     */
-
+/* Reallocate kv with the given metabits (to add or drop a metadata slot) and
+ * re-link it in the keyspace. Returns the new kvobj pointer. This may reallocate
+ * the object, so we must carefully preserve and restore:
+ * - The key's expires dictionary entry (if TTL is set)
+ * - The global subexpires (HFE/SME) registration for hash/set objects
+ * - All existing metadata values (including expire value)
+ */
+static kvobj *keyMetaReallocKv(redisDb *db, kvobj *kv, uint32_t metabits) {
     sds key = kvobjGetKey(kv);
     int slot = getKeySlot(key);
 
-    /* Preserve HFE registration for hash objects (embedded in object memory). */
+    /* Preserve the subexpires registration of hash and set objects that have
+     * member expirations (the ExpireMeta is embedded in object memory). */
     uint64_t subexpiry = EB_EXPIRE_TIME_INVALID;
-    if (kv->type == OBJ_HASH)
+    if (typeMaySubexpire(kv->type))
         subexpiry = estoreRemove(db->subexpires, slot, kv);
 
     /* Preserve existing expire value (and whether an expires entry exists). */
@@ -832,30 +830,75 @@ kvobj *keyMetaSetMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id, uint64_t me
         serverAssert(exLink != NULL);
     }
 
-    /* Reallocate kv with the new metadata bit enabled. kvobjSet may return a new 
-     * ptr. Takes care to transition existing metadata as needed. */
+    /* Reallocate kv with the new metabits. kvobjSet may return a new ptr. Takes
+     * care to transition existing metadata as needed. */
     size_t oldsize = 0;
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(kv);
-    kv = kvobjSet(key, kv, kv->metabits | (1u << id));
+    kv = kvobjSet(key, kv, metabits);
     kvstoreDictSetAtLink(db->keys, slot, kv, &keyLink, 0);
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(db, slot, kv, oldsize, kvobjAllocSize(kv));
 
-    /* Set new metadata */
-    *kvobjMetaRef(kv, id) = metadata;
-    
     /* If there was an expires entry (expire != -1), update its kv pointer. */
     if (exLink) {
         ((uint64_t *)kv)[-1] = old_expire_val; /* expiry must be first meta */
         kvstoreDictSetAtLink(db->expires, slot, kv, &exLink, 0);
     }
 
-    /* Re-register in HFE if needed. */
+    /* Re-register in subexpires if needed. */
     if (subexpiry != EB_EXPIRE_TIME_INVALID)
         estoreAdd(db->subexpires, slot, kv, subexpiry);
 
     return kv;
+}
+
+/* Set a module metadata value on an opened key. Returns the new kvobj pointer (may be reallocated).
+ * Returns NULL on failure. The caller must update any references to the old kv pointer. */
+kvobj *keyMetaSetMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id, uint64_t metadata) {
+    serverAssert(id >= KEY_META_ID_MODULE_FIRST && id <= KEY_META_ID_MODULE_LAST);
+
+    /* Class must be active */
+    if (keyMetaClass[id].state != CLASS_STATE_INUSE)
+        return NULL;
+
+    /* If metadata already attached, just update it in place. */
+    if (kv->metabits & (1u << id)) {
+        *kvobjMetaRef(kv, id) = metadata;
+        return kv;
+    }
+
+    /* We need to grow kv to add a new 8-byte metadata slot. */
+    kv = keyMetaReallocKv(db, kv, kv->metabits | (1u << id));
+
+    /* Set new metadata */
+    *kvobjMetaRef(kv, id) = metadata;
+
+    return kv;
+}
+
+/* Detach a module metadata class from an opened key and release its 8-byte slot.
+ * Returns the new kvobj pointer (may be reallocated), or NULL on failure. If the
+ * class is not attached to the key, it is a no-op and kv is returned as is. The
+ * caller must update any references to the old kv pointer.
+ *
+ * The class 'free' callback is invoked on the removed value, unless it equals
+ * the class reset_value. */
+kvobj *keyMetaRemoveMetadata(redisDb *db, kvobj *kv, KeyMetaClassId id) {
+    serverAssert(id >= KEY_META_ID_MODULE_FIRST && id <= KEY_META_ID_MODULE_LAST);
+
+    /* Class must be active */
+    if (keyMetaClass[id].state != CLASS_STATE_INUSE)
+        return NULL;
+
+    /* Nothing to do if metadata not attached */
+    if (!(kv->metabits & (1u << id)))
+        return kv;
+
+    /* Shrink kv to drop the 8-byte metadata slot. The dropped value is left
+     * behind in the old kvobj (see keyMetaTransition) and released by
+     * keyMetaOnFree() once the old kvobj is freed. */
+    return keyMetaReallocKv(db, kv, kv->metabits & ~(1u << id));
 }
 
 /* Retrieve a module metadata value from an opened key. Returns 1 on success, 0 otherwise. */

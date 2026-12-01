@@ -42,7 +42,7 @@ int streamParseStrictIDOrReply(client *c, robj *o, streamID *id, uint64_t missin
 int streamParseIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq);
 
 int streamEntryIsReferenced(stream *s, streamID *id);
-int streamCleanupEntryCGroupRefs(stream *s, streamID *id);
+int streamCleanupEntryCGroupRefs(redisDb *db, stream *s, streamID *id);
 void streamUpdateCGroupLastId(stream *s, streamCG *cg, streamID *id);
 void trackStreamClaimTimeouts(client *c, robj **keys, int numkeys, uint64_t expire_time);
 
@@ -52,6 +52,7 @@ static void streamClearIdmpEntries(stream *s);
 static void idmpInsertEntry(stream *s, idmpProducer *producer, idmpEntry *entry, const streamID *id);
 static int idmpLookupAndReply(stream *s, idmpProducer *producer, idmpEntry *entry, client *c);
 static int idmpLookup(idmpProducer *producer, idmpEntry *entry, streamID *id);
+static idmpProducer *idmpFindProducer(stream *s, const char *pid, size_t pid_len);
 static idmpProducer *idmpGetOrCreateProducer(stream *s, const char *pid, size_t pid_len);
 static int createIdempotencyHash(robj **argv, int64_t numfields, XXH128_hash_t *out_hash);
 static void idmpEvictOldestEntry(stream *s, idmpProducer *producer);
@@ -59,7 +60,12 @@ static void idmpEvictOldestEntry(stream *s, idmpProducer *producer);
 /* Forward declarations for PEL time list functions */
 static void pelListInsertAfter(streamCG *cg, streamNACK *after, streamNACK *nack);
 static void pelListInsertAtTail(streamCG *cg, streamNACK *nack);
+static void pelListInsertChainSorted(streamCG *cg, streamNACK *first, streamNACK *last);
 static void pelListUpdate(streamCG *cg, streamNACK *nack, mstime_t new_delivery_time);
+
+/* Forward declarations for the INFO Streams samplers */
+static int64_t streamCGroupSample(streamCG *cg, streamDistribMetric metric);
+static int64_t streamStreamSample(stream *s, streamDistribMetric metric);
 
 /* -----------------------------------------------------------------------
  * Low level stream encoding: a radix tree of listpacks.
@@ -89,6 +95,8 @@ stream *streamNew(void) {
     s->idmp_producers = NULL; /* Created on demand to save memory when not used. */
     s->iids_added = 0;
     s->iids_duplicates = 0;
+    s->distrib_epoch = STREAM_DISTRIB_NEVER_COUNTED;
+    s->distrib_counted = 0;
     return s;
 }
 
@@ -121,6 +129,179 @@ void freeStream(stream *s) {
 unsigned long streamLength(const robj *subject) {
     stream *s = subject->ptr;
     return s->length;
+}
+
+/* ----------------------------------------------------------------------------
+ * INFO Streams statistics
+ *
+ * Per-db base-2 histograms of consumer groups per stream, pending entries per
+ * group and consumers per group, reported by the INFO Streams section while
+ * the stream-stats directive is on. They are maintained incrementally: the
+ * commands, module APIs and key lifecycle paths that change one of these
+ * properties move the object's sample to its new bin, so nothing is scanned.
+ * Enabling at runtime does not rescan either: existing streams and groups are
+ * entered when a group write command next touches them, so the rows
+ * under-count until then and never over-count; streamUpdateStat() explains
+ * how that is kept safe. Only properties stored on the stream or group itself
+ * are tracked, so a write updates one object.
+ * -------------------------------------------------------------------------- */
+
+/* The INFO field name of each metric, indexed by streamDistribMetric, so a
+ * metric is spelled out in exactly one place and the INFO section and the
+ * debug assertion cannot drift apart. */
+const char *const streamDistribMetricNames[STREAM_DISTRIB_MAX] = {
+    [STREAM_DISTRIB_STREAMS_CGROUPS] = "stream_distrib_streams_cgroups",
+    [STREAM_DISTRIB_CGROUPS_PEL] = "stream_distrib_cgroups_pel",
+    [STREAM_DISTRIB_CGROUPS_CONSUMERS] = "stream_distrib_cgroups_consumers",
+};
+static_assert(STREAM_DISTRIB_MAX <= 8, "distrib_counted holds one bit per metric");
+
+/* A consumer group's INFO Streams stamp, kept in the metadata of its PEL rax
+ * so that streamCG stays one cache line. */
+typedef struct {
+    uint32_t epoch;   /* Generation the bits refer to. */
+    uint8_t counted;  /* Bit per metric with a sample in its row. */
+} streamDistribStamp;
+
+/* Zero the stream histograms in 'meta' and start a new generation: every
+ * stream and group stamped with the old one is uncounted again, and a slot-trim
+ * delta captured against it is discarded on completion. Generations come from
+ * one server-wide counter, so a stamp carried into another db by MOVE while
+ * stats were off cannot match there; the counter skips 0, the value of fresh
+ * metadata, and the never-counted sentinel. */
+void streamStatsResetMeta(kvstoreMetadata *meta) {
+    if (++server.stream_stats_generation == STREAM_DISTRIB_NEVER_COUNTED)
+        server.stream_stats_generation = 1;
+    meta->stream_stats_epoch = server.stream_stats_generation;
+    memset(meta->stream_hist, 0, sizeof(meta->stream_hist));
+}
+
+/* Map a stream property value to its histogram bin like the keysizes
+ * histogram: 0 -> bin 0, otherwise floor(log2(value)) + 1. A negative value
+ * means "no sample" and maps to -1, which callers skip. */
+static int streamDistribBin(int64_t value) {
+    if (value < 0) return -1;
+    int bin = (value == 0) ? 0 : log2ceil((size_t) value) + 1;
+    debugServerAssert(bin < MAX_KEYSIZES_BINS);
+    return bin;
+}
+
+/* Move one object's sample for 'metric' from the bin of 'old_val' to the bin
+ * of 'new_val'; -1 on either side means no sample. 'epoch' and 'counted' are
+ * the object's stamp: the generation its bits refer to and one bit per metric
+ * saying whether that row holds its sample. Streams and groups carry the same
+ * two fields, so one function serves both. When the row holds the sample this
+ * is an exact move; otherwise old_val is not ours to remove and only the new
+ * value is entered, which is what makes lazy registration safe. */
+static void streamUpdateStat(redisDb *db, uint32_t *epoch, uint8_t *counted,
+                             streamDistribMetric metric, int64_t old_val, int64_t new_val)
+{
+    if (!server.stream_stats) {
+        /* The rows fall behind: enabling must start over. Check before storing
+         * so the steady state is a read of an already-set flag, not a store to
+         * the (hot, shared) cache line this flag lives on. */
+        if (!server.stream_stats_needs_reset)
+            server.stream_stats_needs_reset = 1;
+        return;
+    }
+    kvstoreMetadata *meta = kvstoreGetMetadata(db->keys);
+    if (*epoch != meta->stream_stats_epoch) {  /* new generation: no row holds this object */
+        *epoch = meta->stream_stats_epoch;
+        *counted = 0;
+    }
+
+    uint8_t bit = 1u << metric;
+    int old_bin = streamDistribBin(old_val);
+    int new_bin = streamDistribBin(new_val);
+    if ((*counted & bit) && old_bin == new_bin) return; /* sample didn't move */
+
+    int64_t *hist = meta->stream_hist[metric];
+    if (*counted & bit) {                      /* this row holds the sample: exact move */
+        debugServerAssert(old_bin >= 0 && hist[old_bin] > 0);
+        if (old_bin >= 0 && hist[old_bin] > 0) hist[old_bin]--;
+        if (new_bin < 0) {                     /* the sample leaves this row */
+            *counted &= ~bit;
+            return;
+        }
+        hist[new_bin]++;
+        return;
+    }
+    /* Not in this row: old_val is not ours. Enter the current value, if any. */
+    if (new_bin < 0) return;
+    hist[new_bin]++;
+    *counted |= bit;
+}
+
+/* The four entry points of the hooks. Each names the object and the metric
+ * and takes the sample from that metric's sampler, so a hook cannot pair a
+ * metric with the wrong value. Always inlined: otherwise GCC outlines them
+ * and the stream_stats gate moves out of the caller into a call. */
+static inline __attribute__((always_inline))
+void streamUpdateCGStat(redisDb *db, streamCG *cg, streamDistribMetric metric, int64_t old) {
+    streamDistribStamp *st = (streamDistribStamp *) cg->pel->metadata;
+    streamUpdateStat(db, &st->epoch, &st->counted, metric, old, streamCGroupSample(cg, metric));
+}
+
+static inline __attribute__((always_inline))
+void streamRemoveCGStat(redisDb *db, streamCG *cg, streamDistribMetric metric) {
+    streamDistribStamp *st = (streamDistribStamp *) cg->pel->metadata;
+    streamUpdateStat(db, &st->epoch, &st->counted, metric, streamCGroupSample(cg, metric), -1);
+}
+
+static inline __attribute__((always_inline))
+void streamUpdateStreamStat(redisDb *db, stream *s, streamDistribMetric metric, int64_t old) {
+    streamUpdateStat(db, &s->distrib_epoch, &s->distrib_counted, metric, old, streamStreamSample(s, metric));
+}
+
+static inline __attribute__((always_inline))
+void streamRemoveStreamStat(redisDb *db, stream *s, streamDistribMetric metric) {
+    streamUpdateStat(db, &s->distrib_epoch, &s->distrib_counted, metric, streamStreamSample(s, metric), -1);
+}
+
+/* After a lazy enable, re-enter the two samples whose own hooks fire rarely:
+ * the stream's group count and the group's consumer count. An equal-value
+ * update is a no-op when the row holds the sample and enters it otherwise.
+ * Called by every group command, after its own updates for that group. */
+static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
+    if (!server.stream_stats) return;
+    streamUpdateStreamStat(db, s, STREAM_DISTRIB_STREAMS_CGROUPS,
+                           streamStreamSample(s, STREAM_DISTRIB_STREAMS_CGROUPS));
+    streamUpdateCGStat(db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS,
+                       streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_CONSUMERS));
+}
+
+/* Add (adding=1) or remove (adding=0) every histogram sample stream 's'
+ * holds: its own for each per-stream metric and one per group for each
+ * per-group metric. Used where a whole stream appears or vanishes at once:
+ * the key lifecycle hooks and streamStatsRebuild(). */
+static void streamUpdateStreamSamples(redisDb *db, stream *s, int adding) {
+    if (!server.stream_stats) {
+        /* A stream entering or leaving always moves samples, so the rows fall
+         * behind and enabling must start over. Check before storing so the
+         * steady state is a read of an already-set flag, not a store. */
+        if (!server.stream_stats_needs_reset)
+            server.stream_stats_needs_reset = 1;
+        return;
+    }
+    if (adding)
+        streamUpdateStreamStat(db, s, STREAM_DISTRIB_STREAMS_CGROUPS, -1);
+    else
+        streamRemoveStreamStat(db, s, STREAM_DISTRIB_STREAMS_CGROUPS);
+    if (!s->cgroups || !raxSize(s->cgroups)) return;
+    raxIterator ri;
+    raxStart(&ri, s->cgroups);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        streamCG *cg = ri.data;
+        if (adding) {
+            streamUpdateCGStat(db, cg, STREAM_DISTRIB_CGROUPS_PEL, -1);
+            streamUpdateCGStat(db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS, -1);
+        } else {
+            streamRemoveCGStat(db, cg, STREAM_DISTRIB_CGROUPS_PEL);
+            streamRemoveCGStat(db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS);
+        }
+    }
+    raxStop(&ri);
 }
 
 /* Set 'id' to be its successor stream ID.
@@ -847,14 +1028,22 @@ static void nackSetDeliveryCount(streamNACK *nack, int mode, long long retrycoun
  * Much like the 'approx', if 'limit' is smaller than the number of entries
  * that should be trimmed, there is a chance we will still have entries with
  * IDs < 'id' (or number of elements >= maxlen in case of MAXLEN).
+ *
+ * If 'max_deleted_id' is not NULL, it is set to the largest ID removed by this
+ * trim. When a whole node is dropped this is the node's last ID, which may be
+ * an entry already deleted before (a tombstone): that doesn't matter, since no
+ * live entry lies between it and the last one actually deleted. The value is
+ * valid only when the function returns a non-zero count.
  */
-int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
+int64_t streamTrim(redisDb *db, stream *s, streamAddTrimArgs *args, streamID *max_deleted_id) {
     size_t maxlen = args->maxlen;
     streamID *id = &args->minid;
     int approx = args->approx_trim;
     int64_t limit = args->limit;
     int trim_strategy = args->trim_strategy;
     int delete_strategy = args->delete_strategy;
+
+    if (max_deleted_id) *max_deleted_id = (streamID){0,0};
 
     if (trim_strategy == TRIM_STRATEGY_NONE)
         return 0;
@@ -879,13 +1068,13 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         int remove_node = 0; /* Final decision flag for node removal */
         int node_eligible_for_remove = 0; /* Whether node meets the basic criteria for removal */
         streamID master_id = {0};
+        streamID last_id = {0,0};
         /* Read the master ID from the radix tree key. */
         streamDecodeID(ri.key, &master_id);
         if (trim_strategy == TRIM_STRATEGY_MAXLEN) {
             node_eligible_for_remove = s->length - entries >= maxlen;
         } else {
             /* Read last ID. */
-            streamID last_id = {0,0};
             lpGetEdgeStreamID(lp, 0, &master_id, &last_id);
 
             /* We can remove the entire node id its last ID < 'id' */
@@ -899,6 +1088,11 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         }
 
         if (remove_node) {
+            if (max_deleted_id) {
+                if (trim_strategy == TRIM_STRATEGY_MAXLEN)
+                    lpGetEdgeStreamID(lp, 0, &master_id, &last_id);
+                *max_deleted_id = last_id;
+            }
             s->alloc_size -= lpBytes(lp);
             lpFree(lp);
             raxRemove(s->rax,ri.key,ri.key_len,NULL);
@@ -932,6 +1126,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         /* 'p' is now pointing to the first entry inside the listpack.
          * We have to run entry after entry, marking entries as deleted
          * if they are already not deleted. */
+        int stop = 0;
         while (p) {
             /* We keep a copy of p (which point to flags part) in order to
              * update it after (and if) we actually remove the entry */
@@ -950,7 +1145,6 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
             currid.ms = master_id.ms + ms_delta;
             currid.seq = master_id.seq + seq_delta;
 
-            int stop;
             if (trim_strategy == TRIM_STRATEGY_MAXLEN) {
                 stop = s->length <= maxlen;
             } else {
@@ -980,17 +1174,21 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
                     can_delete = (streamEntryIsReferenced(s, &currid) == 0);
                 } else if (delete_strategy == DELETE_STRATEGY_DELREF) {
                     /* Remove all consumer group references for this entry */
-                    streamCleanupEntryCGroupRefs(s, &currid);
+                    streamCleanupEntryCGroupRefs(db, s, &currid);
                 }
 
                 if (can_delete) {
-                    /* Mark the entry as deleted. */
-                    intptr_t delta = p ? (p - lp) : 0; /* p may be NULL if this was the last entry */
+                    /* lpReplaceInteger() may re-encode the flags element with
+                     * a different size and realloc the listpack, so we save
+                     * the distance of 'p' from the element following the flags
+                     * and restore it after the replacement. */
+                    intptr_t delta = p ? (p - lpNext(lp, pcopy)) : 0; /* p may be NULL if this was the last entry */
                     flags |= STREAM_ITEM_FLAG_DELETED;
                     lp = lpReplaceInteger(lp, &pcopy, flags);
+                    if (max_deleted_id) *max_deleted_id = currid;
                     deleted_from_lp++;
                     s->length--;
-                    if (p) p = lp + delta;
+                    if (p) p = lpNext(lp, pcopy) + delta;
                 }
             }
         }
@@ -1025,10 +1223,10 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         /* Update the node with the new pointer. */
         raxIteratorSetData(&ri,lp);
 
-        /* If the node is eligible for removal but we couldn't remove it due to delete strategy
-         * constraints (we need to check each entry individually), continue to the next node
-         * instead of stopping here. */
-        if (node_eligible_for_remove)
+        /* If we didn't reach the trim limit within this node (it was eligible for removal,
+         * or some entries were skipped because they are still referenced), continue to the
+         * next node instead of stopping here. */
+        if (!stop)
             continue;
 
         break; /* If we are here, there was enough to delete in the current
@@ -1048,7 +1246,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
 }
 
 /* Trims a stream by length. Returns the number of deleted items. */
-int64_t streamTrimByLength(stream *s, long long maxlen, int approx) {
+int64_t streamTrimByLength(redisDb *db, stream *s, long long maxlen, int approx) {
     streamAddTrimArgs args = {
         .trim_strategy = TRIM_STRATEGY_MAXLEN,
         .approx_trim = approx,
@@ -1056,11 +1254,11 @@ int64_t streamTrimByLength(stream *s, long long maxlen, int approx) {
         .maxlen = maxlen,
         .delete_strategy = DELETE_STRATEGY_KEEPREF
     };
-    return streamTrim(s, &args);
+    return streamTrim(db, s, &args, NULL);
 }
 
 /* Trims a stream by minimum ID. Returns the number of deleted items. */
-int64_t streamTrimByID(stream *s, streamID minid, int approx) {
+int64_t streamTrimByID(redisDb *db, stream *s, streamID minid, int approx) {
     streamAddTrimArgs args = {
         .trim_strategy = TRIM_STRATEGY_MINID,
         .approx_trim = approx,
@@ -1068,7 +1266,7 @@ int64_t streamTrimByID(stream *s, streamID minid, int approx) {
         .minid = minid,
         .delete_strategy = DELETE_STRATEGY_KEEPREF
     };
-    return streamTrim(s, &args);
+    return streamTrim(db, s, &args, NULL);
 }
 
 /* Parse the arguments of XADD/XTRIM.
@@ -1795,6 +1993,68 @@ void streamReplyWithCGLag(client *c, stream *s, streamCG *cg) {
     }
 }
 
+/* A group's sample under a per-group metric. Every enumerator is listed, with
+ * the per-stream ones falling through to the assert, so that -Wswitch flags a
+ * new metric that has no sampler case. */
+static int64_t streamCGroupSample(streamCG *cg, streamDistribMetric metric) {
+    switch (metric) {
+    case STREAM_DISTRIB_CGROUPS_PEL: return (int64_t) raxSize(cg->pel);
+    case STREAM_DISTRIB_CGROUPS_CONSUMERS: return (int64_t) raxSize(cg->consumers);
+    case STREAM_DISTRIB_STREAMS_CGROUPS: /* per-stream: streamStreamSample() */
+    case STREAM_DISTRIB_MAX: break;
+    }
+    serverAssert(0 && "not a per-group metric");
+}
+
+/* A stream's sample under a per-stream metric; cgroups is allocated lazily.
+ * Same switch shape as streamCGroupSample(). */
+static int64_t streamStreamSample(stream *s, streamDistribMetric metric) {
+    switch (metric) {
+    case STREAM_DISTRIB_STREAMS_CGROUPS: return s->cgroups ? (int64_t) raxSize(s->cgroups) : 0;
+    case STREAM_DISTRIB_CGROUPS_PEL:
+    case STREAM_DISTRIB_CGROUPS_CONSUMERS: /* per-group: streamCGroupSample() */
+    case STREAM_DISTRIB_MAX: break;
+    }
+    serverAssert(0 && "not a per-stream metric");
+}
+
+/* Count one sample into 'tally' if 'counted' says its row holds it, or
+ * unconditionally when 'all'. */
+static inline void streamTallySample(streamStatsHist tally, int all, uint8_t counted,
+                                     streamDistribMetric metric, int64_t sample) {
+    if (!all && !(counted & (1u << metric))) return;
+    int bin = streamDistribBin(sample);
+    if (bin >= 0) tally[metric][bin]++;
+}
+
+/* Bin every histogram sample stream 's' holds into 'tally': one per per-stream
+ * metric and one per group per per-group metric. The slot-trim delta
+ * (cluster_asm.c) and DEBUG STREAM-STATS-ASSERT both count through this, so
+ * they cannot disagree about which samples exist. It only reads the stream, so
+ * the BIO thread may call it; it does not consult server.stream_stats.
+ * 'only_epoch' limits the tally to samples stamped with that generation whose
+ * row bit is set; STREAM_DISTRIB_NEVER_COUNTED means every sample. */
+void streamTallyStreamSamples(stream *s, streamStatsHist tally, uint32_t only_epoch) {
+    int all = (only_epoch == STREAM_DISTRIB_NEVER_COUNTED);
+    if (all || s->distrib_epoch == only_epoch)
+        streamTallySample(tally, all, s->distrib_counted, STREAM_DISTRIB_STREAMS_CGROUPS,
+                          streamStreamSample(s, STREAM_DISTRIB_STREAMS_CGROUPS));
+    if (!s->cgroups || !raxSize(s->cgroups)) return;
+    raxIterator ri;
+    raxStart(&ri, s->cgroups);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        streamCG *cg = ri.data;
+        streamDistribStamp *st = (streamDistribStamp *) cg->pel->metadata;
+        if (!all && st->epoch != only_epoch) continue;
+        streamTallySample(tally, all, st->counted, STREAM_DISTRIB_CGROUPS_PEL,
+                          streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_PEL));
+        streamTallySample(tally, all, st->counted, STREAM_DISTRIB_CGROUPS_CONSUMERS,
+                          streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_CONSUMERS));
+    }
+    raxStop(&ri);
+}
+
 /* This function returns a value that is the ID's logical read counter, or its
  * distance (the number of entries) from the first entry ever to have been added
  * to the stream.
@@ -1890,9 +2150,8 @@ static inline void streamPropagateXCLAIMCopyFree(int dbid, robj *key, robj *grou
     alsoPropagate(dbid,argv,14,PROPAGATE_AOF|PROPAGATE_REPL);
 }
 
-/* Propagate an XACK command to AOF and replicas. Used when a PEL entry is
- * removed implicitly (e.g. entry no longer exists during XCLAIM/XAUTOCLAIM)
- * and the NACK has no consumer, so XCLAIM propagation is not applicable. */
+/* Propagate an XACK command to AOF and replicas for implicit PEL cleanup.
+ * Used by XREADGROUP CLAIM and for unowned entries in XCLAIM/XAUTOCLAIM. */
 static inline void streamPropagateXACK(int dbid, robj *key, robj *groupname, robj *id) {
     robj *argv[4];
     argv[0] = shared.xack;
@@ -1900,6 +2159,24 @@ static inline void streamPropagateXACK(int dbid, robj *key, robj *groupname, rob
     argv[2] = groupname;
     argv[3] = id;
     alsoPropagate(dbid,argv,4,PROPAGATE_AOF|PROPAGATE_REPL);
+}
+
+/* Remove a pending reference to a deleted stream entry. Propagate as XACK
+ * when spi is provided. The caller handles iteration, budgets and accounting. */
+static void streamCleanupDeletedPEL(stream *s, streamCG *group, streamNACK *nack,
+                                   int dbid, streamPropInfo *spi) {
+    unsigned char buf[sizeof(streamID)];
+    streamEncodeID(buf, &nack->id);
+    if (spi) {
+        robj *idarg = createObjectFromStreamID(&nack->id);
+        streamPropagateXACK(dbid,spi->keyname,spi->groupname,idarg);
+        decrRefCount(idarg);
+    }
+    pelListUnlink(group, nack);
+    raxRemove(group->pel,buf,sizeof(buf),NULL);
+    if (nack->consumer)
+        raxRemove(nack->consumer->pel,buf,sizeof(buf),NULL);
+    streamDestroyNACK(s, nack, buf);
 }
 
 /* As a result of an explicit XCLAIM or XREADGROUP command, new entries
@@ -1941,12 +2218,14 @@ void streamPropagateGroupID(client *c, robj *key, streamCG *group, robj *groupna
     decrRefCount(argv[6]);
 }
 
-/* Propagate creation of a consumer that was implicitly created by XREADGROUP.
+/* Propagate creation of a consumer that was implicitly created by XREADGROUP,
+ * XCLAIM or XAUTOCLAIM.
  * Called only when no XCLAIM commands were propagated for this consumer,
  * since XCLAIM implicitly creates the consumer on the replica.  This covers
- * two cases:
+ * three cases:
  * (1) NOACK, where the PEL/XCLAIM path is skipped entirely.
  * (2) no messages were available to deliver (see #7140).
+ * (3) XCLAIM or XAUTOCLAIM claimed no entry.
  *
  * XGROUP CREATECONSUMER <key> <groupname> <consumername>
  */
@@ -1971,6 +2250,18 @@ void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds 
  * transaction the baseline is 0. */
 static inline int streamReplyMaxsizeReached(client *c, long long maxsize, size_t emitted) {
     return maxsize && emitted > 0 && c->net_output_bytes_curr_cmd >= (size_t)maxsize;
+}
+
+/* Return the milliseconds elapsed from 't' to 'now', or 0 if 't' is not in
+ * the past. 't' is later than 'now' after the wall clock goes back. The RDB
+ * loader rejects negative times, but the difference is still saturated at
+ * LLONG_MAX, so it can never overflow. */
+static inline mstime_t streamElapsedTime(mstime_t now, mstime_t t) {
+    mstime_t elapsed;
+    if (t >= now) return 0;
+    /* t < now, so the subtraction can only overflow upwards. */
+    if (sub_overflow_ll(now, t, &elapsed)) return LLONG_MAX;
+    return elapsed;
 }
 
 /* Send the stream items in the specified range to the client 'c'. The range
@@ -2080,26 +2371,22 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
     if (group && min_idle_time != -1) {
         arraylen_ptr = addReplyDeferredLen(c);
         /* Scan and process the group's pending entries list (PEL) in a single loop.
-         * To prevent a dead loop caused by pelListUpdate() moving elements from the
-         * beginning to the end of the list, we store the current tail pointer before
-         * processing. We iterate only up to this pre-determined boundary, ensuring we
-         * never process entries that are added or moved during iteration.
+         * Claimed entries are moved to a local chain and put back after the
+         * loop (see below).
          *
          * The iteration can terminate early when:
          * 1. We find an entry that hasn't been idle long enough
          * 2. We've processed enough entries to satisfy the count limit
-         * 3. We reach the pre-stored tail boundary */
-        
-        /* Store the current tail to prevent infinite loops */
-        streamNACK *tail = group->pel_time_tail;
+         * 3. We reach the end of the list */
+        streamNACK *claimed_head = NULL, *claimed_tail = NULL;
         size_t processed = 0;
         
         streamNACK *nack = group->pel_time_head;
         while (nack) {
-            /* Capture next pointer BEFORE modifications (pelListUpdate may reorder) */
+            /* Capture next pointer BEFORE unlinking the entry */
             streamNACK *next = nack->pel_next;
             
-            uint64_t idle = cmd_time_snapshot - nack->delivery_time;
+            uint64_t idle = streamElapsedTime(cmd_time_snapshot, nack->delivery_time);
             if (idle < (uint64_t)min_idle_time) break;
 
             if (streamReplyMaxsizeReached(c, maxsize, emitted_before + arraylen))
@@ -2138,7 +2425,21 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
                     raxInsert(consumer->pel,buf,sizeof(buf),nack,NULL);
                 }
                 nack->delivery_count += nack->delivery_count == LLONG_MAX ? 0 : 1;
-                pelListUpdate(group, nack, cmd_time_snapshot); /* Moves element from beginning to end of list */
+
+                /* Unlink the entry from the time list and append it to a local
+                 * chain of claimed entries, so the walk never visits it again.
+                 * It can't be reinserted right away: if the list ends with
+                 * entries whose delivery time is in the future, it would be
+                 * sorted in front of them, and the walk would reach it again.
+                 * The chain is spliced back in time order after the walk. */
+                pelListUnlink(group, nack);
+                nack->delivery_time = cmd_time_snapshot;
+                nack->pel_prev = claimed_tail;
+                if (claimed_tail)
+                    claimed_tail->pel_next = nack;
+                else
+                    claimed_head = nack;
+                claimed_tail = nack;
 
                 consumer->active_time = cmd_time_snapshot;
 
@@ -2157,12 +2458,17 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
                     streamIteratorStop(&si);
                     break;
                 }
+            } else if (args->pel_cleanup_budget && *args->pel_cleanup_budget) {
+                /* Remove references to deleted entries and propagate as XACK.
+                 * Do not increment propCount: XACK does not create a consumer,
+                 * so it must not suppress explicit consumer creation. */
+                streamCleanupDeletedPEL(s, group, nack, db_id, spi);
+                (*args->pel_cleanup_budget)--;
             }
             streamIteratorStop(&si);
-            
-            /* Advance to next, stopping if we reached the tail */
-            nack = (nack == tail) ? NULL : next;
+            nack = next;
         }
+        pelListInsertChainSorted(group, claimed_head, claimed_tail);
     }
     /* If the client is asking for some history, we serve it using a
      * different function, so that we return entries *solely* from its
@@ -2400,6 +2706,7 @@ kvobj *streamTypeLookupWriteOrCreate(client *c, robj *key, int no_create) {
     }
     robj *o = createStreamObject();
     dbAddByLink(c->db, key, &o, &link);
+    streamKeyLoaded(c->db, key, o);
     return o;
 }
 
@@ -2516,18 +2823,30 @@ void streamRewriteApproxSpecifier(client *c, int idx) {
 }
 
 /* We propagate MAXLEN/MINID ~ <count> as MAXLEN/MINID = <resulting-len-of-stream>
- * otherwise trimming is no longer deterministic on replicas / AOF. */
-void streamRewriteTrimArgument(client *c, stream *s, int trim_strategy, int idx) {
+ * otherwise trimming is no longer deterministic on replicas / AOF.
+ *
+ * For MINID we propagate the successor of 'max_deleted_id', the largest ID the
+ * trim removed. When nothing was deleted (possible through XADD) it is NULL and
+ * we propagate the first live ID, so replaying the exact trim is a no-op. This
+ * avoids deriving the boundary from tombstones or from entries kept by ACKED
+ * (see #15934). */
+void streamRewriteTrimArgument(client *c, stream *s, streamAddTrimArgs *args, streamID *max_deleted_id) {
     robj *arg;
-    if (trim_strategy == TRIM_STRATEGY_MAXLEN) {
+    if (args->trim_strategy == TRIM_STRATEGY_MAXLEN) {
         arg = createStringObjectFromLongLong(s->length);
     } else {
-        streamID first_id;
-        streamGetEdgeID(s,1,0,&first_id);
-        arg = createObjectFromStreamID(&first_id);
+        streamID minid;
+        if (max_deleted_id) {
+            minid = *max_deleted_id;
+            serverAssert(streamIncrID(&minid) == C_OK);
+        } else {
+            serverAssert(s->length > 0);
+            minid = s->first_id;
+        }
+        arg = createObjectFromStreamID(&minid);
     }
 
-    rewriteClientCommandArgument(c,idx,arg);
+    rewriteClientCommandArgument(c,args->trim_strategy_arg_idx,arg);
     decrRefCount(arg);
 }
 
@@ -2567,18 +2886,22 @@ void xaddCommand(client *c) {
      * birth at bin 0, so we only move the sample to its new bin below. */
     int64_t old_entries = (int64_t) s->length;
 
-    /* IDMP: Check if IID already exists, save IID for later insertion */
+    /* IDMP: Check if the IID already exists and save it for later insertion.
+     * The producer is created only after the append succeeds, so a rejected
+     * XADD does not leave an empty producer behind. */
     XXH128_hash_t hash;
     char *iid_str = NULL;
     size_t iid_len = 0;
+    char *pid_str = NULL;
+    size_t pid_len = 0;
     idmpProducer *producer = NULL;
     idmpEntry *entry = NULL;
     
     if (parsed_args.idmp_pid != NULL) {
-        /* Get or create the producer for this pid */
-        char *pid_str = parsed_args.idmp_pid->ptr;
-        size_t pid_len = sdslen((sds)pid_str);
-        producer = idmpGetOrCreateProducer(s, pid_str, pid_len);
+        pid_str = parsed_args.idmp_pid->ptr;
+        pid_len = sdslen((sds)pid_str);
+        /* Look up the producer for this pid, if any */
+        producer = idmpFindProducer(s, pid_str, pid_len);
 
         /* Get IID string based on option */
         if (parsed_args.idmp_auto) {
@@ -2599,8 +2922,13 @@ void xaddCommand(client *c) {
         /* Create entry for lookup and potential insertion */
         entry = idmpEntryCreate(iid_str, iid_len, &s->alloc_size);
         
-        /* Check if IID already exists and reply if found */
-        if (idmpLookupAndReply(s, producer, entry, c)) {
+        /* Check if IID already exists and reply if found. Skipped for an
+         * explicit ID: IDMP accepts one only from a master or the AOF, where
+         * the * was replaced with the ID of an entry the upstream node did
+         * append, so it must be applied even if the IID is still tracked here.
+         * Duplicates are propagated with *, so they are still filtered here. */
+        serverAssert(!parsed_args.id_given || mustObeyClient(c));
+        if (producer && !parsed_args.id_given && idmpLookupAndReply(s, producer, entry, c)) {
             /* IID already exists, free the entry and return */
             idmpEntryFree(entry, &s->alloc_size);
             keyModified(c,c->db,c->argv[1],kv,0);
@@ -2629,9 +2957,10 @@ void xaddCommand(client *c) {
                             "the target stream top item");
         else
             addReplyError(c,"Elements are too large to be stored");
+        /* Free the entry before updating the slot allocation size */
+        idmpEntryFree(entry, &s->alloc_size);
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
-        idmpEntryFree(entry, &s->alloc_size);
         return;
     }
     sds replyid = createStreamIDString(&id);
@@ -2639,6 +2968,8 @@ void xaddCommand(client *c) {
 
     /* IDMP: Insert the entry now that we have the actual ID */
     if (parsed_args.idmp_pid != NULL) {
+        if (producer == NULL)
+            producer = idmpGetOrCreateProducer(s, pid_str, pid_len);
         idmpInsertEntry(s, producer, entry, &id);
         trackStreamIdmpEntries(c, c->argv[1]);
     }
@@ -2648,7 +2979,10 @@ void xaddCommand(client *c) {
 
     /* Trim if needed. */
     if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) {
-        if (streamTrim(s, &parsed_args))
+        streamID max_deleted_id;
+        streamID *max_deleted_id_ptr = parsed_args.trim_strategy == TRIM_STRATEGY_MINID ? &max_deleted_id : NULL;
+        int64_t deleted = streamTrim(c->db, s, &parsed_args, max_deleted_id_ptr);
+        if (deleted)
             notifyKeyspaceEvent(NOTIFY_STREAM,"xtrim",c->argv[1],c->db->id);
         if (parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
@@ -2657,7 +2991,7 @@ void xaddCommand(client *c) {
              * It's enough to check only args->approx because there is no
              * way LIMIT is given without the ~ option. */
             streamRewriteApproxSpecifier(c,parsed_args.trim_strategy_arg_idx-1);
-            streamRewriteTrimArgument(c,s,parsed_args.trim_strategy,parsed_args.trim_strategy_arg_idx);
+            streamRewriteTrimArgument(c,s,&parsed_args,deleted ? max_deleted_id_ptr : NULL);
         }
     }
 
@@ -2779,6 +3113,7 @@ void xlenCommand(client *c) {
  * This is useful because while XREAD is a read command and can be called
  * on slaves, XREADGROUP is not. */
 #define XREAD_BLOCKED_DEFAULT_COUNT 1000
+#define XREADGROUP_PEL_CLEANUP_MAX 100
 void xreadCommand(client *c) {
     long long min_idle_time = -1; /* -1 means, no IDLE argument given. */
     uint64_t timeout = 0;
@@ -2991,6 +3326,12 @@ void xreadCommand(client *c) {
     /* Compute an absolute threshold by adding the bytes already accumulated
      * (non-zero inside MULTI/EXEC) to MAXSIZE. Zero means "no limit". */
     long long maxsize_threshold = maxsize ? maxsize + c->net_output_bytes_curr_cmd : 0;
+    /* Bound deletion and propagation work across both PEL walks and all streams.
+     * COUNT still limits delivered messages independently. Once this budget is
+     * exhausted, keep skipping deleted entries to preserve read/block behavior. */
+    size_t pel_cleanup_budget = XREADGROUP_PEL_CLEANUP_MAX;
+    if (count && (size_t)count < pel_cleanup_budget)
+        pel_cleanup_budget = count;
     for (int i = 0; i < streams_count; i++) {
         /* Stop scanning further streams once a cumulative limit is reached.
          * At least the first stream is always served, so a single message
@@ -3015,14 +3356,29 @@ void xreadCommand(client *c) {
             /* If min_idle_time is set we need to check is there any pending
              * message in the PEL idle enough to be claimed. Also we need to 
              * get the minimum delivery time in the PEL, in order to use it 
-             * later if block option is set. */
-            if (min_idle_time != -1) {
+             * later if block option is set.
+             * Only do this for the special ">" ID (both components UINT64_MAX):
+             * this scan now removes deleted entries from the PEL, while history
+             * reads must retain them and return their IDs with null payloads. */
+            if (min_idle_time != -1 && gt->ms == UINT64_MAX && gt->seq == UINT64_MAX) {
                 streamNACK *nack = groups[i]->pel_time_head;
-                /* Iterate through PEL entries to find the first one that exists */
+                if (server.memory_tracking_enabled)
+                    old_alloc = kvobjAllocSize(o);
+                int64_t old_pel = streamCGroupSample(groups[i], STREAM_DISTRIB_CGROUPS_PEL);
+                int cleaned = 0;
+                /* Clean deleted entries before deciding whether to serve or block,
+                 * including when no live pending entries remain. */
                 while (nack) {
-                    /* Skip entries that don't exist in the stream anymore */
                     if (!streamEntryExists(s, &nack->id)) {
-                        nack = nack->pel_next;
+                        streamNACK *next = nack->pel_next;
+                        if (!pel_cleanup_budget) {
+                            nack = next;
+                            continue;
+                        }
+                        streamCleanupDeletedPEL(s, groups[i], nack, c->db->id, &spi);
+                        pel_cleanup_budget--;
+                        cleaned = 1;
+                        nack = next;
                         continue;
                     }
 
@@ -3030,11 +3386,17 @@ void xreadCommand(client *c) {
                         min_pel_delivery_time = nack->delivery_time;
                     }
 
-                    uint64_t idle = commandTimeSnapshot() - nack->delivery_time;
+                    uint64_t idle = streamElapsedTime(commandTimeSnapshot(), nack->delivery_time);
                     if (idle >= (uint64_t)min_idle_time) {
                         serve_claimed = 1;
                     }
                     break; /* Found a valid entry, stop searching */
+                }
+                if (cleaned) {
+                    server.dirty++;
+                    streamUpdateCGStat(c->db, groups[i], STREAM_DISTRIB_CGROUPS_PEL, old_pel);
+                    if (server.memory_tracking_enabled)
+                        updateSlotAllocSize(c->db,getKeySlot(spi.keyname->ptr),o,old_alloc,kvobjAllocSize(o));
                 }
             }
 
@@ -3061,15 +3423,28 @@ void xreadCommand(client *c) {
             if (consumer == NULL) {
                 if (server.memory_tracking_enabled)
                     old_alloc = kvobjAllocSize(o);
+                /* A first read under a new name creates the consumer, growing
+                 * this group's consumer count. Sample it here: the PEL snapshot
+                 * below is taken after this point and would miss it. */
+                int64_t old_consumers = streamCGroupSample(groups[i], STREAM_DISTRIB_CGROUPS_CONSUMERS);
                 consumer = streamCreateConsumer(s,groups[i],consumername->ptr,
                                                 c->argv[streams_arg+i],
                                                 c->db->id,SCC_DEFAULT);
+                streamUpdateCGStat(c->db, groups[i], STREAM_DISTRIB_CGROUPS_CONSUMERS, old_consumers);
                 if (server.memory_tracking_enabled)
                     updateSlotAllocSize(c->db,getKeySlot(c->argv[streams_arg+i]->ptr),o,old_alloc,kvobjAllocSize(o));
                 consumer_created = 1;
             }
             consumer->seen_time = commandTimeSnapshot();
             keyModified(c,c->db,c->argv[streams_arg+i],o,0); /* only update LRM */
+            /* Register the group and its stream here, which every read
+             * reaches; a read that blocks or returns empty never gets to the
+             * serving loop. The PEL is entered here only when nothing will be
+             * served; otherwise the serving loop moves it. */
+            streamStatsReenterStructural(c->db, s, groups[i]);
+            if (!serve_synchronously)
+                streamUpdateCGStat(c->db, groups[i], STREAM_DISTRIB_CGROUPS_PEL,
+                                   streamCGroupSample(groups[i], STREAM_DISTRIB_CGROUPS_PEL));
         } else if (s->length) {
             /* For consumers without a group, we serve synchronously if we can
              * actually provide at least one item from the stream. */
@@ -3128,8 +3503,14 @@ void xreadCommand(client *c) {
                 .group = groups ? groups[i] : NULL, .consumer = consumer,
                 .flags = flags, .spi = &spi, .propCount = &propCount,
                 .maxsize = maxsize_threshold, .emitted_before = total_entries,
+                .pel_cleanup_budget = &pel_cleanup_budget,
             };
+            /* New deliveries (XREADGROUP without NOACK) add entries to this
+             * group's PEL; snapshot it around the read for INFO Streams. */
+            int64_t old_pel = groups ? streamCGroupSample(groups[i], STREAM_DISTRIB_CGROUPS_PEL) : -1;
             total_entries += streamReplyWithRange(c,s,&args);
+            if (groups)
+                streamUpdateCGStat(c->db, groups[i], STREAM_DISTRIB_CGROUPS_PEL, old_pel);
             if (server.memory_tracking_enabled)
                 updateSlotAllocSize(c->db,getKeySlot(c->argv[streams_arg+i]->ptr),o,old_alloc,kvobjAllocSize(o));
             if (propCount) {
@@ -3268,7 +3649,7 @@ void streamUnlinkEntryFromCGroupRef(stream *s, streamNACK *na, unsigned char *ke
 
 /* Remove all consumer group references to a specific stream message.
  * Returns 1 if any references were removed, otherwise 0. */
-int streamCleanupEntryCGroupRefs(stream *s, streamID *id) {
+int streamCleanupEntryCGroupRefs(redisDb *db, stream *s, streamID *id) {
     if (!s->cgroups_ref) return 0;
     list *cglist;
     listIter li;
@@ -3284,15 +3665,20 @@ int streamCleanupEntryCGroupRefs(stream *s, streamID *id) {
     while ((ln = listNext(&li))) {
         streamNACK *nack;
         streamCG *group = listNodeValue(ln);
-        
+
         /* Find the message in this consumer group's PEL */
         serverAssert(raxFind(group->pel, buf, sizeof(buf), (void **)&nack));
-        
-        /* Remove from group and consumer PELs */
+
+        /* Remove from group and consumer PELs. This is the one chokepoint where
+         * deleting a single entry can shrink the PEL of several groups at once
+         * (DELREF trims/deletes), so update the INFO Streams histogram per
+         * group here rather than at the command level. */
+        int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
         pelListUnlink(group, nack);
         raxRemove(group->pel, buf, sizeof(buf), NULL);
         if (nack->consumer)
             raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+        streamUpdateCGStat(db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel);
         /* Since we're removing all references from the cgroups_ref, we can directly
          * free the NACK without unlinking it from the cgroups_ref. */
         streamFreeNACK(s, nack);
@@ -3424,7 +3810,9 @@ streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, lo
     size_t usable;
     streamCG *cg = zmalloc_usable(sizeof(*cg), &usable);
     s->alloc_size += usable;
-    cg->pel = raxNewEx(0, &s->alloc_size, sizeof(streamID));
+    /* The PEL rax carries the group's INFO Streams stamp in its metadata
+     * (see streamDistribStamp); the header's allocation class has room. */
+    cg->pel = raxNewEx(sizeof(streamDistribStamp), &s->alloc_size, sizeof(streamID));
     cg->pel_time_head = NULL;
     cg->pel_time_tail = NULL;
     cg->pel_nack_tail = NULL;
@@ -3433,6 +3821,9 @@ streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, lo
     cg->last_id.seq = 0;
     streamUpdateCGroupLastId(s, cg, id);
     cg->entries_read = entries_read;
+    streamDistribStamp *st = (streamDistribStamp *) cg->pel->metadata;
+    st->epoch = STREAM_DISTRIB_NEVER_COUNTED;
+    st->counted = 0;
     raxInsertAt(s->cgroups,(unsigned char*)name,namelen,cg,NULL,&link);
     return cg;
 }
@@ -3663,6 +4054,7 @@ NULL
             o = createStreamObject();
             dbAdd(c->db, c->argv[2], &o);
             s = o->ptr;
+            streamKeyLoaded(c->db, c->argv[2], o);
             keyModified(c,c->db,c->argv[2],o,1);
         }
         
@@ -3672,10 +4064,14 @@ NULL
 
         if (server.memory_tracking_enabled)
             old_alloc = kvobjAllocSize(o);
+        int64_t old_cgroups = streamStreamSample(s, STREAM_DISTRIB_STREAMS_CGROUPS);
         streamCG *cg = streamCreateCG(s,grpname,sdslen(grpname),&id,entries_read);
         if (cg) {
             if (server.memory_tracking_enabled)
                 updateSlotAllocSize(c->db,getKeySlot(c->argv[2]->ptr),o,old_alloc,kvobjAllocSize(o));
+            streamUpdateStreamStat(c->db, s, STREAM_DISTRIB_STREAMS_CGROUPS, old_cgroups); /* the stream gained a group */
+            streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_PEL, -1);
+            streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS, -1);
             addReply(c,shared.ok);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM,"xgroup-create",
@@ -3698,6 +4094,10 @@ NULL
 
         streamUpdateCGroupLastId(s, cg, &id);
         cg->entries_read = entries_read;
+        streamStatsReenterStructural(c->db, s, cg);
+        /* No PEL hook in this command: enter the group's PEL sample too. */
+        streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_PEL,
+                           streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_PEL));
         addReply(c,shared.ok);
         server.dirty++;
         notifyKeyspaceEvent(NOTIFY_STREAM,"xgroup-setid",c->argv[2],c->db->id);
@@ -3706,8 +4106,12 @@ NULL
         if (cg) {
             if (server.memory_tracking_enabled)
                 old_alloc = kvobjAllocSize(o);
+            streamRemoveCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_PEL);
+            streamRemoveCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS);
+            int64_t old_cgroups = streamStreamSample(s, STREAM_DISTRIB_STREAMS_CGROUPS);
             raxRemove(s->cgroups,(unsigned char*)grpname,sdslen(grpname),NULL);
             streamDestroyCG(s, cg);
+            streamUpdateStreamStat(c->db, s, STREAM_DISTRIB_STREAMS_CGROUPS, old_cgroups); /* the stream lost a group */
             if (server.memory_tracking_enabled)
                 updateSlotAllocSize(c->db,getKeySlot(c->argv[2]->ptr),o,old_alloc,kvobjAllocSize(o));
             addReply(c,shared.cone);
@@ -3723,8 +4127,14 @@ NULL
     } else if (!strcasecmp(opt,"CREATECONSUMER") && c->argc == 5) {
         if (server.memory_tracking_enabled)
             old_alloc = kvobjAllocSize(o);
+        int64_t old_consumers = streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_CONSUMERS);
         streamConsumer *created = streamCreateConsumer(s,cg,c->argv[4]->ptr,c->argv[2],
                                                        c->db->id,SCC_DEFAULT);
+        streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS, old_consumers); /* no-op if it already existed */
+        streamStatsReenterStructural(c->db, s, cg);
+        /* No PEL hook in this command: enter the group's PEL sample too. */
+        streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_PEL,
+                           streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_PEL));
         keyModified(c,c->db,c->argv[2],o,0);
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db,getKeySlot(c->argv[2]->ptr),o,old_alloc,kvobjAllocSize(o));
@@ -3738,7 +4148,12 @@ NULL
             if (server.memory_tracking_enabled)
                 old_alloc = kvobjAllocSize(o);
             pending = raxSize(consumer->pel);
+            int64_t old_pel = streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_PEL);
+            int64_t old_consumers = streamCGroupSample(cg, STREAM_DISTRIB_CGROUPS_CONSUMERS);
             streamDelConsumer(s,cg,consumer);
+            streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* consumer's PEL entries removed */
+            streamUpdateCGStat(c->db, cg, STREAM_DISTRIB_CGROUPS_CONSUMERS, old_consumers); /* consumer removed */
+            streamStatsReenterStructural(c->db, s, cg);
             if (server.memory_tracking_enabled)
                 updateSlotAllocSize(c->db,getKeySlot(c->argv[2]->ptr),o,old_alloc,kvobjAllocSize(o));
             server.dirty++;
@@ -3889,7 +4304,9 @@ void xidmprecordCommand(client *c) {
     idmpProducer *producer = idmpGetOrCreateProducer(s, pid_str, pid_len);
     idmpEntry *entry = idmpEntryCreate(iid_str, iid_len, &s->alloc_size);
     int found = idmpLookup(producer, entry, &id);
-    if (found) {
+    if (found == 1 || (found == -1 && !mustObeyClient(c))) {
+        /* Same stream ID: nothing to record. A different stream ID is an
+         * error, unless it comes from a master or the AOF. */
         idmpEntryFree(entry, &s->alloc_size);
         if (found == 1)
             addReply(c, shared.ok);
@@ -3900,6 +4317,8 @@ void xidmprecordCommand(client *c) {
         return;
     }
 
+    /* From a master or the AOF a different stream ID replaces the stale
+     * mapping: the upstream node already expired it. */
     idmpInsertEntry(s, producer, entry, &id);
     trackStreamIdmpEntries(c, c->argv[1]);
     addReply(c, shared.ok);
@@ -3948,6 +4367,7 @@ void xackCommand(client *c) {
 
     int acknowledged = 0;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+    int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
     for (int j = 3; j < c->argc; j++) {
         unsigned char buf[sizeof(streamID)];
         streamEncodeID(buf,&ids[j-3]);
@@ -3970,6 +4390,8 @@ void xackCommand(client *c) {
     }
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* acked entries left the PEL */
+    streamStatsReenterStructural(c->db, kv->ptr, group);
     addReplyLongLong(c,acknowledged);
 cleanup:
     if (ids != static_ids) zfree(ids);
@@ -4074,6 +4496,7 @@ void xnackCommand(client *c) {
     stream *s = kv->ptr;
     int nacked = 0;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+    int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
     for (int j = 0; j < numids; j++) {
         unsigned char buf[sizeof(streamID)];
         streamEncodeID(buf,&ids[j]);
@@ -4124,6 +4547,8 @@ void xnackCommand(client *c) {
     }
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* FORCE may add PEL entries */
+    streamStatsReenterStructural(c->db, s, group);
 
     addReplyLongLong(c,nacked);
 
@@ -4176,6 +4601,7 @@ void xackdelCommand(client *c) {
 
     s = kv->ptr;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+    int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
     int first_entry = 0;
     int deleted = 0, dirty = server.dirty;
     addReplyArrayLen(c, args.numids);
@@ -4204,7 +4630,7 @@ void xackdelCommand(client *c) {
                 if (streamEntryIsReferenced(s, id))
                     can_delete = 0;
             } else if (args.delete_strategy == DELETE_STRATEGY_DELREF) {
-                streamCleanupEntryCGroupRefs(s, id);
+                streamCleanupEntryCGroupRefs(c->db, s, id);
             }
 
             if (can_delete && streamDeleteItem(s,id)) {
@@ -4220,15 +4646,18 @@ void xackdelCommand(client *c) {
                 deleted++;
             }
 
-            /* If the entry was in the PEL but not found in the stream,
-             * we still consider it successfully deleted. */
-            res = can_delete ? XACKDEL_DELETED : XACKDEL_STILL_REFERENCED;
+            /* Acknowledging an entry that is already gone from the stream
+             * succeeds even if another group still has a pending reference. */
+            res = (can_delete || !streamEntryExists(s, id)) ?
+                  XACKDEL_DELETED : XACKDEL_STILL_REFERENCED;
         }
         addReplyLongLong(c, res);
     }
 
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* acked entries left the PEL */
+    streamStatsReenterStructural(c->db, kv->ptr, group);
 
     /* Update the stream's first ID. */
     if (deleted) {
@@ -4407,7 +4836,7 @@ void xpendingCommand(client *c) {
             streamNACK *nack = ri.data;
 
             if (nack->consumer && minidle) {
-                mstime_t this_idle = now - nack->delivery_time;
+                mstime_t this_idle = streamElapsedTime(now, nack->delivery_time);
                 if (this_idle < minidle) continue;
             }
 
@@ -4431,8 +4860,7 @@ void xpendingCommand(client *c) {
             /* Milliseconds elapsed since last delivery (-1 if unowned / NACKed). */
             mstime_t elapsed;
             if (nack->consumer) {
-                elapsed = now - nack->delivery_time;
-                if (elapsed < 0) elapsed = 0;
+                elapsed = streamElapsedTime(now, nack->delivery_time);
             } else {
                 elapsed = -1;
             }
@@ -4572,7 +5000,7 @@ void xclaimCommand(client *c) {
             if (getLongLongFromObjectOrReply(c,c->argv[j],&deliverytime,
                 "Invalid IDLE option argument for XCLAIM")
                 != C_OK) goto cleanup;
-            deliverytime = now - deliverytime;
+            deliverytime = deliverytime < 0 ? now : now - deliverytime;
         } else if (!strcasecmp(opt,"TIME") && moreargs) {
             j++;
             if (getLongLongFromObjectOrReply(c,c->argv[j],&deliverytime,
@@ -4616,9 +5044,13 @@ void xclaimCommand(client *c) {
     /* Do the actual claiming. */
     stream *s = o->ptr;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(o) : 0;
+    int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
+    int64_t old_consumers = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_CONSUMERS); /* the claimer may be created below */
     streamConsumer *consumer = streamLookupConsumer(group,c->argv[3]->ptr);
+    int consumer_created = 0;
     if (consumer == NULL) {
         consumer = streamCreateConsumer(o->ptr,group,c->argv[3]->ptr,c->argv[1],c->db->id,SCC_DEFAULT);
+        consumer_created = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
 
@@ -4679,7 +5111,7 @@ void xclaimCommand(client *c) {
              * case there was no pre-existing entry and minidle should
              * be ignored, but in that case nack->consumer is NULL. */
             if (nack->consumer && minidle) {
-                mstime_t this_idle = now - nack->delivery_time;
+                mstime_t this_idle = streamElapsedTime(now, nack->delivery_time);
                 if (this_idle < minidle) continue;
             }
 
@@ -4728,10 +5160,20 @@ void xclaimCommand(client *c) {
     }
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),o,old_alloc,kvobjAllocSize(o));
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* FORCE adds / deleted entries removed */
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_CONSUMERS, old_consumers); /* claimer created above */
+    streamStatsReenterStructural(c->db, o->ptr, group);
     if (propagate_last_id) {
         streamPropagateGroupID(c,c->argv[1],group,c->argv[2]);
         server.dirty++;
     }
+    /* Propagate consumer creation only when no entry was claimed, since
+     * the XCLAIM generated for a claimed entry implicitly creates the
+     * consumer on the replica. Dropping a deleted entry is propagated as
+     * an XCLAIM naming its previous owner, or as an XACK if it has none,
+     * so it does not create the consumer either. */
+    if (consumer_created && arraylen == 0)
+        streamPropagateConsumerCreation(c,c->argv[1],c->argv[2],consumer->name);
     setDeferredArrayLen(c,arraylenptr,arraylen);
     preventCommandPropagation(c);
     keyModified(c,c->db,c->argv[1],o,0);
@@ -4875,9 +5317,13 @@ void xautoclaimCommand(client *c) {
     /* Do the actual claiming. */
     stream *s = o->ptr;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(o) : 0;
+    int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
+    int64_t old_consumers = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_CONSUMERS); /* the claimer may be created below */
     streamConsumer *consumer = streamLookupConsumer(group,c->argv[3]->ptr);
+    int consumer_created = 0;
     if (consumer == NULL) {
         consumer = streamCreateConsumer(o->ptr,group,c->argv[3]->ptr,c->argv[1],c->db->id,SCC_DEFAULT);
+        consumer_created = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
 
@@ -4948,7 +5394,7 @@ void xautoclaimCommand(client *c) {
         }
 
         if (nack->consumer && minidle) {
-            mstime_t this_idle = now - nack->delivery_time;
+            mstime_t this_idle = streamElapsedTime(now, nack->delivery_time);
             if (this_idle < minidle)
                 continue;
         }
@@ -5011,6 +5457,9 @@ void xautoclaimCommand(client *c) {
 
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),o,old_alloc,kvobjAllocSize(o));
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* deleted entries removed from PEL */
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_CONSUMERS, old_consumers); /* claimer created above */
+    streamStatsReenterStructural(c->db, o->ptr, group);
 
     streamID endid;
     if (raxEOF(&ri)) {
@@ -5029,6 +5478,10 @@ void xautoclaimCommand(client *c) {
     }
     zfree(deleted_ids);
 
+    /* Propagate consumer creation only when no entry was claimed, see
+     * xclaimCommand(). */
+    if (consumer_created && arraylen == 0)
+        streamPropagateConsumerCreation(c,c->argv[1],c->argv[2],consumer->name);
     preventCommandPropagation(c);
     /* Update LRM but don't signal. */
     keyModified(c,c->db,c->argv[1],o,0);
@@ -5040,7 +5493,7 @@ void xautoclaimCommand(client *c) {
  * of items actually deleted, that may be different from the number
  * of IDs passed in case certain IDs do not exist. */
 void xdelCommand(client *c) {
-    kvobj *kv = lookupKeyWriteOrReply(c, c->argv[1], shared.czero); 
+    kvobj *kv = lookupKeyWriteOrReply(c, c->argv[1], shared.czero);
     if (kv == NULL || checkType(c, kv, OBJ_STREAM)) return;
     stream *s = kv->ptr;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
@@ -5159,7 +5612,7 @@ void xdelexCommand(client *c) {
             if (streamEntryIsReferenced(s, id))
                 can_delete = 0;
         } else if (args.delete_strategy == DELETE_STRATEGY_DELREF) {
-            modified = streamCleanupEntryCGroupRefs(s, id);
+            modified = streamCleanupEntryCGroupRefs(c->db, s, id);
         }
 
         if (can_delete) { /* can_delete being true doesn't guarantee the ID exists */
@@ -5180,7 +5633,7 @@ void xdelexCommand(client *c) {
                 /* This id doesn't exist. */
             }
         } else {
-            res = XDELEX_STILL_REFERENCED;
+            res = streamEntryExists(s, id) ? XDELEX_STILL_REFERENCED : XDELEX_NO_ID;
         }
 
         if (modified) server.dirty++;
@@ -5255,7 +5708,9 @@ void xtrimCommand(client *c) {
 
     /* Perform the trimming. */
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
-    int64_t deleted = streamTrim(s, &parsed_args);
+    streamID max_deleted_id;
+    streamID *max_deleted_id_ptr = parsed_args.trim_strategy == TRIM_STRATEGY_MINID ? &max_deleted_id : NULL;
+    int64_t deleted = streamTrim(c->db, s, &parsed_args, max_deleted_id_ptr);
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
     if (deleted) {
@@ -5268,7 +5723,7 @@ void xtrimCommand(client *c) {
              * It's enough to check only args->approx because there is no
              * way LIMIT is given without the ~ option. */
             streamRewriteApproxSpecifier(c,parsed_args.trim_strategy_arg_idx-1);
-            streamRewriteTrimArgument(c,s,parsed_args.trim_strategy,parsed_args.trim_strategy_arg_idx);
+            streamRewriteTrimArgument(c,s,&parsed_args,max_deleted_id_ptr);
         }
 
         /* Propagate the write. */
@@ -5581,9 +6036,8 @@ NULL
         mstime_t now = commandTimeSnapshot();
         while(raxNext(&ri)) {
             streamConsumer *consumer = ri.data;
-            mstime_t inactive = consumer->active_time != -1 ? now - consumer->active_time : consumer->active_time;
-            mstime_t idle = now - consumer->seen_time;
-            if (idle < 0) idle = 0;
+            mstime_t inactive = consumer->active_time != -1 ? streamElapsedTime(now, consumer->active_time) : -1;
+            mstime_t idle = streamElapsedTime(now, consumer->seen_time);
 
             addReplyMapLen(c,4);
             addReplyBulkCString(c,"name");
@@ -5907,6 +6361,34 @@ void pelListInsertSorted(streamCG *cg, streamNACK *nack) {
     pelListInsertAfter(cg, curr, nack);
 }
 
+/* Insert the chain first..last, linked through pel_prev/pel_next, in sorted
+ * order by delivery_time. All entries in the chain must have the same
+ * delivery_time, so a single scan from the tail finds the insertion point
+ * for the whole chain. Like pelListInsertSorted(), the NACK zone is skipped.
+ * Does nothing if 'first' is NULL. */
+static void pelListInsertChainSorted(streamCG *cg, streamNACK *first, streamNACK *last) {
+    if (!first) return;
+
+    streamNACK *boundary = cg->pel_nack_tail;
+    streamNACK *curr = cg->pel_time_tail;
+    while (curr != boundary && curr->delivery_time > first->delivery_time) {
+        curr = curr->pel_prev;
+    }
+
+    /* Splice the chain after 'curr', or at the head if 'curr' is NULL. */
+    streamNACK *next = curr ? curr->pel_next : cg->pel_time_head;
+    first->pel_prev = curr;
+    last->pel_next = next;
+    if (next)
+        next->pel_prev = last;
+    else
+        cg->pel_time_tail = last;
+    if (curr)
+        curr->pel_next = first;
+    else
+        cg->pel_time_head = first;
+}
+
 /* Insert a NACKed entry at the end of the NACK zone (head region of the PEL
  * time-ordered list). The NACK zone occupies positions from pel_time_head to
  * pel_nack_tail. This is O(1) and maintains FIFO order among NACKed entries. */
@@ -6162,15 +6644,70 @@ static int idmpLookup(idmpProducer *producer, idmpEntry *entry, streamID *id) {
     return streamCompareID(&existing->id, id) == 0 ? 1 : -1;
 }
 
+/* Remove 'target' from the producer's linked list. The list is singly linked,
+ * so to avoid a walk the next node is copied into 'target', its dict entry is
+ * pointed at 'target', and the next node is freed. The list is walked only
+ * when the next node's IID does not fit in 'target'. */
+static void idmpListRemoveEntry(stream *s, idmpProducer *producer, idmpEntry *target) {
+    idmpEntry *following = target->next;
+
+    if (following != NULL &&
+        following->iid_len <= zmalloc_usable_size(target) - sizeof(idmpEntry)) {
+        dictEntry *de = dictFind(producer->idmp_dict, following);
+        serverAssert(de != NULL);
+        memcpy(target, following, sizeof(idmpEntry) + following->iid_len);
+        dictSetKey(producer->idmp_dict, de, target);
+        if (producer->idmp_tail == following) producer->idmp_tail = target;
+        idmpEntryFree(following, &s->alloc_size);
+        return;
+    }
+
+    idmpEntry *prev = NULL;
+    idmpEntry *it = producer->idmp_head;
+    while (it != target) {
+        serverAssert(it != NULL);
+        prev = it;
+        it = it->next;
+    }
+    if (prev) prev->next = target->next;
+    else producer->idmp_head = target->next;
+    if (producer->idmp_tail == target) producer->idmp_tail = prev;
+    idmpEntryFree(target, &s->alloc_size);
+}
+
 /* Insert an idmpEntry into the producer's dict and linked list with the given stream ID. */
 static void idmpInsertEntry(stream *s, idmpProducer *producer, idmpEntry *entry, const streamID *id) {
     /* Set the stream ID and initialize next pointer */
     entry->next = NULL;
     entry->id = *id;
 
-    /* Insert into dict (should always succeed since we already checked with lookup) */
-    serverAssert(dictAdd(producer->idmp_dict, entry, NULL) == DICT_OK);
-    
+    /* From a master or the AOF the IID may still be tracked here, because the
+     * replica's cron did not expire it yet or because nothing expires while
+     * the AOF is loading. The upstream append is authoritative, so replace
+     * the stale mapping. dictAddRaw returns the existing entry, if any, so no
+     * second lookup is needed. */
+    dictEntry *existing = NULL;
+    dictEntry *de = dictAddRaw(producer->idmp_dict, entry, &existing);
+
+    if (de != NULL) {
+        /* dictAddRaw leaves the value unset. */
+        dictSetVal(producer->idmp_dict, de, NULL);
+    } else {
+        idmpEntry *stale = dictGetKey(existing);
+
+        if (stale->next == NULL) {
+            /* The stale mapping is the tail: just update its stream ID */
+            stale->id = *id;
+            idmpEntryFree(entry, &s->alloc_size);
+            s->iids_added++;
+            return;
+        }
+
+        /* Remove the stale mapping from the list and reuse its dict entry */
+        idmpListRemoveEntry(s, producer, stale);
+        dictSetKey(producer->idmp_dict, existing, entry);
+    }
+
     /* Add to linked list tail */
     if (producer->idmp_tail == NULL) {
         producer->idmp_head = producer->idmp_tail = entry;
@@ -6185,24 +6722,31 @@ static void idmpInsertEntry(stream *s, idmpProducer *producer, idmpEntry *entry,
     idmpEvictOldestEntry(s, producer);
 }
 
+/* Find the idmpProducer for the given producer ID.
+ * Returns the producer, or NULL if it does not exist. */
+static idmpProducer *idmpFindProducer(stream *s, const char *pid, size_t pid_len) {
+    if (s->idmp_producers == NULL) return NULL;
+    idmpProducer *producer = NULL;
+    if (!raxFind(s->idmp_producers, (unsigned char *)pid, pid_len, (void **)&producer))
+        return NULL;
+    return producer;
+}
+
 /* Get or create an idmpProducer for the given producer ID.
  * Returns the producer, or NULL on allocation failure. */
 static idmpProducer *idmpGetOrCreateProducer(stream *s, const char *pid, size_t pid_len) {
+    idmpProducer *producer = idmpFindProducer(s, pid, pid_len);
+    if (producer) return producer;
+
     /* Create the producers rax tree if it doesn't exist */
     if (s->idmp_producers == NULL) {
         s->idmp_producers = raxNewEx(0, &s->alloc_size, 0);
     }
 
-    idmpProducer *producer = NULL;
-    raxNodeLink link;
-    int found = raxFindLink(s->idmp_producers, (unsigned char *)pid, pid_len, (void **)&producer, &link);
-    if (!found) {
-        /* Create a new producer */
-        producer = idmpProducerCreate(&s->alloc_size);
-        /* Insert into the rax tree - must succeed since we checked it doesn't exist */
-        serverAssert(raxInsertAt(s->idmp_producers, (unsigned char *)pid, pid_len, producer, NULL, &link));
-    }
-
+    /* Create a new producer */
+    producer = idmpProducerCreate(&s->alloc_size);
+    /* Insert into the rax tree - must succeed since we checked it doesn't exist */
+    serverAssert(raxTryInsert(s->idmp_producers, (unsigned char *)pid, pid_len, producer, NULL));
     return producer;
 }
 
@@ -6224,9 +6768,15 @@ static void trackStreamIdmpEntries(client *c, robj *key) {
     }
 }
 
-/* To be used when a stream key was loaded into ram, re-register it in stream_idmp_keys if needed */
+/* To be used when a stream key appeared in the keyspace: created by XADD,
+ * XGROUP CREATE MKSTREAM or the module API, or loaded into ram (RDB/replica
+ * load, RESTORE, COPY, MOVE, DEBUG RELOAD). Re-registers it in
+ * stream_idmp_keys if needed. */
 void streamKeyLoaded(redisDb *db, robj *key, robj *val) {
     stream *s = val->ptr;
+    /* A whole stream just appeared: enter every histogram sample it holds
+     * (mirror of streamKeyRemoved). */
+    streamUpdateStreamSamples(db, s, 1);
     if (s->idmp_producers != NULL) {
         robj *tracked_key = key;
         if (key->refcount == OBJ_STATIC_REFCOUNT)
@@ -6241,8 +6791,90 @@ void streamKeyLoaded(redisDb *db, robj *key, robj *val) {
 
 /* To be used when a stream key was removed from ram, un-register from stream_idmp_keys if needed */
 void streamKeyRemoved(redisDb *db, robj *key, robj *val) {
-    UNUSED(val);
+    /* Drop every histogram sample this stream holds, its own and its groups'
+     * (mirror of streamKeyLoaded). */
+    streamUpdateStreamSamples(db, val->ptr, 0);
     dictDelete(db->stream_idmp_keys, key);
+}
+
+/* --- DEBUG STREAM-STATS-ASSERT -------------------------------------------
+ * The INFO Streams histograms are gauges maintained incrementally; rebuilding
+ * them from the keyspace after each command turns every stream test into
+ * coverage for a missed or mismatched update. */
+
+/* Rebuild every db's INFO Streams histograms from the keyspace and start a
+ * new generation. Primes the assertion after a runtime enable, which does not
+ * rescan and so leaves the gauges legitimately behind. */
+void streamStatsRebuild(void) {
+    for (int j = 0; j < server.dbnum; j++) {
+        redisDb *db = &server.db[j];
+        kvstoreMetadata *meta = kvstoreGetMetadata(db->keys);
+        if (!meta) continue;
+        streamStatsResetMeta(meta);
+        if (!server.stream_stats) continue; /* nothing is collected while off */
+
+        kvstoreIterator kvs_it;
+        kvstoreIteratorInit(&kvs_it, db->keys);
+        dictEntry *de;
+        while ((de = kvstoreIteratorNext(&kvs_it)) != NULL) {
+            kvobj *kv = dictGetKV(de);
+            if (!kv || kv->type != OBJ_STREAM) continue;
+            streamUpdateStreamSamples(db, kv->ptr, 1);
+        }
+        kvstoreIteratorReset(&kvs_it);
+    }
+}
+
+/* Panic if 'live' and 'scan' disagree, printing the non-empty bins of both. */
+static void dbgAssertStreamRow(const int64_t *scan, const int64_t *live, const char *name) {
+    for (int i = 0; i < MAX_KEYSIZES_BINS; i++) {
+        if (scan[i] == live[i]) continue;
+
+        char scanStr[500] = {0}, liveStr[500] = {0};
+        int l1 = 0, l2 = 0;
+        for (int j = 0; (j < MAX_KEYSIZES_BINS) && (l1 < 400) && (l2 < 400); j++) {
+            if (scan[j])
+                l1 += snprintf(scanStr + l1, sizeof(scanStr) - l1, "[%d]=%lld ", j, (long long) scan[j]);
+            if (live[j])
+                l2 += snprintf(liveStr + l2, sizeof(liveStr) - l2, "[%d]=%lld ", j, (long long) live[j]);
+        }
+        serverPanic("dbgAssertStreamStats: %s mismatch at bin %d\nscan=%s\nlive=%s\n",
+                    name, i, scanStr, liveStr);
+    }
+}
+
+/* Verify 'db's INFO Streams histograms against a fresh scan of its streams.
+ * For debugging only; enabled by DEBUG STREAM-STATS-ASSERT 1. Both sides use
+ * the same samplers and binning, so this checks the bookkeeping (every change
+ * accounted for exactly once), not the definition of the metrics. */
+void dbgAssertStreamStats(redisDb *db) {
+    kvstoreMetadata *meta = kvstoreGetMetadata(db->keys);
+    if (!meta) return;
+
+    /* While stream-stats is off nothing is collected and the rows are not
+     * printed. They keep whatever they held, and a re-enable either keeps them
+     * (no stream changed meanwhile) or starts a new generation, so there is
+     * nothing to check here. */
+    if (!server.stream_stats) return;
+
+    streamStatsHist scan;
+    memset(scan, 0, sizeof(scan));
+
+    kvstoreIterator kvs_it;
+    kvstoreIteratorInit(&kvs_it, db->keys);
+    dictEntry *de;
+    while ((de = kvstoreIteratorNext(&kvs_it)) != NULL) {
+        kvobj *kv = dictGetKV(de);
+        if (!kv || kv->type != OBJ_STREAM) continue;
+        /* Every stream contributes, groups or not: a group-less stream still
+         * holds its per-stream samples. */
+        streamTallyStreamSamples(kv->ptr, scan, STREAM_DISTRIB_NEVER_COUNTED);
+    }
+    kvstoreIteratorReset(&kvs_it);
+
+    for (int m = 0; m < STREAM_DISTRIB_MAX; m++) {
+        dbgAssertStreamRow(scan[m], meta->stream_hist[m], streamDistribMetricNames[m]);
+    }
 }
 
 /* Clean up expired idempotency entries from tracked streams. This function
@@ -6290,6 +6922,8 @@ void handleExpiredIdmpEntries(void) {
                 continue;
             }
 
+            size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
+
             /* Iterate through all producers and remove expired entries */
             int modified = 0;
             raxIterator ri;
@@ -6335,8 +6969,11 @@ void handleExpiredIdmpEntries(void) {
                 raxFree(s->idmp_producers);
                 s->idmp_producers = NULL;
                 dictDelete(db->stream_idmp_keys, key);
-                continue;
             }
+
+            /* Use the kvobj's key: 'key' may have been freed by dictDelete() above. */
+            if (server.memory_tracking_enabled && modified)
+                updateSlotAllocSize(db,getKeySlot(kvobjGetKey(kv)),kv,old_alloc,kvobjAllocSize(kv));
         }
         dictResetIterator(&di);
     }

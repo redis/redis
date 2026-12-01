@@ -847,6 +847,19 @@ start_server {tags {"multi"}} {
         } {}
     }
 
+    test "MULTI with CLIENT REPLY" {
+        r del foo
+        r multi
+        r set foo bar
+        catch {r client reply skip} e
+        assert_match {*Command not allowed inside a transaction*} $e
+        catch {r exec} e
+        assert_match {EXECABORT*} $e
+        # The connection's replies must stay in sync after the aborted transaction.
+        assert_equal {PONG} [r ping]
+        r get foo
+    } {}
+
     test "MULTI with BGREWRITEAOF" {
         set forks [s total_forks]
         r multi
