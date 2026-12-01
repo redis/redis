@@ -36,7 +36,6 @@ typedef enum bio_job_type_t {
 void bioInit(void);
 unsigned long bioPendingJobsOfType(int type);
 int bioHasPendingAofFsyncJobs(void);
-void bioPauseAofCloseFsync(int pause);
 void bioDrainWorker(int job_type);
 void bioKillThreads(void);
 void bioCreateCloseJob(int fd, int need_fsync, int need_reclaim_cache);

@@ -568,8 +568,6 @@ void mallctl_string(client *c, robj **argv, int argc) {
 void debugCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(c->argv[1]->ptr,"help")) {
         const char *help[] = {
-"AOF-CLOSE-FSYNC <PAUSE|RESUME>",
-"    Hold the background fsync when closing an old AOF file, for testing.",
 "AOF-FLUSH-SLEEP <microsec>",
 "    Server will sleep before flushing the AOF, this is used for testing.",
 "AOF-FLUSH-FORCE <ERROR|STALL> <0|1>",
@@ -1176,16 +1174,6 @@ NULL
                c->argc == 3)
     {
         server.allow_keymeta_registration = atoi(c->argv[2]->ptr);
-        addReply(c,shared.ok);
-    } else if (!strcasecmp(c->argv[1]->ptr,"aof-close-fsync") && c->argc == 3) {
-        if (!strcasecmp(c->argv[2]->ptr,"pause")) {
-            bioPauseAofCloseFsync(1);
-        } else if (!strcasecmp(c->argv[2]->ptr,"resume")) {
-            bioPauseAofCloseFsync(0);
-        } else {
-            addReplySubcommandSyntaxError(c);
-            return;
-        }
         addReply(c,shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr,"aof-flush-sleep") &&
                c->argc == 3)

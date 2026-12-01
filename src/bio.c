@@ -47,7 +47,6 @@
 #include "server.h"
 #include "bio.h"
 #include <fcntl.h>
-#include <time.h>
 
 static char* bio_worker_title[] = {
     "bio_close_file",
@@ -72,7 +71,6 @@ static pthread_mutex_t bio_mutex[BIO_WORKER_NUM];
 static pthread_cond_t bio_newjob_cond[BIO_WORKER_NUM];
 static list *bio_jobs[BIO_WORKER_NUM];
 static unsigned long bio_jobs_counter[BIO_NUM_OPS] = {0};
-static struct timespec bio_aof_close_fsync_deadline; /* Guarded by the AOF worker mutex. */
 
 /* The bio_comp_list is used to hold completion job responses and to handover
  * to main thread to callback as notification for job completion. Main
@@ -295,12 +293,6 @@ void *bioProcessBackgroundJobs(void *arg) {
         /* Get the job from the queue. */
         ln = listFirst(bio_jobs[worker]);
         job = ln->value;
-        if (job->header.type == BIO_CLOSE_AOF && bio_aof_close_fsync_deadline.tv_sec != 0) {
-            struct timespec deadline = bio_aof_close_fsync_deadline;
-            int rc = pthread_cond_timedwait(&bio_newjob_cond[worker], &bio_mutex[worker], &deadline);
-            if (rc != 0) bio_aof_close_fsync_deadline.tv_sec = 0;
-            continue;
-        }
         /* It is now possible to unlock the background system as we know have
          * a stand alone job structure to process.*/
         pthread_mutex_unlock(&bio_mutex[worker]);
@@ -389,21 +381,6 @@ unsigned long bioPendingJobsOfType(int type) {
     pthread_mutex_unlock(&bio_mutex[worker]);
 
     return val;
-}
-
-/* Test-only gate, bounded so a failed or disconnected test cannot leave BIO paused. */
-void bioPauseAofCloseFsync(int pause) {
-    unsigned int worker = bio_job_to_worker[BIO_CLOSE_AOF];
-
-    pthread_mutex_lock(&bio_mutex[worker]);
-    if (pause) {
-        serverAssert(clock_gettime(CLOCK_REALTIME, &bio_aof_close_fsync_deadline) == 0);
-        bio_aof_close_fsync_deadline.tv_sec += 10;
-    } else {
-        bio_aof_close_fsync_deadline.tv_sec = 0;
-        pthread_cond_broadcast(&bio_newjob_cond[worker]);
-    }
-    pthread_mutex_unlock(&bio_mutex[worker]);
 }
 
 /* Count both job types under the AOF worker's lock. A closing fsync
