@@ -8210,6 +8210,15 @@ void loadDataFromDisk(void) {
                      * with masters. */
                     replicationCacheMasterUsingMyself();
                     selectDb(server.cached_master,rsi.repl_stream_db);
+                    /* Our dataset is this history up to this offset, so start with an
+                     * (empty) backlog at it. A replica otherwise gets one only when it
+                     * reaches its master; promoted before that, a peer 0 bytes behind
+                     * (e.g. the old master rejoining us) would be refused "for lack of
+                     * backlog", and the first replica to attach would make
+                     * createReplicationBacklogIfNeeded() mint a new replid and clear the
+                     * ID2: a full sync for every peer. A full sync frees the backlog
+                     * before flushing the data (replicationAttachToNewMaster). */
+                    if (server.repl_backlog == NULL) createReplicationBacklog();
                 } else {
                     /* If this is a master, we can save the replication info
                      * as secondary ID and offset, in order to allow replicas

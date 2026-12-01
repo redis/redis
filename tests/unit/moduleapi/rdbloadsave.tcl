@@ -214,5 +214,50 @@ start_server {tags {"modules external:skip debug_defrag:skip"}} {
                 }
             }
         }
+
+        # RM_RdbLoad() replaces the dataset and frees the backlog, but keeps the replid
+        # and offset. If the master is then demoted (caching itself as its master) and
+        # promoted again before it reaches a master, that cached master must not make it
+        # vouch for the old history: a former replica at that offset must full sync,
+        # not get a partial resync onto the loaded dataset.
+        test {Module rdbload, then demote and promote: a former replica full syncs} {
+            start_server [list overrides [list loadmodule "$testmodule"] tags {"external:skip"}] {
+                set replica [srv 0 client]
+                set replica_pid [srv 0 pid]
+                start_server [list overrides [list loadmodule "$testmodule" repl-ping-replica-period 3600] tags {"external:skip"}] {
+                    set master [srv 0 client]
+                    set master_host [srv 0 host]
+                    set master_port [srv 0 port]
+
+                    $master set x 10000
+                    assert_equal OK [$master test.rdbsave demote.rdb]
+                    $replica replicaof $master_host $master_port
+                    wait_for_sync $replica
+                    $master set x 20000
+                    wait_for_ofs_sync $master $replica
+
+                    # Keep the replica away while the master loads, demotes and promotes.
+                    pause_process $replica_pid
+                    assert_equal OK [$master test.rdbload demote.rdb]
+                    $master replicaof 127.0.0.1 [find_available_port $::baseport $::portcount]
+                    $master replicaof no one
+                    $master config resetstat
+                    resume_process $replica_pid
+
+                    wait_for_condition 100 100 {
+                        [status $master sync_full] == 1
+                    } else {
+                        fail "Former replica didn't full sync: spok=[status $master sync_partial_ok] sfull=[status $master sync_full]"
+                    }
+                    assert_equal 0 [status $master sync_partial_ok]
+                    wait_for_sync $replica
+                    wait_for_condition 100 100 {
+                        [$replica get x] == 10000
+                    } else {
+                        fail "Replica didn't get the loaded dataset"
+                    }
+                }
+            }
+        }
     }
 }
