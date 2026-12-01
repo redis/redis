@@ -1876,9 +1876,7 @@ void streamLastValidID(stream *s, streamID *maxid)
 }
 
 /* Format a Stream ID as <ms>-<seq> into 'buf', which must be at least
- * STREAM_ID_STR_LEN bytes, and return its length. An ID is bounded in length,
- * so every caller formats it on the stack: going through an sds cost a malloc,
- * a format-string pass over "%U-%U" and a free for every ID. */
+ * STREAM_ID_STR_LEN bytes, and return its length (at most 41). */
 size_t streamIDToBuffer(char *buf, streamID *id) {
     size_t len = ull2string(buf, STREAM_ID_STR_LEN, id->ms);
     buf[len++] = '-';

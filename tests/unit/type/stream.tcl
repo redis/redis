@@ -94,6 +94,20 @@ start_server {
         assert_error ERR* {r xadd mystream * c d}
     }
 
+    test {Stream IDs of the maximum length are replied in full} {
+        r DEL mystream
+        set maxid 18446744073709551615-18446744073709551615
+        assert_equal 18446744073709551615-1 [r XADD mystream 18446744073709551615-1 a b]
+        assert_equal $maxid [r XADD mystream $maxid c d]
+        assert_equal [list 18446744073709551615-1 $maxid] \
+            [lmap e [r XRANGE mystream - +] {lindex $e 0}]
+        r XGROUP CREATE mystream mygroup 0
+        r XREADGROUP GROUP mygroup c1 STREAMS mystream >
+        # COUNT 1 leaves the maximum ID as the deferred XAUTOCLAIM cursor.
+        assert_equal [list $maxid [list 18446744073709551615-1] {}] \
+            [r XAUTOCLAIM mystream mygroup c2 0 0-0 COUNT 1 JUSTID]
+    }
+
     test {XADD auto-generated sequence is incremented for last ID} {
         r DEL mystream
         set id1 [r XADD mystream 123-456 item 1 value a]
