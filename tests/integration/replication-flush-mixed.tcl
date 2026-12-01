@@ -104,8 +104,6 @@ start_server {overrides {io-threads 1}} {
     test "Mixed replicas: shutdown with pending writes" {
         # One write with 400 SET commands and SHUTDOWN, so the master has
         # replication data to send when it shuts down.
-        set errors1 [count_log_message -1 "decompress error"]
-        set errors2 [count_log_message 0 "decompress error"]
         set rd [redis_deferring_client -2]
         set buf ""
         set value [string repeat y 1000]
@@ -128,8 +126,8 @@ start_server {overrides {io-threads 1}} {
         } else {
             fail "replicas did not detect the master shutdown"
         }
-        assert_equal $errors1 [count_log_message -1 "decompress error"]
-        assert_equal $errors2 [count_log_message 0 "decompress error"]
+        assert_equal 0 [count_log_message -1 "decompress error"]
+        assert_equal 0 [count_log_message 0 "decompress error"]
     }
 }
 }
