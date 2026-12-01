@@ -9965,7 +9965,7 @@ static void getKeySizes(redisReply *keys, typeinfo **types,
     /* Pipeline size commands */
     for(i=0;i<keys->elements;i++) {
         /* Skip keys that disappeared between SCAN and TYPE (or unknown types when not in memkeys mode) */
-        if(!types[i] || (!types[i]->sizecmd && !memkeys))
+        if(!types || !types[i] || (!types[i]->sizecmd && !memkeys))
             continue;
 
         if (!memkeys) {
@@ -9988,7 +9988,7 @@ static void getKeySizes(redisReply *keys, typeinfo **types,
     /* Retrieve sizes */
     for(i=0;i<keys->elements;i++) {
         /* Skip keys that disappeared between SCAN and TYPE (or unknown types when not in memkeys mode) */
-        if(!types[i] || (!types[i]->sizecmd && !memkeys)) {
+        if(!types || !types[i] || (!types[i]->sizecmd && !memkeys)) {
             sizes[i] = 0;
             continue;
         }
@@ -10326,7 +10326,7 @@ static void findHotKeys(void) {
 
             /* Use eviction pool here */
             k = 0;
-            while (k < HOTKEYS_SAMPLE && freqs[i] > counters[k]) k++;
+            while (k < HOTKEYS_SAMPLE && (freqs != NULL && freqs[i] > counters[k])) k++;
             if (k == 0) continue;
             k--;
             if (k == 0 || counters[k] == 0) {
