@@ -3356,7 +3356,10 @@ void xreadCommand(client *c) {
             /* If min_idle_time is set we need to check is there any pending
              * message in the PEL idle enough to be claimed. Also we need to 
              * get the minimum delivery time in the PEL, in order to use it 
-             * later if block option is set. */
+             * later if block option is set.
+             * Only do this for the special ">" ID (both components UINT64_MAX):
+             * this scan now removes deleted entries from the PEL, while history
+             * reads must retain them and return their IDs with null payloads. */
             if (min_idle_time != -1 && gt->ms == UINT64_MAX && gt->seq == UINT64_MAX) {
                 streamNACK *nack = groups[i]->pel_time_head;
                 if (server.memory_tracking_enabled)
