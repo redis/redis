@@ -108,17 +108,20 @@ start_server {tags {"modules external:skip"}} {
         }
     }
 
-    test {Module zset range iteration ends after its saved rank is invalidated} {
-        set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
-        r config set zset-max-listpack-entries 0
+    # Not listpack: its iterator holds a pointer into the listpack.
+    foreach encoding {zpack btree} {
+        test "Module zset range iteration ends after its saved rank is invalidated - $encoding" {
+            set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
+            r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
 
-        r del k
-        r zadd k 1 a 2 b 3 c
-        assert_encoding btree k
-        assert_equal OK [r zset.range-mutate k]
-        assert_equal {c} [r zrange k 0 -1]
+            r del k
+            r zadd k 1 a 2 b 3 c
+            assert_encoding $encoding k
+            assert_equal OK [r zset.range-mutate k]
+            assert_equal {c} [r zrange k 0 -1]
 
-        r config set zset-max-listpack-entries $old_max_entries
+            r config set zset-max-listpack-entries $old_max_entries
+        }
     }
 
     test {Module zset - KEYSIZES is updated as expected (like test at hash.tcl)} {

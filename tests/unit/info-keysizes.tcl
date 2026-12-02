@@ -1091,6 +1091,26 @@ start_server {tags {external:skip needs:debug} overrides {key-memory-histograms 
         verify_keymem_empty r
     }
 
+    test "KEY-MEMORY-STATS - ZREMRANGEBY* that empties the key" {
+        r FLUSHALL
+        r DEBUG ALLOCSIZE-SLOTS-ASSERT 1
+        set orig [lindex [r CONFIG GET zset-max-listpack-entries] 1]
+        foreach {encoding max} {zpack 128 listpack 128 btree 0} {
+            r CONFIG SET zset-max-listpack-entries $max
+            r CONFIG SET zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
+            foreach cmd {{ZREMRANGEBYSCORE z -inf +inf} {ZREMRANGEBYRANK z 0 -1} {ZREMRANGEBYLEX z - +}} {
+                r ZADD z 0 a 0 b 0 c
+                assert_encoding $encoding z
+                assert_equal 3 [r {*}$cmd]
+                assert_equal 0 [r EXISTS z]
+            }
+        }
+        r CONFIG SET zset-max-listpack-entries $orig
+        r CONFIG SET zset-default-zpack yes
+        r DEBUG ALLOCSIZE-SLOTS-ASSERT 0
+        verify_keymem_empty r
+    }
+
     test "KEY-MEMORY-STATS - Read-only ZRANGE keeps the alloc size consistent" {
         r FLUSHALL
         r DEBUG ALLOCSIZE-SLOTS-ASSERT 1

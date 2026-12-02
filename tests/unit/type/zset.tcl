@@ -4125,14 +4125,15 @@ start_server {tags {"zset needs:debug"}} {
         return [expr {rand() < 0.5 ? "\[" : "("}][zpk_member]
     }
 
-    foreach lex {0 1} {
-        test "zpack, listpack and btree give the same replies - [expr {$lex ? {equal scores} : {mixed scores}}]" {
+    foreach {lex resp iters} {0 2 1500 1 2 1500 0 3 500} {
+        test "zpack, listpack and btree give the same replies - [expr {$lex ? {equal scores} : {mixed scores}}][expr {$resp == 3 ? { RESP3} : {}}]" {
+            r hello $resp
             zpk_reset
             set all $zpk_keys
             # Lex ranges are only defined when all scores are equal, and the
             # B+ tree answers them its own way otherwise.
             set lexkeys [expr {$lex ? $zpk_keys : [lrange $zpk_keys 0 1]}]
-            for {set i 0} {$i < 1500} {incr i} {
+            for {set i 0} {$i < $iters} {incr i} {
                 zpk_ensure
                 set op [expr {int(rand() * 20)}]
                 switch $op {
@@ -4204,10 +4205,9 @@ start_server {tags {"zset needs:debug"}} {
                     }
                     18 {
                         # ZSCAN sends a whole small set in one reply.
-                        set zpk_want [r zrange zpk:lp{t} 0 -1 withscores]
                         set got [lindex [r zscan zpk:zp{t} 0 count 1000] 1]
                         assert_equal [lindex [r zscan zpk:lp{t} 0] 1] $got
-                        assert_equal [llength $zpk_want] [llength $got]
+                        assert_equal [expr {2 * [r zcard zpk:lp{t}]}] [llength $got]
                     }
                     19 {
                         zpk_cmd $all zrange KEY 0 -1 withscores
@@ -4221,6 +4221,7 @@ start_server {tags {"zset needs:debug"}} {
                     assert_encoding btree zpk:bt{t}
                 }
             }
+            r hello 2
         }
     }
 
@@ -4324,13 +4325,17 @@ start_server {tags {"zset needs:debug"}} {
             assert_match "*zpack_tier:$want" [r debug object zload]
             assert_equal $score [r zscore zload a]
         }
+        # A zpack with no members is an empty key, which RESTORE refuses.
+        set empty [binary format cca*sw 37 8 [binary format iscc 8 0 1 0] 17 0]
+        assert_error {*Bad data format*} {r restore zempty 0 $empty}
+        assert_equal 0 [r exists zempty]
         r debug set-skip-checksum-validation 0
     }
 
     test {zpack results built in one pass match listpack ones} {
         set scores {0 1 -1 1.5 -2.25 inf -inf 1e300 140737488355328
             4611686018427387904 4611686018427388928 3471579339700058}
-        r del zsrc{t} zsrc2{t} zd1{t} zd2{t} zbt{t}
+        r del zsrc{t} zsrc2{t} zsrc3{t} zd1{t} zd2{t} zd3{t} zbt{t}
         set i 0
         foreach s $scores {
             r zadd zsrc{t} $s m$i
@@ -4356,6 +4361,35 @@ start_server {tags {"zset needs:debug"}} {
         assert_encoding zpack zbt{t}
         assert_equal [r zrange zd2{t} 0 -1 withscores] [r zrange zbt{t} 0 -1 withscores]
         assert_equal [r debug digest-value zd2{t}] [r debug digest-value zbt{t}]
+        # Short text scores and a longer integer one: in a text tier the
+        # integer is text too, so it sizes the slots.
+        r zadd zsrc3{t} 0.5 a 123456 b
+        r zunionstore zd3{t} 1 zsrc3{t}
+        assert_match {*zpack_tier:text7*} [r debug object zsrc3{t}]
+        assert_match {*zpack_tier:text7*} [r debug object zd3{t}]
+        assert_equal {a 0.5 b 123456} [r zrange zd3{t} 0 -1 withscores]
+    }
+
+    test {zpack loads a listpack past 256 members and past 65535 entries} {
+        set old_limit [lindex [r config get zset-max-listpack-entries] 1]
+        r del zlarge{t}
+        # Built as a B+ tree, saved and loaded as a listpack, then as a zpack.
+        r config set zset-max-listpack-entries 0
+        set args {}
+        for {set i 0} {$i < 33000} {incr i} {lappend args [expr {$i % 1000}] m$i}
+        r zadd zlarge{t} {*}$args
+        set digest [r debug digest-value zlarge{t}]
+        r config set zset-max-listpack-entries 40000
+        r config set zset-default-zpack no
+        r debug reload
+        assert_encoding listpack zlarge{t}
+        r config set zset-default-zpack yes
+        r debug reload
+        assert_encoding zpack zlarge{t}
+        assert_equal 33000 [r zcard zlarge{t}]
+        assert_equal $digest [r debug digest-value zlarge{t}]
+        r del zlarge{t}
+        r config set zset-max-listpack-entries $old_limit
     }
 
     test {zpack stores -0.0 as 0, like the listpack} {
@@ -4498,12 +4532,17 @@ start_server {tags {"zset needs:debug"}} {
         r zadd zconv{t} 1 a
         r zadd zconv{t} 2 [string repeat x 65]
         assert_encoding btree zconv{t}
-        # Small results of set operations and stores are zpacks again.
+        # Small results of set operations and stores take the small encoding
+        # again: zpacks, or listpacks with the zpack encoding off.
         r zrem zconv{t} [string repeat x 65]
-        r zunionstore zdst{t} 1 zconv{t}
-        assert_encoding zpack zdst{t}
-        r zrangestore zdst{t} zconv{t} 0 -1
-        assert_encoding zpack zdst{t}
+        foreach {packed small} {yes zpack no listpack} {
+            r config set zset-default-zpack $packed
+            r zunionstore zdst{t} 1 zconv{t}
+            assert_encoding $small zdst{t}
+            r zrangestore zdst{t} zconv{t} 0 -1
+            assert_encoding $small zdst{t}
+        }
+        r config set zset-default-zpack yes
         # So are small B+ tree sets loaded from an RDB.
         r debug reload
         assert_encoding zpack zconv{t}

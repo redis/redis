@@ -148,13 +148,6 @@ static unsigned int zpTierForText(double s, char *buf, size_t *len) {
     return zpTextTier(*len);
 }
 
-/* Smallest tier that holds 's'. */
-static unsigned int zpTierFor(double s) {
-    char buf[MAX_D2STRING_CHARS];
-    size_t len;
-    return zpTierForText(s, buf, &len);
-}
-
 const char *zpScoreString(const unsigned char *zp, unsigned int i, char *buf, size_t *len) {
     const unsigned char *t = zpScoreText(zp, i, len);
     if (t) return (const char *)t;
@@ -540,18 +533,14 @@ static inline int zpTextSlotHas(const unsigned char *p, unsigned int w) {
     return (p[0] + 1u == w ? ZP_LOST_WIDTH : 0) | (zpTextIsInt(p + 1, p[0]) ? 0 : ZP_LOST_TEXT);
 }
 
-/* What removing score i may take from the tier. Cheap enough for every
- * delete: no parse, no format. */
+/* What removing score i of an integer tier may take from the tier. */
 static inline int zpScoreLoses(const unsigned char *zp, unsigned int i) {
     const unsigned int n = zpCount(zp), tier = zpTier(zp), w = zpTierWidth(tier);
     const unsigned char *p = zpScores(zp) + (size_t)i * w;
-    if (!(tier & ZP_TIER_TEXT)) {
-        /* Sorted, so only the first or the last score can need the widest
-         * integer, and nothing is narrower than tier 1. */
-        if (tier == 1 || (i != 0 && i + 1 != n)) return 0;
-        return zpIntTier(zpLoadInt(p, w)) == tier ? ZP_LOST_WIDTH : 0;
-    }
-    return zpTextSlotHas(p, w);
+    /* Sorted, so only the first or the last score can need the widest
+     * integer, and nothing is narrower than tier 1. */
+    if (tier == 1 || (i != 0 && i + 1 != n)) return 0;
+    return zpIntTier(zpLoadInt(p, w)) == tier ? ZP_LOST_WIDTH : 0;
 }
 
 /* Clear from 'lost' what the text-tier slots next to [a, b) still have: a
@@ -1220,59 +1209,35 @@ done:
  * ---------------------------------------------------------------------- */
 
 int zpValidate(const unsigned char *zp, const char **err) {
-#define ZP_FAIL(msg) do { if (err) *err = (msg); return 0; } while (0)
+#define ZP_FAIL(msg) do { if (err) *err = (msg); goto done; } while (0)
     const size_t bytes = zpBytes(zp);
+    unsigned char *copy = NULL;
+    int valid = 0;
     if (bytes < ZP_HDR_SIZE) ZP_FAIL("bytes below header size");
-    const char *layout = zpCheckLayout(zp, bytes);
-    if (layout) ZP_FAIL(layout);
-    const unsigned int n = zpCount(zp), tier = zpTier(zp), w = zpTierWidth(tier);
-    const int texttier = (tier & ZP_TIER_TEXT) != 0;
-    const unsigned char *tags = zpTags(zp), *lens = zpLens(zp);
+    const unsigned int n = zpCount(zp);
 
-    size_t off = 0, prevlen = 0, maxtext = 0;
-    unsigned char prevbuf[ZP_MEMBER_BUF];
-    double prev = 0;
-    unsigned int needint = 1;
-    int anytext = 0;
+    /* What a deep-sanitized load accepts, checked on a copy, which gets the
+     * tags this process computes. */
+    copy = zpDup(zp);
+    if (!zpValidateIntegrityAndSetTags(copy, bytes, 1)) ZP_FAIL("fails deep sanitization");
+    if (memcmp(zpTags(copy), zpTags(zp), n) != 0) ZP_FAIL("tag mismatch");
+    /* The tier is the narrowest that holds the scores, see zpNarrowLost(). */
+    copy = zpNarrow(copy);
+    if (zpTier(copy) != zpTier(zp)) ZP_FAIL("tier wider than the scores need");
+
+    zpPos pos = {0, 0};
     for (unsigned int i = 0; i < n; i++) {
-        unsigned char l = lens[i];
-        if (!zpMemberCanonical(zpMembers(zp) + off, l))
-            ZP_FAIL((l & ZP_LEN_INT) ? "integer not in its smallest width"
-                                     : "canonical integer stored as a string");
         unsigned char sbuf[ZP_MEMBER_BUF];
         size_t slen;
-        const unsigned char *s = zpMemberString(zp, i, off, sbuf, &slen);
-        if (tags[i] != zpTagFor(s, slen)) ZP_FAIL("tag mismatch");
-
-        double sc = zpScoreAt(zp, i);
-        if (texttier) {
-            size_t stl = 0;
-            const unsigned char *st = zpScoreText(zp, i, &stl);
-            if (stl < 1 || stl + 1 > w) ZP_FAIL("bad score text length");
-            if (!zpScoreTextCanonical(st, stl, sc)) ZP_FAIL("score text not canonical");
-            if (stl > maxtext) maxtext = stl;
-            if (!zpTextIsInt(st, stl)) anytext = 1;
-            else if (zpIntTier((int64_t)sc) > needint) needint = zpIntTier((int64_t)sc);
-        } else {
-            int64_t v = zpLoadInt(zpScores(zp) + (size_t)i * w, w);
-            if ((int64_t)sc != v) ZP_FAIL("integer score a double does not hold");
-            if (zpIntTier(v) > needint) needint = zpIntTier(v);
-        }
-        if (isnan(sc)) ZP_FAIL("NaN score");
-        if (sc == 0 && signbit(sc)) ZP_FAIL("-0.0 score");
-        if (zpTierFor(sc) > tier) ZP_FAIL("score does not fit the tier");
-        if (i > 0 && !zpPairAfter(prev, prevbuf, prevlen, sc, s, slen))
-            ZP_FAIL("not ordered by (score, member)");
-        prev = sc;
-        memcpy(prevbuf, s, slen);
-        prevlen = slen;
+        const unsigned char *s = zpMemberString(zp, i, pos.off, sbuf, &slen);
         if (zpFind(zp, s, slen, NULL) != (long)i) ZP_FAIL("member lookup mismatch");
-        off += l & ZP_LEN_MASK;
+        zpPosNext(zp, &pos);
     }
-    /* The tier is the narrowest that holds the scores, see zpNarrowLost(). */
-    unsigned int need = anytext ? zpTextTier(maxtext) : needint;
-    if (need != tier) ZP_FAIL("tier wider than the scores need");
-    return 1;
+    valid = 1;
+
+done:
+    zpFree(copy);
+    return valid;
 #undef ZP_FAIL
 }
 

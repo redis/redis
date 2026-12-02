@@ -42,6 +42,12 @@ start_server {tags {"dismiss external:skip needs:debug"}} {
             r zadd bigzset3 $i "${64bytes}:$i"
         }
         assert_encoding btree bigzset3
+        r config set zset-default-zpack no
+        for {set i 0} {$i < 128} {incr i} {
+            r zadd bigzset4 1.0 [format "%064d" $i]
+        }
+        r config set zset-default-zpack yes
+        assert_encoding listpack bigzset4
 
         # hash
         r hset bighash1 field1 $bigstr      ; # hash encoding

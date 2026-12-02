@@ -6953,6 +6953,25 @@ int zsetTest(int argc, char **argv, int flags) {
         unsigned char *zp = zpFromListpack(zl);
         test_cond("A sorted listpack converts to a zpack", zp != NULL && zpCount(zp) == 50);
         zpVerify(zp);
+
+        /* The self-check says what is wrong: a tag, a tier wider than the
+         * scores need, or what deep sanitization rejects. */
+        const char *err = NULL;
+        unsigned char *corrupt = zpDup(zp);
+        zpTags(corrupt)[3] ^= 1;
+        test_cond("zpValidate() catches a wrong tag",
+            !zpValidate(corrupt, &err) && !strcmp(err, "tag mismatch"));
+        zpFree(corrupt);
+        corrupt = zpWiden(zpDup(zp), ZP_TIER_TEXT | (ZP_TEXT_MAX + 1));
+        test_cond("zpValidate() catches a tier wider than the scores need",
+            !zpValidate(corrupt, &err) && !strcmp(err, "tier wider than the scores need"));
+        zpFree(corrupt);
+        corrupt = zpDup(zp);
+        zpLens(corrupt)[0] ^= 0x7f;
+        test_cond("zpValidate() catches a broken layout",
+            !zpValidate(corrupt, &err) && !strcmp(err, "fails deep sanitization"));
+        zpFree(corrupt);
+
         unsigned char *back = zpToListpack(zp);
         test_cond("zpToListpack() gives back the same listpack bytes",
             lpBytes(back) == lpBytes(zl) && memcmp(back, zl, lpBytes(zl)) == 0);

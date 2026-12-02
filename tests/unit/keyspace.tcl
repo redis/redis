@@ -294,17 +294,22 @@ foreach {type large} [array get largevalue] {
         }
     }
 
-    test {COPY basic usage for listpack sorted set} {
-        r del zset1{t} newzset1{t}
-        r zadd zset1{t} 123 foobar
-        assert_encoding [small_zset_encoding] zset1{t}
-        r copy zset1{t} newzset1{t}
-        set digest [debug_digest_value zset1{t}]
-        assert_equal $digest [debug_digest_value newzset1{t}]
-        assert_refcount 1 zset1{t}
-        assert_refcount 1 newzset1{t}
-        r del zset1{t}
-        assert_equal $digest [debug_digest_value newzset1{t}]
+    foreach type {zpack listpack} {
+        test "COPY basic usage for $type sorted set" {
+            r config set zset-default-zpack [expr {$type eq "listpack" ? "no" : "yes"}]
+            r del zset1{t} newzset1{t}
+            r zadd zset1{t} 123 foobar
+            assert_encoding $type zset1{t}
+            r copy zset1{t} newzset1{t}
+            assert_encoding $type newzset1{t}
+            set digest [debug_digest_value zset1{t}]
+            assert_equal $digest [debug_digest_value newzset1{t}]
+            assert_refcount 1 zset1{t}
+            assert_refcount 1 newzset1{t}
+            r del zset1{t}
+            assert_equal $digest [debug_digest_value newzset1{t}]
+            r config set zset-default-zpack yes
+        }
     }
 
      test {COPY basic usage for btree sorted set} {
