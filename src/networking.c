@@ -3558,13 +3558,6 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
                     sdsrange(c->querybuf,c->qb_pos,-1);
                     querybuf_len = sdslen(c->querybuf);
                     c->qb_pos = 0;
-                    /* Hint the sds library about the amount of bytes this string is
-                     * going to contain. */
-                    c->querybuf = sdsMakeRoomForNonGreedy(c->querybuf,ll+2-querybuf_len);
-                    /* We later set the peak to the used portion of the buffer, but here we over
-                     * allocated because we know what we need, make sure it'll not be shrunk before used. */
-                    if (c->querybuf_peak < (size_t)ll + 2) c->querybuf_peak = ll + 2;
-                    querybuf_len = sdslen(c->querybuf); /* Update cached length */
                 }
             }
             c->bulklen = ll;
@@ -3596,13 +3589,9 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
                 pcmd->argv_len_sum += c->bulklen;
                 c->all_argv_len_sum += c->bulklen;
                 sdsIncrLen(c->querybuf,-2); /* remove CRLF */
-                /* Assume that if we saw a fat argument we'll see another one likely...
-                 * But only if that fat argument is not too big compared to the memory limit. */
-                if (!server.maxmemory || (size_t)c->bulklen < server.maxmemory / 32) {
-                    c->querybuf = sdsnewlen(SDS_NOINIT,c->bulklen+2);
-                } else {
-                    c->querybuf = sdsnewlen(SDS_NOINIT, PROTO_IOBUF_LEN);
-                }
+                /* A following large argument may arrive later. Start with the
+                 * normal I/O buffer and let it grow as its bytes are received. */
+                c->querybuf = sdsnewlen(SDS_NOINIT, PROTO_IOBUF_LEN);
                 sdsclear(c->querybuf);
                 querybuf_len = sdslen(c->querybuf); /* Update cached length */
             } else {
@@ -4095,7 +4084,8 @@ void readQueryFromClient(connection *conn) {
 
         /* Note that the 'remaining' variable may be zero in some edge case,
          * for example once we resume a blocked client after CLIENT PAUSE. */
-        if (remaining > 0) readlen = remaining;
+        if (remaining > 0 && (size_t)remaining < PROTO_IOBUF_LEN)
+            readlen = remaining;
 
         /* Master client needs expand the readlen when meet BIG_ARG(see #9100),
          * but doesn't need align to the next arg, we can read more data. */
@@ -4126,12 +4116,45 @@ void readQueryFromClient(connection *conn) {
     qblen = sdslen(c->querybuf);
     if (!(c->flags & CLIENT_MASTER) && // master client's querybuf can grow greedy.
         (big_arg || sdsalloc(c->querybuf) < PROTO_IOBUF_LEN)) {
-        /* When reading a BIG_ARG we won't be reading more than that one arg
-         * into the query buffer, so we don't need to pre-allocate more than we
-         * need, so using the non-greedy growing. For an initial allocation of
-         * the query buffer, we also don't wanna use the greedy growth, in order
-         * to avoid collision with the RESIZE_THRESHOLD mechanism. */
-        c->querybuf = sdsMakeRoomForNonGreedy(c->querybuf, readlen);
+        /* Grow large arguments as their data arrives instead of reserving the
+         * declared length. The read size is bounded, and greedy growth adds at
+         * most SDS_MAX_PREALLOC bytes after the buffer reaches that threshold. */
+        if (big_arg) {
+            size_t required_capacity = qblen + readlen;
+            size_t current_capacity = sdsalloc(c->querybuf);
+            int greedy_growth = 1;
+            if (required_capacity > current_capacity) {
+                size_t budget = server.client_max_querybuf_len;
+                size_t target_capacity = required_capacity;
+                target_capacity += target_capacity < SDS_MAX_PREALLOC ?
+                                   target_capacity : SDS_MAX_PREALLOC;
+
+                /* Prefer bounded exact growth near the configured limit so
+                 * allocator slack does not reject a valid logical input. */
+                if (c->mstate.argv_len_sums <= budget &&
+                    target_capacity > budget - c->mstate.argv_len_sums)
+                {
+                    target_capacity = required_capacity;
+                    greedy_growth = 0;
+                }
+
+                if (c->mstate.argv_len_sums > budget ||
+                    target_capacity > budget - c->mstate.argv_len_sums)
+                {
+                    c->read_error = CLIENT_READ_REACHED_MAX_QUERYBUF;
+                    freeClientAsync(c);
+                    atomicIncr(server.stat_client_qbuf_limit_disconnections, 1);
+                    goto done;
+                }
+            }
+            c->querybuf = greedy_growth ?
+                sdsMakeRoomFor(c->querybuf, readlen) :
+                sdsMakeRoomForNonGreedy(c->querybuf, readlen);
+        } else {
+            /* For an initial allocation, avoid greedy growth to reduce
+             * collisions with the query buffer resize threshold. */
+            c->querybuf = sdsMakeRoomForNonGreedy(c->querybuf, readlen);
+        }
         /* We later set the peak to the used portion of the buffer, but here we over
          * allocated because we know what we need, make sure it'll not be shrunk before used. */
         if (c->querybuf_peak < qblen + readlen) c->querybuf_peak = qblen + readlen;
