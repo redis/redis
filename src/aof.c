@@ -1467,8 +1467,10 @@ void flushAppendOnlyFile(int force) {
              * with the NO_AOF flag, in which case master_repl_offset will increase but
              * fsynced_reploff_pending won't be updated (because there's no reason, from
              * the AOF POV, to call fsync) and then WAITAOF may wait on the higher offset
-             * (which contains data that was only propagated to replicas, and not to AOF) */
-            if (!aofFsyncInProgress())
+             * (which contains data that was only propagated to replicas, and not to AOF)
+             * Also wait for BIO_CLOSE_AOF: the size check above covers only the
+             * current INCR file, not the closing fsync on the previous file. */
+            if (!bioHasPendingAofFsyncJobs())
                 atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,
