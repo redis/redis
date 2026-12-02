@@ -7,6 +7,45 @@ import subprocess
 from collections import OrderedDict
 
 
+# Module commands are reported by `COMMAND DOCS` with a group of "module", so
+# the group is derived from the command's name prefix instead. Prefixes are
+# matched longest-first, so overlapping prefixes are unambiguous.
+MODULE_COMMAND_GROUPS = {
+    'BF.': 'bf',
+    'CF.': 'cf',
+    'CMS.': 'cms',
+    'FT.SUG': 'suggestion',
+    'FT.': 'search',
+    '_FT.': 'search',
+    'SEARCH.': 'search',
+    'JSON.': 'json',
+    'TDIGEST.': 'tdigest',
+    'TOPK.': 'topk',
+    'TS.': 'timeseries',
+    'TIMESERIES.': 'timeseries',
+}
+
+MODULE_COMMAND_PREFIXES = sorted(MODULE_COMMAND_GROUPS, key=len, reverse=True)
+
+# Modules whose command names don't share a prefix are grouped by the module
+# name that `COMMAND DOCS` reports instead.
+MODULE_NAME_GROUPS = {
+    'vectorset': 'vector_set',
+}
+
+
+def get_module_command_group(name, module):
+    """Return the group of a module command, based on its name prefix.
+
+    'name' is the command's full upper-case name and 'module' is the name of
+    the module that registered it. Commands with an unknown prefix are grouped
+    by their module name, or keep the generic "module" group."""
+    for prefix in MODULE_COMMAND_PREFIXES:
+        if name.startswith(prefix):
+            return MODULE_COMMAND_GROUPS[prefix]
+    return MODULE_NAME_GROUPS.get(module, 'module')
+
+
 def convert_flags_to_boolean_dict(flags):
     """Return a dict with a key set to `True` per element in the flags list."""
     return {f: True for f in flags}
@@ -71,6 +110,10 @@ def convert_entry_to_objects_array(cmd, docs):
     value = OrderedDict()
     group = docs.pop('group')
     if group == 'module':
+        # Modules don't declare a group, so module commands are grouped by their
+        # name prefix. This includes internal and deprecated commands, which
+        # have no summary.
+        group = get_module_command_group(name, docs.get('module'))
         set_if_not_none_or_empty(value, 'summary', docs.pop('summary', None))
         set_if_not_none_or_empty(value, 'since', docs.pop('since', None))
     else:
