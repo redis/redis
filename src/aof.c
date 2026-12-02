@@ -2050,6 +2050,7 @@ int loadSingleAppendOnlyFile(char *filename) {
             pcmd->argv_len = argc;
             pcmd->argv = argv;
             pcmd->cmd = cmd;
+            updatePendingCommandMemoryUsage(fakeClient, pcmd);
 
             /* Note: we don't have to attempt calling evalGetCommandFlags,
              * since this is AOF, the checks in processCommand are not made

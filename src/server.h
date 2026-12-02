@@ -1428,6 +1428,7 @@ typedef struct pendingCommandList {
     pendingCommand *tail;
     int len; /* Number of commands in the list */
     int ready_len; /* Number of commands that are ready to be processed */
+    size_t mem_usage; /* Memory used by pending commands, maintained incrementally */
 } pendingCommandList;
 
 /* Pending command pool management structure */
@@ -2957,6 +2958,7 @@ struct pendingCommand {
     int slot;         /* The slot the command is executing against. Set to INVALID_CLUSTER_SLOT
                        * if no slot is being used or if the command has a cross slot error */
     uint8_t read_error;
+    size_t mem_usage; /* Accounted memory for this command in its pending list */
 
     struct pendingCommand *next;
     struct pendingCommand *prev;
@@ -3454,6 +3456,7 @@ void freePendingCommand(client *c, pendingCommand *pcmd);
 void addPendingCommand(pendingCommandList *queue, pendingCommand *cmd);
 pendingCommand *popPendingCommandFromHead(pendingCommandList *queue);
 pendingCommand *popPendingCommandFromTail(pendingCommandList *queue);
+void updatePendingCommandMemoryUsage(client *c, pendingCommand *pcmd);
 void shrinkPendingCommandPool(void);
 
 /* Utils */

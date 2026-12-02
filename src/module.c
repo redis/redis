@@ -12371,6 +12371,7 @@ void moduleCallCommandFilters(client *c) {
         pcmd->argc = filter.argc;
         pcmd->argv_len = filter.argv_len;
         preprocessCommand(c, pcmd);
+        updatePendingCommandMemoryUsage(c, pcmd);
 
         /* Keep the client fields we populated from the pending command in sync. */
         c->lookedcmd = pcmd->cmd;

@@ -176,6 +176,7 @@ client *createClient(connection *conn) {
     c->all_argv_len_sum = 0;
     c->pending_cmds.head = c->pending_cmds.tail = NULL;
     c->pending_cmds.len = c->pending_cmds.ready_len = 0;
+    c->pending_cmds.mem_usage = 0;
     c->current_pending_cmd = NULL;
     c->original_argc = 0;
     c->original_argv = NULL;
@@ -3949,6 +3950,7 @@ int processInputBuffer(client *c) {
                 pcmd->reploff = c->io_read_reploff - sdslen(c->querybuf) + c->qb_pos;
 
             preprocessCommand(c, pcmd);
+            updatePendingCommandMemoryUsage(c, pcmd);
             resetClientQbufState(c);
         }
 
@@ -5330,6 +5332,8 @@ void replaceClientCommandVector(client *c, int argc, robj **argv) {
     c->cmd = lookupCommandOrOriginal(c->argv,c->argc);
     if (pcmd)
         pcmd->cmd = c->cmd;
+    if (pcmd && !is_mstate)
+        updatePendingCommandMemoryUsage(c, pcmd);
     serverAssertWithInfo(c,NULL,c->cmd != NULL);
 }
 
@@ -5390,6 +5394,7 @@ void rewriteClientCommandArgument(client *c, int i, robj *newval) {
         pcmd->argv_len = c->argv_len;
         if (oldval) pcmd->argv_len_sum -= getStringObjectLen(oldval);
         if (newval) pcmd->argv_len_sum += getStringObjectLen(newval);
+        updatePendingCommandMemoryUsage(c, pcmd);
     }
 
     /* If this is the command name make sure to fix c->cmd. */
@@ -5428,6 +5433,7 @@ void rewriteClientCommandRemoveArguments(client *c, const int *idx, int n) {
     if (update_pcmd) {
         pcmd->argc = c->argc;
         pcmd->argv_len_sum -= removed_len;
+        updatePendingCommandMemoryUsage(c, pcmd);
     }
 }
 
@@ -5494,20 +5500,12 @@ size_t getClientMemoryUsage(client *c) {
     /* For efficiency (less work keeping track of the argv memory), it doesn't include the used memory
      * i.e. unused sds space and internal fragmentation, just the string length. but this is enough to
      * spot problematic clients. */
-    mem += c->all_argv_len_sum + sizeof(robj*) * c->argc;
-    if (c->pending_cmds.len) {
-        /* Pending commands own argv arrays and string objects even while the
-         * query buffer is trimmed. Include their retained allocation overhead. */
-        for (pendingCommand *pcmd = c->pending_cmds.head; pcmd; pcmd = pcmd->next) {
-            size_t extra_argv_slots = pcmd->argv_len;
-            if (pcmd == c->current_pending_cmd && extra_argv_slots >= (size_t)c->argc)
-                extra_argv_slots -= c->argc;
-            mem += sizeof(*pcmd) + sizeof(robj*) * extra_argv_slots;
-            mem += (size_t)pcmd->argc * (sizeof(robj) + sizeof(struct sdshdr64) + 1);
-            if (pcmd->keys_result.keys && pcmd->keys_result.keys != pcmd->keys_result.keysbuf)
-                mem += (size_t)pcmd->keys_result.size * sizeof(keyReference);
-        }
-    }
+    mem += c->all_argv_len_sum;
+    mem += c->pending_cmds.mem_usage;
+    /* Some execution contexts temporarily use an argv vector that is not
+     * owned by the pending command list. */
+    if (!c->current_pending_cmd || c->current_pending_cmd->argv != c->argv)
+        mem += sizeof(robj*) * c->argc;
     mem += multiStateMemOverhead(c);
 
     /* Add memory overhead of this client's HIMPORT fieldset bindings. */
@@ -6163,8 +6161,30 @@ void freePendingCommand(client *c, pendingCommand *pcmd) {
     zfree(pcmd);
 }
 
+/* Return the memory accounted for a pending command. Keep this in sync with
+ * getClientMemoryUsage(): argument payload bytes are tracked separately in
+ * all_argv_len_sum. */
+static size_t getPendingCommandMemoryUsage(pendingCommand *cmd) {
+    size_t mem = sizeof(*cmd) + sizeof(robj*) * cmd->argv_len;
+    mem += (size_t)cmd->argc * (sizeof(robj) + sizeof(struct sdshdr64) + 1);
+    if (cmd->keys_result.keys && cmd->keys_result.keys != cmd->keys_result.keysbuf)
+        mem += (size_t)cmd->keys_result.size * sizeof(keyReference);
+    return mem;
+}
+
+/* Update the cached memory contribution after a queued command changes. */
+void updatePendingCommandMemoryUsage(client *c, pendingCommand *pcmd) {
+    if (!pcmd || !pcmd->mem_usage) return;
+    pendingCommandList *list = &c->pending_cmds;
+    serverAssert(list->mem_usage >= pcmd->mem_usage);
+    list->mem_usage -= pcmd->mem_usage;
+    pcmd->mem_usage = getPendingCommandMemoryUsage(pcmd);
+    list->mem_usage += pcmd->mem_usage;
+}
+
 /* Add a command to the tail of the pending command list. */
 void addPendingCommand(pendingCommandList *queue, pendingCommand *cmd) {
+    serverAssert(cmd->mem_usage == 0);
     cmd->next = NULL;
     cmd->prev = queue->tail;
 
@@ -6178,6 +6198,8 @@ void addPendingCommand(pendingCommandList *queue, pendingCommand *cmd) {
     queue->tail = cmd;
     queue->len++;
     if (!(cmd->flags & PENDING_CMD_FLAG_INCOMPLETE)) queue->ready_len++;
+    cmd->mem_usage = getPendingCommandMemoryUsage(cmd);
+    queue->mem_usage += cmd->mem_usage;
 }
 
 /* Remove and return the first pending command from the list.
@@ -6197,6 +6219,9 @@ pendingCommand *popPendingCommandFromHead(pendingCommandList *list) {
     cmd->next = cmd->prev = NULL;
     list->len--;
     if (!(cmd->flags & PENDING_CMD_FLAG_INCOMPLETE)) list->ready_len--;
+    serverAssert(list->mem_usage >= cmd->mem_usage);
+    list->mem_usage -= cmd->mem_usage;
+    cmd->mem_usage = 0;
     return cmd;
 }
 
@@ -6217,6 +6242,9 @@ pendingCommand *popPendingCommandFromTail(pendingCommandList *list) {
     cmd->next = cmd->prev = NULL;
     list->len--;
     if (!(cmd->flags & PENDING_CMD_FLAG_INCOMPLETE)) list->ready_len--;
+    serverAssert(list->mem_usage >= cmd->mem_usage);
+    list->mem_usage -= cmd->mem_usage;
+    cmd->mem_usage = 0;
     return cmd;
 }
 
