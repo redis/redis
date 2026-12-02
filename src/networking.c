@@ -3454,6 +3454,9 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
         } else if (ll > 10 && authRequired(c)) {
             pcmd->read_error = CLIENT_READ_UNAUTH_MBUCK_COUNT;
             goto readerr;
+        } else if (!(c->flags & CLIENT_MASTER) && ll > PROTO_MAX_MULTIBULK_COUNT) {
+            pcmd->read_error = CLIENT_READ_TOO_MANY_MULTIBULK_ARGS;
+            goto readerr;
         }
 
         c->qb_pos = (newline-c->querybuf)+2;
@@ -3806,6 +3809,10 @@ void handleClientReadError(client *c) {
         case CLIENT_READ_UNAUTH_MBUCK_COUNT:
             addReplyError(c, "Protocol error: unauthenticated multibulk length");
             setProtocolError("unauth mbulk count", c);
+            break;
+        case CLIENT_READ_TOO_MANY_MULTIBULK_ARGS:
+            addReplyError(c, "Protocol error: too many multibulk arguments");
+            setProtocolError("too many multibulk arguments", c);
             break;
         case CLIENT_READ_CONN_DISCONNECTED:
             serverLog(LL_VERBOSE, "Reading from client: %s",connGetLastError(c->conn));
@@ -5487,7 +5494,20 @@ size_t getClientMemoryUsage(client *c) {
     /* For efficiency (less work keeping track of the argv memory), it doesn't include the used memory
      * i.e. unused sds space and internal fragmentation, just the string length. but this is enough to
      * spot problematic clients. */
-    mem += c->all_argv_len_sum + sizeof(robj*)*c->argc;
+    mem += c->all_argv_len_sum + sizeof(robj*) * c->argc;
+    if (c->pending_cmds.len) {
+        /* Pending commands own argv arrays and string objects even while the
+         * query buffer is trimmed. Include their retained allocation overhead. */
+        for (pendingCommand *pcmd = c->pending_cmds.head; pcmd; pcmd = pcmd->next) {
+            size_t extra_argv_slots = pcmd->argv_len;
+            if (pcmd == c->current_pending_cmd && extra_argv_slots >= (size_t)c->argc)
+                extra_argv_slots -= c->argc;
+            mem += sizeof(*pcmd) + sizeof(robj*) * extra_argv_slots;
+            mem += (size_t)pcmd->argc * (sizeof(robj) + sizeof(struct sdshdr64) + 1);
+            if (pcmd->keys_result.keys && pcmd->keys_result.keys != pcmd->keys_result.keysbuf)
+                mem += (size_t)pcmd->keys_result.size * sizeof(keyReference);
+        }
+    }
     mem += multiStateMemOverhead(c);
 
     /* Add memory overhead of this client's HIMPORT fieldset bindings. */

@@ -208,6 +208,7 @@ struct hdr_histogram;
 #define PROTO_IOBUF_LEN         (1024*16)  /* Generic I/O buffer size */
 #define PROTO_REPLY_CHUNK_BYTES (16*1024) /* 16k output buffer */
 #define PROTO_INLINE_MAX_SIZE   (1024*64) /* Max size of inline reads */
+#define PROTO_MAX_MULTIBULK_COUNT (1024*64) /* Max arguments in a client command */
 #define PROTO_MBULK_BIG_ARG     (1024*32)
 #define PROTO_RESIZE_THRESHOLD  (1024*32) /* Threshold for determining whether to resize query buffer */
 #define PROTO_REPLY_MIN_BYTES   (1024) /* the lower limit on reply buffer size */
@@ -528,6 +529,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define CLIENT_READ_COMMAND_NOT_FOUND 14
 #define CLIENT_READ_BAD_ARITY 15
 #define CLIENT_READ_CROSS_SLOT 16
+#define CLIENT_READ_TOO_MANY_MULTIBULK_ARGS 17
 
 /* Client block type (btype field in client structure)
  * if CLIENT_BLOCKED flag is set. */
