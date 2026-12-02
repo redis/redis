@@ -855,33 +855,23 @@ void defragRadixTree(rax **raxref, int defrag_data, raxDefragFunction *element_c
     raxStop(&ri);
 }
 
-void* defragStreamConsumerPendingEntry(raxIterator *ri, void *privdata) {
-    streamConsumer *c = privdata;
-    streamNACK *nack = ri->data;
-    /* NACKs are already defragged by the CG PEL walk (defragStreamCGPendingEntry).
-     * cgroup_ref_node->value is also updated there for all NACKs (including
-     * entries without a consumer, that have no consumer PEL walk).
-     * Here we only fix up the back-pointer to the possibly-relocated consumer. */
-    nack->consumer = c;
-    return NULL;
-}
+typedef struct {
+    streamCG *cg;
+    streamConsumer *c;
+} PendingEntryContext;
 
-void* defragStreamCGPendingEntry(raxIterator *ri, void *privdata) {
-    streamCG *cg = privdata;
+void* defragStreamConsumerPendingEntry(raxIterator *ri, void *privdata) {
+    PendingEntryContext *ctx = privdata;
     streamNACK *nack = ri->data, *newnack;
-    /* Update cgroup_ref_node to the possibly-relocated CG for every NACK.
-     * This is the only walk that reaches an entry without a consumer, since
-     * it is in no consumer PEL. */
-    nack->cgroup_ref_node->value = cg;
+    nack->consumer = ctx->c; /* update nack pointer to consumer */
+    nack->cgroup_ref_node->value = ctx->cg; /* Update the value of cgroups_ref node to the consumer group. */
     newnack = activeDefragAlloc(nack);
     if (newnack) {
-        /* If this NACK is owned by a consumer, update the consumer's PEL. */
-        if (newnack->consumer) {
-            void *prev;
-            raxInsert(newnack->consumer->pel, ri->key, ri->key_len, newnack, &prev);
-            serverAssert(prev == nack);
-        }
-
+        /* Update consumer group pointer to the nack. */
+        void *prev;
+        raxInsert(ctx->cg->pel, ri->key, ri->key_len, newnack, &prev);
+        serverAssert(prev==nack);
+        
         /* Update the doubly-linked list pointers in adjacent nacks.
          * When we move a nack to a new address, we need to update the
          * pel_prev->pel_next and pel_next->pel_prev pointers. */
@@ -889,20 +879,27 @@ void* defragStreamCGPendingEntry(raxIterator *ri, void *privdata) {
             newnack->pel_prev->pel_next = newnack;
         } else {
             /* This is the head of the list */
-            cg->pel_time_head = newnack;
+            ctx->cg->pel_time_head = newnack;
         }
         if (newnack->pel_next) {
             newnack->pel_next->pel_prev = newnack;
         } else {
             /* This is the tail of the list */
-            cg->pel_time_tail = newnack;
+            ctx->cg->pel_time_tail = newnack;
         }
     }
     return newnack;
 }
 
+typedef struct {
+    stream *s;
+    streamCG *cg;
+} StreamConsumerContext;
+
 void* defragStreamConsumer(raxIterator *ri, void *privdata) {
-    stream *s = privdata;
+    StreamConsumerContext *ctx = privdata;
+    stream *s = ctx->s;
+    streamCG *cg = ctx->cg;
     streamConsumer *c = ri->data;
     void *newc = activeDefragAlloc(c);
     if (newc) {
@@ -914,7 +911,8 @@ void* defragStreamConsumer(raxIterator *ri, void *privdata) {
     if (c->pel) {
         /* Update pel back-pointer to new stream */
         c->pel->alloc_size = &s->alloc_size;
-        defragRadixTree(&c->pel, 0, defragStreamConsumerPendingEntry, c);
+        PendingEntryContext pel_ctx = {cg, c};
+        defragRadixTree(&c->pel, 0, defragStreamConsumerPendingEntry, &pel_ctx);
     }
     return newc; /* returns NULL if c was not defragged */
 }
@@ -927,12 +925,14 @@ void* defragStreamConsumerGroup(raxIterator *ri, void *privdata) {
     if (cg->pel) {
         /* Update pel back-pointer to new stream */
         cg->pel->alloc_size = &s->alloc_size;
-        defragRadixTree(&cg->pel, 0, defragStreamCGPendingEntry, cg);
+        defragRadixTree(&cg->pel, 0, NULL, NULL);
     }
+    /* pel_time_head/tail are just pointers to NACKs in pel, no separate defrag needed */
     if (cg->consumers) {
         /* Update consumers back-pointer to new stream */
         cg->consumers->alloc_size = &s->alloc_size;
-        defragRadixTree(&cg->consumers, 0, defragStreamConsumer, s);
+        StreamConsumerContext consumer_ctx = {s, cg};
+        defragRadixTree(&cg->consumers, 0, defragStreamConsumer, &consumer_ctx);
     }
     return cg;
 }
