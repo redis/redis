@@ -3632,6 +3632,7 @@ static void tlsWarnExpectedPeerNameScope(void) {
  * is not an input to the SSL_CTX and is applied per connection. */
 static int applyTlsExpectedPeerName(const char **err) {
     UNUSED(err);
+    migrateCloseAllSockets();
     tlsWarnExpectedPeerNameScope();
     return 1;
 }
@@ -3713,6 +3714,8 @@ static int applyTlsCfg(const char **err) {
             *err = "Unable to update TLS configuration. Check server logs.";
             return 0;
         }
+        /* applyTlsCluster closes the cache after a tls-cluster transition. */
+        if (server.tls_cluster == prev_tls_cluster) migrateCloseAllSockets();
     }
     return 1;
 }
@@ -3740,6 +3743,7 @@ static int applyTlsCluster(const char **err) {
     if (server.tls_cluster == prev_tls_cluster) return 1;
 
     if (!applyTlsCfg(err)) return 0;
+    migrateCloseAllSockets();
 
     /* tls-cluster selects which client port is advertised by the cluster.
      * Modules cache that topology through the cluster module APIs, so notify

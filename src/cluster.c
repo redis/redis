@@ -494,6 +494,24 @@ void migrateCloseTimedoutSockets(void) {
     dictResetIterator(&di);
 }
 
+/* TLS policy changes invalidate the transport and peer checks associated with
+ * every cached MIGRATE connection. */
+void migrateCloseAllSockets(void) {
+    if (!server.migrate_cached_sockets) return;
+
+    dictIterator di;
+    dictEntry *de;
+
+    dictInitSafeIterator(&di, server.migrate_cached_sockets);
+    while ((de = dictNext(&di)) != NULL) {
+        migrateCachedSocket *cs = dictGetVal(de);
+        connClose(cs->conn);
+        zfree(cs);
+        dictDelete(server.migrate_cached_sockets, dictGetKey(de));
+    }
+    dictResetIterator(&di);
+}
+
 /* MIGRATE host port key dbid timeout [COPY | REPLACE | AUTH password |
  *         AUTH2 username password]
  *
