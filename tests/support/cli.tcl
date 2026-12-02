@@ -11,11 +11,15 @@ proc rediscli_tls_config {testsdir} {
     }
 }
 
-# Returns command line for executing redis-cli
+# Connection overrides must use the host/port arguments so credentials stay scoped.
 proc rediscli {host port {opts {}}} {
     set cmd [list src/redis-cli -h $host -p $port]
     lappend cmd {*}[rediscli_tls_config "tests"]
     lappend cmd {*}$opts
+    set auth [::redis::external_auth $host $port]
+    if {$auth ne {}} {
+        set cmd [list env "REDISCLI_AUTH=[encoding convertfrom utf-8 $auth]" {*}$cmd]
+    }
     return $cmd
 }
 

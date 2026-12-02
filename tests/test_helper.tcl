@@ -1072,6 +1072,20 @@ proc attach_to_replication_stream_on_connection {conn} {
         set s [socket [srv $conn "host"] [srv $conn "port"]]
     }
     fconfigure $s -translation binary
+    set auth [::redis::external_auth [srv $conn "host"] [srv $conn "port"]]
+    if {$auth ne {}} {
+        if {[catch {
+            puts -nonewline $s "*2\r\n\$4\r\nAUTH\r\n\$[string length $auth]\r\n$auth\r\n"
+            flush $s
+            set reply [string trimright [gets $s] "\r"]
+            if {$reply ne "+OK"} {
+                error "attach_to_replication_stream authentication error. Received '$reply'."
+            }
+        } message options]} {
+            close $s
+            return -options $options $message
+        }
+    }
     puts -nonewline $s "SYNC\r\n"
     flush $s
 

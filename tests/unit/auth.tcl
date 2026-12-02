@@ -79,6 +79,8 @@ start_server {tags {"auth external:skip"} overrides {requirepass foobar}} {
     }
 }
 
+source tests/support/cli.tcl
+
 proc with_external_auth {password code} {
     set saved {}
     foreach name {external host port auth} {
@@ -223,6 +225,60 @@ start_server {tags {"auth external:skip"}} {
         }
     }
 
+    test {External authentication reaches replication streams} {
+        with_external_auth $password {
+            set stream [attach_to_replication_stream]
+            catch {
+                r set external-auth-repl payload
+                assert_replication_stream $stream {
+                    {select *}
+                    {set external-auth-repl payload}
+                }
+            } message options
+            if {[lsearch -exact [chan names] $stream] != -1} {
+                close_replication_stream $stream
+            }
+            return -options $options $message
+        }
+    }
+
+    test {External authentication rejects wrong passwords on replication streams without leaking channels} {
+        with_external_auth wrong-password {
+            set channels [lsort [chan names]]
+            assert_error {*WRONGPASS*} {attach_to_replication_stream}
+            assert_equal $channels [lsort [chan names]]
+        }
+    }
+
+    test {External authentication does not leak replication channels when setup is rejected} {
+        with_external_auth $password {
+            set channels [lsort [chan names]]
+            r acl setuser default -config|set
+            catch {
+                assert_error {*NOPERM*} {attach_to_replication_stream}
+                assert_equal $channels [lsort [chan names]]
+            } message options
+            r acl setuser default +config|set
+            return -options $options $message
+        }
+    }
+
+    test {External authentication reaches redis-cli with special passwords} {
+        catch {
+            foreach candidate {{|} {é漢字} {external $[test]; ' password}} {
+                set candidate [encoding convertto utf-8 $candidate]
+                r config set requirepass $candidate
+                with_external_auth $candidate {
+                    assert_equal PONG [exec {*}[rediscli [srv host] [srv port]] PING]
+                    assert_equal OK [exec {*}[rediscli [srv host] [srv port] [list -n [expr {$::singledb ? 0 : 9}] SET external-auth-option -p]]]
+                    assert_equal -p [r get external-auth-option]
+                }
+            }
+        } message options
+        r config set requirepass $password
+        return -options $options $message
+    }
+
     test {External authentication is not applied to other servers} {
         start_server {} {
             if {[catch {
@@ -232,6 +288,7 @@ start_server {tags {"auth external:skip"}} {
                     set client [redis_client]
                     assert_equal PONG [$client ping]
                     $client close
+                    assert_equal PONG [exec {*}[rediscli [srv host] [srv port]] PING]
                 }
             } message]} {
                 fail $message
