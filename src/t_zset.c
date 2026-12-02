@@ -4865,9 +4865,7 @@ void zscanCommand(client *c) {
 /* Reply with the 'count' lowest (ZSET_MIN) or highest (ZSET_MAX) ranked
  * members and their scores, in pop order, without removing them. Each reply
  * is a copy, so the members can be deleted afterwards. */
-static void zsetReplyEdge(client *c, robj *zobj, int where, long count,
-                          int use_nested_array)
-{
+static void zsetReplyEdge(client *c, robj *zobj, int where, long count, int use_nested_array) {
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = zobj->ptr;
         unsigned char *eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
