@@ -1396,6 +1396,24 @@ static unsigned char *zzlDeleteRangeByRank(unsigned char *zl, unsigned int start
     return zl;
 }
 
+/* Reply with the listpack member at 'eptr' and its score at 'sptr', reading
+ * both in place. When 'use_nested_array' is set, the pair is sent as a
+ * two-element array. */
+static void zzlAddReply(client *c, unsigned char *eptr, unsigned char *sptr,
+                        int use_nested_array)
+{
+    unsigned int vlen;
+    long long vlong;
+    unsigned char *vstr = lpGetValue(eptr,&vlen,&vlong);
+
+    if (use_nested_array) addReplyArrayLen(c,2);
+    if (vstr)
+        addReplyBulkCBuffer(c,vstr,vlen);
+    else
+        addReplyBulkLongLong(c,vlong);
+    addReplyDouble(c,zzlGetScore(sptr));
+}
+
 /*-----------------------------------------------------------------------------
  * Common sorted set API
  *----------------------------------------------------------------------------*/
@@ -4941,6 +4959,66 @@ void zscanCommand(client *c) {
         updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
 }
 
+/* Reply with the 'count' lowest (ZSET_MIN) or highest (ZSET_MAX) ranked
+ * members and their scores, in pop order, without removing them. Each reply
+ * is a copy, so the members can be deleted afterwards. */
+static void zsetReplyEdge(client *c, robj *zobj, int where, long count, int use_nested_array) {
+    if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
+        unsigned char *lp = zobj->ptr;
+        unsigned char *eptr = lpSeek(lp,where == ZSET_MAX ? -2 : 0);
+        serverAssertWithInfo(c,zobj,eptr != NULL);
+        unsigned char *sptr = lpNext(lp,eptr);
+        serverAssertWithInfo(c,zobj,sptr != NULL);
+        for (long i = 0; i < count; i++) {
+            zzlAddReply(c,eptr,sptr,use_nested_array);
+            if (i == count - 1) break;
+            if (where == ZSET_MAX)
+                zzlPrev(lp,&eptr,&sptr);
+            else
+                zzlNext(lp,&eptr,&sptr);
+        }
+    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
+        zbtreeIterator iter;
+        serverAssert(zbtreeIteratorStart(zobj->ptr, where == ZSET_MAX, &iter));
+        for (long i = 0; i < count; i++) {
+            const unsigned char *raw;
+            size_t len;
+            double score;
+            serverAssert(zbtreeIteratorNext(&iter, where == ZSET_MAX, &raw, &len, &score));
+            if (use_nested_array) addReplyArrayLen(c, 2);
+            addReplyBulkCBuffer(c, raw, len);
+            addReplyDouble(c, score);
+        }
+    } else {
+        serverPanic("Unknown sorted set encoding");
+    }
+}
+
+/* Delete the 'count' lowest (ZSET_MIN) or highest (ZSET_MAX) ranked members,
+ * editing the listpack, or each B+tree leaf, once for the whole range. */
+static void zsetDeleteEdge(robj *zobj, int where, long count) {
+    unsigned long len = zsetLength(zobj);
+    serverAssert(count > 0 && (unsigned long)count <= len);
+
+    if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
+        /* Listpack ranks are 1-based. */
+        unsigned int start = where == ZSET_MAX ? len - count + 1 : 1;
+        zobj->ptr = zzlDeleteRangeByRank(zobj->ptr,start,start+count-1,NULL);
+    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
+        if (count == 1) {
+            /* Reach the first or last leaf directly, without a rank lookup. */
+            zbtreeDeleteEdge(zobj->ptr, where == ZSET_MAX);
+        } else {
+            /* B+tree ranks are 0-based. */
+            unsigned long start = where == ZSET_MAX ? len - count : 0;
+            serverAssert(zbtreeDeleteRangeByRank(zobj->ptr, start,
+                start + count - 1) == (unsigned long)count);
+        }
+    } else {
+        serverPanic("Unknown sorted set encoding");
+    }
+}
+
 /* This command implements the generic zpop operation, used by:
  * ZPOPMIN, ZPOPMAX, BZPOPMIN, BZPOPMAX and ZMPOP. This function is also used
  * inside blocked.c in the unblocking stage of BZPOPMIN, BZPOPMAX and BZMPOP.
@@ -4967,8 +5045,6 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
     int idx;
     robj *key = NULL;
     robj *zobj = NULL;
-    sds ele;
-    double score;
     size_t oldsize = 0;
 
     if (deleted) *deleted = 0;
@@ -4999,8 +5075,6 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
         return;
     }
 
-    long result_count = 0;
-
     /* When count is -1, we need to correct it to 1 for plain single pop. */
     if (count == -1) count = 1;
 
@@ -5026,102 +5100,26 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
         addReplyArrayLen(c, rangelen);
     }
 
-    /* Remove the element. */
-    do {
-        if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
-            unsigned char *zl = zobj->ptr;
-            unsigned char *eptr, *sptr;
-            unsigned char *vstr;
-            unsigned int vlen;
-            long long vlong;
+    /* Reply with all the popped members first, then delete them. The first
+     * one is deleted on its own, so the keyspace event fires after one member
+     * is gone, as it always has, and the rest as one rank range. Keyspace
+     * zsets are only LISTPACK or BTREE, SKIPLIST is a temporary encoding. */
+    zsetReplyEdge(c,zobj,where,rangelen,use_nested_array);
+    zsetDeleteEdge(zobj,where,1);
+    server.dirty++;
 
-            /* Get the first or last element in the sorted set. */
-            eptr = lpSeek(zl,where == ZSET_MAX ? -2 : 0);
-            serverAssertWithInfo(c,zobj,eptr != NULL);
-            vstr = lpGetValue(eptr,&vlen,&vlong);
-            if (vstr == NULL)
-                ele = sdsfromlonglong(vlong);
-            else
-                ele = sdsnewlen(vstr,vlen);
+    char *events[2] = {"zpopmin","zpopmax"};
+    notifyKeyspaceEvent(NOTIFY_ZSET,events[where],key,c->db->id);
 
-            /* Get the score. */
-            sptr = lpNext(zl,eptr);
-            serverAssertWithInfo(c,zobj,sptr != NULL);
-            score = zzlGetScore(sptr);
-        } else if (zobj->encoding == OBJ_ENCODING_SKIPLIST) {
-            zset *zs = zobj->ptr;
-            zskiplist *zsl = zs->zsl;
-            zskiplistNode *zln;
-
-            /* Get the first or last element in the sorted set. */
-            zln = (where == ZSET_MAX ? zsl->tail :
-                                       zsl->header->level[0].forward);
-
-            /* There must be an element in the sorted set. */
-            serverAssertWithInfo(c,zobj,zln != NULL);
-            ele = sdsdup(zslGetNodeElement(zln));
-            score = zln->score;
-        } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
-            zbtreeIterator iter;
-            const unsigned char *raw;
-            size_t len;
-            serverAssert(zbtreeIteratorStart(zobj->ptr, where == ZSET_MAX, &iter));
-            serverAssert(zbtreeIteratorNext(&iter, where == ZSET_MAX, &raw, &len, &score));
-            /* Copy the reply before deletion invalidates the leaf bytes. */
-            if (use_nested_array) addReplyArrayLen(c, 2);
-            addReplyBulkCBuffer(c, raw, len);
-            addReplyDouble(c, score);
-            zbtreeDeleteEdge(zobj->ptr, where == ZSET_MAX);
-            ele = NULL;
-        } else {
-            serverPanic("Unknown sorted set encoding");
-        }
-
-        if (ele) serverAssertWithInfo(c,zobj,zsetDel(zobj,ele));
-        server.dirty++;
-
-        if (result_count == 0) { /* Do this only for the first iteration. */
-            char *events[2] = {"zpopmin","zpopmax"};
-            notifyKeyspaceEvent(NOTIFY_ZSET,events[where],key,c->db->id);
-        }
-
-        if (ele) {
-            if (use_nested_array) addReplyArrayLen(c,2);
-            addReplyBulkCBuffer(c,ele,sdslen(ele));
-            addReplyDouble(c,score);
-            sdsfree(ele);
-        }
-        ++result_count;
-
-        /* The first pop above preserves the usual notification point. Read
-         * the rest before deleting their rank range, so each B+tree leaf is
-         * edited once instead of shifting its packed arrays for every item. */
-        if (zobj->encoding == OBJ_ENCODING_BTREE && rangelen > 1) {
-            zbtreeSet *zs = zobj->ptr;
-            long remaining = rangelen - 1;
-            zbtreeIterator iter;
-            serverAssert(zbtreeIteratorStart(zs, where == ZSET_MAX, &iter));
-            for (long i = 0; i < remaining; i++) {
-                const unsigned char *raw;
-                size_t len;
-                serverAssert(zbtreeIteratorNext(&iter, where == ZSET_MAX, &raw, &len, &score));
-                if (use_nested_array) addReplyArrayLen(c, 2);
-                addReplyBulkCBuffer(c, raw, len);
-                addReplyDouble(c, score);
-            }
-            unsigned long start = where == ZSET_MAX ? zbtreeLength(zs) - remaining : 0;
-            serverAssert(zbtreeDeleteRangeByRank(zs, start,
-                start + remaining - 1) == (unsigned long)remaining);
-            result_count += remaining;
-            server.dirty += remaining;
-            break;
-        }
-    } while(--rangelen);
+    if (rangelen > 1) {
+        zsetDeleteEdge(zobj,where,rangelen-1);
+        server.dirty += rangelen-1;
+    }
 
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(key->ptr), zobj, oldsize, kvobjAllocSize(zobj));
 
-    int64_t oldlen = llen, newlen = llen - result_count;
+    int64_t oldlen = llen, newlen = llen - rangelen;
 
     /* Remove the key, if indeed needed. */
     if (zsetLength(zobj) == 0) {
@@ -5400,7 +5398,8 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
         while (zuiNext(&src, &zval)) {
             if (withscores && c->resp > 2)
                 addReplyArrayLen(c,2);
-            addReplyBulkSds(c, zuiNewSdsFromValue(&zval));
+            zuiBufferFromValue(&zval);
+            addReplyBulkCBuffer(c, zval.estr, zval.elen);
             if (withscores)
                 addReplyDouble(c, zval.score);
         }
