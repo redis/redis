@@ -53,6 +53,7 @@ typedef struct clusterLink {
     size_t rcvbuf_alloc;        /* Allocated size of rcvbuf */
     clusterNode *node;          /* Node related to this link. Initialized to NULL when unknown */
     int inbound;                /* 1 if this link is an inbound link accepted from the related node */
+    listNode *global_node;      /* Entry in clusterState.links */
 } clusterLink;
 
 /* Cluster node flags and macros. */
@@ -338,6 +339,7 @@ struct clusterState {
     int state;            /* CLUSTER_OK, CLUSTER_FAIL, ... */
     int size;             /* Num of master nodes with at least one slot */
     dict *nodes;          /* Hash table of name -> clusterNode structures */
+    list *links;           /* All cluster links, including inbound links with unknown nodes */
     dict *shards;         /* Hash table of shard_id -> list (of nodes) structures */
     dict *nodes_black_list; /* Nodes we don't re-add for a few seconds. */
     clusterNode *migrating_slots_to[CLUSTER_SLOTS];

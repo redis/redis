@@ -975,6 +975,7 @@ void clusterInit(void) {
     server.cluster->size = 0;
     server.cluster->todo_before_sleep = 0;
     server.cluster->nodes = dictCreate(&clusterNodesDictType);
+    server.cluster->links = listCreate();
     server.cluster->shards = dictCreate(&clusterSdsToListType);
     server.cluster->nodes_black_list =
         dictCreate(&clusterNodesBlackListDictType);
@@ -1193,6 +1194,8 @@ clusterLink *createClusterLink(clusterNode *node) {
     server.stat_cluster_links_memory += link->rcvbuf_alloc + link->send_msg_queue_mem;
     link->conn = NULL;
     link->node = node;
+    listAddNodeTail(server.cluster->links, link);
+    link->global_node = listLast(server.cluster->links);
     /* Related node can only possibly be known at link creation time if this is an outbound link */
     link->inbound = (node == NULL);
     if (!link->inbound) {
@@ -1205,6 +1208,7 @@ clusterLink *createClusterLink(clusterNode *node) {
  * This function will just make sure that the original node associated
  * with this link will have the 'link' field set to NULL. */
 void freeClusterLink(clusterLink *link) {
+    listDelNode(server.cluster->links, link->global_node);
     if (link->conn) {
         connClose(link->conn);
         link->conn = NULL;
@@ -1223,6 +1227,16 @@ void freeClusterLink(clusterLink *link) {
         }
     }
     zfree(link);
+}
+
+/* Close every cluster link after a live TLS policy change. This includes
+ * inbound links whose peer identity has not yet been associated with a node. */
+void clusterCloseAllLinks(void) {
+    if (!server.cluster) return;
+    while (listLength(server.cluster->links) > 0) {
+        clusterLink *link = listNodeValue(listFirst(server.cluster->links));
+        freeClusterLink(link);
+    }
 }
 
 void setClusterNodeToInboundClusterLink(clusterNode *node, clusterLink *link) {
