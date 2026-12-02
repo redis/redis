@@ -13957,7 +13957,7 @@ void moduleLoadFromQueue(void) {
         dictInitIterator(&di, server.module_configs_queue);
         while ((de = dictNext(&di)) != NULL) {
             moduleConfigEntry *entry = dictGetVal(de);
-            serverLog(LL_WARNING, ">>> '%s %s'", redactLogCstr((char *)dictGetKey(de)), redactLogCstr(entry->value));
+            serverLog(LL_WARNING, ">>> '%s'", (char *)dictGetKey(de));
         }
         dictResetIterator(&di);
         serverLog(LL_WARNING, "Module Configuration detected without loadmodule directive or no ApplyConfig call: aborting");

@@ -543,6 +543,29 @@ static void clusterBusWarnIfUnprotected(void) {
         "is reachable by trusted hosts only.");
 }
 
+/* Keep credentials out of fatal startup diagnostics. Unresolved module
+ * directives and ACL user declarations are not registered as standard configs,
+ * so their values must be hidden without consulting config flags. */
+static sds redactStartupConfigLine(const char *line) {
+    int argc;
+    sds *argv = sdssplitargs(line, &argc);
+    if (!argv) return sdsnew("<redacted>");
+    if (argc == 0) {
+        sdsfreesplitres(argv, argc);
+        return sdsnew(line);
+    }
+
+    sdstolower(argv[0]);
+    standardConfig *config = lookupConfig(argv[0]);
+    int redact = !config || (config->flags & SENSITIVE_CONFIG) ||
+                 !strcasecmp(argv[0], "user") ||
+                 !strcasecmp(argv[0], "sentinel") ||
+                 !strcasecmp(argv[0], "loadmodule");
+    sds result = redact ? sdscatfmt(sdsempty(), "%s <redacted>", argv[0]) : sdsnew(line);
+    sdsfreesplitres(argv, argc);
+    return result;
+}
+
 static void loadServerConfigFromString(char *config, int cli_start_line, configSource inherited_source) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -791,15 +814,17 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
     reading_config_file = 0;
     return;
 
-loaderr:
+loaderr: ;
+    sds safe_line = i < totlines ? redactStartupConfigLine(lines[i]) : sdsempty();
     if (argv) sdsfreesplitres(argv,argc);
     fprintf(stderr, "\n*** FATAL CONFIG FILE ERROR (Redis %s) ***\n",
         REDIS_VERSION);
     if (i < totlines) {
         fprintf(stderr, "Reading the configuration file, at line %d\n", linenum);
-        fprintf(stderr, ">>> '%s'\n", lines[i]);
+        fprintf(stderr, ">>> '%s'\n", safe_line);
     }
     fprintf(stderr, "%s\n", err);
+    sdsfree(safe_line);
     exit(1);
 }
 
