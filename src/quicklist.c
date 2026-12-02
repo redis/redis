@@ -1698,86 +1698,6 @@ int quicklistPopInPlace(quicklist *quicklist, int where,
     return 1;
 }
 
-/* Where quicklistPopCustom() saves the popped element. */
-typedef struct {
-    unsigned char **data;
-    size_t *sz;
-    long long *sval;
-    void *(*saver)(unsigned char *data, size_t sz);
-} quicklistPopSave;
-
-/* quicklistPopInPlace() callback for quicklistPopCustom(). */
-REDIS_STATIC void quicklistPopSaveConsumer(void *ctx, unsigned char *data,
-                                           size_t sz, long long sval) {
-    quicklistPopSave *save = ctx;
-    if (data) {
-        if (save->data)
-            *save->data = save->saver(data, sz);
-        if (save->sz)
-            *save->sz = sz;
-    } else if (save->sval) {
-        *save->sval = sval;
-    }
-}
-
-/* pop from quicklist and return result in 'data' ptr.  Value of 'data'
- * is the return value of 'saver' function pointer if the data is NOT a number.
- *
- * If the quicklist element is a long long, then the return value is returned in
- * 'sval'.
- *
- * Return value of 0 means no elements available.
- * Return value of 1 means check 'data' and 'sval' for values.
- * If 'data' is set, use 'data' and 'sz'.  Otherwise, use 'sval'. */
-int quicklistPopCustom(quicklist *quicklist, int where, unsigned char **data,
-                       size_t *sz, long long *sval,
-                       void *(*saver)(unsigned char *data, size_t sz)) {
-    if (quicklist->count == 0)
-        return 0;
-
-    if (data)
-        *data = NULL;
-    if (sz)
-        *sz = 0;
-    if (sval)
-        *sval = -123456789;
-
-    quicklistPopSave save = {data, sz, sval, saver};
-    return quicklistPopInPlace(quicklist, where, quicklistPopSaveConsumer, &save);
-}
-
-/* Return a malloc'd copy of data passed in */
-REDIS_STATIC void *_quicklistSaver(unsigned char *data, size_t sz) {
-    unsigned char *vstr;
-    if (data) {
-        vstr = zmalloc(sz);
-        memcpy(vstr, data, sz);
-        return vstr;
-    }
-    return NULL;
-}
-
-/* Default pop function
- *
- * Returns malloc'd value from quicklist */
-int quicklistPop(quicklist *quicklist, int where, unsigned char **data,
-                 size_t *sz, long long *slong) {
-    unsigned char *vstr = NULL;
-    size_t vlen = 0;
-    long long vlong = 0;
-    if (quicklist->count == 0)
-        return 0;
-    int ret = quicklistPopCustom(quicklist, where, &vstr, &vlen, &vlong,
-                                 _quicklistSaver);
-    if (data)
-        *data = vstr;
-    if (slong)
-        *slong = vlong;
-    if (sz)
-        *sz = vlen;
-    return ret;
-}
-
 /* Wrapper to allow argument-based switching between HEAD/TAIL pop */
 void quicklistPush(quicklist *quicklist, void *value, const size_t sz,
                    int where) {
@@ -1977,6 +1897,48 @@ static long long ustime(void) {
 
 /* Return the UNIX time in milliseconds */
 static long long mstime(void) { return ustime() / 1000; }
+
+/* Where quicklistPop() saves the popped element. */
+typedef struct {
+    unsigned char *data;
+    size_t sz;
+    long long sval;
+} quicklistPopSave;
+
+/* quicklistPopInPlace() callback for quicklistPop(). */
+static void quicklistPopSaveConsumer(void *ctx, unsigned char *data,
+                                     size_t sz, long long sval) {
+    quicklistPopSave *save = ctx;
+    if (data) {
+        save->data = zmalloc(sz);
+        memcpy(save->data, data, sz);
+        save->sz = sz;
+    } else {
+        save->sval = sval;
+    }
+}
+
+/* Pop from the head or tail of the quicklist. A string element is returned
+ * as a malloc'd copy in 'data' and its length in 'sz', an integer element in
+ * 'slong' with 'data' set to NULL.
+ *
+ * Return value of 0 means no elements available.
+ * Return value of 1 means check 'data' and 'slong' for values. */
+static int quicklistPop(quicklist *quicklist, int where, unsigned char **data,
+                        size_t *sz, long long *slong) {
+    quicklistPopSave save = {NULL, 0, -123456789};
+    if (!quicklistPopInPlace(quicklist, where, quicklistPopSaveConsumer, &save))
+        return 0;
+    if (data)
+        *data = save.data;
+    else
+        zfree(save.data);
+    if (sz)
+        *sz = save.sz;
+    if (slong)
+        *slong = save.sval;
+    return 1;
+}
 
 /* Iterate over an entire quicklist.
  * Print the list if 'print' == 1.

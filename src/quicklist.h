@@ -186,15 +186,10 @@ void quicklistSetDirection(quicklistIter *iter, int direction);
 void quicklistResetIterator(quicklistIter *iter);
 quicklist *quicklistDup(quicklist *orig);
 void quicklistRotate(quicklist *quicklist);
-int quicklistPopCustom(quicklist *quicklist, int where, unsigned char **data,
-                       size_t *sz, long long *sval,
-                       void *(*saver)(unsigned char *data, size_t sz));
 int quicklistPopInPlace(quicklist *quicklist, int where,
                         void (*consume)(void *ctx, unsigned char *data,
                                         size_t sz, long long sval),
                         void *ctx);
-int quicklistPop(quicklist *quicklist, int where, unsigned char **data,
-                 size_t *sz, long long *slong);
 unsigned long quicklistCount(const quicklist *ql);
 size_t quicklistAllocSize(const quicklist *ql);
 int quicklistCompare(quicklistEntry *entry, unsigned char *p2, const size_t p2_len,
