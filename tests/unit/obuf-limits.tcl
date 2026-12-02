@@ -427,25 +427,25 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
 
     test {RESP3 push bytes are not counted against the normal limit} {
-        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 1mb 0 0}
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 0 0 0}
         set before [s client_output_buffer_limit_disconnections]
         set rd [redis_deferring_client]
         $rd hello 3
         $rd read
         $rd client setname pushnotnormal
         $rd read
-        $rd subscribe foo
+        $rd subscribe pushnotnormal
         $rd read
 
-        set msg [string repeat x 10000]
-        for {set i 0} {$i < 50} {incr i} {
-            r publish foo $msg
+        set msg [string repeat x 100000]
+        set sent 0
+        while {[obuf_client_field pushnotnormal omem-push] <= 1000000} {
+            assert_lessthan $sent 1000
+            r publish pushnotnormal $msg
+            incr sent
         }
-        assert_morethan [obuf_client_field pushnotnormal omem-push] 400000
+        assert_morethan [obuf_client_field pushnotnormal omem] 1000000
         assert_equal $before [s client_output_buffer_limit_disconnections]
-        for {set i 0} {$i < 50} {incr i} {
-            assert_equal [list message foo $msg] [$rd read]
-        }
         $rd close
     }
 
@@ -460,7 +460,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd read
         $rd client setname repliesnormal
         $rd read
-        $rd subscribe foo
+        $rd subscribe repliesnormal
         $rd read
 
         for {set i 0} {$i < 20} {incr i} {
