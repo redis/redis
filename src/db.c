@@ -4095,6 +4095,7 @@ int setGetKeys(struct redisCommand *cmd, robj **argv, int argc, getKeysResult *r
                    !strcasecmp(arg, "ifdeq") || !strcasecmp(arg, "ifdne"))
         {
             actual = CMD_KEY_RW;
+            logical |= CMD_KEY_ACCESS;
         }
     }
 
@@ -4121,6 +4122,7 @@ int delexGetKeys(struct redisCommand *cmd, robj **argv, int argc, getKeysResult 
             !strcasecmp(arg, "ifdeq") || !strcasecmp(arg, "ifdne"))
         {
             actual = CMD_KEY_RW;
+            logical |= CMD_KEY_ACCESS;
         }
     }
 
