@@ -2723,6 +2723,7 @@ struct redisServer {
     size_t set_max_listpack_value;
     size_t zset_max_listpack_entries;
     size_t zset_max_listpack_value;
+    int zset_packed_encoding;  /* Small sorted sets use the zpack encoding. */
     size_t hll_sparse_max_bytes;
     size_t stream_node_max_bytes;
     long long stream_node_max_entries;
@@ -3538,6 +3539,7 @@ int parseSubkeyExpireTime(client *c, robj *o, int unit, long long basetime, long
 void addReplyStatus(client *c, const char *status);
 void addReplyStatusSafe(client *c, const char *s);
 void addReplyDouble(client *c, double d);
+void addReplyDoubleText(client *c, const char *s, size_t len);
 void addReplyBigNum(client *c, const char *num, size_t len);
 void addReplyHumanLongDouble(client *c, long double d);
 void addReplyLongLong(client *c, long long ll);
@@ -3996,6 +3998,15 @@ int zslLexValueGteMin(sds value, zlexrangespec *spec);
 int zslLexValueLteMax(sds value, zlexrangespec *spec);
 int zsetLexValueGteMin(const unsigned char *value, size_t len, zlexrangespec *spec);
 int zsetLexValueLteMax(const unsigned char *value, size_t len, zlexrangespec *spec);
+int zsetSmallEncoding(void);
+int zsetTryConvertToZpack(robj *zobj);
+long zzpFirstInRange(unsigned char *zp, zrangespec *range);
+long zzpLastInRange(unsigned char *zp, zrangespec *range);
+long zzpFirstInLexRange(unsigned char *zp, zlexrangespec *range);
+long zzpLastInLexRange(unsigned char *zp, zlexrangespec *range);
+int zzpLexValueGteMin(unsigned char *zp, unsigned int i, size_t off, zlexrangespec *spec);
+int zzpLexValueLteMax(unsigned char *zp, unsigned int i, size_t off, zlexrangespec *spec);
+sds zzpGetObject(unsigned char *zp, unsigned int i, size_t off);
 
 /* gcra related */
 robj *gcraDup(robj *o);

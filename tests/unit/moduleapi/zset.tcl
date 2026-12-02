@@ -57,11 +57,12 @@ start_server {tags {"modules external:skip"}} {
         r config set zset-max-listpack-entries $old_max_entries
     }
 
-    foreach encoding {listpack btree} {
+    foreach encoding {zpack listpack btree} {
         foreach count {3 1000} {
             test "Module zset NaN score bounds are empty - $encoding, $count members" {
                 set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
-                r config set zset-max-listpack-entries [expr {$encoding eq "listpack" ? 2000 : 0}]
+                r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 2000}]
+                r config set zset-packed-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
                 r del k
                 set elements {}
                 for {set j 1} {$j <= $count} {incr j} {
@@ -184,7 +185,7 @@ start_server {tags {"modules external:skip"}} {
 
     test {Module reads a sorted set emptied by a pop from its notification} {
         r del k
-        foreach member [list a [string repeat x 80]] encoding {listpack btree} {
+        foreach member [list a [string repeat x 80]] encoding [list [small_zset_encoding] btree] {
             foreach pop {zpopmin zpopmax} {
                 r zadd k 1 $member
                 assert_encoding $encoding k

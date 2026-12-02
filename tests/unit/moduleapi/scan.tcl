@@ -91,7 +91,7 @@ start_server {tags {"modules external:skip"}} {
 
     test {Module scan zset listpack} {
         r zadd zz 1 f1 2 f2
-        assert_encoding listpack zz
+        assert_encoding [small_zset_encoding] zz
         lsort [r scan.scan_key zz]
     } {{f1 1} {f2 2}}
 

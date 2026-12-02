@@ -37,7 +37,7 @@ start_server {tags {"dismiss external:skip needs:debug"}} {
         for {set i 0} {$i < 128} {incr i} {
             r zadd bigzset2 1.0 [format "%064d" $i]
         }
-        assert_encoding listpack bigzset2
+        assert_encoding [small_zset_encoding] bigzset2
         for {set i 0} {$i < 512} {incr i} {
             r zadd bigzset3 $i "${64bytes}:$i"
         }

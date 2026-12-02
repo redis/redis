@@ -297,7 +297,7 @@ foreach {type large} [array get largevalue] {
     test {COPY basic usage for listpack sorted set} {
         r del zset1{t} newzset1{t}
         r zadd zset1{t} 123 foobar
-        assert_encoding listpack zset1{t}
+        assert_encoding [small_zset_encoding] zset1{t}
         r copy zset1{t} newzset1{t}
         set digest [debug_digest_value zset1{t}]
         assert_equal $digest [debug_digest_value newzset1{t}]

@@ -1057,8 +1057,9 @@ start_server {tags {external:skip needs:debug} overrides {key-memory-histograms 
         r FLUSHALL
         r DEBUG ALLOCSIZE-SLOTS-ASSERT 1
         set orig [lindex [r CONFIG GET zset-max-listpack-entries] 1]
-        foreach {encoding max} {listpack 128 btree 0} {
+        foreach {encoding max} {zpack 128 listpack 128 btree 0} {
             r CONFIG SET zset-max-listpack-entries $max
+            r CONFIG SET zset-packed-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
             r ZADD z 1 a 2 b 3 c
             assert_encoding $encoding z
             assert_equal 0 [r ZRANGESTORE z z 5 10 BYSCORE]
@@ -1095,8 +1096,9 @@ start_server {tags {external:skip needs:debug} overrides {key-memory-histograms 
         r DEBUG ALLOCSIZE-SLOTS-ASSERT 1
         set orig [lindex [r CONFIG GET zset-max-listpack-entries] 1]
         # 300 members: above the listpack limit (btree arm), several btree leaves.
-        foreach {encoding max} {listpack 512 btree 0} {
+        foreach {encoding max} {zpack 512 listpack 512 btree 0} {
             r CONFIG SET zset-max-listpack-entries $max
+            r CONFIG SET zset-packed-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
             set args {}
             for {set i 0} {$i < 300} {incr i} {lappend args 0 [format m%03d $i]}
             r ZADD z {*}$args
