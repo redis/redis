@@ -1,11 +1,11 @@
 # Sorted-set moves: single members, blocking moves and score-range batches.
 # Memory tracking must be enabled at startup. External-server runs still cover
 # command behavior, while local servers also assert allocation accounting.
-# Small sets are zpacks, or listpacks with zset-packed-encoding off. 'btree'
+# Small sets are zpacks, or listpacks with zset-default-zpack off. 'btree'
 # turns the small encodings off.
 proc zmove_set_encoding {enc} {
     r config set zset-max-listpack-entries [expr {$enc eq "btree" ? 0 : 128}]
-    r config set zset-packed-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]
+    r config set zset-default-zpack [expr {$enc eq "listpack" ? "no" : "yes"}]
 }
 
 set move_memory_overrides {}
@@ -35,7 +35,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
     foreach encoding {zpack listpack btree} {
         zmove_set_encoding $encoding
         r config set zset-max-listpack-value [expr {$encoding ne "btree" ? 64 : 0}]
-        r config set zset-packed-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
+        r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
         foreach position {min max} {
             test "ZMOVE $position - $encoding" {
                 r del target{t}
@@ -129,7 +129,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
     }
     r config set zset-max-listpack-entries 128
     r config set zset-max-listpack-value 64
-    r config set zset-packed-encoding yes
+    r config set zset-default-zpack yes
 
     foreach src_encoding {zpack listpack btree} {
         foreach dst_encoding {zpack listpack btree} {
@@ -271,7 +271,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
         }
     }
     r config set zset-max-listpack-entries 128
-    r config set zset-packed-encoding yes
+    r config set zset-default-zpack yes
 
     test {ZMOVE and BZMOVE validate COUNT before moving members} {
         r del src{t} dst{t}
@@ -550,7 +550,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
                 r del src{t} dst{t}
                 r config set zset-max-listpack-entries 128
                 r config set zset-max-listpack-value [expr {$src_encoding ne "btree" ? 64 : 0}]
-                r config set zset-packed-encoding [expr {$src_encoding eq "listpack" ? "no" : "yes"}]
+                r config set zset-default-zpack [expr {$src_encoding eq "listpack" ? "no" : "yes"}]
                 set long [string repeat x 40]
                 r zadd src{t} 1 a 2 b 3 $long 4 d 5 e
                 assert_encoding $src_encoding src{t}

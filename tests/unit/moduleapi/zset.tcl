@@ -58,11 +58,30 @@ start_server {tags {"modules external:skip"}} {
     }
 
     foreach encoding {zpack listpack btree} {
+        test "Module zset lex range ends - $encoding" {
+            set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
+            r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
+            r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
+            r del k
+            r zadd k 0 alpha 0 beta 0 delta 0 gamma
+            assert_encoding $encoding k
+            assert_equal {beta 0 delta 0} [r zset.range k lex first \[beta \(gamma]
+            assert_equal {delta 0 beta 0} [r zset.range k lex last \[beta \(gamma]
+            # The member before 'max' and the one after 'min' are both
+            # outside the range, so either end finds nothing.
+            assert_equal {} [r zset.range k lex first \[c \(d]
+            assert_equal {} [r zset.range k lex last \[c \(d]
+            r config set zset-max-listpack-entries $old_max_entries
+            r config set zset-default-zpack yes
+        }
+    }
+
+    foreach encoding {zpack listpack btree} {
         foreach count {3 1000} {
             test "Module zset NaN score bounds are empty - $encoding, $count members" {
                 set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
                 r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 2000}]
-                r config set zset-packed-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
+                r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
                 r del k
                 set elements {}
                 for {set j 1} {$j <= $count} {incr j} {

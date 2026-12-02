@@ -40,10 +40,10 @@ test {corrupt payload: zset reservation rejects oversized counts} {
 test {Zset listpack scores are validated before loading or conversion} {
     start_server {} {
         # A listpack payload, as versions before the zpack encoding wrote.
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd score-source 1.5 a 2.5 b
         assert_encoding listpack score-source
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         set payload [r dump score-source]
         # Mutate only the score text; bypass the now-stale DUMP checksum so
         # the test exercises semantic validation of a well-formed listpack.
@@ -81,10 +81,10 @@ test {Zset listpack scores are validated before loading or conversion} {
 test {ZRANGESTORE builds an ordered btree from an unordered listpack} {
     start_server {} {
         # Mix string and integer members to cover both emit callbacks.
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd order-source 1.5 a 2.5 2 3.5 c 4.5 4
         assert_encoding listpack order-source
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         # Deep sanitization checks scores and duplicates, not their order,
         # so a listpack holding 1.5 4.5 3.5 2.5 is accepted.
         set payload [string map {2.5 4.5 4.5 2.5} [r dump order-source]]
@@ -108,10 +108,10 @@ test {ZRANGESTORE builds an ordered btree from an unordered listpack} {
 
 test {ZMOVE builds an ordered btree from an unordered listpack} {
     start_server {} {
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd order-source 1.5 a 2.5 2 3.5 c 4.5 4
         assert_encoding listpack order-source
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         # As above, a listpack holding 1.5 4.5 3.5 2.5 is accepted.
         set payload [string map {2.5 4.5 4.5 2.5} [r dump order-source]]
         r debug set-skip-checksum-validation 1
@@ -146,10 +146,10 @@ test {ZRANGESTORE asserts on a listpack that repeats a member} {
             r config set sanitize-dump-payload no
 
             # Restore a listpack whose third member repeats the first.
-            r config set zset-packed-encoding no
+            r config set zset-default-zpack no
             r zadd dup-source 1 $m1 2 $m2 3 $m3 4 $m4
             assert_encoding listpack dup-source
-            r config set zset-packed-encoding yes
+            r config set zset-default-zpack yes
             set payload [string map [list $old $new] [r dump dup-source]]
             r restore dup 0 $payload
             assert_equal "$m1 1 $m2 2 $m1 3 $m4 4" [r zrange dup 0 -1 withscores]
@@ -165,10 +165,10 @@ test {ZRANGESTORE asserts on a listpack that repeats a member} {
 
 test {Zset listpack duplicate members are rejected by sanitization and assert on conversion} {
     start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd dup-source 1 alpha 2 bravo
         assert_encoding listpack dup-source
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         # Both pairs stay ordered by (score, member), so only a uniqueness
         # check can catch the duplicate.
         set payload [string map {bravo alpha} [r dump dup-source]]
@@ -201,10 +201,12 @@ test {Zset zpack payloads are checked for order, repeats and bounds on every loa
         r config set rdbcompression no
         r zadd int-source 1 aa 2 bb
         r zadd text-source 1.5 aa 2.5 bb
+        r zadd wide-source 1.25 aa 12345.5 bb
         assert_encoding zpack int-source
         assert_encoding zpack text-source
         set int_payload [r dump int-source]
         set text_payload [r dump text-source]
+        set wide_payload [r dump wide-source]
         r debug set-skip-checksum-validation 1
         set invalid [list \
             [string map {aabb aaaa} $int_payload] \
@@ -213,12 +215,18 @@ test {Zset zpack payloads are checked for order, repeats and bounds on every loa
             [string map {1.5 2.5 2.5 1.5} $text_payload] \
             [string map {1.5 nan} $text_payload] \
             [string map [list "\0031.5" "\0041.5"] $text_payload] \
+            [string map [list "\00712345.5" "\0051e400\000\000"] $wide_payload] \
+            [string map [list "\00712345.5" "\0040x10\000\000\000"] $wide_payload] \
+            [string map [list "\0041.25\000\000\000" "\0061e-400\000"] $wide_payload] \
             [string map [list "\0031.5" "\0031\r\n"] $text_payload] \
             [string map [list "\0031.5" "\003\r\n1"] $text_payload] \
         ]
-        # The last two parse as 1, but a RESP3 reply copies score text with
-        # no length: a CR or LF would inject a reply. strtod() skips leading
-        # whitespace, so both ends are checked.
+        # Replies and the AOF rewrite copy score text, so the three wide-source
+        # ones would break their readers: ZADD rejects 1e400 (inf) and 1e-400
+        # (0) as out of range, and hex is not a RESP3 double. The last two
+        # parse as 1, but a RESP3 reply copies score text with no length: a CR
+        # or LF would inject a reply. strtod() skips leading whitespace, so
+        # both ends are checked.
 
         # One member "a" with a score slot of 'width' 'byte' bytes, sized so
         # that only the tier itself or the integer can be wrong.

@@ -1423,7 +1423,7 @@ static void zzlAddReply(client *c, unsigned char *eptr, unsigned char *sptr,
 /* The encoding for small sorted sets: zpack, unless it's disabled or the
  * listpack limits go past what a zpack holds. */
 int zsetSmallEncoding(void) {
-    if (server.zset_packed_encoding &&
+    if (server.zset_default_zpack &&
         server.zset_max_listpack_value <= ZP_MAX_MEMBER_LEN &&
         server.zset_max_listpack_entries <= ZP_MAX_COUNT)
         return OBJ_ENCODING_ZPACK;
@@ -1755,9 +1755,12 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             zbtreeSet *bt = zbtreeCreate();
             if (cap < n) cap = n;
             zbtreeReserve(bt, cap);
-            /* A zpack is sorted and repeats no member by construction:
-             * zpFromListpack() refuses a listpack that isn't. So it can take
-             * the descent-free append path, like a skiplist below. */
+            /* A zpack is sorted and repeats no member by construction. The
+             * two ways in from outside check it: zpFromListpack() refuses a
+             * listpack that isn't, and zpValidateIntegrityAndSetTags() a
+             * loaded or restored zpack, with or without deep sanitization.
+             * So it can take the descent-free append path, like a skiplist
+             * below. */
             zbtreeAppendBatch *batch = zbtreeAppendBatchCreate(bt);
             for (unsigned int i = 0; i < n; i++) {
                 unsigned char buf[ZP_MEMBER_BUF];
@@ -1773,24 +1776,9 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             return;
         }
 
-        if (encoding != OBJ_ENCODING_SKIPLIST)
-            serverPanic("Unknown target encoding");
-
-        zs = zmalloc(sizeof(*zs));
-        zs->dict = dictCreate(&zsetDictType);
-        zs->zsl = zslCreate();
-        dictExpand(zs->dict, cap < n ? n : cap);
-        for (unsigned int i = 0; i < n; i++) {
-            ele = zzpGetObject(zp, pos.idx, pos.off);
-            node = zslInsert(zs->zsl, zpScoreAt(zp, i), ele);
-            serverAssert(dictAdd(zs->dict, node, NULL) == DICT_OK);
-            sdsfree(ele);
-            zpPosNext(zp, &pos);
-        }
-        zpFree(zp);
-        zobj->ptr = zs;
-        zobj->encoding = OBJ_ENCODING_SKIPLIST;
-        return;
+        /* Nothing converts a zpack to a skiplist, a set operation's
+         * temporary encoding. */
+        serverPanic("Unknown target encoding");
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = zobj->ptr;
         unsigned char *eptr, *sptr = NULL;
@@ -2012,7 +2000,8 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
 }
 
 /* Choose the best encoding after a sorted set was built in bulk. Small sets
- * become listpacks and larger skiplist sets become B+ trees. */
+ * take the small encoding (see zsetSmallEncoding()) and larger skiplist sets
+ * become B+ trees. */
 void zsetConvertAfterBulkInsert(robj *zobj, size_t maxelelen, size_t totelelen) {
     if (zobj->encoding == OBJ_ENCODING_LISTPACK ||
         zobj->encoding == OBJ_ENCODING_ZPACK) return;
@@ -4131,7 +4120,8 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         } else {
             /* Small result: still listpack-eligible, keep the normal
              * skiplist-link path -- zsetConvertAfterBulkInsert() below will
-             * convert it to a listpack, never touching the B+tree side. */
+             * convert it to the small encoding, never touching the B+tree
+             * side. */
             dictInitIterator(&di, dstzset->dict);
             while((de = dictNext(&di)) != NULL) {
                 zskiplistNode *znode = dictGetKey(de);
@@ -4385,8 +4375,10 @@ static void zrangeResultEmitCBufferForStore(zrange_result_handler *handler,
      * destination may start as LISTPACK and convert mid-stream) and flushed
      * once in zrangeResultFinalizeStore().
      *
-     * Only a btree or zpack source is sorted by construction (a zpack is
-     * built only from a checked listpack). A listpack source may be
+     * Only a btree or zpack source is sorted by construction (a listpack
+     * becomes a zpack only through zpFromListpack(), and a loaded zpack is
+     * checked by zpValidateIntegrityAndSetTags(), both refusing unsorted
+     * members and repeats). A listpack source may be
      * a restored payload that validation accepted unsorted or, without deep
      * sanitization, with a repeated member. It takes the checked path, which
      * places each element by (score, member) and asserts that each one was

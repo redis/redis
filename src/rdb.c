@@ -1323,7 +1323,7 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
         }
     } else if (o->type == OBJ_ZSET) {
         /* Save a sorted set value. SKIPLIST is only a temporary encoding,
-         * keyspace zsets are LISTPACK or BTREE. */
+         * keyspace zsets are ZPACK, LISTPACK or BTREE. */
         debugServerAssert(o->encoding != OBJ_ENCODING_SKIPLIST);
         if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_ZPACK) {
             /* One blob, saved as it is. */
@@ -4077,8 +4077,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     decrRefCount(o);
                     goto emptykey;
                 }
-                /* Saved by a version or a payload whose tier may be wider
-                 * than the scores need. */
+                /* This server writes the narrowest tier, but a payload may
+                 * hold a wider one than its scores need. */
                 o->ptr = zpNarrow(o->ptr);
 
                 /* The order and the uniqueness checked above are what a

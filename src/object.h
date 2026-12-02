@@ -90,8 +90,7 @@ struct RedisModuleType;
 #define OBJ_ENCODING_TMPL_LP 14 /* Hash with shared template, values in listpack */
 #define OBJ_ENCODING_TMPL_ARRAY 15 /* Hash with shared template, values in sds array */
 #define OBJ_ENCODING_BITMAP_ROARING 16 /* Bitmap encoded as a Roaring bitmap. */
-/* 17 is taken by the hash listpack index branch. */
-#define OBJ_ENCODING_ZPACK 18  /* Small sorted set as a zpack */
+#define OBJ_ENCODING_ZPACK 17 /* Small sorted set as a zpack */
 
 #define LRU_BITS 24
 #define LRU_CLOCK_MAX ((1<<LRU_BITS)-1) /* Max value of obj->lru */

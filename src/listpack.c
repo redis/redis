@@ -1433,9 +1433,10 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
 }
 
 /* Writing a listpack in one pass into a caller buffer, for code that turns
- * another encoding into listpack bytes (a zpack sorted set saved to RDB):
- * the bytes are exactly the ones lpAppend() calls would build. Entries start
- * at 'lp' + LP_WRITE_START; lpWriteFinish() adds the header and terminator. */
+ * another encoding into listpack bytes (a zpack sorted set converted back to
+ * a listpack): the bytes are exactly the ones lpAppend() calls would build.
+ * Entries start at 'lp' + LP_WRITE_START; lpWriteFinish() adds the header
+ * and terminator. */
 #ifndef static_assert
 #define static_assert(expr, lit) extern char __static_assert_failure[(expr) ? 1 : -1]
 #endif

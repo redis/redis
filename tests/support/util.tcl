@@ -1692,10 +1692,10 @@ proc generate_largevalue_test_array {} {
     return [array get largevalue]
 }
 
-# The encoding a new small sorted set gets: zpack, unless zset-packed-encoding
+# The encoding a new small sorted set gets: zpack, unless zset-default-zpack
 # is off or the listpack limits go past what a zpack holds.
 proc small_zset_encoding {{client r}} {
-    if {[lindex [$client config get zset-packed-encoding] 1] eq "yes" &&
+    if {[lindex [$client config get zset-default-zpack] 1] eq "yes" &&
         [lindex [$client config get zset-max-listpack-value] 1] <= 127 &&
         [lindex [$client config get zset-max-listpack-entries] 1] <= 65535} {
         return zpack

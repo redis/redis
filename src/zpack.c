@@ -1012,7 +1012,8 @@ done:
     return zp;
 }
 
-size_t zpListpackBound(const unsigned char *zp) {
+/* The bytes zpWriteListpack() may write for 'zp'. */
+static size_t zpListpackBound(const unsigned char *zp) {
     /* A string member takes its bytes plus at most 4 (header and backlen),
      * an integer member at most LP_WRITE_INTEGER_MAX, a score at most a
      * string of ZP_TEXT_MAX bytes. */
@@ -1021,7 +1022,9 @@ size_t zpListpackBound(const unsigned char *zp) {
            (size_t)zpCount(zp) * (LP_WRITE_INTEGER_MAX + LP_WRITE_STRING_MAX(ZP_TEXT_MAX));
 }
 
-size_t zpWriteListpack(const unsigned char *zp, unsigned char *buf) {
+/* Write the listpack of 'zp' into 'buf', which holds zpListpackBound()
+ * bytes, without building it entry by entry. Returns its bytes. */
+static size_t zpWriteListpack(const unsigned char *zp, unsigned char *buf) {
     const unsigned int n = zpCount(zp), tier = zpTier(zp), w = zpTierWidth(tier);
     const unsigned char *sc = zpScores(zp), *lens = zpLens(zp), *mp = zpMembers(zp);
     unsigned char *p = buf + LP_WRITE_START;
@@ -1099,6 +1102,25 @@ static inline int zpScoreTextCanonical(const unsigned char *t, size_t len, doubl
     return clen == len && memcmp(buf, t, len) == 0;
 }
 
+/* Whether score text read from an RDB file or a RESTORE payload can be copied
+ * as it is. Replies, ZSCAN and the AOF rewrite send it, so ZADD and RESP3
+ * clients must read it back as the same score. fast_float_strtod() reads
+ * inf and infinity, and strtod() also hex, so reject text that only overflows
+ * to inf, underflows to 0, or is hex. Formatting it, as deep sanitization
+ * does in zpScoreTextCanonical(), costs a d2string() per score. */
+static inline int zpScoreTextPlain(const unsigned char *t, size_t len, double score) {
+    if (isinf(score))
+        return (len == 3 && memcmp(t, "inf", 3) == 0) || (len == 4 && memcmp(t, "-inf", 4) == 0);
+    if (score == 0) {
+        /* Underflow: a zero is a zero mantissa, whatever the exponent. */
+        for (size_t k = 0; k < len && (t[k] | 0x20) != 'e'; k++)
+            if (t[k] >= '1' && t[k] <= '9') return 0;
+    }
+    /* Hex, which only strtod() reads: [sign]0x... */
+    const size_t h = t[0] == '-' || t[0] == '+';
+    return !(h + 1 < len && t[h] == '0' && (t[h + 1] | 0x20) == 'x');
+}
+
 /* Whether (score, m) sorts strictly after (pscore, pm), as each member of a
  * zpack sorts after the one before it. Neither score is NaN. */
 static inline int zpPairAfter(double pscore, const unsigned char *pm, size_t plen,
@@ -1160,12 +1182,14 @@ int zpValidateIntegrityAndSetTags(unsigned char *zp, size_t size, int deep) {
              * ',' with no length, so a CR or LF in it would inject a reply.
              * The strtod() fallback skips leading whitespace, which is all at
              * or below ' ', like every control byte, hence the first byte
-             * check. */
+             * check. The text must also read back as the same score, see
+             * zpScoreTextPlain(). */
             char *end;
             score = fast_float_strtod((const char *)slot + 1, slot[0], &end);
             if (isnan(score) || slot[1] <= ' ' || end != (char *)slot + 1 + slot[0])
                 goto done;
-            if (deep && !zpScoreTextCanonical(slot + 1, slot[0], score)) goto done;
+            if (deep ? !zpScoreTextCanonical(slot + 1, slot[0], score)
+                     : !zpScoreTextPlain(slot + 1, slot[0], score)) goto done;
         } else {
             if (tier == 8) {
                 /* The integer tiers hold -2^62 to 2^62 (zpIntTier()), and

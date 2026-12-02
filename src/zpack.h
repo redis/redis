@@ -1,42 +1,5 @@
 /* zpack.h -- compact encoding for small sorted sets.
  *
- * A zpack holds a small sorted set in one allocation, ordered by (score,
- * member) exactly like the listpack encoding:
- *
- *   offset  size        field
- *   0       4           u32 bytes      total bytes used
- *   4       2           u16 count      number of members
- *   6       1           u8  tier       score tier, see below
- *   7       1           u8  flags      reserved, 0
- *   8       count * w   scores         w bytes each, little-endian
- *   .       count       tags           top byte of the member hash
- *   .       count       lens           member length or integer width
- *   .       ...         members        member bytes back to back
- *
- * Scores: one tier for the whole set. Integer tiers 1, 2, 3, 4, 6 and 8 store
- * integral scores as signed little-endian integers of that many bytes. They
- * hold the integral scores from -2^62 to 2^62, which d2string() prints as
- * integers (see double2ll()), so a listpack stores them as integer entries.
- * A set with any other score uses a text tier, ZP_TIER_TEXT | W: every score
- * sits in a W-byte slot, [len][d2string() text], where W is one more than the
- * longest text in the set. Reading a score parses the text with
- * fast_float_strtod(), writing one formats it with d2string(), and a reply can
- * copy the text. A score that does not fit the current tier widens the whole
- * set, and the set narrows again once the scores that needed the tier are gone
- * (zpNarrow()), so the tier is always the narrowest one that holds the scores.
- * A -0.0 score is stored as 0, like the listpack does.
- *
- * Members: lens[i] bit 7 clear means a string member of lens[i] bytes (0 to
- * 127). lens[i] = 0x80 | w means an integer member stored as a w-byte signed
- * little-endian integer (w = 1..8). Only the canonical decimal form of an
- * int64 (the string2ll() rule) is stored as an integer. In both cases the
- * member takes lens[i] & 0x7f bytes in the member area.
- *
- * Tags are dictGenHashFunction() of the member's string form, shifted right
- * by 56. The RDB format (RDB_TYPE_ZSET_ZPACK) is this blob as it is, tags
- * included, but they depend on the hash seed, which changes between runs, so
- * loading computes them again (zpValidateIntegrityAndSetTags()).
- *
  * Copyright (c) 2026-Present, Redis Ltd.
  * All rights reserved.
  *
@@ -53,6 +16,115 @@
 #include <string.h>
 #include "endianconv.h"
 #include "fast_float_strtod.h"
+
+/* Representation of a zpack as implemented in zpack.c. A zpack holds a small
+ * sorted set in one allocation, ordered by (score, member) exactly like the
+ * listpack encoding, but stored as columns, so that most commands read only
+ * the bytes they need: a lookup reads tags and members, a score range reads
+ * scores, and a rank is an index.
+ *
+ * LAYOUT
+ * ------
+ * A header, then four columns with one item per member, in set order:
+ *
+ *   0       4       6      7       8
+ *   +-------+-------+------+-------+-----------+-------+-------+----------+
+ *   | bytes | count | tier | flags | scores    | tags  | lens  | members  |
+ *   +-------+-------+------+-------+-----------+-------+-------+----------+
+ *     u32     u16     u8     u8      count * W   count   count   the rest
+ *
+ *   bytes    total bytes used, header included, little-endian
+ *   count    number of members, at most ZP_MAX_COUNT (65535), little-endian
+ *   tier     how the scores are stored, see SCORES. W is its slot width.
+ *   flags    reserved, 0
+ *   scores   score i in the W-byte slot at offset 8 + i * W
+ *   tags     one byte per member, to find it, see LOOKUP
+ *   lens     one byte per member: its length, or its width as an integer,
+ *            see MEMBERS
+ *   members  the member bytes back to back
+ *
+ * For example, after ZADD k 1 a 2 bb 300 42 (the tags depend on the hash
+ * seed, see LOOKUP):
+ *
+ *   header   18 00 00 00  03 00  02  00   24 bytes, 3 members, tier 2
+ *   scores   01 00 | 02 00 | 2c 01        1, 2 and 300 as 2-byte integers
+ *   tags     ff    | 81    | 7b
+ *   lens     01    | 02    | 81           strings of 1 and 2 bytes, then
+ *                                         an integer of 1 byte
+ *   members  61    | 62 62 | 2a           "a", "bb", 42
+ *
+ * SCORES
+ * ------
+ * One tier for the whole set, always the narrowest one that holds every
+ * score:
+ *
+ *   tier 1, 2, 3, 4, 6, 8   integral scores from -2^62 to 2^62, as signed
+ *                           little-endian integers of that many bytes
+ *   ZP_TIER_TEXT | W        any other score, and then every score of the
+ *                           set, as d2string() text in a W-byte slot
+ *
+ *   integer slot, W = 2         text slot, W = 4
+ *   +----+----+                 +----+----+----+----+
+ *   | 2c | 01 |  300            | 03 | 31 | 2e | 35 |  "1.5"
+ *   +----+----+                 +----+----+----+----+
+ *                                len  text, then zero padding
+ *
+ * The integer tiers hold the scores d2string() prints as integers (see
+ * double2ll()), the ones a listpack stores as integer entries. A text slot is
+ * one byte longer than the longest text in the set, so at most ZP_TEXT_MAX + 1
+ * bytes. Reading a text score parses it with fast_float_strtod(), writing one
+ * formats it with d2string(), and a reply copies the text, which sends the
+ * same bytes as addReplyDouble(). A -0.0 score is stored as 0, like the
+ * listpack does.
+ *
+ * A score that doesn't fit the tier widens the whole set (zpWiden()), and the
+ * set narrows again once the scores that needed the tier are gone
+ * (zpNarrow()). In the example above:
+ *
+ *   ZADD k 1.5 c   tier 2 -> text, W = 4 (tier 0x44)
+ *                  01 31 00 00 | 03 31 2e 35 | 01 32 00 00 | 03 33 30 30
+ *                  "1"           "1.5"         "2"           "300"
+ *   ZREM k c       text -> tier 2 again
+ *
+ * MEMBERS
+ * -------
+ * A member is a string of up to ZP_MAX_MEMBER_LEN (127) bytes, or an integer
+ * when it is the canonical decimal form of an int64 (the string2ll() rule),
+ * as in the listpack. Its lens byte tells which:
+ *
+ *    bit 7  bits 6..0
+ *   +-----+-----------+
+ *   |  0  |  length   |  a string of that many bytes, 0 to 127
+ *   +-----+-----------+
+ *   |  1  |  width w  |  an integer of w = 1..8 bytes, signed, little-endian
+ *   +-----+-----------+
+ *
+ * Either way the member takes lens[i] & ZP_LEN_MASK bytes in the member area,
+ * so member i starts at the sum of the sizes before it (zpMemberOffset(), 16
+ * lens per SSE2 step). A walk keeps that offset as it goes (zpPos).
+ *
+ * LOOKUP
+ * ------
+ * A tag is the top byte of dictGenHashFunction() of the member's string form.
+ * zpFind() compares the tag with 16 tags at a time (one SSE2 compare, a byte
+ * loop elsewhere) and reads members only where the tag matches. The index of
+ * the match is the member's rank:
+ *
+ *   ZSCORE k bb    tag("bb") = 81
+ *
+ *   tags     ff  81  7b      only index 1 matches: members 0 and 2 aren't read
+ *   lens     01  02  81      member 1 is a 2-byte string at offset 1
+ *   members  61 [62 62] 2a   it is "bb": rank 1, and score slot 1 holds 2
+ *
+ * Score ranges binary-search the score column (zpScoreBound()), and so do
+ * lex ranges on a set whose scores are all equal (t_zset.c).
+ *
+ * RDB
+ * ---
+ * RDB_TYPE_ZSET_ZPACK is the blob as it is, tags included. The tags depend on
+ * the hash seed, which changes between runs, so loading computes them again
+ * (zpValidateIntegrityAndSetTags()).
+ */
 
 #define ZP_HDR_SIZE 8
 #define ZP_MAX_MEMBER_LEN 127
@@ -273,11 +345,6 @@ unsigned int zpScoreUpperBound(const unsigned char *zp, double max, int maxex);
 unsigned char *zpFromListpack(unsigned char *lp);
 unsigned char *zpToListpack(const unsigned char *zp);
 
-/* Write the listpack zpToListpack() returns into 'buf', which must hold
- * zpListpackBound() bytes, without building a listpack. Returns its bytes. */
-size_t zpListpackBound(const unsigned char *zp);
-size_t zpWriteListpack(const unsigned char *zp, unsigned char *buf);
-
 /* Validate a zpack of 'size' bytes read from an RDB file or a RESTORE
  * payload, and set its tags, which the saved bytes can't be trusted for.
  * Always checked, because every zpack function relies on it: the header and
@@ -286,8 +353,9 @@ size_t zpWriteListpack(const unsigned char *zp, unsigned char *buf);
  * 'deep', also the canonical forms the zpack writes: integer members in
  * their smallest width and never as strings, score text as d2string()
  * prints it, no -0.0, integer-tier scores a double holds exactly.
- * A RESP3 reply copies score text as it is, without a length, so the text
- * must be a number and nothing else even without 'deep'.
+ * Replies, ZSCAN and the AOF rewrite copy score text as it is, so even
+ * without 'deep' it must be a number and nothing else (a RESP3 reply has no
+ * length), and one that ZADD and RESP3 clients read back as the same score.
  * Returns 1 if valid, else 0. The caller then calls zpNarrow(), since the
  * saved tier may be wider than the scores need. */
 int zpValidateIntegrityAndSetTags(unsigned char *zp, size_t size, int deep);

@@ -137,11 +137,11 @@ start_server {tags {"zset"}} {
     proc basics {encoding} {
         set original_max_entries [lindex [r config get zset-max-ziplist-entries] 1]
         set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
-        set original_packed [lindex [r config get zset-packed-encoding] 1]
+        set original_packed [lindex [r config get zset-default-zpack] 1]
         if {$encoding == "listpack" || $encoding == "zpack"} {
             r config set zset-max-ziplist-entries 128
             r config set zset-max-ziplist-value 64
-            r config set zset-packed-encoding [expr {$encoding eq "zpack" ? "yes" : "no"}]
+            r config set zset-default-zpack [expr {$encoding eq "zpack" ? "yes" : "no"}]
         } elseif {$encoding == "btree"} {
             r config set zset-max-ziplist-entries 0
             r config set zset-max-ziplist-value 0
@@ -1665,7 +1665,7 @@ start_server {tags {"zset"}} {
 
         r config set zset-max-ziplist-entries $original_max_entries
         r config set zset-max-ziplist-value $original_max_value
-        r config set zset-packed-encoding $original_packed
+        r config set zset-default-zpack $original_packed
     }
 
     basics zpack
@@ -2477,12 +2477,12 @@ start_server {tags {"zset"}} {
     proc stresses {encoding} {
         set original_max_entries [lindex [r config get zset-max-ziplist-entries] 1]
         set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
-        set original_packed [lindex [r config get zset-packed-encoding] 1]
+        set original_packed [lindex [r config get zset-default-zpack] 1]
         if {$encoding == "listpack" || $encoding == "zpack"} {
             # Little extra to allow proper fuzzing in the sorting stresser
             r config set zset-max-ziplist-entries 256
             r config set zset-max-ziplist-value 64
-            r config set zset-packed-encoding [expr {$encoding eq "zpack" ? "yes" : "no"}]
+            r config set zset-default-zpack [expr {$encoding eq "zpack" ? "yes" : "no"}]
             set elements 128
         } elseif {$encoding == "btree"} {
             r config set zset-max-ziplist-entries 0
@@ -2994,7 +2994,7 @@ start_server {tags {"zset"}} {
 
         r config set zset-max-ziplist-entries $original_max_entries
         r config set zset-max-ziplist-value $original_max_value
-        r config set zset-packed-encoding $original_packed
+        r config set zset-default-zpack $original_packed
     }
 
     tags {"slow"} {
@@ -3533,8 +3533,8 @@ start_server {tags {"zset"}} {
 
     foreach {type contents} "zpack {1 a 2 b 3 c} listpack {1 a 2 b 3 c} btree {1 a 2 b 3 [randstring 70 90 alpha]}" {
         set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
-        set original_packed [lindex [r config get zset-packed-encoding] 1]
-        r config set zset-packed-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
+        set original_packed [lindex [r config get zset-default-zpack] 1]
+        r config set zset-default-zpack [expr {$type eq "listpack" ? "no" : "yes"}]
         r config set zset-max-ziplist-value 10
         create_zset myzset $contents
         assert_encoding $type myzset
@@ -3549,7 +3549,7 @@ start_server {tags {"zset"}} {
             assert_equal [lsort [get_keys $contents]] [lsort [array names myzset]]
         }
         r config set zset-max-ziplist-value $original_max_value
-        r config set zset-packed-encoding $original_packed
+        r config set zset-default-zpack $original_packed
     }
 
     test "ZRANDMEMBER with RESP3" {
@@ -3598,8 +3598,8 @@ start_server {tags {"zset"}} {
         zpack {1 a 2 b 3 c 4 d 5 e 6 f 7 g 7 h 9 i 10 j} " {
         test "ZRANDMEMBER with <count> - $type" {
             set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
-            set original_packed [lindex [r config get zset-packed-encoding] 1]
-            r config set zset-packed-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
+            set original_packed [lindex [r config get zset-default-zpack] 1]
+            r config set zset-default-zpack [expr {$type eq "listpack" ? "no" : "yes"}]
             r config set zset-max-ziplist-value 10
             create_zset myzset $contents
             assert_encoding $type myzset
@@ -3730,7 +3730,7 @@ start_server {tags {"zset"}} {
             }
         }
         r config set zset-max-ziplist-value $original_max_value
-        r config set zset-packed-encoding $original_packed
+        r config set zset-default-zpack $original_packed
     }
 
     foreach type {zpack listpack btree} {
@@ -3738,12 +3738,12 @@ start_server {tags {"zset"}} {
             # Members that look like integers are stored as integers in a
             # zpack or a listpack, and must be replied with their original
             # spelling.
-            set original_packed [lindex [r config get zset-packed-encoding] 1]
-            r config set zset-packed-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
+            set original_packed [lindex [r config get zset-default-zpack] 1]
+            r config set zset-default-zpack [expr {$type eq "listpack" ? "no" : "yes"}]
             set contents {0 -5 1 007 2 10 3 9223372036854775807 4 -9223372036854775808 5 a}
             if {$type eq "btree"} {lappend contents 6 [string repeat x 100]}
             create_zset myzset $contents
-            r config set zset-packed-encoding $original_packed
+            r config set zset-default-zpack $original_packed
             assert_encoding $type myzset
             set size [r zcard myzset]
 
@@ -3874,10 +3874,10 @@ start_server {tags {"zset"}} {
                 r del zset_small{t} zset_big{t}
 
                 if {$zset_type == "zpack" || $zset_type == "listpack"} {
-                    r config set zset-packed-encoding [expr {$zset_type eq "zpack" ? "yes" : "no"}]
+                    r config set zset-default-zpack [expr {$zset_type eq "zpack" ? "yes" : "no"}]
                     r zadd zset_small{t} 1 1 2 2 3 3
                     r zadd zset_big{t} 1 1 2 2 3 3 4 4 5 5
-                    r config set zset-packed-encoding yes
+                    r config set zset-default-zpack yes
                     assert_encoding $zset_type zset_small{t}
                     assert_encoding $zset_type zset_big{t}
                 } elseif {$zset_type == "btree"} {
@@ -4050,13 +4050,13 @@ start_server {tags {"zset needs:debug"}} {
 
     proc zpk_create {key encoding} {
         r del $key
-        r config set zset-packed-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
+        r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
         r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
         r zadd $key 0 zpk:seed
         r zrem $key zpk:seed
         r zadd $key 0 zpk:seed
         r config set zset-max-listpack-entries 128
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         assert_encoding $encoding $key
     }
 
@@ -4339,10 +4339,10 @@ start_server {tags {"zset needs:debug"}} {
         }
         # A skiplist result converted to the small encoding.
         foreach packed {yes no} dst {zd1{t} zd2{t}} {
-            r config set zset-packed-encoding $packed
+            r config set zset-default-zpack $packed
             r zunionstore $dst 2 zsrc{t} zsrc2{t} WEIGHTS 1 2
         }
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         assert_encoding zpack zd1{t}
         assert_encoding listpack zd2{t}
         assert_equal [r zrange zd2{t} 0 -1 withscores] [r zrange zd1{t} 0 -1 withscores]
@@ -4361,9 +4361,9 @@ start_server {tags {"zset needs:debug"}} {
     test {zpack stores -0.0 as 0, like the listpack} {
         r del zneg{t} zneglp{t}
         r zadd zneg{t} -0 a -0.0 b 1 c
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd zneglp{t} -0 a -0.0 b 1 c
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         assert_encoding zpack zneg{t}
         assert_encoding listpack zneglp{t}
         assert_equal 0 [r zscore zneg{t} a]
@@ -4380,9 +4380,9 @@ start_server {tags {"zset needs:debug"}} {
         set members {-9223372036854775808 9223372036854775807 0 -1 127 128 -128 -129
             32767 32768 2147483648 007 +1 -0 00 { 1} {1 } 9223372036854775808}
         r del zint{t} zintlp{t}
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         foreach m $members {r zadd zintlp{t} 1 $m}
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         foreach m $members {r zadd zint{t} 1 $m}
         assert_encoding zpack zint{t}
         assert_encoding listpack zintlp{t}
@@ -4411,11 +4411,11 @@ start_server {tags {"zset needs:debug"}} {
         assert_encoding zpack zcopy2{t}
         assert_equal $digest [r debug digest-value zcopy2{t}]
         # A zpack payload loads as a listpack when the zpack encoding is off.
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r restore zrest{t} 0 [r dump zcopy{t}] replace
         assert_encoding listpack zrest{t}
         assert_equal $digest [r debug digest-value zrest{t}]
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
     }
 
     test {zpack has its own RDB type, listpacks from older versions load as zpacks} {
@@ -4426,13 +4426,13 @@ start_server {tags {"zset needs:debug"}} {
         binary scan [r dump zfmt{t}] c type
         assert_equal 37 $type
         # A listpack payload, as versions before the zpack encoding wrote.
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd zold{t} 1 a 2.5 b -3 7
         assert_encoding listpack zold{t}
         set payload [r dump zold{t}]
         binary scan $payload c type
         assert_equal 17 $type
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         r restore zrest{t} 0 $payload
         assert_encoding zpack zrest{t}
         assert_equal [r zrange zold{t} 0 -1 withscores] [r zrange zrest{t} 0 -1 withscores]
@@ -4469,7 +4469,7 @@ start_server {tags {"zset needs:debug"}} {
     test {zpack config switch: new sets follow it, existing ones keep working} {
         r del zon{t} zoff{t}
         r zadd zon{t} 1 a 2 b
-        r config set zset-packed-encoding no
+        r config set zset-default-zpack no
         r zadd zoff{t} 1 a 2 b
         assert_encoding zpack zon{t}
         assert_encoding listpack zoff{t}
@@ -4481,7 +4481,7 @@ start_server {tags {"zset needs:debug"}} {
         # Loaded with the switch off, small sets are listpacks.
         r debug reload
         assert_encoding listpack zon{t}
-        r config set zset-packed-encoding yes
+        r config set zset-default-zpack yes
         r debug reload
         assert_encoding zpack zon{t}
         assert_encoding zpack zoff{t}
