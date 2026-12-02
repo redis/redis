@@ -8,8 +8,7 @@
         "function": "delexCommand",
         "get_keys_function": "delexGetKeys",
         "command_flags": [
-            "WRITE",
-            "FAST"
+            "WRITE"
         ],
         "acl_categories": [
             "STRING"
