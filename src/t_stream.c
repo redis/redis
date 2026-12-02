@@ -1894,7 +1894,7 @@ void addReplyStreamID(client *c, streamID *id) {
 
 void setDeferredReplyStreamID(client *c, void *dr, streamID *id) {
     char buf[STREAM_ID_STR_LEN];
-    setDeferredReplyBulkCBuffer(c, dr, buf, streamIDToBuffer(buf, id));
+    setDeferredReplyBulkSds(c, dr, sdsnewlen(buf, streamIDToBuffer(buf, id)));
 }
 
 /* Similar to the above function, but just creates an object, usually useful
