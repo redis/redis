@@ -4901,6 +4901,7 @@ static void zsetReplyEdge(client *c, robj *zobj, int where, long count, int use_
  * editing the listpack, or each B+tree leaf, once for the whole range. */
 static void zsetDeleteEdge(robj *zobj, int where, long count) {
     unsigned long len = zsetLength(zobj);
+    serverAssert(count > 0 && (unsigned long)count <= len);
 
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         /* Listpack ranks are 1-based. */
