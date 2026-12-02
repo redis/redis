@@ -1955,6 +1955,8 @@ sds getConfigDebugInfo(void) {
 int rewriteConfigOverwriteFile(char *configfile, sds content) {
     int fd = -1;
     int retval = -1;
+    mode_t file_mode = 0600;
+    struct redis_stat old_stat;
     char tmp_conffile[PATH_MAX];
     const char *tmp_suffix = ".XXXXXX";
     size_t offset = 0;
@@ -1980,6 +1982,16 @@ int rewriteConfigOverwriteFile(char *configfile, sds content) {
         return retval;
     }
 
+    /* A rewrite can recreate a config file that was removed after startup.
+     * Such a new file may contain credentials, so start with owner-only access.
+     * Existing-file permissions are handled separately when preserving metadata. */
+    if (redis_stat(configfile, &old_stat) == 0) {
+        file_mode = 0644 & ~server.umask;
+    } else if (errno != ENOENT) {
+        serverLog(LL_WARNING, "Could not inspect config file (%s)", strerror(errno));
+        goto cleanup;
+    }
+
     while (offset < sdslen(content)) {
          written_bytes = write(fd, content + offset, sdslen(content) - offset);
          if (written_bytes <= 0) {
@@ -1992,7 +2004,7 @@ int rewriteConfigOverwriteFile(char *configfile, sds content) {
 
     if (fsync(fd))
         serverLog(LL_WARNING, "Could not sync tmp config file to disk (%s)", strerror(errno));
-    else if (fchmod(fd, 0644 & ~server.umask) == -1)
+    else if (fchmod(fd, file_mode) == -1)
         serverLog(LL_WARNING, "Could not chmod config file (%s)", strerror(errno));
     else if (rename(tmp_conffile, configfile) == -1)
         serverLog(LL_WARNING, "Could not rename tmp config file (%s)", strerror(errno));
