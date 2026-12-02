@@ -3971,7 +3971,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             }
 
             long long lp_live;
-            if (!lpGetIntegerValue(first, &lp_live) || lp_live <= 0 ||
+            if (!lpGetIntegerValue(first, &lp_live) || lp_live < 0 ||
                 (uint64_t)lp_live > UINT64_MAX - live_entries)
             {
                 rdbReportCorruptRDB("Stream listpack bad entry count");
@@ -3979,6 +3979,15 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 decrRefCount(o);
                 zfree(lp);
                 return NULL;
+            }
+
+            /* XTRIM MINID before Redis 8.12 (#15815) could leave a node
+             * whose entries are all deleted. Nothing in it is visible, so
+             * silently discard it and continue loading. */
+            if (lp_live == 0) {
+                sdsfree(nodekey);
+                zfree(lp);
+                continue;
             }
             live_entries += lp_live;
 
