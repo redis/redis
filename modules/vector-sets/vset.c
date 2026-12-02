@@ -125,6 +125,8 @@
 
 static RedisModuleType *VectorSetType;
 static uint64_t VectorSetTypeNextId = 0;
+static pthread_mutex_t vsim_worker_limit_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int vsim_active_workers;
 
 // Default EF value if not specified during creation.
 #define VSET_DEFAULT_C_EF 200
@@ -909,6 +911,24 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
     if (filter_expr) exprFree(filter_expr);
 }
 
+/* Reserve worker capacity before blocking a client or creating an OS thread.
+ * The limit is global because each vector set's HNSW slots only limit work on
+ * that one index. */
+static int vsimTryAcquireWorker(void) {
+    RedisModule_Assert(pthread_mutex_lock(&vsim_worker_limit_lock) == 0);
+    int acquired = vsim_active_workers < HNSW_MAX_THREADS;
+    if (acquired) vsim_active_workers++;
+    RedisModule_Assert(pthread_mutex_unlock(&vsim_worker_limit_lock) == 0);
+    return acquired;
+}
+
+static void vsimReleaseWorker(void) {
+    RedisModule_Assert(pthread_mutex_lock(&vsim_worker_limit_lock) == 0);
+    RedisModule_Assert(vsim_active_workers > 0);
+    vsim_active_workers--;
+    RedisModule_Assert(pthread_mutex_unlock(&vsim_worker_limit_lock) == 0);
+}
+
 /* VSIM thread handling the blocked client request. */
 void *VSIM_thread(void *arg) {
     pthread_detach(pthread_self());
@@ -945,6 +965,7 @@ void *VSIM_thread(void *arg) {
     RedisModule_FreeThreadSafeContext(ctx);
     RedisModule_BlockedClientMeasureTimeEnd(bc);
     RedisModule_UnblockClient(bc,NULL);
+    vsimReleaseWorker();
     return NULL;
 }
 
@@ -1143,12 +1164,14 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     }
 
     if (threaded_request) {
-        /* Note: even if we create one thread per request, the underlying
-         * HNSW library has a fixed number of slots for the threads, as it's
-         * defined in HNSW_MAX_THREADS (beware that if you increase it,
-         * every node will use more memory). This means that while this request
-         * is threaded, and will NOT block Redis, it may end waiting for a
-         * free slot if all the HNSW_MAX_THREADS slots are used. */
+        /* Bound detached OS workers before they can block clients. The HNSW
+         * slots are per index and are acquired only after a worker starts. */
+        if (!vsimTryAcquireWorker()) {
+            RedisModule_Free(vec);
+            if (filter_expr) exprFree(filter_expr);
+            return RedisModule_ReplyWithError(ctx, "ERR too many concurrent VSIM requests");
+        }
+
         RedisModuleBlockedClient *bc = RedisModule_BlockClient(ctx,NULL,NULL,NULL,0);
         pthread_t tid;
         void **targ = RedisModule_Alloc(sizeof(void*)*11);
@@ -1171,7 +1194,10 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
             RedisModule_AbortBlock(bc);
             RedisModule_Free(targ[4]);
             RedisModule_Free(targ);
-            VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
+            vsimReleaseWorker();
+            RedisModule_Free(vec);
+            if (filter_expr) exprFree(filter_expr);
+            return RedisModule_ReplyWithError(ctx, "ERR unable to create VSIM worker thread");
         }
     } else {
         VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
