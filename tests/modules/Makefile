@@ -94,7 +94,8 @@ TEST_MODULES = \
     keymeta_notify.so \
     postnotifications_perkey_metadata.so \
     atomicslotmigration.so \
-    cluster_topology.so
+    cluster_topology.so \
+    set_notify_reentry.so
 
 .PHONY: all
 
