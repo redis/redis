@@ -1654,6 +1654,8 @@ int VRANDMEMBER_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int 
         /* Simple case: With duplicates, just pick random nodes
          * abs_count times. */
         for (long long i = 0; i < abs_count; i++) {
+            if (RedisModule_IsClientClosed(ctx))
+                break;
             hnswNode *random_node = hnsw_random_node(vset->hnsw,0);
             struct vsetNodeVal *nv = random_node->value;
             RedisModule_ReplyWithString(ctx, nv->item);
@@ -1673,6 +1675,8 @@ int VRANDMEMBER_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int 
 
             long long returned_count = 0;
             while (returned_count < abs_count) {
+                if (RedisModule_IsClientClosed(ctx))
+                    break;
                 hnswNode *random_node = hnsw_random_node(vset->hnsw, 0);
                 struct vsetNodeVal *nv = random_node->value;
 
@@ -1700,6 +1704,8 @@ int VRANDMEMBER_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int 
 
             long long returned_count = 0;
             while (returned_count < abs_count) {
+                if (RedisModule_IsClientClosed(ctx))
+                    break;
                 if (current == NULL) {
                     /* Restart from head if we hit the end. */
                     current = vset->hnsw->head;

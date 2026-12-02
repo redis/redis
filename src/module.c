@@ -4211,6 +4211,11 @@ int RM_GetContextFlags(RedisModuleCtx *ctx) {
     return flags;
 }
 
+/* Return whether the current client will be closed after its pending output. */
+int RM_IsClientClosed(RedisModuleCtx *ctx) {
+    return ctx && ctx->client && !!(ctx->client->flags & CLIENT_CLOSE_ASAP);
+}
+
 /* Returns true if a client sent the CLIENT PAUSE command to the server or
  * if Redis Cluster does a manual failover, pausing the clients.
  * This is needed when we have a master with replicas, and want to write,
@@ -16307,6 +16312,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(GetClientId);
     REGISTER_API(GetClientUserNameById);
     REGISTER_API(GetContextFlags);
+    REGISTER_API(IsClientClosed);
     REGISTER_API(AvoidReplicaTraffic);
     REGISTER_API(PoolAlloc);
     REGISTER_API(CreateDataType);
