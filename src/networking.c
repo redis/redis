@@ -1361,21 +1361,15 @@ static int isCopyAvoidPreferred(client *c, robj *obj, size_t len) {
 
     if (obj->encoding != OBJ_ENCODING_RAW || obj->refcount >= OBJ_FIRST_SPECIAL_REFCOUNT) return 0;
 
-    /* Main thread clients check only.
-     * NOTE: some of the (eligible for IO threads)clients may be processed on
-     * IO thread while others on main (see server.io_threads_client_types). */
-    if (server.io_threads_num == 1 ||
-        (server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL &&
-         c->tid == IOTHREAD_MAIN_THREAD_ID))
-    {
+    /* Writes in main thread */
+    if (server.io_threads_num == 1 || c->tid == IOTHREAD_MAIN_THREAD_ID) {
         /* Copy avoidance is preferred starting certain string size */
         return len >= COPY_AVOID_MIN_STRING_SIZE;
     }
 
-    /* Copy avoidance is preferred for any string size starting certain number of I/O threads  */
+    /* For IO thread clients copy avoidance is preferred for any string size
+     * starting certain number of I/O threads */
     if (server.io_threads_num >= COPY_AVOID_MIN_IO_THREADS) return 1;
-
-    /* Main thread + I/O threads */
     return len >= COPY_AVOID_MIN_STRING_SIZE_THREADED;
 }
 
