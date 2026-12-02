@@ -3077,6 +3077,12 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
         deep_integrity_validation = !skip;
     }
 
+    /* RESTORE payloads come directly from a client and are traversed by normal
+     * command paths after loading. They always need a bounds-safe structural
+     * walk, while optional semantic checks still follow the config setting. */
+    int restore_payload = server.current_client && server.current_client->cmd &&
+                          server.current_client->cmd->proc == restoreCommand;
+
     if (rdbtype == RDB_TYPE_STRING) {
         /* Read string value */
         if ((o = rdbLoadEncodedStringObject(rdb)) == NULL) return NULL;
@@ -3755,6 +3761,13 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
 
             if (rdbtype == RDB_TYPE_LIST_QUICKLIST_2) {
                 lp = rdbUpgradeListpack(data, &encoded_len, rdbver);
+                if (restore_payload && !deep_integrity_validation &&
+                    !lpValidateIntegrity(lp, encoded_len, 1, NULL, NULL)) {
+                    rdbReportCorruptRDB("Listpack integrity check failed.");
+                    decrRefCount(o);
+                    zfree(lp);
+                    return NULL;
+                }
                 if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
                 if (!lpValidateIntegrity(lp, encoded_len, deep_integrity_validation, NULL, NULL)) {
                     rdbReportCorruptRDB("Listpack integrity check failed.");
@@ -3944,6 +3957,14 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     setTypeConvert(o, OBJ_ENCODING_HT);
                 break;
             case RDB_TYPE_SET_LISTPACK:
+                if (restore_payload && !deep_integrity_validation &&
+                    !lpValidateIntegrity(encoded, encoded_len, 1, NULL, NULL)) {
+                    rdbReportCorruptRDB("Set listpack integrity check failed.");
+                    zfree(encoded);
+                    o->ptr = NULL;
+                    decrRefCount(o);
+                    return NULL;
+                }
                 if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
                 if (!lpValidateIntegrityAndDups(encoded, encoded_len, deep_integrity_validation, 1)) {
                     rdbReportCorruptRDB("Set listpack integrity check failed.");
@@ -3965,6 +3986,14 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     setTypeConvert(o, OBJ_ENCODING_HT);
                 break;
             case RDB_TYPE_SET_LISTPACK_EX:
+                if (restore_payload && !deep_integrity_validation &&
+                    !lpValidateIntegrity(encoded, encoded_len, 1, NULL, NULL)) {
+                    rdbReportCorruptRDB("Set listpack with expirations integrity check failed.");
+                    zfree(encoded);
+                    o->ptr = NULL;
+                    decrRefCount(o);
+                    return NULL;
+                }
                 if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
                 if (!setListpackExValidate(encoded, encoded_len, deep_integrity_validation)) {
                     rdbReportCorruptRDB("Set listpack with expirations integrity check failed.");
@@ -4016,6 +4045,14 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     break;
                 }
             case RDB_TYPE_ZSET_LISTPACK:
+                if (restore_payload && !deep_integrity_validation &&
+                    !lpValidateIntegrity(encoded, encoded_len, 1, NULL, NULL)) {
+                    rdbReportCorruptRDB("Zset listpack integrity check failed.");
+                    zfree(encoded);
+                    o->ptr = NULL;
+                    decrRefCount(o);
+                    return NULL;
+                }
                 if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
                 if (!lpValidateIntegrityAndDupsEx(encoded, encoded_len,
                                                   deep_integrity_validation, 2,
@@ -4079,6 +4116,14 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             case RDB_TYPE_HASH_LISTPACK:
             case RDB_TYPE_HASH_LISTPACK_EX_PRE_GA:
             case RDB_TYPE_HASH_LISTPACK_EX:
+                if (restore_payload && !deep_integrity_validation &&
+                    !lpValidateIntegrity(encoded, encoded_len, 1, NULL, NULL)) {
+                    rdbReportCorruptRDB("Hash listpack integrity check failed.");
+                    zfree(encoded);
+                    o->ptr = NULL;
+                    decrRefCount(o);
+                    return NULL;
+                }
                 /* listpack-encoded hash with TTL requires its own struct
                  * pointed to by o->ptr */
                 o->type = OBJ_HASH;
@@ -4172,6 +4217,15 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             /* Listpacks saved by Redis 8.8 - 8.10 may hold the compact boundary
              * backlen, rewrite them before the integrity check below. */
             lp = rdbUpgradeListpack(lp, &lp_size, rdbver);
+
+            if (restore_payload && !deep_integrity_validation &&
+                !lpValidateIntegrity(lp, lp_size, 1, NULL, NULL)) {
+                rdbReportCorruptRDB("Stream listpack integrity check failed.");
+                sdsfree(nodekey);
+                decrRefCount(o);
+                zfree(lp);
+                return NULL;
+            }
 
             if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
             if (!streamValidateListpackIntegrity(lp, lp_size, deep_integrity_validation)) {
