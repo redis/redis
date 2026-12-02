@@ -4091,7 +4091,7 @@ start_server {tags {"zset needs:debug"}} {
         return [lindex $replies 0]
     }
 
-    set ::zpk_members {a b c aa ab ba zz 0 1 -1 7 42 127 128 -128 -129 32767 32768
+    set ::zpk_members {a b c aa ab bb zz 0 1 -1 7 42 127 128 -128 -129 32767 32768
         9223372036854775807 -9223372036854775808 007 +1 -0 00 { 1} {} "x\x00y"
         member:000001 member:000002 member:000003 1.5 {long member name with spaces}}
     # No -0: the B+ tree keeps its sign while listpacks and zpacks store 0
@@ -4330,7 +4330,7 @@ start_server {tags {"zset needs:debug"}} {
     test {zpack results built in one pass match listpack ones} {
         set scores {0 1 -1 1.5 -2.25 inf -inf 1e300 140737488355328
             4611686018427387904 4611686018427388928 3471579339700058}
-        r del zsrc{t} zsrc2{t} zd1{t} zd2{t} zbt zlp
+        r del zsrc{t} zsrc2{t} zd1{t} zd2{t} zbt{t}
         set i 0
         foreach s $scores {
             r zadd zsrc{t} $s m$i
@@ -4349,51 +4349,51 @@ start_server {tags {"zset needs:debug"}} {
         assert_equal [r debug digest-value zd2{t}] [r debug digest-value zd1{t}]
         # A small B+ tree set loaded from an RDB file.
         r config set zset-max-listpack-entries 0
-        foreach {m s} [r zrange zd2{t} 0 -1 withscores] {r zadd zbt $s $m}
-        assert_encoding btree zbt
+        foreach {m s} [r zrange zd2{t} 0 -1 withscores] {r zadd zbt{t} $s $m}
+        assert_encoding btree zbt{t}
         r config set zset-max-listpack-entries 128
         r debug reload
-        assert_encoding zpack zbt
-        assert_equal [r zrange zd2{t} 0 -1 withscores] [r zrange zbt 0 -1 withscores]
-        assert_equal [r debug digest-value zd2{t}] [r debug digest-value zbt]
+        assert_encoding zpack zbt{t}
+        assert_equal [r zrange zd2{t} 0 -1 withscores] [r zrange zbt{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zd2{t}] [r debug digest-value zbt{t}]
     }
 
     test {zpack stores -0.0 as 0, like the listpack} {
-        r del zneg zneglp
-        r zadd zneg -0 a -0.0 b 1 c
+        r del zneg{t} zneglp{t}
+        r zadd zneg{t} -0 a -0.0 b 1 c
         r config set zset-packed-encoding no
-        r zadd zneglp -0 a -0.0 b 1 c
+        r zadd zneglp{t} -0 a -0.0 b 1 c
         r config set zset-packed-encoding yes
-        assert_encoding zpack zneg
-        assert_encoding listpack zneglp
-        assert_equal 0 [r zscore zneg a]
-        assert_equal [r zrange zneglp 0 -1 withscores] [r zrange zneg 0 -1 withscores]
-        assert_equal [r debug digest-value zneglp] [r debug digest-value zneg]
+        assert_encoding zpack zneg{t}
+        assert_encoding listpack zneglp{t}
+        assert_equal 0 [r zscore zneg{t} a]
+        assert_equal [r zrange zneglp{t} 0 -1 withscores] [r zrange zneg{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zneglp{t}] [r debug digest-value zneg{t}]
         # Also when the set holds doubles.
-        r zadd zneg 0.5 d -0 e
-        r zadd zneglp 0.5 d -0 e
-        assert_equal [r zrange zneglp 0 -1 withscores] [r zrange zneg 0 -1 withscores]
-        assert_equal [r debug digest-value zneglp] [r debug digest-value zneg]
+        r zadd zneg{t} 0.5 d -0 e
+        r zadd zneglp{t} 0.5 d -0 e
+        assert_equal [r zrange zneglp{t} 0 -1 withscores] [r zrange zneg{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zneglp{t}] [r debug digest-value zneg{t}]
     }
 
     test {zpack integer members and non-canonical integer strings} {
         set members {-9223372036854775808 9223372036854775807 0 -1 127 128 -128 -129
             32767 32768 2147483648 007 +1 -0 00 { 1} {1 } 9223372036854775808}
-        r del zint zintlp
+        r del zint{t} zintlp{t}
         r config set zset-packed-encoding no
-        foreach m $members {r zadd zintlp 1 $m}
+        foreach m $members {r zadd zintlp{t} 1 $m}
         r config set zset-packed-encoding yes
-        foreach m $members {r zadd zint 1 $m}
-        assert_encoding zpack zint
-        assert_encoding listpack zintlp
-        assert_equal [r zrange zintlp 0 -1] [r zrange zint 0 -1]
+        foreach m $members {r zadd zint{t} 1 $m}
+        assert_encoding zpack zint{t}
+        assert_encoding listpack zintlp{t}
+        assert_equal [r zrange zintlp{t} 0 -1] [r zrange zint{t} 0 -1]
         foreach m $members {
-            assert_equal 1 [r zscore zint $m]
-            assert_equal [r zrank zintlp $m] [r zrank zint $m]
+            assert_equal 1 [r zscore zint{t} $m]
+            assert_equal [r zrank zintlp{t} $m] [r zrank zint{t} $m]
         }
-        assert_equal {} [r zscore zint 01]
-        assert_equal [r debug digest-value zintlp] [r debug digest-value zint]
-        assert_equal [r zrange zintlp - + bylex] [r zrange zint - + bylex]
+        assert_equal {} [r zscore zint{t} 01]
+        assert_equal [r debug digest-value zintlp{t}] [r debug digest-value zint{t}]
+        assert_equal [r zrange zintlp{t} - + bylex] [r zrange zint{t} - + bylex]
     }
 
     test {zpack survives DEBUG RELOAD, DUMP/RESTORE and COPY} {
@@ -4467,25 +4467,25 @@ start_server {tags {"zset needs:debug"}} {
     }
 
     test {zpack config switch: new sets follow it, existing ones keep working} {
-        r del zon zoff
-        r zadd zon 1 a 2 b
+        r del zon{t} zoff{t}
+        r zadd zon{t} 1 a 2 b
         r config set zset-packed-encoding no
-        r zadd zoff 1 a 2 b
-        assert_encoding zpack zon
-        assert_encoding listpack zoff
-        r zadd zon 3 c
-        r zrem zon a
-        r zincrby zon 10 b
-        assert_equal {c 3 b 12} [r zrange zon 0 -1 withscores]
-        assert_encoding zpack zon
+        r zadd zoff{t} 1 a 2 b
+        assert_encoding zpack zon{t}
+        assert_encoding listpack zoff{t}
+        r zadd zon{t} 3 c
+        r zrem zon{t} a
+        r zincrby zon{t} 10 b
+        assert_equal {c 3 b 12} [r zrange zon{t} 0 -1 withscores]
+        assert_encoding zpack zon{t}
         # Loaded with the switch off, small sets are listpacks.
         r debug reload
-        assert_encoding listpack zon
+        assert_encoding listpack zon{t}
         r config set zset-packed-encoding yes
         r debug reload
-        assert_encoding zpack zon
-        assert_encoding zpack zoff
-        assert_equal {c 3 b 12} [r zrange zon 0 -1 withscores]
+        assert_encoding zpack zon{t}
+        assert_encoding zpack zoff{t}
+        assert_equal {c 3 b 12} [r zrange zon{t} 0 -1 withscores]
     }
 
     test {zpack converts to btree on both limits, and back like a listpack} {
