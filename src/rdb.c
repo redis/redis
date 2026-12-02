@@ -4964,7 +4964,6 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
     uint64_t dbid = 0;
     int type, rdbver;
     uint64_t db_size = 0, expires_size = 0;
-    int should_expand_db = 0;
     redisDb *db = rdb_loading_ctx->dbarray+0;
     char buf[1024];
     int error;
@@ -5051,7 +5050,11 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
                 goto eoferr;
             if ((expires_size = rdbLoadLen(rdb,NULL)) == RDB_LENERR)
                 goto eoferr;
-            should_expand_db = 1;
+            /* These are advisory resize hints. Do not allocate based on counts
+             * supplied by an RDB peer; normal insertion grows tables as keys
+             * are loaded. */
+            UNUSED(db_size);
+            UNUSED(expires_size);
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_INFO) {
             uint64_t slot_id, slot_size, expires_slot_size;
@@ -5074,10 +5077,10 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
                     (unsigned long long)slot_id, kvstoreNumDicts(db->keys));
                 return C_ERR;
             }
-            /* In cluster mode we resize individual slot specific dictionaries based on the number of keys that slot holds. */
-            kvstoreDictExpand(db->keys, slot_id, slot_size);
-            kvstoreDictExpand(db->expires, slot_id, expires_slot_size);
-            should_expand_db = 0;
+            /* Slot sizes are advisory hints from the RDB. Ignore them so an
+             * untrusted peer cannot force large dictionary allocations. */
+            UNUSED(slot_size);
+            UNUSED(expires_slot_size);
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB
@@ -5219,16 +5222,6 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
                 goto eoferr;
             }
             continue;
-        }
-
-        /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB file.
-         * In this case we want to estimate number of keys per slot and resize accordingly. */
-        if (should_expand_db) {
-            dbExpand(db, db_size, 0);
-            dbExpandExpires(db, expires_size, 0);
-            should_expand_db = 0;
-            serverLog(LL_VERBOSE, "DB %d resized: %lu key buckets, %lu expire buckets",
-                        db->id, kvstoreBuckets(db->keys), kvstoreBuckets(db->expires));
         }
 
         /* With metadata, type = RDB_OPCODE_KEY_META. Layout: [<META>,]<TYPE>,<KEY>,<VALUE> */
