@@ -242,6 +242,10 @@ bool ra_portable_deserialize(roaring_array_t *ra, const char *buf,
  */
 size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes);
 
+/* Local Redis patch for explicit wire metadata validation in BITIMPORT. */
+size_t ra_portable_deserialize_size_checked(const char *buf, size_t maxbytes,
+                                            bool check_metadata);
+
 /**
  * How many bytes are required to serialize this bitmap (meant to be
  * compatible

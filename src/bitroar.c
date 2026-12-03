@@ -348,7 +348,7 @@ robj *bitroarCreateFromString(const unsigned char *buf, size_t len) {
  * BITIMPORT infers the length from the highest set bit and uses byte_limit
  * only as an upper bound. Both layouts are little endian. */
 static robj *bitroarLoadPortable(const char *buf, size_t len, uint64_t byte_limit,
-                                 int roaring32, int infer_length)
+                                 int roaring32, int is_import)
 {
     roaring64_bitmap_t *roaring;
     const char *reason = NULL;
@@ -358,7 +358,7 @@ static robj *bitroarLoadPortable(const char *buf, size_t len, uint64_t byte_limi
     if (byte_limit > (uint64_t)SIZE_MAX) return NULL;
 #endif
     if (roaring32) {
-        if (roaring_bitmap_portable_deserialize_size(buf, len) != len) return NULL;
+        if (ra_portable_deserialize_size_checked(buf, len, is_import) != len) return NULL;
         roaring_bitmap_t *r32 = roaring_bitmap_portable_deserialize_safe(buf, len);
         if (!r32) return NULL;
         /* Moving containers into the 64-bit index requires unique keys. */
@@ -369,7 +369,7 @@ static robj *bitroarLoadPortable(const char *buf, size_t len, uint64_t byte_limi
         roaring = roaring64_bitmap_move_from_roaring32(r32);
         roaring_bitmap_free(r32);
     } else {
-        if (roaring64_bitmap_portable_deserialize_size(buf, len) != len) return NULL;
+        if (roaring64_bitmap_portable_deserialize_size_checked(buf, len, is_import) != len) return NULL;
         roaring = roaring64_bitmap_portable_deserialize_safe(buf, len);
         if (!roaring) return NULL;
         if (!roaring64_bitmap_internal_validate(roaring, &reason)) {
@@ -395,7 +395,7 @@ static robj *bitroarLoadPortable(const char *buf, size_t len, uint64_t byte_limi
     roaring64_bitmap_shrink_to_fit(roaring);
 
     bitroar *bitmap = zmalloc(sizeof(*bitmap));
-    bitmap->byte_len = infer_length ? minlen : byte_limit;
+    bitmap->byte_len = is_import ? minlen : byte_limit;
     bitmap->roaring = roaring;
     bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
 

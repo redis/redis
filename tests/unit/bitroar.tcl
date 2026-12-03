@@ -161,6 +161,38 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r config set bitmap-default-roaring no
     }
 
+    test {BITIMPORT checks serialized container offsets and run cardinalities in both layouts} {
+        # Two array containers start at bytes 24 and 26 of the 32-bit bitmap.
+        set arrays [binary format H* 3a300000020000000000000001000000180000001a00000000000500]
+        set bad_arrays [string replace $arrays 20 23 [binary format H* 19000000]]
+        # Two short runs could also be encoded as an array. This run encoding
+        # is valid and its declared cardinality (three) spans both runs.
+        set runs [binary format H* 3b300000010000020002000500010009000000]
+        set bad_runs [string replace $runs 7 8 [binary format H* 0100]]
+        set bucket [binary format H* 010000000000000000000000]
+        foreach {format prefix} [list ROARING32 {} ROARING64 $bucket] {
+            set key bitmap:import:metadata
+            r del $key
+            assert_equal OK [r bitimport $key ${prefix}${arrays} FORMAT $format]
+            assert_equal OK [r bitimport $key ${prefix}${runs} FORMAT $format]
+            r pexpire $key 600000
+            set expiry [r pexpiretime $key]
+            foreach invalid [list $bad_arrays $bad_runs] {
+                assert_error {ERR invalid Roaring*} {r bitimport $key ${prefix}${invalid} FORMAT $format}
+            }
+            assert_equal {0 5 6 9 65541} [r bitrangeintarray $key 0 -1]
+            assert_equal $expiry [r pexpiretime $key]
+        }
+
+        # Older RDB readers used the run data and ignored the redundant
+        # cardinality. A legacy DUMP with that encoding can still be restored.
+        set payload ${bucket}${bad_runs}
+        set dump [binary format ccc 33 2 [string length $payload]]
+        append dump $payload [binary format H* 10000000000000000000]
+        assert_equal OK [r restore $key 0 $dump replace]
+        assert_equal {5 6 9} [r bitrangeintarray $key 0 -1]
+    }
+
     test {BITIMPORT bounds the highest set bit and accepts sparse 64-bit offsets} {
         set key bitmap:import:boundary
         set oldlimit [lindex [r config get proto-max-bulk-len] 1]
