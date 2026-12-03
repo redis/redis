@@ -1331,7 +1331,9 @@ void defragKey(defragKeysCtx *ctx, dictEntry *de, dictEntryLink link) {
             serverPanic("Unknown set encoding");
         }
     } else if (ob->type == OBJ_ZSET) {
-        if (ob->encoding == OBJ_ENCODING_LISTPACK) {
+        if (ob->encoding == OBJ_ENCODING_LISTPACK ||
+            ob->encoding == OBJ_ENCODING_ZPACK) {
+            /* Both are a single allocation. */
             if ((newzl = activeDefragAlloc(ob->ptr)))
                 ob->ptr = newzl;
         } else if (ob->encoding == OBJ_ENCODING_SKIPLIST) {

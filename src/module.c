@@ -47,6 +47,7 @@
 #include "hdr_histogram.h"
 #include "crc16_slottable.h"
 #include "zset_btree.h"
+#include "zpack.h"
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -747,7 +748,7 @@ int moduleCreateEmptyKey(RedisModuleKey *key, int type) {
         obj = createListListpackObject();
         break;
     case REDISMODULE_KEYTYPE_ZSET:
-        obj = createZsetListpackObject();
+        obj = zsetTypeCreate(0, 0);
         break;
     case REDISMODULE_KEYTYPE_HASH:
         obj = createHashObject();
@@ -5568,7 +5569,12 @@ int zsetInitScoreRange(RedisModuleKey *key, double min, double max, int minex, i
     zrs->minex = minex;
     zrs->maxex = maxex;
 
-    if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+        /* Like the B+ tree, 'current' holds the index plus one. */
+        long i = first ? zzpFirstInRange(key->kv->ptr, zrs) :
+                         zzpLastInRange(key->kv->ptr, zrs);
+        if (i >= 0) key->u.zset.current = (void *)(uintptr_t)(i + 1);
+    } else if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
         key->u.zset.current = first ? zzlFirstInRange(key->kv->ptr,zrs) :
                                       zzlLastInRange(key->kv->ptr,zrs);
     } else if (key->kv->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -5645,7 +5651,11 @@ int zsetInitLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleStr
      * otherwise we don't want the zlexrangespec to be freed. */
     key->u.zset.type = REDISMODULE_ZSET_RANGE_LEX;
 
-    if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+        long i = first ? zzpFirstInLexRange(key->kv->ptr, zlrs) :
+                         zzpLastInLexRange(key->kv->ptr, zlrs);
+        if (i >= 0) key->u.zset.current = (void *)(uintptr_t)(i + 1);
+    } else if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
         key->u.zset.current = first ? zzlFirstInLexRange(key->kv->ptr,zlrs) :
                                       zzlLastInLexRange(key->kv->ptr,zlrs);
     } else if (key->kv->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -5706,7 +5716,18 @@ RedisModuleString *RM_ZsetRangeCurrentElement(RedisModuleKey *key, double *score
 
     if (!key->kv || key->kv->type != OBJ_ZSET) return NULL;
     if (key->u.zset.current == NULL) return NULL;
-    if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+        unsigned char *zp = key->kv->ptr;
+        unsigned long i = (uintptr_t)key->u.zset.current - 1;
+        /* The index outlives module code that may shrink the set. */
+        if (i >= zpCount(zp)) {
+            key->u.zset.er = 1;
+            return NULL;
+        }
+        sds ele = zzpGetObject(zp, i, zpMemberOffset(zp, i));
+        if (score) *score = zpScoreAt(zp, i);
+        str = createObject(OBJ_STRING,ele);
+    } else if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *eptr, *sptr;
         eptr = key->u.zset.current;
         sds ele = lpGetObject(eptr);
@@ -5745,7 +5766,18 @@ int RM_ZsetRangeNext(RedisModuleKey *key) {
     if (!key->kv || key->kv->type != OBJ_ZSET) return 0;
     if (!key->u.zset.type || !key->u.zset.current) return 0; /* No active iterator. */
 
-    if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+        unsigned char *zp = key->kv->ptr;
+        unsigned long i = (uintptr_t)key->u.zset.current - 1;
+        if (++i >= zpCount(zp)) goto end;
+        if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
+            if (!zslValueLteMax(zpScoreAt(zp, i), &key->u.zset.rs)) goto end;
+        } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
+            if (!zzpLexValueLteMax(zp, i, zpMemberOffset(zp, i), &key->u.zset.lrs)) goto end;
+        }
+        key->u.zset.current = (void *)(uintptr_t)(i + 1);
+        return 1;
+    } else if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = key->kv->ptr;
         unsigned char *eptr = key->u.zset.current;
         unsigned char *next;
@@ -5828,7 +5860,19 @@ int RM_ZsetRangePrev(RedisModuleKey *key) {
     if (!key->kv || key->kv->type != OBJ_ZSET) return 0;
     if (!key->u.zset.type || !key->u.zset.current) return 0; /* No active iterator. */
 
-    if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+        unsigned char *zp = key->kv->ptr;
+        unsigned long i = (uintptr_t)key->u.zset.current - 1;
+        if (i == 0 || i > zpCount(zp)) goto end;
+        i--;
+        if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
+            if (!zslValueGteMin(zpScoreAt(zp, i), &key->u.zset.rs)) goto end;
+        } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
+            if (!zzpLexValueGteMin(zp, i, zpMemberOffset(zp, i), &key->u.zset.lrs)) goto end;
+        }
+        key->u.zset.current = (void *)(uintptr_t)(i + 1);
+        return 1;
+    } else if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = key->kv->ptr;
         unsigned char *eptr = key->u.zset.current;
         unsigned char *prev;
@@ -12885,6 +12929,33 @@ int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleSc
             cursor->done = 1;
             ret = 0;
         }
+    } else if (kv->type == OBJ_ZSET && kv->encoding == OBJ_ENCODING_ZPACK) {
+        /* Walk a copy: the callback may change the set. Scores are passed as
+         * the text a listpack would hold, as the listpack branch below does:
+         * the stored text, or the integer. */
+        unsigned char *zp = zpDup(kv->ptr);
+        unsigned int n = zpCount(zp);
+        zpPos pos = {0, 0};
+        for (unsigned int i = 0; i < n; i++) {
+            unsigned char *vstr;
+            unsigned int vlen = 0;
+            long long vlong = 0;
+            zpGetMember(zp, i, pos.off, &vstr, &vlen, &vlong);
+            zpPosNext(zp, &pos);
+            robj *field = vstr ? createStringObject((char *)vstr, vlen) :
+                                 createStringObjectFromLongLongWithSds(vlong);
+            char sbuf[ZP_SCORE_BUF];
+            size_t slen;
+            const char *t = zpScoreString(zp, i, sbuf, &slen);
+            robj *value = createStringObject(t, slen);
+            fn(key, field, value, privdata);
+            decrRefCount(field);
+            decrRefCount(value);
+        }
+        zpFree(zp);
+        cursor->cursor = 1;
+        cursor->done = 1;
+        ret = 0;
     } else if (kv->type == OBJ_ZSET || kv->type == OBJ_HASH) {
         unsigned char *lp, *p;
         /* is hash with expiry on fields, then lp tuples are [field][value][expire] */

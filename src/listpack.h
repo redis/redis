@@ -55,6 +55,13 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
 unsigned char *lpBatchInsert(unsigned char *lp, unsigned char *p, int where,
                              listpackEntry *entries, unsigned int len, unsigned char **newp);
 unsigned char *lpBatchDelete(unsigned char *lp, unsigned char **ps, unsigned long count);
+/* Writing a listpack in one pass into a caller buffer; see listpack.c. */
+#define LP_WRITE_START 6                       /* Entries start after the header. */
+#define LP_WRITE_STRING_MAX(len) ((len) + 10)  /* Bytes an entry may take. */
+#define LP_WRITE_INTEGER_MAX 10
+unsigned char *lpWriteStringEntry(unsigned char *p, const unsigned char *s, uint32_t len);
+unsigned char *lpWriteIntegerEntry(unsigned char *p, int64_t v);
+size_t lpWriteFinish(unsigned char *lp, unsigned char *end, unsigned long count);
 unsigned char *lpMerge(unsigned char **first, unsigned char **second);
 unsigned char *lpDup(unsigned char *lp);
 unsigned long lpLength(unsigned char *lp);
@@ -81,6 +88,8 @@ int lpValidateIntegrity(unsigned char *lp, size_t size, int deep,
 unsigned char *lpUpgradeCompactBacklen(unsigned char *lp, size_t *size);
 unsigned char *lpValidateFirst(unsigned char *lp);
 int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes);
+int lpValidateNextValue(unsigned char *lp, unsigned char **pp, size_t lpbytes,
+                        unsigned char **sval, unsigned int *slen, long long *lval);
 unsigned int lpCompare(unsigned char *p, unsigned char *s, uint32_t slen, long long *cached_longval, int *cached_valid);
 void lpRandomPair(unsigned char *lp, unsigned long total_count,
                   listpackEntry *key, listpackEntry *val, int tuple_len);

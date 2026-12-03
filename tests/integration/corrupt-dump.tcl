@@ -39,8 +39,11 @@ test {corrupt payload: zset reservation rejects oversized counts} {
 
 test {Zset listpack scores are validated before loading or conversion} {
     start_server {} {
+        # A listpack payload, as versions before the zpack encoding wrote.
+        r config set zset-default-zpack no
         r zadd score-source 1.5 a 2.5 b
         assert_encoding listpack score-source
+        r config set zset-default-zpack yes
         set payload [r dump score-source]
         # Mutate only the score text; bypass the now-stale DUMP checksum so
         # the test exercises semantic validation of a well-formed listpack.
@@ -78,8 +81,10 @@ test {Zset listpack scores are validated before loading or conversion} {
 test {ZRANGESTORE builds an ordered btree from an unordered listpack} {
     start_server {} {
         # Mix string and integer members to cover both emit callbacks.
+        r config set zset-default-zpack no
         r zadd order-source 1.5 a 2.5 2 3.5 c 4.5 4
         assert_encoding listpack order-source
+        r config set zset-default-zpack yes
         # Deep sanitization checks scores and duplicates, not their order,
         # so a listpack holding 1.5 4.5 3.5 2.5 is accepted.
         set payload [string map {2.5 4.5 4.5 2.5} [r dump order-source]]
@@ -103,8 +108,10 @@ test {ZRANGESTORE builds an ordered btree from an unordered listpack} {
 
 test {ZMOVE builds an ordered btree from an unordered listpack} {
     start_server {} {
+        r config set zset-default-zpack no
         r zadd order-source 1.5 a 2.5 2 3.5 c 4.5 4
         assert_encoding listpack order-source
+        r config set zset-default-zpack yes
         # As above, a listpack holding 1.5 4.5 3.5 2.5 is accepted.
         set payload [string map {2.5 4.5 4.5 2.5} [r dump order-source]]
         r debug set-skip-checksum-validation 1
@@ -139,8 +146,10 @@ test {ZRANGESTORE asserts on a listpack that repeats a member} {
             r config set sanitize-dump-payload no
 
             # Restore a listpack whose third member repeats the first.
+            r config set zset-default-zpack no
             r zadd dup-source 1 $m1 2 $m2 3 $m3 4 $m4
             assert_encoding listpack dup-source
+            r config set zset-default-zpack yes
             set payload [string map [list $old $new] [r dump dup-source]]
             r restore dup 0 $payload
             assert_equal "$m1 1 $m2 2 $m1 3 $m4 4" [r zrange dup 0 -1 withscores]
@@ -156,8 +165,10 @@ test {ZRANGESTORE asserts on a listpack that repeats a member} {
 
 test {Zset listpack duplicate members are rejected by sanitization and assert on conversion} {
     start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r config set zset-default-zpack no
         r zadd dup-source 1 alpha 2 bravo
         assert_encoding listpack dup-source
+        r config set zset-default-zpack yes
         # Both pairs stay ordered by (score, member), so only a uniqueness
         # check can catch the duplicate.
         set payload [string map {bravo alpha} [r dump dup-source]]
@@ -181,6 +192,107 @@ test {Zset listpack duplicate members are rejected by sanitization and assert on
         catch {r zadd dup 3 charlie}
         assert_equal [count_log_message 0 "crashed by signal"] 0
         assert_equal [count_log_message 0 "ASSERTION FAILED"] 1
+    }
+}
+
+test {Zset zpack payloads are checked for order, repeats and bounds on every load} {
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        # Uncompressed, so the members and score texts can be edited in place.
+        r config set rdbcompression no
+        r zadd int-source 1 aa 2 bb
+        r zadd text-source 1.5 aa 2.5 bb
+        r zadd wide-source 1.25 aa 12345.5 bb
+        assert_encoding zpack int-source
+        assert_encoding zpack text-source
+        set int_payload [r dump int-source]
+        set text_payload [r dump text-source]
+        set wide_payload [r dump wide-source]
+        r debug set-skip-checksum-validation 1
+        set invalid [list \
+            [string map {aabb aaaa} $int_payload] \
+            [string map [list "\002\002aabb" "\003\002aabb"] $int_payload] \
+            [string map [list "\x02\x00\x01\x00" "\x02\x00\x05\x00"] $int_payload] \
+            [string map {1.5 2.5 2.5 1.5} $text_payload] \
+            [string map {1.5 nan} $text_payload] \
+            [string map [list "\0031.5" "\0041.5"] $text_payload] \
+            [string map [list "\00712345.5" "\0051e400\000\000"] $wide_payload] \
+            [string map [list "\00712345.5" "\0040x10\000\000\000"] $wide_payload] \
+            [string map [list "\0041.25\000\000\000" "\0061e-400\000"] $wide_payload] \
+            [string map [list "\0031.5" "\0031\r\n"] $text_payload] \
+            [string map [list "\0031.5" "\003\r\n1"] $text_payload] \
+        ]
+        # Replies and the AOF rewrite copy score text, so the three wide-source
+        # ones would break their readers: ZADD rejects 1e400 (inf) and 1e-400
+        # (0) as out of range, and hex is not a RESP3 double. The last two
+        # parse as 1, but a RESP3 reply copies score text with no length: a CR
+        # or LF would inject a reply. strtod() skips leading whitespace, so
+        # both ends are checked.
+
+        # One member "a" with a score slot of 'width' 'byte' bytes, sized so
+        # that only the tier itself or the integer can be wrong.
+        proc zpack_payload {tier width {byte "\x01"}} {
+            set bytes [expr {8 + $width + 3}]
+            set blob [binary format iscca*cca1 $bytes 1 $tier 0 [string repeat $byte $width] 0 1 a]
+            binary format cca*sw 37 $bytes $blob 17 0
+        }
+        r restore good 0 [zpack_payload 4 4]
+        assert_equal 16843009 [r zscore good a]
+        # Integer tiers 5 and 7, text tier 1 byte wide, a tier with bit 7 set,
+        # 8-byte integers past +-2^62.
+        lappend invalid [zpack_payload 5 5] [zpack_payload 7 7] [zpack_payload 0x41 1] \
+            [zpack_payload 0x81 1] [zpack_payload 8 8 "\x7f"] [zpack_payload 8 8 "\x80"]
+        # A zpack trusts its order and its members everywhere, so they are
+        # checked with or without sanitization, whatever the set becomes.
+        foreach {sanitize limit} {no 128 yes 128 no 1} {
+            r config set sanitize-dump-payload $sanitize
+            r config set zset-max-listpack-entries $limit
+            foreach payload $invalid {
+                assert_error {*Bad data format*} {r restore bad 0 $payload}
+                assert_equal 0 [r exists bad]
+            }
+        }
+        assert_equal PONG [r ping]
+        r config set zset-max-listpack-entries 128
+        r debug set-skip-checksum-validation 0
+    }
+}
+
+test {Zset zpack canonical forms are checked by deep sanitization only} {
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r config set rdbcompression no
+        r zadd int-source 1 aa 2 bb
+        r zadd text-source 1.5 aa 2.5 bb
+        r zadd wide-source 1.25 aa 2.5 bb
+        r debug set-skip-checksum-validation 1
+        # An integer member stored as a string, score text d2string() doesn't
+        # print, a -0 score.
+        set noncanonical [list \
+            [string map {aabb aa12} [r dump int-source]] \
+            [string map [list "\0032.5\x00" "\0042.50"] [r dump wide-source]] \
+            [string map [list "\0031.5" "\002-0\x00"] [r dump text-source]] \
+        ]
+        r config set sanitize-dump-payload yes
+        foreach payload $noncanonical {
+            assert_error {*Bad data format*} {r restore bad 0 $payload}
+            assert_equal 0 [r exists bad]
+        }
+        r config set sanitize-dump-payload no
+        foreach payload $noncanonical {
+            r restore bad 0 $payload replace
+            assert_encoding zpack bad
+            assert_equal 2 [r zcard bad]
+        }
+        assert_equal 2.5 [r zscore bad bb]
+
+        # An 8-byte integer score no double holds, 0x0101010101010101.
+        set blob [binary format iscca*cca1 19 1 8 0 [string repeat "\x01" 8] 0 1 a]
+        set inexact [binary format cca*sw 37 19 $blob 17 0]
+        r config set sanitize-dump-payload yes
+        assert_error {*Bad data format*} {r restore inexact 0 $inexact}
+        r config set sanitize-dump-payload no
+        r restore inexact 0 $inexact
+        assert_equal 1 [r zcard inexact]
+        r debug set-skip-checksum-validation 0
     }
 }
 
