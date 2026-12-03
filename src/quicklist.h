@@ -182,6 +182,10 @@ int quicklistInitIteratorAtIdx(quicklistIter *iter, quicklist *quicklist,
 int quicklistInitIteratorEntryAtIdx(quicklistIter *iter, quicklist *quicklist,
                                     const long long index, quicklistEntry *entry);
 int quicklistNext(quicklistIter *iter, quicklistEntry *entry);
+int quicklistNextEqual(quicklistIter *iter, quicklistEntry *entry,
+                       unsigned char *p2, const size_t p2_len, unsigned long max,
+                       unsigned long *compared, long long *cached_longval,
+                       int *cached_valid);
 void quicklistSetDirection(quicklistIter *iter, int direction);
 void quicklistResetIterator(quicklistIter *iter);
 quicklist *quicklistDup(quicklist *orig);
