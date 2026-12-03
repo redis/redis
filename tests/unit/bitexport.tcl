@@ -80,7 +80,7 @@ start_server {tags {"bitmap"}} {
             [binary encode hex [r bitexport export:wide RANGE 4294967297 4294967303 FORMAT ROARING32]]
         r config set bitmap-default-roaring no
         r config set proto-max-bulk-len $limit
-    } {} {needs:debug}
+    } {OK} {needs:debug}
 
     test {BITEXPORT handles empty and missing values and validates arguments} {
         r set export:empty ""
