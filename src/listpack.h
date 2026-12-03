@@ -64,6 +64,10 @@ int lpGetIntegerValue(unsigned char *p, long long *lval);
 unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uint32_t slen, unsigned int skip);
 typedef int (*lpCmp)(const unsigned char *lp, unsigned char *p, void *user, unsigned char *s, long long slen);
 unsigned char *lpFindCb(unsigned char *lp, unsigned char *p, void *user, lpCmp cmp, unsigned int skip);
+unsigned char *lpFindEqual(unsigned char *lp, unsigned char *p, int reverse,
+                           unsigned char *s, size_t slen, unsigned long max,
+                           unsigned long *compared, unsigned char **last,
+                           long long *cached_longval, int *cached_valid);
 unsigned char *lpFirst(unsigned char *lp);
 unsigned char *lpLast(unsigned char *lp);
 unsigned char *lpNext(unsigned char *lp, unsigned char *p);
