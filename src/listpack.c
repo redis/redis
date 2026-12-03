@@ -1847,9 +1847,13 @@ int lpValidateNextValue(unsigned char *lp, unsigned char **pp, size_t lpbytes,
     if (!lpValidateNext(lp, pp, lpbytes)) return 0;
     if (*pp == NULL) return 1; /* The terminator. */
 
-    /* The entry is inside the listpack, so its value can be read. */
+    /* The entry is inside the listpack, so its value can be read. Use lpGet(),
+     * not lpGetWithSize(): a second caller of the static inline
+     * lpGetWithSize() makes GCC's LTO stop inlining lpFind() into its hot
+     * callers (hashTypeSetEx(), zzlFind(), the listpack set lookups), which
+     * costs ~3% of user cycles on HEXPIRE of 50 fields. */
     int64_t v;
-    unsigned char *s = lpGetWithSize(p, &v, NULL, NULL);
+    unsigned char *s = lpGet(p, &v, NULL);
     if (s) {
         *sval = s;
         *slen = (unsigned int)v;
