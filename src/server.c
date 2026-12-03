@@ -4363,8 +4363,10 @@ void call(client *c, int flags) {
     }
 
     /* After executing command, we will close the client after writing entire
-     * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. */
-    if (c->flags & CLIENT_CLOSE_AFTER_COMMAND) {
+     * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. Inside EXEC, wait
+     * for EXEC to end: the replies of the next queued commands would be
+     * dropped otherwise. */
+    if ((c->flags & CLIENT_CLOSE_AFTER_COMMAND) && !server.in_exec) {
         c->flags &= ~CLIENT_CLOSE_AFTER_COMMAND;
         c->flags |= CLIENT_CLOSE_AFTER_REPLY;
     }
