@@ -50,6 +50,19 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
                               uint64_t *bit_end, unsigned char *first_byte_neg_mask,
                               unsigned char *last_byte_neg_mask, long long strlen, int isbit);
 
+static int parseRoaringFormat(client *c, int index, int *format32) {
+    sds value = c->argv[index]->ptr;
+    if (sdslen(value) == strlen("roaring32") && !strcasecmp(value, "roaring32")) {
+        *format32 = 1;
+    } else if (sdslen(value) == strlen("roaring64") && !strcasecmp(value, "roaring64")) {
+        *format32 = 0;
+    } else {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return C_ERR;
+    }
+    return C_OK;
+}
+
 /* -----------------------------------------------------------------------------
  * Helpers and low level bit functions.
  * -------------------------------------------------------------------------- */
@@ -1001,6 +1014,85 @@ void bitconvertCommand(client *c) {
      * callback-generated writes and invert the replay order. */
     bitroarPropagateCurrentCommand(c);
     bitroarConvertKey(c, c->argv[1], o, link);
+    server.dirty++;
+    addReply(c, shared.ok);
+}
+
+/* BITIMPORT key payload [FORMAT ROARING64|ROARING32] */
+void bitimportCommand(client *c) {
+    int format32 = -1;
+    for (int j = 3; j < c->argc; j++) {
+        sds option = c->argv[j]->ptr;
+        if (format32 == -1 && j + 1 < c->argc &&
+            sdslen(option) == strlen("format") && !strcasecmp(option, "format")) {
+            if (parseRoaringFormat(c, ++j, &format32) != C_OK) return;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    /* A replica or AOF replay may have a lower local bulk-length limit than
+     * the writer. Enforce the internal representability bound on every path. */
+    uint64_t limit = server.proto_max_bulk_len;
+    if (mustObeyClient(c) || (server.current_client && mustObeyClient(server.current_client)))
+        limit = BITROAR_MAX_BYTES;
+    sds payload = c->argv[2]->ptr;
+    robj *chunk = bitroarCreateFromImport(payload, sdslen(payload), limit, format32 == 1);
+    if (!chunk) {
+        addReplyError(c, "invalid Roaring portable payload or bit offset out of range");
+        return;
+    }
+
+    robj *key = c->argv[1];
+    dictEntryLink link = NULL;
+    kvobj *o = lookupKeyWriteWithLink(c->db, key, &link);
+    int converted = o && o->type == OBJ_STRING && bitroarDefaultEnabled(c);
+    if (converted) {
+        if (bitroarStringTooLarge(o)) {
+            decrRefCount(chunk);
+            addReplyError(c, "bitmap length exceeds Roaring bitmap limit");
+            return;
+        }
+        bitroarPropagateConvert(c, key);
+        bitroarConvertKey(c, key, o, link);
+        /* A conversion callback can delete or replace the key. Its writes
+         * precede BITIMPORT on replay, so use the same resulting type here. */
+        o = lookupKeyWriteWithFlags(c->db, key, LOOKUP_NOTOUCH);
+        link = NULL;
+        preventCommandPropagation(c);
+    }
+    if (o && checkType(c, o, OBJ_BITMAP)) {
+        if (converted) server.dirty++;
+        decrRefCount(chunk);
+        return;
+    }
+
+    if (!o) {
+        /* Queue BITIMPORT before any writes from dbAddByLink's new-key callbacks. */
+        bitroarPropagateCurrentCommand(c);
+        dbAddByLink(c->db, key, &chunk, &link);
+        keyModified(c, c->db, key, NULL, 1);
+    } else {
+        uint64_t oldlen = bitroarLen(o);
+        size_t oldsize = server.memory_tracking_enabled ? kvobjAllocSize(o) : 0;
+        int changed = bitroarMergeImport(o, chunk);
+        decrRefCount(chunk);
+        /* A converting write replays the original command even when every
+         * bit was already present, just as a converting SETBIT does. */
+        if (changed || converted) bitroarPropagateCurrentCommand(c);
+        if (!changed) {
+            if (converted) server.dirty++;
+            addReply(c, shared.ok);
+            return;
+        }
+        if (bitroarLen(o) != oldlen)
+            updateKeysizesHist(c->db, OBJ_BITMAP, oldlen, bitroarLen(o));
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(key->ptr), o, oldsize, kvobjAllocSize(o));
+        keyModified(c, c->db, key, o, 1);
+    }
+    notifyKeyspaceEvent(NOTIFY_BITMAP, "bitimport", key, c->db->id);
     server.dirty++;
     addReply(c, shared.ok);
 }

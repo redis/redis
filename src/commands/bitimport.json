@@ -1,0 +1,69 @@
+{
+    "BITIMPORT": {
+        "summary": "Merges the set bits of a portable Roaring bitmap into a key. Creates a native bitmap if the key does not exist.",
+        "complexity": "O(N + M), where N is the size of the input payload and M is the size of the destination bitmap.",
+        "group": "bitmap",
+        "since": "8.14.0",
+        "arity": -3,
+        "function": "bitimportCommand",
+        "command_flags": [
+            "WRITE",
+            "DENYOOM"
+        ],
+        "acl_categories": [
+            "BITMAP"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "UPDATE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "const": "OK"
+        },
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "payload",
+                "type": "string"
+            },
+            {
+                "name": "format",
+                "type": "oneof",
+                "token": "FORMAT",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "roaring64",
+                        "type": "pure-token",
+                        "token": "ROARING64"
+                    },
+                    {
+                        "name": "roaring32",
+                        "type": "pure-token",
+                        "token": "ROARING32"
+                    }
+                ]
+            }
+        ]
+    }
+}
