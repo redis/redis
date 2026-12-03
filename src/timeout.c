@@ -146,8 +146,19 @@ void handleBlockedClientsTimeout(void) {
 static int getTimeoutFromObjectOrReplyInternal(client *c, robj *object, long long *timeout, int unit, long long now) {
     long long tval;
     long double ftval;
+    long long secs;
 
-    if (unit == UNIT_SECONDS) {
+    if (unit == UNIT_SECONDS && object && sdsEncodedObject(object) &&
+        string2ll(object->ptr, sdslen(object->ptr), &secs) &&
+        secs >= 0 && secs <= LLONG_MAX / 1000)
+    {
+        /* Integer seconds, the common case, parsed without strtold() and
+         * ceill(). string2ll() accepts a subset of what the long double
+         * parsing below accepts, with the same value, and secs * 1000 can't
+         * overflow here, so the result is the same. It is also exact for
+         * huge timeouts where long double is no wider than double. */
+        tval = secs * 1000;
+    } else if (unit == UNIT_SECONDS) {
         if (getLongDoubleFromObjectOrReply(c,object,&ftval,
             "timeout is not a float or out of range") != C_OK)
             return C_ERR;

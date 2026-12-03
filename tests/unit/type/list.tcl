@@ -1331,6 +1331,19 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
         # will be bigger)            
         assert_error "ERR *is out of range*" {r BLPOP blist1 0x7FFFFFFFFFFFFF}
     }  
+
+    test "BLPOP: integer timeout at the edge of the range" {
+        # 9223372036854775 is LLONG_MAX / 1000, the largest timeout in seconds
+        # that fits in milliseconds. Both overflow when added to the current
+        # time, and the second one doesn't fit in milliseconds at all. The
+        # list isn't empty, so a timeout that is wrongly accepted pops an
+        # element instead of blocking the test.
+        r del blist1
+        r rpush blist1 foo
+        assert_error "ERR *is out of range*" {r BLPOP blist1 9223372036854775}
+        assert_error "ERR *is out of range*" {r BLPOP blist1 9223372036854776}
+        r del blist1
+    }
         
     foreach {pop} {BLPOP BRPOP BLMPOP_LEFT BLMPOP_RIGHT} {
         test "$pop: with single empty list argument" {
@@ -1359,6 +1372,21 @@ foreach {pop} {BLPOP BLMPOP_LEFT} {
             assert_equal {blist1 foo} [$rd read]
             assert_equal 0 [r exists blist1]
             $rd close
+        }
+
+        test "$pop: with timeouts that are not plain integers" {
+            # Integers with a sign or leading zeros, and other numbers that
+            # string2ll() rejects, are still accepted as timeouts.
+            foreach timeout {007 +1 -0 1. 1e1 0x10} {
+                set rd [redis_deferring_client]
+                r del blist1
+                bpop_command $rd $pop blist1 $timeout
+                wait_for_blocked_client
+                r rpush blist1 foo
+                assert_equal {blist1 foo} [$rd read] "timeout $timeout"
+                assert_equal 0 [r exists blist1]
+                $rd close
+            }
         }
 
         test "$pop: with zero timeout should block indefinitely" {
