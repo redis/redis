@@ -113,6 +113,35 @@ start_server {tags {"auth external:skip"}} {
     set password {|}
     r config set requirepass $password
 
+    test {External authentication preserves command-line password bytes} {
+        catch {
+            foreach hex {
+                706c61696e c3a9e6bca2e5ad97 c382c2a3 c383c2a9
+                f09f9491 c3b0c29fc294c291 7265766965772dc3a9f09f9491
+                7c 2d2d61757468 6122625c630a
+            } {
+                set candidate [binary format H* $hex]
+                r config set requirepass $candidate
+                binary scan $candidate c* bytes
+                set octal {}
+                foreach byte $bytes { append octal [format {\0%03o} [expr {$byte & 255}]] }
+                set flags [list --host [srv host] --port [srv port] --clients 1 \
+                    --single unit/other --only {SELECT an out of range DB} \
+                    --dont-pre-clean --dont-clean --timeout 60 --auth unused --skiptest --auth]
+                if {$::tls} { lappend flags --tls }
+                # Construct argv in the shell so Tcl cannot re-encode the fixture bytes.
+                set output [exec env TERM=dumb sh -c {
+                    password=$(printf '%b.' "$1")
+                    shift
+                    exec ./runtest "$@" --auth "${password%.}"
+                } runtest-auth $octal {*}$flags]
+                assert_match {*\[ok\]: SELECT an out of range DB*} $output
+            }
+        } message options
+        r config set requirepass $password
+        return -options $options $message
+    }
+
     test {External authentication applies to synchronous clients} {
         with_external_auth $password {
             foreach factory {
@@ -265,8 +294,8 @@ start_server {tags {"auth external:skip"}} {
 
     test {External authentication reaches redis-cli with special passwords} {
         catch {
-            foreach candidate {{|} {é漢字} {external $[test]; ' password}} {
-                set candidate [encoding convertto utf-8 $candidate]
+            foreach candidate [list {|} [encoding convertto utf-8 {é漢字}] \
+                {external $[test]; ' password} [binary format H* f09f9491] "line\nfeed\n"] {
                 r config set requirepass $candidate
                 with_external_auth $candidate {
                     assert_equal PONG [exec {*}[rediscli [srv host] [srv port]] PING]

@@ -71,6 +71,11 @@ start_server {tags {"cli"}} {
         set _ [format_output [read_cli $fd]]
     }
 
+    proc auth_cli {fd auth} {
+        set quoted [string map [list \\ \\\\ \" \\\" \n \\n \r \\r] $auth]
+        run_command $fd "auth \"$quoted\""
+    }
+
     proc read_cli_until {fd regex {timeout_ms 5000}} {
         set ret ""
         set deadline [expr {[clock milliseconds] + $timeout_ms}]
@@ -435,6 +440,10 @@ start_server {tags {"cli"}} {
 
         # Reset exits subscribed mode.
         assert_equal ${erase}RESET [run_command $fd "reset"]
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} {
+            auth_cli $fd $auth
+        }
         assert_equal PONG [run_command $fd "ping"]
 
         # Check TTY output of push messages in RESP3 has ")" prefix (to be changed to ">" in the future).
@@ -615,7 +624,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_equal "foo\n" [r get key2]
     }
 
-    test {Non-interactive non-TTY CLI: External authentication with special passwords and input} {
+    test {CLI: External authentication with special passwords, input and RESET} {
         set saved {}
         foreach name {external host port auth} {
             dict set saved $name [set ::$name]
@@ -626,7 +635,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         set ::port [srv port]
         set input [write_tmpfile "from file"]
         catch {
-            foreach password {{|} {é漢字} {external $[test]; ' "` password}} {
+            foreach password [list {|} {é漢字} {external $[test]; ' "` password} "line\nfeed\rcarriage\tback\\slash"] {
                 set ::auth [encoding convertto utf-8 $password]
                 r config set requirepass $::auth
                 assert_equal PONG [run_cli ping]
@@ -634,6 +643,16 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
                 assert_equal "foo\n" [r get external-auth-pipe]
                 assert_equal OK [run_cli_with_input_file x $input set external-auth-file]
                 assert_equal "from file" [r get external-auth-file]
+                set fd [open_cli]
+                catch {
+                    assert_equal PONG [run_command $fd ping]
+                    assert_equal RESET [run_command $fd reset]
+                    assert_match {*NOAUTH*} [run_command $fd ping]
+                    assert_equal OK [auth_cli $fd $::auth]
+                    assert_equal PONG [run_command $fd ping]
+                } cli_message cli_options
+                close_cli $fd
+                return -options $cli_options $cli_message
             }
         } message options
         r config set requirepass $saved_password

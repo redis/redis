@@ -18,7 +18,17 @@ proc rediscli {host port {opts {}}} {
     lappend cmd {*}$opts
     set auth [::redis::external_auth $host $port]
     if {$auth ne {}} {
-        set cmd [list env "REDISCLI_AUTH=[encoding convertfrom utf-8 $auth]" {*}$cmd]
+        binary scan $auth c* bytes
+        set octal {}
+        foreach byte $bytes { append octal [format {\0%03o} [expr {$byte & 255}]] }
+        # Decode after exec to avoid Tcl 8.5 re-encoding non-BMP password bytes.
+        set cmd [list sh -c {
+            REDISCLI_AUTH=$(printf '%b.' "$1")
+            REDISCLI_AUTH=${REDISCLI_AUTH%.}
+            export REDISCLI_AUTH
+            shift
+            exec "$@"
+        } redis-cli $octal {*}$cmd]
     }
     return $cmd
 }

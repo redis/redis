@@ -934,7 +934,12 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         set ::port $arg
         incr j
     } elseif {$opt eq {--auth}} {
-        set ::auth [encoding convertto utf-8 $arg]
+        set auth_env REDIS_TEST_AUTH_[expr {$j+1}]
+        if {[info exists ::env($auth_env)]} {
+            set ::auth [binary format H* $::env($auth_env)]
+        } else {
+            set ::auth [encoding convertto utf-8 $arg]
+        }
         # Tcl exec treats some passwords as operators; use the controller socket instead.
         lset argv [expr {$j+1}] {}
         incr j
@@ -1018,6 +1023,10 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         puts "Wrong argument: $opt"
         exit 1
     }
+}
+
+foreach name [array names ::env REDIS_TEST_AUTH_*] {
+    unset ::env($name)
 }
 
 set filtered_tests {}
