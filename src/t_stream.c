@@ -407,8 +407,8 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
 
 /* The number of groups above which a stream has no sample. It is the range
  * of the slot, unless DEBUG STREAM-STATS-LAG-GROUPS-LIMIT lowered it for a
- * test. Atomic because the background slot trim reads it on the BIO thread,
- * through streamLagSample().
+ * test. The background slot trim reads it on the BIO thread, through
+ * streamLagSample(), so a test must not set it while a trim runs.
  *
  * The limit counts the stream's groups, and going over it removes nothing
  * from the heap. A stream that XGROUP CREATE takes over the limit keeps its
@@ -421,13 +421,7 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
  * A stream that enters the keyspace already over the limit, as on a load or
  * RESTORE, gets no heap. Once it is back at the limit, its groups join one
  * by one, each on its next group command. */
-static redisAtomic uint32_t stream_lag_max_members = STREAM_LAG_MAX_MEMBERS;
-
-static inline uint32_t streamLagMaxMembers(void) {
-    uint32_t limit;
-    atomicGet(stream_lag_max_members, limit);
-    return limit;
-}
+static uint32_t stream_lag_max_members = STREAM_LAG_MAX_MEMBERS;
 
 /* The current generation of 'db's INFO Streams rows. */
 static inline uint32_t streamStatsEpochOf(redisDb *db) {
@@ -488,7 +482,7 @@ static inline int streamLagIsMember(streamLagState *ls, streamDistribStamp *st, 
  * groups than stream_lag_max_members). Reads only the stream and that limit,
  * so the BIO thread may call it through streamTallyStreamSamples(). */
 static int64_t streamLagSample(stream *s) {
-    if (!s->cgroups || raxSize(s->cgroups) > streamLagMaxMembers()) return -1;
+    if (!s->cgroups || raxSize(s->cgroups) > stream_lag_max_members) return -1;
     iheap *h = streamLagStateOf(s)->heap;
     uint64_t pos;
     if (!h || !iheapMin(h, &pos, NULL) || pos == UINT64_MAX) return -1;
@@ -571,7 +565,7 @@ static void streamLagGroupTouched(redisDb *db, stream *s, streamCG *cg) {
     int64_t old = streamLagSample(s);
     if (streamLagIsMember(ls, st, cg)) {
         iheapUpdate(ls->heap, st->slot, streamLagKey(cg));
-    } else if (raxSize(s->cgroups) <= streamLagMaxMembers() &&
+    } else if (raxSize(s->cgroups) <= stream_lag_max_members &&
                (!ls->heap || iheapCount(ls->heap) < STREAM_LAG_MAX_MEMBERS))
     {
         size_t before = ls->heap ? zmalloc_usable_size(ls->heap) : 0;
@@ -779,7 +773,7 @@ static void streamUpdateStreamSamples(redisDb *db, stream *s, int adding) {
      * A stream that appears over the group limit gets no heap: see
      * stream_lag_max_members. */
     streamLagState *ls = streamLagStateOf(s);
-    int build = adding && raxSize(s->cgroups) <= streamLagMaxMembers();
+    int build = adding && raxSize(s->cgroups) <= stream_lag_max_members;
     if (adding) {
         streamLagFreeHeap(s);
         if (build) ls->heap = iheapNew(&streamLagHeapType, (uint32_t) raxSize(s->cgroups));
@@ -7434,7 +7428,7 @@ void streamStatsRebuild(void) {
 /* DEBUG STREAM-STATS-LAG-GROUPS-LIMIT: the number of groups above which a
  * stream has no sample in the max-lag row. */
 uint32_t dbgStreamLagGroupsLimit(void) {
-    return streamLagMaxMembers();
+    return stream_lag_max_members;
 }
 
 /* Set the limit, which a test lowers to reach it. Returns 0 if 'limit' is
@@ -7443,7 +7437,7 @@ uint32_t dbgStreamLagGroupsLimit(void) {
  * generation that the next enable starts. */
 int dbgStreamLagSetGroupsLimit(long long limit) {
     if (limit < 1 || limit > STREAM_LAG_MAX_MEMBERS) return 0;
-    atomicSet(stream_lag_max_members, (uint32_t) limit);
+    stream_lag_max_members = (uint32_t) limit;
     if (server.stream_stats)
         streamStatsRebuild();
     else
