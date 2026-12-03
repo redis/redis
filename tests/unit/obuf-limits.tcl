@@ -1,3 +1,10 @@
+proc obuf_client_field {name field} {
+    set c [lsearch -inline [split [r client list] "\r\n"] *name=$name*]
+    if {$c eq ""} {return -1}
+    if {![regexp " $field=(\[0-9\]+)" $c - val]} {return -1}
+    return $val
+}
+
 start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     test {CONFIG SET client-output-buffer-limit} {
         set oldval [lindex [r config get client-output-buffer-limit] 1]
@@ -336,5 +343,467 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         }
 
         $rr close
+    }
+
+    test {RESP3 subscriber with large replies uses the normal limit and counts only push bytes} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        r set bigkey [string repeat x 1000000]
+        set msg [string repeat m 1000]
+        set push_len 1035
+
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname mixed
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        for {set i 0} {$i < 5} {incr i} {
+            $rd get bigkey
+            $rd publish foo $msg
+        }
+        $rd flush
+
+        wait_for_condition 100 50 {
+            [obuf_client_field mixed omem-push] == [expr {5 * $push_len}]
+        } else {
+            fail "self published pushes were not counted: [obuf_client_field mixed omem-push]"
+        }
+        for {set i 0} {$i < 3} {incr i} {
+            r publish foo $msg
+        }
+        assert_equal [expr {8 * $push_len}] [obuf_client_field mixed omem-push]
+        assert_morethan [obuf_client_field mixed omem] 1000000
+
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal 1000000 [string length [$rd read]]
+        }
+        for {set i 0} {$i < 5} {incr i} {
+            assert_equal 1000000 [string length [$rd read]]
+            assert_equal 1 [$rd read]
+            assert_equal [list message foo $msg] [$rd read]
+        }
+        for {set i 0} {$i < 3} {incr i} {
+            assert_equal [list message foo $msg] [$rd read]
+        }
+        wait_for_condition 100 10 {
+            [obuf_client_field mixed omem-push] == 0 &&
+            [obuf_client_field mixed omem] == 0
+        } else {
+            fail "push bytes were not released after reading"
+        }
+        $rd close
+        r del bigkey
+    }
+
+    test {RESP3 subscriber is disconnected by the pubsub hard limit on push bytes} {
+        r config set client-output-buffer-limit {pubsub 100000 0 0}
+        set before [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushhard
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set pushed 0
+        while {[obuf_client_field pushhard omem-push] != -1} {
+            r publish foo [string repeat bar 50]
+            incr pushed
+            assert_lessthan $pushed 1000000
+        }
+        assert_equal [expr {$before + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 client tracking BCAST client is disconnected by the pubsub limit} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        set before [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname cscbcast
+        $rd read
+        $rd client tracking on bcast
+        $rd read
+
+        set prefix [string repeat k 1000]
+        set disconnected 0
+        for {set i 0} {$i < 50000} {incr i} {
+            r set $prefix$i 1
+            if {$i % 500 == 0 && [obuf_client_field cscbcast omem-push] == -1} {
+                set disconnected 1
+                break
+            }
+        }
+        assert_equal 1 $disconnected
+        assert_equal [expr {$before + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+        r flushdb
+    }
+
+    test {RESP3 push bytes are not counted against the normal limit} {
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 0 0 0}
+        set before [s client_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushnotnormal
+        $rd read
+        $rd subscribe pushnotnormal
+        $rd read
+
+        set msg [string repeat x 100000]
+        set sent 0
+        while {[obuf_client_field pushnotnormal omem-push] <= 1000000} {
+            assert_lessthan $sent 1000
+            r publish pushnotnormal $msg
+            incr sent
+        }
+        assert_morethan [obuf_client_field pushnotnormal omem] 1000000
+        assert_equal $before [s client_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 subscriber replies are checked against the normal limit} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 100000 0 0 pubsub 1mb 0 0}
+        r set bigkey [string repeat x 1000000]
+        set before [s client_output_buffer_limit_disconnections]
+        set before_push [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname repliesnormal
+        $rd read
+        $rd subscribe repliesnormal
+        $rd read
+
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd flush
+        wait_for_condition 100 50 {
+            [obuf_client_field repliesnormal omem] == -1
+        } else {
+            fail "client was not disconnected by the normal limit"
+        }
+        assert_equal [expr {$before + 1}] [s client_output_buffer_limit_disconnections]
+        assert_equal $before_push [s client_push_output_buffer_limit_disconnections]
+        $rd close
+        r del bigkey
+    }
+
+    test {RESP3 pushes to a blocked client are counted and released} {
+        r del mylist
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1mb 0 0}
+        r set bigkey [string repeat x 1000000]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname blocked
+        $rd read
+        $rd subscribe foo
+        $rd read
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd blmpop 0 1 mylist LEFT
+        $rd flush
+        wait_for_blocked_client
+        for {set i 0} {$i < 3} {incr i} {
+            r publish foo msg$i
+        }
+        assert_equal [expr {3 * 36}] [obuf_client_field blocked omem-push]
+        r lpush mylist a
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal 1000000 [string length [$rd read]]
+        }
+        for {set i 0} {$i < 3} {incr i} {
+            assert_equal [list message foo msg$i] [$rd read]
+        }
+        assert_equal {mylist a} [$rd read]
+        wait_for_condition 100 10 {
+            [obuf_client_field blocked omem-push] == 0
+        } else {
+            fail "push bytes of a blocked client were not released"
+        }
+        $rd close
+        r del bigkey
+    }
+
+    test {RESP3 self publish inside MULTI is counted after EXEC} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1mb 0 0}
+        r set bigkey [string repeat x 1000000]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname multipub
+        $rd read
+        $rd subscribe foo
+        $rd read
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd multi
+        $rd publish foo a
+        $rd publish foo b
+        $rd exec
+        $rd flush
+        wait_for_condition 100 50 {
+            [obuf_client_field multipub omem-push] == [expr {2 * 33}]
+        } else {
+            fail "MULTI self publish was not counted: [obuf_client_field multipub omem-push]"
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal 1000000 [string length [$rd read]]
+        }
+        assert_equal OK [$rd read]
+        assert_equal QUEUED [$rd read]
+        assert_equal QUEUED [$rd read]
+        assert_equal {1 1} [$rd read]
+        assert_equal {message foo a} [$rd read]
+        assert_equal {message foo b} [$rd read]
+        wait_for_condition 100 10 {
+            [obuf_client_field multipub omem-push] == 0
+        } else {
+            fail "push bytes of MULTI self publish were not released"
+        }
+        $rd close
+        r del bigkey
+    }
+
+    test {Push bytes queued before HELLO 2 are released} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 1mb 0 0}
+        r set bigkey [string repeat x 1000000]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname hello2
+        $rd read
+        $rd client tracking on bcast
+        $rd read
+        for {set i 0} {$i < 20} {incr i} {
+            $rd get bigkey
+        }
+        $rd flush
+        wait_for_condition 100 50 {
+            [obuf_client_field hello2 tot-cmds] >= 24 &&
+            [obuf_client_field hello2 omem] > 1000000
+        } else {
+            fail "replies did not back up"
+        }
+        r set k1 v1
+        wait_for_condition 100 10 {
+            [obuf_client_field hello2 omem-push] > 0
+        } else {
+            fail "invalidation was not counted"
+        }
+        $rd hello 2
+        $rd flush
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal 1000000 [string length [$rd read]]
+        }
+        $rd read
+        $rd read
+        wait_for_condition 100 10 {
+            [obuf_client_field hello2 omem-push] == 0
+        } else {
+            fail "push bytes queued before HELLO 2 were not released"
+        }
+        $rd close
+        r flushdb
+    }
+
+    test {RESP3 subscriber is disconnected by the pubsub soft limit on push bytes} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 100000 1}
+        set before [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushsoft
+        $rd read
+        $rd subscribe pushsoft
+        $rd read
+
+        set start [clock milliseconds]
+        set max_push 0
+        set push 0
+        while {$push != -1} {
+            r publish pushsoft [string repeat x 1000]
+            if {$push > $max_push} {set max_push $push}
+            if {$push > 100000} {after 10}
+            assert_lessthan [expr {[clock milliseconds] - $start}] 20000
+            set push [obuf_client_field pushsoft omem-push]
+        }
+        assert_morethan $max_push 100000
+        assert_equal [expr {$before + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 push soft limit timer is reset after the push backlog drains} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 100000 1}
+        set before [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushdrain
+        $rd read
+        $rd subscribe pushdrain
+        $rd read
+
+        set msg [string repeat x 200000]
+        r publish pushdrain $msg
+        assert_equal [list message pushdrain $msg] [$rd read]
+        wait_for_condition 50 10 {
+            [obuf_client_field pushdrain omem-push] == 0
+        } else {
+            fail "push backlog was not drained"
+        }
+
+        after 2000
+        r publish pushdrain $msg
+        assert_equal [list message pushdrain $msg] [$rd read]
+        assert_equal 0 [obuf_client_field pushdrain omem-push]
+        assert_equal $before [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 push larger than the pubsub hard limit disconnects the client} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 100000 0 0}
+        set before [s client_push_output_buffer_limit_disconnections]
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushbig
+        $rd read
+        $rd subscribe pushbig
+        $rd read
+
+        r publish pushbig [string repeat x 200000]
+        wait_for_condition 100 10 {
+            [obuf_client_field pushbig omem-push] == -1
+        } else {
+            fail "client was not disconnected by a push larger than the hard limit"
+        }
+        assert_equal [expr {$before + 1}] [s client_push_output_buffer_limit_disconnections]
+        $rd close
+    }
+
+    test {RESP3 omem-push excludes the sent part of a partly written push} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname pushpartial
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set base [obuf_client_field pushpartial tot-net-out]
+        set n 32000000
+        set total [expr {4 + 13 + 9 + [string length "\$$n\r\n"] + $n + 2}]
+        r publish foo [string repeat x $n]
+        wait_for_condition 100 10 {
+            [obuf_client_field pushpartial tot-net-out] > $base + 16384
+        } else {
+            fail "the push was not partly written"
+        }
+        set c [lsearch -inline [split [r client list] "\r\n"] *name=pushpartial*]
+        assert {[regexp { tot-net-out=([0-9]+)} $c - out]}
+        assert {[regexp { omem-push=([0-9]+)} $c - push]}
+        assert_equal [expr {$total - ($out - $base)}] $push
+
+        assert_equal $n [string length [lindex [$rd read] 2]]
+        wait_for_condition 100 10 {
+            [obuf_client_field pushpartial omem-push] == 0
+        } else {
+            fail "push bytes were not released after reading"
+        }
+        $rd close
+    }
+
+    test {Push bytes counted in RESP2 are released after RESET and HELLO 3} {
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
+        set rd [redis_deferring_client]
+        $rd client setname resetpush
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        set msg [string repeat x 8000000]
+        for {set i 0} {$i < 3} {incr i} {
+            r publish foo $msg
+        }
+        assert_morethan [obuf_client_field resetpush omem-push] 0
+        $rd reset
+        $rd hello 3
+        $rd client setname resetpush
+        $rd flush
+        for {set i 0} {$i < 3} {incr i} {
+            assert_equal [list message foo $msg] [$rd read]
+        }
+        assert_equal RESET [$rd read]
+        $rd read
+        assert_equal OK [$rd read]
+        wait_for_condition 100 10 {
+            [obuf_client_field resetpush omem-push] == 0
+        } else {
+            fail "push bytes counted in RESP2 were not released"
+        }
+        assert_equal 3 [obuf_client_field resetpush resp]
+        $rd close
+    }
+
+    test {RESP3 deferred length replies mixed with pushes release all push bytes} {
+        r flushdb
+        r config set client-output-buffer-limit {normal 0 0 0 pubsub 0 0 0}
+        for {set i 0} {$i < 100} {incr i} {
+            r set key$i [string repeat v 100]
+        }
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname mixdefer
+        $rd read
+        $rd subscribe foo
+        $rd read
+
+        for {set i 0} {$i < 50} {incr i} {
+            $rd publish foo a$i
+            $rd keys *
+            $rd publish foo b$i
+            r publish foo c$i
+        }
+        $rd flush
+        set messages 0
+        set keys_replies 0
+        set ints 0
+        while {$messages < 150 || $keys_replies < 50 || $ints < 100} {
+            set reply [$rd read]
+            if {[lindex $reply 0] eq "message"} {
+                incr messages
+            } elseif {[llength $reply] == 100} {
+                incr keys_replies
+            } else {
+                assert_equal 1 $reply
+                incr ints
+            }
+        }
+        wait_for_condition 100 10 {
+            [obuf_client_field mixdefer omem-push] == 0
+        } else {
+            fail "push bytes were not released"
+        }
+        $rd close
+        r flushdb
     }
 }
