@@ -1391,16 +1391,15 @@ typedef struct bitroarRawOpSource {
     size_t len;
 } bitroarRawOpSource;
 
-/* Dense mixed operands are cheaper to flatten and combine as machine words
- * than to convert every string source into a temporary Roaring bitmap. This is
- * the only non-debug raw materialization path. Keep it deliberately narrow:
- * Roaring-only and sparse workloads retain Roaring algebra, while the 1 MiB
- * result and aggregate-input caps bound all temporary raw buffers. */
-static int bitroarUseMixedRawOp(robj **objects, size_t numkeys, uint64_t maxlen) {
+/* All-string OR and dense mixed operands are cheaper to combine as machine
+ * words than to convert every string source into a temporary Roaring bitmap.
+ * Roaring-only and sparse mixed workloads retain Roaring algebra, while the
+ * 1 MiB result and aggregate-input caps bound mixed-path raw buffers. */
+static int bitroarUseMixedRawOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxlen) {
     int has_string = 0;
     int has_roaring = 0;
 
-    if (maxlen > BITROAR_BITOP_FAST_RESULT_MAX_BYTES) return 0;
+    if (maxlen > BITROAR_BITOP_FAST_RESULT_MAX_BYTES && op != BITOP_OR) return 0;
 
     for (size_t i = 0; i < numkeys; i++) {
         robj *o = objects[i];
@@ -1414,7 +1413,8 @@ static int bitroarUseMixedRawOp(robj **objects, size_t numkeys, uint64_t maxlen)
         }
     }
 
-    if (!has_string || !has_roaring) return 0;
+    if (op == BITOP_OR && has_string && !has_roaring) return 1;
+    if (!has_string || !has_roaring || maxlen > BITROAR_BITOP_FAST_RESULT_MAX_BYTES) return 0;
 
     /* Cardinality is a full container walk, so only pay it after the cheap
      * type scan proves this is a genuinely mixed operation. Keep the sum of
@@ -1502,47 +1502,59 @@ static uint64_t bitroarRawOpWord(bitroarOp op,
 
 static roaring64_bitmap_t *bitroarApplyMixedRawOp(bitroarOp op, robj **objects,
                                                   size_t numkeys, size_t maxlen,
-                                                  int all_string_or, int try_alloc)
+                                                  int try_alloc)
 {
     bitroarRawOpSource *sources = zcalloc(sizeof(*sources) * numkeys);
     unsigned char **raw_sources = zmalloc(sizeof(*raw_sources) * numkeys);
     size_t minlen = maxlen;
 
-    size_t count = 0;
     for (size_t i = 0; i < numkeys; i++) {
         robj *o = objects[i];
-        /* Empty operands are OR identities. Keep them out of the merge so
-         * missing keys do not force every word through the scalar tail. */
-        if (all_string_or && (o == NULL || sdslen(o->ptr) == 0)) continue;
-        size_t j = count++;
         if (o == NULL) {
-            raw_sources[j] = NULL;
+            raw_sources[i] = NULL;
             minlen = 0;
             continue;
         }
 
         if (o->type == OBJ_BITMAP) {
-            sources[j].len = (size_t)bitroarLen(o);
+            sources[i].len = (size_t)bitroarLen(o);
             /* The mixed-path cap, rather than proto-max-bulk-len, bounds this
              * internal temporary so lowering the protocol limit cannot change
              * whether an otherwise valid Roaring BITOP succeeds. */
-            sources[j].owned = bitroarMaterializeRaw(o, 0, try_alloc);
-            if (sources[j].owned == NULL) {
-                for (size_t k = 0; k < j; k++) sdsfree(sources[k].owned);
+            sources[i].owned = bitroarMaterializeRaw(o, 0, try_alloc);
+            if (sources[i].owned == NULL) {
+                for (size_t j = 0; j < i; j++) sdsfree(sources[j].owned);
                 zfree(raw_sources);
                 zfree(sources);
                 return NULL;
             }
-            sources[j].raw = (unsigned char *)sources[j].owned;
+            sources[i].raw = (unsigned char *)sources[i].owned;
         } else {
             serverAssert(o->type == OBJ_STRING);
-            sources[j].len = sdslen(o->ptr);
-            sources[j].raw = (unsigned char *)o->ptr;
+            sources[i].len = sdslen(o->ptr);
+            sources[i].raw = (unsigned char *)o->ptr;
         }
-        raw_sources[j] = (unsigned char *)sources[j].raw;
-        if (sources[j].len < minlen) minlen = sources[j].len;
+        raw_sources[i] = (unsigned char *)sources[i].raw;
+        if (sources[i].len < minlen) minlen = sources[i].len;
     }
-    numkeys = count;
+
+    /* Empty operands are OR identities. Omit them so each output word does
+     * not have to revisit missing keys in the scalar tail. */
+    if (op == BITOP_OR && minlen == 0) {
+        size_t count = 0;
+        minlen = maxlen;
+        for (size_t i = 0; i < numkeys; i++) {
+            if (sources[i].len == 0) {
+                sdsfree(sources[i].owned);
+                continue;
+            }
+            sources[count] = sources[i];
+            raw_sources[count] = raw_sources[i];
+            if (sources[count].len < minlen) minlen = sources[count].len;
+            count++;
+        }
+        numkeys = count;
+    }
 
     sds raw_result = try_alloc ? sdstrynewlen(SDS_NOINIT, maxlen) :
                                  sdsnewlen(SDS_NOINIT, maxlen);
@@ -1847,12 +1859,12 @@ static roaring64_bitmap_t *bitroarExactlyOneOpSources(bitroarOpSources *sources)
 /* Compute a BITOP over string and Roaring bitmap sources and return the result
  * as a new Roaring bitmap object whose logical length is 'maxlen', matching the
  * string semantics where the destination length equals the longest source.
- * All-string OR and bounded dense mixed operands use the raw-word path; sparse
- * or large mixed operands and Roaring-only operations stay in Roaring space. With
- * 'try_alloc' set, failing to allocate raw temporaries returns NULL instead
+ * All-string OR and bounded dense mixed operands use the raw-word path above;
+ * other operations stay in Roaring space. With 'try_alloc'
+ * set, failing to allocate that path's raw temporaries returns NULL instead
  * of aborting; otherwise this never returns NULL. */
 robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxlen,
-                     int all_strings, int try_alloc)
+                     int try_alloc)
 {
     bitroarOpSources sources;
     const roaring64_bitmap_t *source;
@@ -1865,15 +1877,11 @@ robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxl
      * object can reach a command path. */
     serverAssert(maxlen <= BITROAR_MAX_BYTES);
 
-    int all_string_or = op == BITOP_OR && all_strings;
-
-    if (all_string_or || bitroarUseMixedRawOp(objects, numkeys, maxlen)) {
-        result = bitroarApplyMixedRawOp(op, objects, numkeys, (size_t)maxlen, all_string_or, try_alloc);
+    if (bitroarUseMixedRawOp(op, objects, numkeys, maxlen)) {
+        result = bitroarApplyMixedRawOp(op, objects, numkeys, (size_t)maxlen, try_alloc);
         if (result == NULL) return NULL;
-        if (!all_string_or) {
-            optimize_result = 0;
-            shrink_result = 0;
-        }
+        optimize_result = 0;
+        shrink_result = 0;
         goto bitop_result;
     }
 

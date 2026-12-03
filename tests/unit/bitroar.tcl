@@ -3504,7 +3504,7 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r set bitop:chunks:empty ""
         foreach len {7 8 9 8191 8192 8193 16391} {
             # A sparse operand, a shorter dense operand, and a longer zero
-            # operand cover ARRAY/BITSET containers, partial words and chunks,
+            # operand cover ARRAY/BITSET containers, partial words,
             # and a trailing empty container that still contributes length.
             set sparse [string repeat "\x00" $len]
             set sparse [string replace $sparse 0 0 "\x80"]
@@ -3539,6 +3539,25 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal 8193 [r bitop or bitop:chunks:b bitop:chunks:a bitop:chunks:b]
         assert_equal "\x80[string range $tail 1 end]" [r debug bitmap-raw bitop:chunks:b]
         assert_equal "\x80" [r get bitop:chunks:a]
+        r config set bitmap-default-roaring no
+    }
+
+    test {BITOP OR with empty mixed operands preserves the surviving source} {
+        r config set bitmap-default-roaring yes
+        r set bitop:empty:string ""
+        foreach len {1 32 33} {
+            set raw [string repeat "\x24" $len]
+            create_roaring_bitmap_from_raw r bitop:empty:source $raw
+            foreach dest {bitop:empty:result bitop:empty:native} {
+                create_roaring_bitmap_from_raw r bitop:empty:native ""
+                assert_equal $len [r bitop or $dest bitop:empty:string \
+                    bitop:empty:source bitop:empty:native bitop:empty:missing]
+                assert_equal bitmap [r type $dest]
+                assert_equal $raw [r debug bitmap-raw $dest]
+                assert_equal $raw [r debug bitmap-raw bitop:empty:source]
+                assert_equal "" [r get bitop:empty:string]
+            }
+        }
         r config set bitmap-default-roaring no
     }
 

@@ -1550,7 +1550,7 @@ static int bitopUseTryAlloc(client *c) {
  * bitopCommandGeneric()'s lookup loop through objects[]. */
 static void bitopCommandBitmap(client *c, bitroarOp op, robj *targetkey,
                                robj **objects, unsigned long numkeys,
-                               uint64_t maxlen, int all_strings, int propagate_forced)
+                               uint64_t maxlen, int propagate_forced)
 {
     robj *res_bitmap = NULL;
 
@@ -1573,7 +1573,7 @@ static void bitopCommandBitmap(client *c, bitroarOp op, robj *targetkey,
     }
 
     if (maxlen)
-        res_bitmap = bitroarApplyOp(op, objects, numkeys, maxlen, all_strings, bitopUseTryAlloc(c));
+        res_bitmap = bitroarApplyOp(op, objects, numkeys, maxlen, bitopUseTryAlloc(c));
     if (maxlen && res_bitmap == NULL) {
         addReplyError(c, "BITOP failed allocating the result, out of memory");
         return;
@@ -1709,7 +1709,7 @@ static void bitopCommandGeneric(client *c, int force_roaring) {
          * queue its DEL after BITOP, so replicas and the AOF would delete the
          * result. */
         lookupKeyWriteWithFlags(c->db, targetkey, LOOKUP_NOTOUCH);
-        bitopCommandBitmap(c, op, targetkey, objects, numkeys, maxlen, !has_roaring_bitmap,
+        bitopCommandBitmap(c, op, targetkey, objects, numkeys, maxlen,
                            mode_forced && !force_roaring);
         for (j = 0; j < numkeys; j++) {
             /* Borrowed Roaring operands may be freed by now: storing the
