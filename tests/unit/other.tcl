@@ -237,6 +237,15 @@ start_server {tags {"other"}} {
                 set fd2 [socket [srv host] [srv port]]
             }
             fconfigure $fd2 -translation binary
+            set auth [::redis::external_auth [srv host] [srv port]]
+            if {$auth ne {}} {
+                puts -nonewline $fd2 "*2\r\n\$4\r\nAUTH\r\n\$[string length $auth]\r\n$auth\r\n"
+                flush $fd2
+                set reply [string trimright [gets $fd2] "\r"]
+                if {$reply ne "+OK"} {
+                    error "PIPELINING stresser authentication error. Received '$reply'."
+                }
+            }
             if {!$::singledb} {
                 puts -nonewline $fd2 "SELECT 9\r\n"
                 flush $fd2
@@ -327,6 +336,8 @@ start_server {tags {"other"}} {
         r client tracking on
 
         assert_equal [r reset] "RESET"
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} { r auth $auth }
         set client [r client list]
         assert_match {*name= *} $client
         assert_match {*flags=N *} $client
@@ -349,6 +360,8 @@ start_server {tags {"other"}} {
         r set key-a a
 
         r reset
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} { r auth $auth }
         catch {r exec} err
         assert_match {*EXEC without MULTI*} $err
     } {} {needs:reset}
@@ -356,6 +369,8 @@ start_server {tags {"other"}} {
     test {RESET clears Pub/Sub state} {
         r subscribe channel-1
         r reset
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} { r auth $auth }
 
         # confirm we're not subscribed by executing another command
         r set key val
@@ -368,6 +383,11 @@ start_server {tags {"other"}} {
 
         r reset
 
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} {
+            assert_error {*NOAUTH*} {r acl whoami}
+            r auth $auth
+        }
         assert_equal [r acl whoami] default
     } {} {needs:reset}
 

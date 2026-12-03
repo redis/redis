@@ -71,6 +71,11 @@ start_server {tags {"cli"}} {
         set _ [format_output [read_cli $fd]]
     }
 
+    proc auth_cli {fd auth} {
+        set quoted [string map [list \\ \\\\ \" \\\" \n \\n \r \\r] $auth]
+        run_command $fd "auth \"$quoted\""
+    }
+
     proc read_cli_until {fd regex {timeout_ms 5000}} {
         set ret ""
         set deadline [expr {[clock milliseconds] + $timeout_ms}]
@@ -129,10 +134,14 @@ start_server {tags {"cli"}} {
         set cmd [rediscli $host $port [list -n $db {*}$args]]
         foreach {key value} $opts {
             if {$key eq "pipe"} {
-                set cmd "sh -c \"$value | $cmd\""
+                set quoted_cmd {}
+                foreach arg $cmd {
+                    lappend quoted_cmd "'[string map [list ' {'\''}] $arg]'"
+                }
+                set cmd [list sh -c "$value | [join $quoted_cmd { }]"]
             }
             if {$key eq "path"} {
-                set cmd "$cmd < $value"
+                lappend cmd < $value
             }
         }
 
@@ -431,6 +440,10 @@ start_server {tags {"cli"}} {
 
         # Reset exits subscribed mode.
         assert_equal ${erase}RESET [run_command $fd "reset"]
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} {
+            auth_cli $fd $auth
+        }
         assert_equal PONG [run_command $fd "ping"]
 
         # Check TTY output of push messages in RESP3 has ")" prefix (to be changed to ">" in the future).
@@ -611,6 +624,45 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_equal "foo\n" [r get key2]
     }
 
+    test {CLI: External authentication with special passwords, input and RESET} {
+        set saved {}
+        foreach name {external host port auth} {
+            dict set saved $name [set ::$name]
+        }
+        set saved_password [lindex [r config get requirepass] 1]
+        set ::external 1
+        set ::host [srv host]
+        set ::port [srv port]
+        set input [write_tmpfile "from file"]
+        catch {
+            foreach password [list {|} {é漢字} {external $[test]; ' "` password} "line\nfeed\rcarriage\tback\\slash"] {
+                set ::auth [encoding convertto utf-8 $password]
+                r config set requirepass $::auth
+                assert_equal PONG [run_cli ping]
+                assert_equal OK [run_cli_with_input_pipe x "echo foo" set external-auth-pipe]
+                assert_equal "foo\n" [r get external-auth-pipe]
+                assert_equal OK [run_cli_with_input_file x $input set external-auth-file]
+                assert_equal "from file" [r get external-auth-file]
+                set fd [open_cli]
+                catch {
+                    assert_equal PONG [run_command $fd ping]
+                    assert_equal RESET [run_command $fd reset]
+                    assert_match {*NOAUTH*} [run_command $fd ping]
+                    assert_equal OK [auth_cli $fd $::auth]
+                    assert_equal PONG [run_command $fd ping]
+                } cli_message cli_options
+                close_cli $fd
+                return -options $cli_options $cli_message
+            }
+        } message options
+        r config set requirepass $saved_password
+        foreach name {external host port auth} {
+            set ::$name [dict get $saved $name]
+        }
+        file delete $input
+        return -options $options $message
+    } {} {external:skip}
+
     test_nontty_cli "Read last argument from file" {
         set tmpfile [write_tmpfile "from file"]
 
@@ -673,7 +725,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     test_nontty_cli "Test command-line hinting - no server" {
         # cli will fail to connect to the server and will use the cached commands.c
-        catch {run_cli -p 123 --test_hint_file tests/assets/test_cli_hint_suite.txt} output
+        catch {run_cli_host_port_db [srv host] 123 $::dbnum --test_hint_file tests/assets/test_cli_hint_suite.txt} output
         assert_match "*SUCCESS*" $output
     }
 

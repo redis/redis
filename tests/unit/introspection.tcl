@@ -101,6 +101,10 @@ start_server {tags {"introspection"}} {
             $rr watch $name
             assert_morethan_equal [expr {[client_mem_no_qbuf [$rr client info]] - $mem0}] 50000
             foreach cmd $cleanup { $rr $cmd }
+            if {$cleanup eq {reset}} {
+                set auth [::redis::external_auth [srv host] [srv port]]
+                if {$auth ne {}} { $rr auth $auth }
+            }
             assert_range [client_mem_no_qbuf [$rr client info]] [expr {$mem0 - 5000}] [expr {$mem0 + 5000}]
         }
         $rr close
@@ -662,6 +666,8 @@ start_server {tags {"introspection"}} {
 
     test {RESET does NOT clean library name} {
         r reset
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} { r auth $auth }
         r client info
     } {*lib-name=redis.py*} {needs:reset}
 

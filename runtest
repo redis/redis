@@ -16,4 +16,14 @@ then
     echo "You need tcl 8.5 or newer in order to run the Redis test"
     exit 1
 fi
+# Keep password bytes intact before Tcl 8.5 decodes argv.
+auth_index=0
+previous_arg=
+for arg; do
+    if [ "$previous_arg" = --auth ]; then
+        export "REDIS_TEST_AUTH_$auth_index=$(printf '%s' "$arg" | od -An -v -tx1 | tr -d ' \n')"
+    fi
+    previous_arg=$arg
+    auth_index=$((auth_index + 1))
+done
 $TCLSH tests/test_helper.tcl "${@}"
