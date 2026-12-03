@@ -2460,6 +2460,21 @@ void bitposCommand(client *c) {
         return;
     }
 
+    /* When looking for a clear bit without an explicit end (no range at all,
+     * or start only), the string is considered right-padded with zeros. So a
+     * start at or past the end of a non-empty string lands in that padding,
+     * whose first bit is the first bit of byte `start`, and we can reply
+     * without searching: every padding bit is already known to be zero.
+     * An existing empty string contains no bits at all and keeps returning -1,
+     * and padding never applies when looking for a set bit or when an explicit
+     * end was given. */
+    if (!end_given && bit == 0 && start > end && strlen > 0 &&
+        start <= LLONG_MAX >> 3)
+    {
+        addReplyLongLong(c, (long long)start << 3);
+        return;
+    }
+
     if (o->type == OBJ_BITMAP) {
         if (start > end)
             addReplyLongLong(c, -1);
