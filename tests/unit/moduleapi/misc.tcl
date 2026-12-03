@@ -555,6 +555,28 @@ start_server {overrides {save {900 1}} tags {"modules external:skip"}} {
         assert_equal 12182 [r test.keyslot foo]
     }
 
+    test "GetMaxmemory returns the configured limit in bytes" {
+        r config set maxmemory 0
+        assert_equal 0 [r test.get_maxmemory]
+
+        r config set maxmemory 5gb
+        assert_equal 5368709120 [r test.get_maxmemory]
+
+        r config set maxmemory 0
+        assert_equal 0 [r test.get_maxmemory]
+    } {} {needs:config-maxmemory}
+
+    test "GetMaxmemory tracks config changes on a worker without the GIL" {
+        r config set maxmemory 5gb
+        assert_equal 5368709120 [r test.get_maxmemory_bg]
+
+        r config set maxmemory 5368709127
+        assert_equal 5368709127 [r test.get_maxmemory_bg]
+
+        r config set maxmemory 0
+        assert_equal 0 [r test.get_maxmemory_bg]
+    } {} {needs:config-maxmemory}
+
     test "GetUsedMemoryRatioEstimate is 0 without maxmemory" {
         r config set maxmemory 0
         assert_equal 0 [r test.used_memory_ratio_estimate]

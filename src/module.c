@@ -12518,6 +12518,14 @@ void moduleUpdateMaxmemorySnapshot(void) {
     atomicSet(maxmemory_snapshot, server.maxmemory);
 }
 
+/* Return the configured maxmemory in bytes, or 0 when unlimited.
+ * Safe to call from any thread, with or without the GIL. */
+unsigned long long RM_GetMaxmemory(void) {
+    unsigned long long maxmemory;
+    atomicGet(maxmemory_snapshot, maxmemory);
+    return maxmemory;
+}
+
 /* Return a number between 0 and 1 indicating the amount of memory currently
  * used, relative to the Redis "maxmemory" configuration, like
  * RedisModule_GetUsedMemoryRatio(), with two differences:
@@ -16485,6 +16493,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(GetBlockedClientReadyKey);
     REGISTER_API(GetUsedMemoryRatio);
     REGISTER_API(GetUsedMemoryRatioEstimate);
+    REGISTER_API(GetMaxmemory);
     REGISTER_API(MallocSize);
     REGISTER_API(MallocUsableSize);
     REGISTER_API(MallocSizeString);
