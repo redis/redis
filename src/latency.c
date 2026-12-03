@@ -43,7 +43,7 @@ dictType latencyTimeSeriesDictType = {
 /* Report the amount of AnonHugePages in smap, in bytes. If the return
  * value of the function is non-zero, the process is being targeted by
  * THP support, and is likely to have memory usage / latency issues. */
-int THPGetAnonHugePagesSize(void) {
+size_t THPGetAnonHugePagesSize(void) {
     return zmalloc_get_smap_bytes_by_field("AnonHugePages:",-1);
 }
 
