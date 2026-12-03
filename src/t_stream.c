@@ -191,13 +191,19 @@ void streamStatsResetMeta(kvstoreMetadata *meta) {
 }
 
 /* Map a stream property value to its histogram bin like the keysizes
- * histogram: 0 -> bin 0, otherwise floor(log2(value)) + 1. A negative value
- * means "no sample" and maps to -1, which callers skip. */
+ * histogram: 0 -> bin 0, otherwise floor(log2(value)) + 1, capped at the
+ * last bin. A negative value means "no sample" and maps to -1, which
+ * callers skip.
+ *
+ * No command produces a value beyond the last bin, so a build with debug
+ * assertions stops on one. A stream loaded without full payload
+ * sanitization can state a length that large, and with it a max-lag
+ * sample. */
 static int streamDistribBin(int64_t value) {
     if (value < 0) return -1;
     int bin = (value == 0) ? 0 : log2ceil((size_t) value) + 1;
     debugServerAssert(bin < MAX_KEYSIZES_BINS);
-    return bin;
+    return bin < MAX_KEYSIZES_BINS ? bin : MAX_KEYSIZES_BINS - 1;
 }
 
 /* Move one object's sample for 'metric' from the bin of 'old_val' to the bin
@@ -506,7 +512,8 @@ static uint64_t streamLagThreshold(stream *s) {
     int64_t lag = streamLagSample(s);
     if (lag < 0) return UINT64_MAX;
     uint64_t boundary = 1ull << streamDistribBin(lag);
-    /* No wrap: entries_added is at most LLONG_MAX and the step at most 2^63. */
+    /* No wrap for a lag in the bins' range: entries_added is at most
+     * LLONG_MAX and the step at most 2^58. */
     uint64_t threshold = s->entries_added + (boundary - (uint64_t) lag);
     return threshold > (uint64_t) LLONG_MAX ? (uint64_t) LLONG_MAX : threshold;
 }
