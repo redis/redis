@@ -1937,32 +1937,11 @@ void hnsw_unlink_node(HNSW *index, hnswNode *node) {
         index->enter_point = NULL;
         index->max_level = 0;
 
-        /* Step 1: Try to find a replacement by scanning levels
-         * from top to bottom. Under normal conditions, if there is
-         * any other node at the same level, we have a link. Anyway
-         * we descend levels to find any neighbor at the higher level
-         * possible. */
-        for (int level = node->level; level >= 0; level--) {
-            if (node->layers[level].num_links > 0) {
-                index->enter_point = node->layers[level].links[0];
-                break;
-            }
-        }
-
-        /* Step 2: If no links were found at any level, do a full scan.
-         * This should never happen in practice if the HNSW is not
-         * empty. */
-        if (!index->enter_point) {
-            uint32_t new_max_level = 0;
-            hnswNode *current = index->head;
-
-            while (current) {
-                if (current != node && current->level >= new_max_level) {
-                    new_max_level = current->level;
-                    index->enter_point = current;
-                }
-                current = current->next;
-            }
+        /* Choose the tallest surviving node, including nodes disconnected
+         * from the deleted entry point at its upper layers. */
+        for (hnswNode *current = index->head; current; current = current->next) {
+            if (!index->enter_point || current->level > index->enter_point->level)
+                index->enter_point = current;
         }
 
         /* Update max_level. */
