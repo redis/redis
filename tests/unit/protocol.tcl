@@ -55,6 +55,50 @@ start_server {tags {"protocol network"}} {
         assert_error "*expected '$', got 'f'*" {r read}
     }
 
+    # A length line of 1..18 digits without a leading zero is read by a fast
+    # path, any other one by the generic code: the two must report the same.
+    test "Length lines outside the fast path are rejected as before" {
+        foreach {input err} [list \
+            "*-0\r\n"                                 "*invalid multibulk length*" \
+            "*\r\n"                                   "*invalid multibulk length*" \
+            "*+1\r\n"                                 "*invalid multibulk length*" \
+            "*01\r\n"                                 "*invalid multibulk length*" \
+            "*1x\r\n"                                 "*invalid multibulk length*" \
+            "*100000000000000000\r\n"                 "*invalid multibulk length*" \
+            "*1000000000000000000\r\n"                "*invalid multibulk length*" \
+            "*1\r\n\$-0\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$\r\n"                            "*invalid bulk length*" \
+            "*1\r\n\$+4\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$04\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$4x\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$100000000000000000\r\n"          "*invalid bulk length*" \
+            "*1\r\n\$1000000000000000000\r\n"         "*invalid bulk length*" \
+        ] {
+            reconnect
+            r write $input
+            r flush
+            assert_error $err {r read}
+        }
+    }
+
+    test "Empty multibulk and length lines split before their LF" {
+        reconnect
+        r write "*0\r\n"
+        r flush
+        assert_equal PONG [r ping]
+        # The fast path needs the byte after the CR: without it the line waits
+        # for the next read.
+        foreach {first rest} [list "*1\r" "\n\$4\r\nPING\r\n" \
+                                   "*1\r\n\$4\r" "\nPING\r\n"] {
+            r write $first
+            r flush
+            after 100
+            r write $rest
+            r flush
+            assert_equal PONG [r read]
+        }
+    }
+
     # The parser keeps a partially parsed command around between reads. A
     # protocol error detected on a later read used to be recorded on that
     # carried over command but never reported, leaving the client hanging
@@ -365,6 +409,7 @@ start_server {tags {"regression"}} {
 start_server {tags {"protocol network"}} {
     # Pooled pending commands keep their unshared EMBSTR arguments and the next
     # command parsed into them overwrites those objects in place.
+    set orig_lookahead [lindex [r config get lookahead] 1]
     foreach lookahead {16 256 1} {
         test "Pipelined arguments of changing sizes are parsed correctly (lookahead $lookahead)" {
             r config set lookahead $lookahead
@@ -392,7 +437,7 @@ start_server {tags {"protocol network"}} {
             assert_equal $expected $got
         }
     }
-    r config set lookahead 16
+    r config set lookahead $orig_lookahead
 
     test "Arguments retained by a command are not overwritten by later commands" {
         set rd [redis_deferring_client]
@@ -445,16 +490,29 @@ start_server {tags {"protocol network"}} {
     }
 
     test "Command split inside its multibulk and bulk length lines" {
+        set id [r client id]
+        set other [redis_client]
         r write "*"
         r flush
-        after 100
+        # The server has read the "*" alone and waits for the rest of the line.
+        wait_for_condition 50 10 {
+            [string match "*qbuf=1 *argv-mem=0 *" [$other client list id $id]]
+        } else {
+            fail "the start of the command was not read alone: [$other client list id $id]"
+        }
         r write "3\r\n\$3\r\nSET\r\n\$3\r\nkey\r\n\$"
         r flush
-        after 100
+        # SET and key are parsed, and the "$" of the value waits for its length.
+        wait_for_condition 50 10 {
+            [string match "*qbuf=1 *argv-mem=6 *" [$other client list id $id]]
+        } else {
+            fail "the command was not parsed up to the \"\$\": [$other client list id $id]"
+        }
         r write "5\r\nvalue\r\n"
         r flush
         assert_equal OK [r read]
         assert_equal value [r get key]
+        $other close
     }
 
     test "An incomplete command does not hold the recycled arguments of a pooled command" {
@@ -469,7 +527,11 @@ start_server {tags {"protocol network"}} {
         set before [s used_memory]
         for {set i 0} {$i < 20} {incr i} {
             r mget {*}$keys
-            set fd [socket [srv 0 host] [srv 0 port]]
+            if {$::tls} {
+                set fd [::tls::socket [srv 0 host] [srv 0 port]]
+            } else {
+                set fd [socket [srv 0 host] [srv 0 port]]
+            }
             fconfigure $fd -translation binary
             puts -nonewline $fd "*1\r\n\$4\r\n"
             flush $fd
@@ -485,5 +547,97 @@ start_server {tags {"protocol network"}} {
         # A stalled client costs about 15KB (client struct, query buffer).
         # Holding 1000 recycled 40-byte arguments and their argv array adds 55KB+.
         assert_lessthan $delta [expr {20 * 30000}]
+    }
+
+    test "A protocol error in a command parsed into recycled arguments" {
+        # MSET returns its pending command to the pool with its name and keys
+        # as recycled arguments. The next command is parsed into it and fails
+        # after two arguments, with the other recycled ones still in it.
+        reconnect
+        set kv {}
+        for {set j 0} {$j < 100} {incr j} {lappend kv "{err}:$j" [format %08d $j]}
+        assert_equal OK [r mset {*}$kv]
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\nfooz\r\n"
+        r flush
+        assert_error "*expected '$', got 'f'*" {r read}
+        reconnect
+        assert_equal PONG [r ping]
+        assert_equal 00000099 [r get "{err}:99"]
+    }
+
+    test "A big argument read whole replaces a recycled argument" {
+        # While BLPOP blocks, the SET sent after it is read whole into the query
+        # buffer. Once BLPOP is served, SET is parsed into a pooled pending
+        # command that holds recycled arguments. Its value fills the rest of the
+        # query buffer, so it becomes the argument without a copy, in the place
+        # of a recycled object.
+        set rd [redis_deferring_client]
+        $rd client id
+        set id [$rd read]
+        set big [string repeat x 65536]
+        $rd blpop "{big}:list" 0
+        wait_for_blocked_clients_count 1
+        $rd set "{big}:key" $big
+        wait_for_condition 100 10 {
+            [regexp {qbuf=([0-9]+)} [r client list id $id] -> qbuf] && $qbuf > 65536
+        } else {
+            fail "SET was not read whole: [r client list id $id]"
+        }
+        r lpush "{big}:list" a
+        assert_equal [list "{big}:list" a] [$rd read]
+        assert_equal OK [$rd read]
+        assert_equal $big [r get "{big}:key"]
+        $rd close
+    }
+}
+
+start_server {tags {"protocol network" "external:skip"}} {
+    test "Pooled pending commands left idle free their recycled arguments" {
+        # Pending commands are pooled only without I/O threads.
+        if {[lindex [r config get io-threads] 1] == 1} {
+            # The 16 MGETs wait whole in the query buffer while BLPOP blocks.
+            # Once it is served, lookahead 64 parses them in one round, so 16
+            # pending commands go back to the pool, each holding 101 recycled
+            # arguments. While this client then sends one command at a time,
+            # only the top of the pool is used and the rest stays idle.
+            set orig_lookahead [lindex [r config get lookahead] 1]
+            r config set lookahead 64
+            set keys {}
+            # 40-byte keys, with a hash tag that keeps them in one slot (--cluster-mode).
+            for {set i 0} {$i < 100} {incr i} {lappend keys [format "{k}:%036d" $i]}
+            set proto ""
+            for {set i 0} {$i < 16} {incr i} {append proto [formatCommand mget {*}$keys]}
+            set rd [redis_deferring_client]
+            $rd client id
+            set id [$rd read]
+            $rd blpop "{k}:list" 0
+            wait_for_blocked_clients_count 1
+            $rd write $proto
+            $rd flush
+            wait_for_condition 100 10 {
+                [regexp {qbuf=([0-9]+)} [r client list id $id] -> qbuf] &&
+                $qbuf == [string length $proto]
+            } else {
+                fail "the MGETs were not read whole: [r client list id $id]"
+            }
+            r lpush "{k}:list" x
+            assert_equal [list "{k}:list" x] [$rd read]
+            for {set i 0} {$i < 16} {incr i} {$rd read}
+            $rd close
+            r config set lookahead $orig_lookahead
+            wait_for_condition 50 10 {
+                [s connected_clients] == 1
+            } else {
+                fail "the pipelining client was not freed"
+            }
+            # The 15 idle commands hold 1500 recycled 40-byte arguments (64-byte
+            # allocations) and argv arrays of 101 slots: about 110KB.
+            set before [s used_memory]
+            wait_for_condition 100 100 {
+                [s used_memory] < $before - 60000
+            } else {
+                fail "idle pooled commands kept their arguments: used_memory [s used_memory], was $before"
+            }
+        }
     }
 }

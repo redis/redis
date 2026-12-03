@@ -3262,6 +3262,11 @@ void unprotectClient(client *c) {
     }
 }
 
+/* The allocator size classes are this many bytes apart in the range EMBSTRs use
+ * (jemalloc's for 16..128 bytes, and libc malloc's chunks): a recycled EMBSTR
+ * is overwritten in place only by an argument of its own size class. */
+#define EMBSTR_ALLOC_CLASS_STEP 16
+
 /* Free the recycled argv objects of 'pcmd' at positions [from, kept) and
  * forget the rest: slots below 'from' are live arguments of the current command. */
 static inline void dropPendingCommandKept(pendingCommand *pcmd, int from) {
@@ -3426,7 +3431,7 @@ static void setProtocolError(const char *errstr, client *c) {
  * Anything else returns 0 and the caller runs the generic path from the start,
  * which keeps all error reporting and its ordering unchanged. */
 static inline int readProtoLengthLine(const char *p, const char *end,
-                                      long long *value, char **cr) {
+                                      long long *value, const char **cr) {
     const char *s = p;
     if (s >= end) return 0;
     unsigned long long v = (unsigned char)*s - '0';
@@ -3445,7 +3450,7 @@ static inline int readProtoLengthLine(const char *p, const char *end,
      * contain \n" check (which does not look at that byte either). */
     if (end - s < 2 || *s != '\r') return 0;
     *value = (long long)v;
-    *cr = (char *)s;
+    *cr = s;
     return 1;
 }
 
@@ -3459,13 +3464,17 @@ typedef enum {
  * readProtoLengthLine() did not accept. 'start' points at the line and 'avail'
  * is the number of buffered bytes from there. On PROTO_LINE_OK '*newline'
  * points at its '\r' and '*ok' tells whether the digits parsed, with the value
- * in '*ll'. The line is not checked to start with 'prefix': callers check that
- * before looking at '*ok', so a wrong prefix is reported ahead of a bad number. */
-static protoLineResult readProtoLengthLineSlow(char *start, size_t avail, char prefix,
-                                               long long *ll, int *ok, char **newline)
+ * in '*ll'.
+ *
+ * 'prefix' is the kind of line, '*' or '$', and only picks how its '\r' is
+ * searched for: a '*' line keeps the strchr() of the generic code, which also
+ * stops at a NUL byte, and a '$' line is searched over all 'avail' bytes. The
+ * line is not checked to start with 'prefix': callers check that before looking
+ * at '*ok', so a wrong prefix is reported ahead of a bad number. */
+static protoLineResult readProtoLengthLineSlow(const char *start, size_t avail, char prefix,
+                                               long long *ll, int *ok, const char **newline)
 {
-    /* The length line cannot be read without a \r\n. '*' lines keep strchr(),
-     * which also stops at a NUL byte. */
+    /* The length line cannot be read without a \r\n. */
     *newline = (prefix == '*') ? strchr(start, '\r') : memchr(start, '\r', avail);
     if (*newline == NULL)
         return avail > PROTO_INLINE_MAX_SIZE ? PROTO_LINE_TOO_BIG : PROTO_LINE_INCOMPLETE;
@@ -3492,7 +3501,7 @@ static protoLineResult readProtoLengthLineSlow(char *start, size_t avail, char p
  * '*qblen' is the length of the query buffer, which the caller keeps cached. It
  * is updated when the function changes the buffer (see the big arguments). */
 static int processMultibulkBuffer(client *c, pendingCommand *pcmd, size_t *qblen) {
-    char *newline = NULL;
+    const char *newline = NULL;
     int ok;
     long long ll;
     /* The parsing state is kept in locals and stored to the client and to the
@@ -3519,15 +3528,18 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd, size_t *qblen
         char *start = qb + pos;
         size_t avail = querybuf_len - pos;
         /* Note: when pos == querybuf_len this reads the sds terminator. */
-        if (likely(*start == '*' && readProtoLengthLine(start + 1, start + avail, &ll, &newline))) {
+        if (likely(*start == '*' &&
+                   readProtoLengthLine(start + 1, start + avail, &ll, &newline)))
+        {
             ok = 1;
         } else {
             /* The slow path writes to variables of its own, so that the
              * addresses of 'll' and 'newline' are never passed to a function
              * and the two can live in registers. */
             long long slow_ll;
-            char *slow_newline;
-            protoLineResult line = readProtoLengthLineSlow(start, avail, '*', &slow_ll, &ok, &slow_newline);
+            const char *slow_newline;
+            protoLineResult line = readProtoLengthLineSlow(start, avail, '*',
+                                                           &slow_ll, &ok, &slow_newline);
             if (line == PROTO_LINE_INCOMPLETE) return C_ERR;
             if (line == PROTO_LINE_TOO_BIG) {
                 pcmd->read_error = CLIENT_READ_TOO_BIG_MBULK_COUNT_STRING;
@@ -3619,8 +3631,9 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd, size_t *qblen
                            readProtoLengthLine(start + 1, start + avail, &ll, &newline))))
             {
                 long long slow_ll;
-                char *slow_newline;
-                protoLineResult line = readProtoLengthLineSlow(start, avail, '$', &slow_ll, &ok, &slow_newline);
+                const char *slow_newline;
+                protoLineResult line = readProtoLengthLineSlow(start, avail, '$',
+                                                               &slow_ll, &ok, &slow_newline);
                 if (line == PROTO_LINE_INCOMPLETE) break;
                 if (line == PROTO_LINE_TOO_BIG) {
                     pcmd->read_error = CLIENT_READ_TOO_BIG_BUCK_COUNT_STRING;
@@ -3729,10 +3742,10 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd, size_t *qblen
                 debugServerAssert(sdsType(s) == SDS_TYPE_8);
                 size_t alloc = sh->alloc;
                 /* Recycled EMBSTR with refcount 1: overwrite it in place if
-                 * the argument fits and needs the same allocator size class
-                 * (the EMBSTR classes are 16 bytes apart), so that a short
-                 * argument the command retains does not pin a bigger block. */
-                if ((size_t)bulklen <= alloc && alloc - bulklen < 16) {
+                 * the argument fits and needs the same allocator size class,
+                 * so that a short argument the command retains does not pin a
+                 * bigger block. */
+                if ((size_t)bulklen <= alloc && alloc - bulklen < EMBSTR_ALLOC_CLASS_STEP) {
                     memcpy(s, qb+pos, bulklen);
                     s[bulklen] = '\0';
                     sh->len = bulklen;
@@ -3778,10 +3791,12 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd, size_t *qblen
     /* Still not ready to process the command. Until the rest arrives this
      * client holds the pending command, and neither the recycled objects it
      * has not overwritten yet nor its argv array count in the client's memory
-     * usage (maxmemory-clients). So free the former, and cut down an argv
+     * usage (maxmemory-clients). So free the former, and cut down a big argv
      * array taken from the pool to what this command needs. */
     dropPendingCommandKept(pcmd, argc);
-    if (pcmd->argv_len >= 64 && pcmd->argv_len > argc + remaining) {
+    if (pcmd->argv_len >= PENDING_COMMAND_ARGV_TRIM_MIN &&
+        pcmd->argv_len > argc + remaining)
+    {
         pcmd->argv_len = argc + remaining;
         pcmd->argv = zrealloc(pcmd->argv, sizeof(robj*) * pcmd->argv_len);
     }
@@ -4051,11 +4066,13 @@ int processInputBuffer(client *c) {
         const int parse_more = !c->pending_cmds.ready_len;
         int pending_cmd_before_reading = c->pending_cmds.ready_len;
 
-        /* Parse up to lookahead commands only if we don't have enough ready commands */
-        long long parsed_args = 0;
-        /* The argument cap is for the thread that goes on to execute what it
+        /* Parse only if no ready command is left, and stop at lookahead
+         * commands or once the commands parsed in this round hold
+         * lookahead * LOOKAHEAD_ARGS_PER_CMD arguments, whichever comes first.
+         * The argument cap is for the thread that goes on to execute what it
          * parsed. An I/O thread executes nothing, and what it leaves unparsed
          * is parsed by the main thread instead, so it has no cap. */
+        long long parsed_args = 0;
         const long long max_parsed_args = c->running_tid == IOTHREAD_MAIN_THREAD_ID ?
             (long long)lookahead * LOOKAHEAD_ARGS_PER_CMD : LLONG_MAX;
         /* The query buffer length, read once per parsing round: sdslen() has to
@@ -4152,7 +4169,7 @@ int processInputBuffer(client *c) {
              * right above, by this thread. */
             resetCommandsBatch();
             addCommandToBatch(c);
-            prefetchCommands(0);
+            prefetchCommandsParsedLocally();
         }
 
         /* Check if the client has a fatal read error that requires stopping processing. */
@@ -6257,7 +6274,12 @@ static void releaseUnusedPendingCommand(client *c, pendingCommand *pcmd) {
 /* Reclaim a pending command by adding it to the shared pool for reuse or freeing it.
  * The shared pool is only used when IO threads are inactive to avoid race conditions
  * between multiple clients. Additionally, pool reuse provides minimal benefit in
- * multi-threaded scenarios, so we only use it in single-threaded mode. */
+ * multi-threaded scenarios, so we only use it in single-threaded mode.
+ *
+ * A pooled command keeps its argv array and, as 'kept' recycled objects, the
+ * arguments that are plain EMBSTRs nobody else references: the next command
+ * parsed into it overwrites them in place. The PENDING_COMMAND_POOL_MAX_*
+ * limits cap what the pool holds that way. */
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
     if (!server.io_threads_active) {
         /* Try to add to shared pool for reuse if argv isn't too large */
@@ -6351,10 +6373,13 @@ void freePendingCommand(client *c, pendingCommand *pcmd) {
     getKeysFreeResult(&pcmd->keys_result);
 
     if (pcmd->argv) {
+        /* Free the arguments and the recycled objects past them. A slot is
+         * NULL where its object was already released (see
+         * reclaimPendingCommand() and the parser). */
         int n = pcmd->argc > pcmd->kept ? pcmd->argc : pcmd->kept;
         for (int j = 0; j < n; j++) {
             robj *o = pcmd->argv[j];
-            if (!o) continue; /* argv[j] may be NULL when called from reclaimPendingCommand */
+            if (!o) continue;
             decrRefCount(o);
         }
 
@@ -6466,4 +6491,29 @@ void shrinkPendingCommandPool(void) {
     server.cmd_pool.capacity = target_size;
     server.cmd_pool.pool = zrealloc(server.cmd_pool.pool, sizeof(pendingCommand*) * target_size);
     serverLog(LL_DEBUG, "Shrunk pending command pool: capacity %d->%d", old_capacity, server.cmd_pool.capacity);
+}
+
+/* Free the recycled argv objects of the pooled commands that stayed idle for
+ * the whole period since the last call, and their argv arrays of
+ * PENDING_COMMAND_ARGV_TRIM_MIN slots or more. The pool is a stack, so the
+ * commands below the lowest size it had in the period ('min_size') were not
+ * taken from it at all. What they hold counts in no client's memory, and their
+ * recycled objects use up PENDING_COMMAND_POOL_MAX_KEPT that the commands
+ * cycling at the top of the pool could use. */
+void trimIdlePendingCommandPool(void) {
+    int idle = min(server.cmd_pool.min_size, server.cmd_pool.size);
+    for (int i = 0; i < idle; i++) {
+        pendingCommand *cmd = server.cmd_pool.pool[i];
+        if (!cmd) continue;
+        server.cmd_pool.kept -= cmd->kept;
+        dropPendingCommandKept(cmd, 0);
+        if (cmd->argv_len >= PENDING_COMMAND_ARGV_TRIM_MIN) {
+            /* Leave it as a new pending command: the parser allocates the
+             * array it needs. */
+            server.cmd_pool.slots -= cmd->argv_len;
+            zfree(cmd->argv);
+            cmd->argv = NULL;
+            cmd->argv_len = 0;
+        }
+    }
 }

@@ -1254,6 +1254,9 @@ void pendingCommandPoolCron(void) {
     /* Only shrink pool when IO threads are not active */
     if (server.io_threads_active) return;
 
+    /* Free what the commands left idle at the bottom of the pool hold. */
+    trimIdlePendingCommandPool();
+
     /* Calculate utilization rate based on minimum pool size reached */
     if (server.cmd_pool.capacity > PENDING_COMMAND_POOL_SIZE) {
         /* If utilization is below threshold, shrink the pool */
@@ -8408,6 +8411,7 @@ int __test_num = 0;
 typedef int redisTestProc(int argc, char **argv, int flags);
 int bitopsTest(int argc, char **argv, int flags);
 int zsetTest(int argc, char **argv, int flags);
+int objectTest(int argc, char **argv, int flags);
 int zsetBtreeTest(int argc, char **argv, int flags);
 int vectorTest(int argc, char **argv, int flags);
 int lzfTest(int argc, char **argv, int flags);
@@ -8427,6 +8431,7 @@ struct redisTest {
     {"crc64", crc64Test},
     {"zmalloc", zmalloc_test},
     {"sds", sdsTest},
+    {"object", objectTest},
     {"mstr", mstrTest},
     {"dict", dictTest},
     {"listpack", listpackTest},

@@ -663,6 +663,36 @@ start_server {tags {"info" "external:skip"}} {
             assert_lessthan_equal $plsum_after 3
             assert_lessthan_equal $plcnt_after 3
         }
+
+        test {stats: avg_pipeline_length counts the commands decoded per batch} {
+            # In the main thread a batch also ends once its commands hold
+            # lookahead * 32 arguments: with lookahead 4 a batch takes two of
+            # the 65-argument MSETs below, not four. The pipeline is kept under
+            # the client's 4KB write buffer, so that it is sent in one write.
+            set orig_lookahead [lindex [r config get lookahead] 1]
+            r config set lookahead 4
+            set kv {}
+            for {set j 0} {$j < 32} {incr j} {lappend kv "{pl}:$j" $j}
+            set proto ""
+            for {set i 0} {$i < 4} {incr i} {append proto [formatCommand mset {*}$kv]}
+            set re {avg-pipeline-len-sum=([0-9]+) avg-pipeline-len-cnt=([0-9]+)}
+            assert {[regexp $re [r client info] -> sum1 cnt1]}
+            r write $proto
+            r flush
+            for {set i 0} {$i < 4} {incr i} {assert_equal OK [r read]}
+            assert {[regexp $re [r client info] -> sum2 cnt2]}
+            r config set lookahead $orig_lookahead
+
+            # Each command is counted once: the four MSETs and the second
+            # CLIENT INFO.
+            assert_equal 5 [expr {$sum2 - $sum1}]
+            # I/O threads always decode up to lookahead commands.
+            if {[lindex [r config get io-threads] 1] == 1} {
+                # Two batches for the MSETs (more if they arrived in several
+                # reads), and one for CLIENT INFO.
+                assert_morethan_equal [expr {$cnt2 - $cnt1 - 1}] 2
+            }
+        }
     }
 }
 

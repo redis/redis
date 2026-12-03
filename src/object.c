@@ -216,6 +216,14 @@ static kvobj *kvobjCreateEmbedString(const char *val_ptr, size_t val_len,
     return o;
 }
 
+/* The allocation size of an EMBSTR, from its TYPE_8 sds header: sizeof(robj) +
+ * sdsAllocSize() spelled out, because LTO may leave sdsAllocSize() out of line
+ * and decrRefCount() needs this for every freed argument. objectTest() checks
+ * that the two agree. */
+static inline size_t embstrAllocSize(const robj *o) {
+    return sizeof(robj) + sizeof(struct sdshdr8) + SDS_HDR(8, (sds)o->ptr)->alloc + 1;
+}
+
 /* Create a string object with encoding OBJ_ENCODING_EMBSTR, that is
  * an object where the sds string is actually an unmodifiable string
  * allocated in the same chunk as the object itself.
@@ -244,8 +252,9 @@ static inline robj *createEmbeddedStringObject(const char *val_ptr, size_t val_l
     
     /* Copy embedded value (EMBSTR) always as SDS TYPE 8. Account for unused
      * memory in the SDS alloc field. This is sdsnewplacement(TYPE_8) written
-     * inline (keep the two in sync): LTO does not inline sdsnewplacement()
-     * here, and the call costs on every argument parsed. */
+     * inline: LTO does not inline sdsnewplacement() here, and the call costs on
+     * every argument parsed. objectTest() checks that the two give the same
+     * header and string. */
     size_t remaining_size = bufsize - (data - (char *)(void *)o);
     debugServerAssert(remaining_size >= val_sds_size);
     struct sdshdr8 *sh = (struct sdshdr8 *)data;
@@ -673,10 +682,7 @@ void decrRefCount(robj *o) {
          * can compute the alloc size to hint jemalloc for a faster deallocation. */
         if (o->type == OBJ_STRING && o->encoding == OBJ_ENCODING_EMBSTR && !o->iskvobj) {
             serverAssert(sdsType(o->ptr) == SDS_TYPE_8); /* embstr always type_8 */
-            /* Spelled out for TYPE_8: LTO may leave sdsAllocSize() out of line,
-             * and this runs for every freed argument. */
-            zfree_with_size(o, sizeof(robj) + sizeof(struct sdshdr8) +
-                               SDS_HDR(8, (sds)o->ptr)->alloc + 1);
+            zfree_with_size(o, embstrAllocSize(o));
             return;
         }
 
@@ -2065,3 +2071,54 @@ NULL
         addReplySubcommandSyntaxError(c);
     }
 }
+
+#ifdef REDIS_TEST
+#include "testhelp.h"
+
+/* createEmbeddedStringObject() and embstrAllocSize() write and read the TYPE_8
+ * sds header of an EMBSTR by hand instead of calling sdsnewplacement() and
+ * sdsAllocSize(): check that they still agree with the sds functions, for every
+ * length an EMBSTR can have. */
+int objectTest(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    char val[OBJ_ENCODING_EMBSTR_SIZE_LIMIT];
+    for (size_t i = 0; i < sizeof(val); i++) val[i] = 'a' + i % 26;
+
+    int encoding_ok = 1, header_ok = 1, size_ok = 1;
+    for (size_t len = 0; len <= OBJ_ENCODING_EMBSTR_SIZE_LIMIT; len++) {
+        robj *o = createStringObject(val, len);
+        if (o->encoding != OBJ_ENCODING_EMBSTR || sdsType(o->ptr) != SDS_TYPE_8 ||
+            (char *)o->ptr != (char *)(o + 1) + sizeof(struct sdshdr8))
+        {
+            encoding_ok = 0;
+            decrRefCount(o);
+            continue;
+        }
+
+        /* What sdsnewplacement() writes into a buffer of the same size. */
+        size_t usable = zmalloc_size(o);
+        size_t bufsize = usable - sizeof(robj);
+        char ref[256];
+        serverAssert(bufsize <= sizeof(ref));
+        sds s = sdsnewplacement(ref, bufsize, SDS_TYPE_8, val, len);
+        size_t span = sizeof(struct sdshdr8) + len + 1; /* header, string, '\0' */
+        if (s != ref + sizeof(struct sdshdr8) ||
+            memcmp(sdsAllocPtr(o->ptr), ref, span) != 0 ||
+            sdsalloc(o->ptr) != sdsalloc(s))
+            header_ok = 0;
+
+        if (embstrAllocSize(o) != sizeof(robj) + sdsAllocSize(o->ptr) ||
+            embstrAllocSize(o) != usable)
+            size_ok = 0;
+        decrRefCount(o);
+    }
+    test_cond("EMBSTR objects of every length are TYPE_8 sds right after the robj",
+              encoding_ok);
+    test_cond("EMBSTR sds header and string match sdsnewplacement()", header_ok);
+    test_cond("embstrAllocSize() matches sdsAllocSize() and the allocation", size_ok);
+    return 0;
+}
+#endif
