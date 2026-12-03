@@ -1191,7 +1191,7 @@ start_server {tags {"hash needs:debug"}} {
     }
 
     test {hpack: conversions on the limits, field expiration and templates} {
-        r del h1 h2 h3 h4
+        foreach k {h1 h2 h3 h4} { r del $k }
         r hset h1 a 1
         r hset h1 big [string repeat x 65]
         assert_encoding hashtable h1
@@ -1331,23 +1331,23 @@ start_server {tags {"hash needs:debug"}} {
 
     test {hpack: DEBUG RELOAD, DUMP/RESTORE and COPY keep the encoding and the contents} {
         r flushall
-        r hset h a 1 b hello 3 -4 "" empty
-        set before [r hgetall h]
-        set digest [r debug digest-value h]
+        r hset h{t} a 1 b hello 3 -4 "" empty
+        set before [r hgetall h{t}]
+        set digest [r debug digest-value h{t}]
         r debug reload
-        assert_encoding hpack h
-        assert_equal $before [r hgetall h]
-        set payload [r dump h]
+        assert_encoding hpack h{t}
+        assert_equal $before [r hgetall h{t}]
+        set payload [r dump h{t}]
         binary scan $payload c type
         assert_equal 38 $type
         r restore h2 0 $payload
         assert_encoding hpack h2
         assert_equal $before [r hgetall h2]
-        r copy h h3
-        assert_encoding hpack h3
-        r hset h3 a changed
-        assert_equal 1 [r hget h a]
-        assert_equal $digest [r debug digest-value h]
+        r copy h{t} h3{t}
+        assert_encoding hpack h3{t}
+        r hset h3{t} a changed
+        assert_equal 1 [r hget h{t} a]
+        assert_equal $digest [r debug digest-value h{t}]
     }
 
     test {hpack: a listpack payload restores as an hpack, and back with the config off} {
@@ -1387,7 +1387,7 @@ start_server {tags {"hash needs:debug"}} {
         set pool {a b c d e x y 1 2 007 -0}
         set seen {}
         for {set i 0} {$i < 3000} {incr i} {
-            set k "tk:[expr {int(rand()*20)}]"
+            set k "tk:[expr {int(rand()*20)}]{t}"
             if {![info exists ref($k)]} { set ref($k) [dict create] }
             set f [lindex $pool [expr {int(rand()*[llength $pool])}]]
             switch [expr {int(rand()*7)}] {
@@ -1415,7 +1415,7 @@ start_server {tags {"hash needs:debug"}} {
                 }
                 6 {
                     if {rand() < 0.05} {
-                        set k2 "tk:[expr {int(rand()*20)}]"
+                        set k2 "tk:[expr {int(rand()*20)}]{t}"
                         # COPY leaves the destination alone when the source
                         # does not exist (an emptied hash).
                         if {$k2 ne $k && [r copy $k $k2 replace]} {
