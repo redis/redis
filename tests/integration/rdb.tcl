@@ -575,7 +575,7 @@ test "save listpack, load dict" {
         r FLUSHALL
 
         r HMSET key a 1 b 2 c 3 d 4
-        assert_match "*encoding:listpack*" [r debug object key]
+        assert_match "*encoding:[small_hash_encoding]*" [r debug object key]
         r HPEXPIRE key 100 FIELDS 1 d
         r save
 

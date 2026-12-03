@@ -1432,6 +1432,50 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
     return lpBatchInsert(lp, eofptr, LP_BEFORE, entries, len, NULL);
 }
 
+/* Writing a listpack in one pass into a caller buffer, for code that turns
+ * another encoding into listpack bytes (an hpack hash converted to a
+ * listpack, see hpWriteListpack()): the bytes are exactly the ones lpAppend()
+ * calls would build. Entries start at 'lp' + LP_WRITE_START; lpWriteFinish()
+ * adds the header and terminator. */
+static_assert(LP_WRITE_START == LP_HDR_SIZE, "LP_WRITE_START is the header size");
+
+/* Write the entry lpAppend() would add for the string 's' at 'p' and return
+ * the position after it. A string that lpStringToInt64() accepts becomes an
+ * integer entry, as with lpAppend(). The caller provides
+ * LP_WRITE_STRING_MAX(len) bytes. */
+unsigned char *lpWriteStringEntry(unsigned char *p, const unsigned char *s, uint32_t len) {
+    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen;
+    if (lpEncodeGetType((unsigned char *)s, len, intenc, &enclen) == LP_ENCODING_INT)
+        memcpy(p, intenc, enclen);
+    else
+        lpEncodeString(p, (unsigned char *)s, len);
+    p += enclen;
+    return p + lpEncodeBacklen(p, enclen);
+}
+
+/* Write the entry lpAppendInteger() would add for 'v' at 'p' and return the
+ * position after it. The caller provides LP_WRITE_INTEGER_MAX bytes. */
+unsigned char *lpWriteIntegerEntry(unsigned char *p, int64_t v) {
+    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen;
+    lpEncodeIntegerGetType(v, intenc, &enclen);
+    memcpy(p, intenc, enclen);
+    p += enclen;
+    return p + lpEncodeBacklen(p, enclen);
+}
+
+/* Complete the listpack at 'lp' whose 'count' entries were written up to
+ * 'end': add the terminator and the header. Returns the total bytes. */
+size_t lpWriteFinish(unsigned char *lp, unsigned char *end, unsigned long count) {
+    *end++ = LP_EOF;
+    size_t bytes = end - lp;
+    assert(bytes <= UINT32_MAX);
+    lpSetTotalBytes(lp, bytes);
+    lpSetNumElements(lp, count < LP_HDR_NUMELE_UNKNOWN ? count : LP_HDR_NUMELE_UNKNOWN);
+    return bytes;
+}
+
 /* This is just a wrapper for lpInsert() to directly use a string to replace
  * the current element. The function returns the new listpack as return
  * value, and also updates the current cursor by updating '*p'. */
@@ -1788,6 +1832,32 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     *pp = p;
     return 1;
 #undef OUT_OF_RANGE
+}
+
+/* lpValidateNext() and lpGetValue() in one step, for a reader that converts
+ * a whole listpack: the entry at *pp is checked by lpValidateNext(), then its
+ * value is returned the way lpGetValue() returns it (a string sets 'sval' and
+ * 'slen', an integer sets 'sval' to NULL and 'lval'), and *pp moves to the
+ * next entry. Returns 0 for an invalid entry. At the terminator it returns 1
+ * with *pp set to NULL and no value. */
+int lpValidateNextValue(unsigned char *lp, unsigned char **pp, size_t lpbytes,
+                        unsigned char **sval, unsigned int *slen, long long *lval)
+{
+    unsigned char *p = *pp;
+    if (!lpValidateNext(lp, pp, lpbytes)) return 0;
+    if (*pp == NULL) return 1; /* The terminator. */
+
+    /* The entry is inside the listpack, so its value can be read. */
+    int64_t v;
+    unsigned char *s = lpGetWithSize(p, &v, NULL, NULL);
+    if (s) {
+        *sval = s;
+        *slen = (unsigned int)v;
+    } else {
+        *sval = NULL;
+        *lval = v;
+    }
+    return 1;
 }
 
 /* Validate that the entry doesn't reach outside the listpack allocation. */
