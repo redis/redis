@@ -627,6 +627,44 @@ struct COMMAND_ARG BITCOUNT_Args[] = {
 {MAKE_ARG("range",ARG_TYPE_BLOCK,-1,NULL,NULL,NULL,CMD_ARG_OPTIONAL,3,NULL),.subargs=BITCOUNT_range_Subargs},
 };
 
+/********** BITEXPORT ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* BITEXPORT history */
+#define BITEXPORT_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* BITEXPORT tips */
+#define BITEXPORT_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* BITEXPORT key specs */
+keySpec BITEXPORT_Keyspecs[1] = {
+{NULL,CMD_KEY_RO|CMD_KEY_ACCESS,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+};
+#endif
+
+/* BITEXPORT range argument table */
+struct COMMAND_ARG BITEXPORT_range_Subargs[] = {
+{MAKE_ARG("start",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("end",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* BITEXPORT format argument table */
+struct COMMAND_ARG BITEXPORT_format_Subargs[] = {
+{MAKE_ARG("roaring64",ARG_TYPE_PURE_TOKEN,-1,"ROARING64",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("roaring32",ARG_TYPE_PURE_TOKEN,-1,"ROARING32",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* BITEXPORT argument table */
+struct COMMAND_ARG BITEXPORT_Args[] = {
+{MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("range",ARG_TYPE_BLOCK,-1,"RANGE",NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=BITEXPORT_range_Subargs},
+{MAKE_ARG("format",ARG_TYPE_ONEOF,-1,"FORMAT",NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=BITEXPORT_format_Subargs},
+};
+
 /********** BITFIELD ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -13528,6 +13566,7 @@ struct COMMAND_STRUCT redisCommandTable[] = {
 /* bitmap */
 {MAKE_CMD("bitconvert","Converts a string bitmap to the native bitmap representation.","O(N) where N is the length of the string value.","8.12.0",CMD_DOC_SYSCMD,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITCONVERT_History,0,BITCONVERT_Tips,0,bitconvertCommand,2,CMD_WRITE|CMD_DENYOOM|CMD_NOSCRIPT|CMD_INTERNAL,ACL_CATEGORY_BITMAP,BITCONVERT_Keyspecs,1,NULL,1),.args=BITCONVERT_Args},
 {MAKE_CMD("bitcount","Counts the number of set bits (population counting) in a string.","O(N)","2.6.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITCOUNT_History,1,BITCOUNT_Tips,0,bitcountCommand,-2,CMD_READONLY,ACL_CATEGORY_BITMAP,BITCOUNT_Keyspecs,1,NULL,2),.args=BITCOUNT_Args},
+{MAKE_CMD("bitexport","Exports the set bits of a bitmap in a Roaring portable format.","O(N + M) where N is the number of bytes processed for a string or the number of bitmap containers processed for a native bitmap, and M is the number of bytes in the serialized payload.","8.14.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITEXPORT_History,0,BITEXPORT_Tips,0,bitexportCommand,-2,CMD_READONLY,ACL_CATEGORY_BITMAP,BITEXPORT_Keyspecs,1,NULL,3),.args=BITEXPORT_Args},
 {MAKE_CMD("bitfield","Performs arbitrary bitfield integer operations on strings.","O(1) for each subcommand specified","3.2.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITFIELD_History,0,BITFIELD_Tips,0,bitfieldCommand,-2,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_BITMAP,BITFIELD_Keyspecs,1,bitfieldGetKeys,2),.args=BITFIELD_Args},
 {MAKE_CMD("bitfield_ro","Performs arbitrary read-only bitfield integer operations on strings.","O(1) for each subcommand specified","6.0.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITFIELD_RO_History,0,BITFIELD_RO_Tips,0,bitfieldroCommand,-2,CMD_READONLY|CMD_FAST,ACL_CATEGORY_BITMAP,BITFIELD_RO_Keyspecs,1,NULL,2),.args=BITFIELD_RO_Args},
 {MAKE_CMD("bitop","Performs bitwise operations on multiple strings, and stores the result.","O(N)","2.6.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITOP_History,0,BITOP_Tips,0,bitopCommand,-4,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_BITMAP,BITOP_Keyspecs,2,NULL,3),.args=BITOP_Args},
