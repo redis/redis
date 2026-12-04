@@ -53,6 +53,48 @@ typedef ucontext_t sigcontext_t;
 #include <mach/mach.h>
 #endif
 
+#if defined(HAVE_PROC_MAPS)
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+#include <sys/prctl.h>
+
+/* Linux UAPI value, also needed when building with older libc headers. */
+#ifndef MADV_GUARD_INSTALL
+#define MADV_GUARD_INSTALL 102
+#endif
+
+/* Build the pagemap request even when the build headers predate the ioctl. */
+#ifndef PAGEMAP_SCAN
+struct redis_page_region {
+    uint64_t start;
+    uint64_t end;
+    uint64_t categories;
+};
+struct redis_pm_scan_arg {
+    uint64_t size;
+    uint64_t flags;
+    uint64_t start;
+    uint64_t end;
+    uint64_t walk_end;
+    uint64_t vec;
+    uint64_t vec_len;
+    uint64_t max_pages;
+    uint64_t category_inverted;
+    uint64_t category_mask;
+    uint64_t category_anyof_mask;
+    uint64_t return_mask;
+};
+#define PAGEMAP_SCAN _IOWR('f', 16, struct redis_pm_scan_arg)
+#else
+#define redis_page_region page_region
+#define redis_pm_scan_arg pm_scan_arg
+#endif
+
+#ifndef PAGE_IS_GUARD
+#define PAGE_IS_GUARD (1ULL << 8)
+#endif
+#endif /* HAVE_PROC_MAPS */
+
 /* Globals */
 static int bug_report_start = 0; /* True if bug report header was already logged. */
 static pthread_mutex_t bug_report_start_mutex;
@@ -2351,7 +2393,6 @@ static void setupStacktracePipe(void) {/* we don't need a pipe to write the stac
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include <sys/prctl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <dirent.h>
@@ -2602,12 +2643,66 @@ void logCurrentClient(client *cc, const char *title) {
     }
 }
 
-#if defined(HAVE_PROC_MAPS)
+#ifdef HAVE_PROC_MAPS
 
 #define MEMTEST_MAX_REGIONS 128
 
+/* Zero-length madvise probes the running kernel without installing a guard.
+ * Under seccomp, EINVAL may come from the filter even if guards exist. */
+static int memtest_kernel_lacks_guards(void) {
+    return prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 0 &&
+           madvise(NULL, 0, MADV_GUARD_INSTALL) == -1 && errno == EINVAL;
+}
+
+/* Walk the ranges between guard pages. Keep detected errors on scan failure. */
+static int memtest_test_linux_region(int pagemap_fd, size_t start, size_t size, int *errors) {
+    if (pagemap_fd == -1) { /* The kernel cannot install lightweight guards. */
+        *errors += memtest_preserving_test((void *)(uintptr_t)start, size, 1);
+        return C_OK;
+    }
+    size_t end = start + size;
+    size_t cur = start;
+    size_t scan_start = start;
+    struct redis_page_region vec[64];
+
+    while (scan_start < end) {
+        struct redis_pm_scan_arg arg;
+        memset(&arg, 0, sizeof(arg));
+        arg.size = sizeof(arg);
+        arg.start = (uint64_t)scan_start;
+        arg.end = (uint64_t)end;
+        arg.vec = (uint64_t)(uintptr_t)vec;
+        arg.vec_len = sizeof(vec) / sizeof(vec[0]);
+        arg.category_mask = PAGE_IS_GUARD;
+        arg.return_mask = PAGE_IS_GUARD;
+
+        int n = ioctl(pagemap_fd, PAGEMAP_SCAN, &arg);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return C_ERR;
+        }
+        if (arg.walk_end <= scan_start || arg.walk_end > end) return C_ERR;
+
+        for (int i = 0; i < n; i++) {
+            size_t g_start = (size_t)vec[i].start;
+            size_t g_end = (size_t)vec[i].end;
+            if (g_start > cur) {
+                *errors += memtest_preserving_test((void*)(uintptr_t)cur, g_start - cur, 1);
+            }
+            if (g_end > cur) cur = g_end;
+        }
+
+        scan_start = (size_t)arg.walk_end;
+    }
+
+    if (cur < end) {
+        *errors += memtest_preserving_test((void*)(uintptr_t)cur, end - cur, 1);
+    }
+    return C_OK;
+}
+
 /* A non destructive memory test executed during segfault. */
-int memtest_test_linux_anonymous_maps(void) {
+static int memtest_test_linux_anonymous_maps(int pagemap_fd) {
     FILE *fp;
     char line[1024];
     char logbuf[1024];
@@ -2617,13 +2712,14 @@ int memtest_test_linux_anonymous_maps(void) {
     int regions = 0, j;
 
     int fd = openDirectLogFiledes();
-    if (fd == -1) return 0;
+    if (fd == -1) return -1;
 
     fp = fopen("/proc/self/maps","r");
     if (!fp) {
         closeDirectLogFiledes(fd);
-        return 0;
+        return -1;
     }
+    int incomplete = 0;
     while(fgets(line,sizeof(line),fp) != NULL) {
         char *start, *end, *p = line;
 
@@ -2641,6 +2737,10 @@ int memtest_test_linux_anonymous_maps(void) {
         if (!strstr(p,"00:00")) continue;
         if (!strstr(p,"rw")) continue;
 
+        if (regions == MEMTEST_MAX_REGIONS) {
+            incomplete = 1;
+            break;
+        }
         start_addr = strtoul(start,NULL,16);
         end_addr = strtoul(end,NULL,16);
         size = end_addr-start_addr;
@@ -2655,6 +2755,8 @@ int memtest_test_linux_anonymous_maps(void) {
         regions++;
     }
 
+    if (ferror(fp) || regions == 0) incomplete = 1;
+
     /* This loop's time grows with memory size, but it takes no locks (the
      * memtest functions print only in --test-memory mode), so it can be slow
      * without being stuck. Pause the crash watchdog for it only, so the
@@ -2664,7 +2766,10 @@ int memtest_test_linux_anonymous_maps(void) {
     int errors = 0;
     for (j = 0; j < regions; j++) {
         if (write(fd,".",1) == -1) { /* Nothing to do. */ }
-        errors += memtest_preserving_test((void*)start_vect[j],size_vect[j],1);
+        if (memtest_test_linux_region(pagemap_fd, start_vect[j], size_vect[j], &errors) == C_ERR) {
+            incomplete = 1;
+            break;
+        }
         if (write(fd, errors ? "E" : "O",1) == -1) { /* Nothing to do. */ }
     }
     crashWatchdogSet(crash_watchdog_timeout);
@@ -2675,7 +2780,8 @@ int memtest_test_linux_anonymous_maps(void) {
      * region that we are testing. */
     fclose(fp);
     closeDirectLogFiledes(fd);
-    return errors;
+    if (errors) return errors;
+    return incomplete ? -1 : 0;
 }
 #endif /* HAVE_PROC_MAPS */
 
@@ -2705,10 +2811,22 @@ void doFastMemoryTest(void) {
     if (server.memcheck_enabled) {
         /* Test memory */
         serverLogRaw(LL_WARNING|LL_RAW, "\n------ FAST MEMORY TEST ------\n");
+        int pagemap_fd = -1;
+        if (!memtest_kernel_lacks_guards()) {
+            pagemap_fd = open("/proc/self/pagemap", O_RDONLY);
+            if (pagemap_fd == -1) {
+                serverLogRaw(LL_WARNING|LL_RAW, "Fast memory test SKIPPED: cannot open pagemap.\n");
+                return;
+            }
+        }
         killThreads();
-        if (memtest_test_linux_anonymous_maps()) {
+        int result = memtest_test_linux_anonymous_maps(pagemap_fd);
+        if (pagemap_fd != -1) close(pagemap_fd);
+        if (result > 0) {
             serverLogRaw(LL_WARNING|LL_RAW,
                 "!!! MEMORY ERROR DETECTED! Check your memory ASAP !!!\n");
+        } else if (result < 0) {
+            serverLogRaw(LL_WARNING|LL_RAW, "Fast memory test INCOMPLETE.\n");
         } else {
             serverLogRaw(LL_WARNING|LL_RAW,
                 "Fast memory test PASSED, however your memory can still be broken. Please run a memory test for several hours if possible.\n");
