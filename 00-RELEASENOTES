@@ -12,6 +12,17 @@ SECURITY: There are security fixes in the release.
 --------------------------------------------------------------------------------
 
 
+================================================================================
+Redis 8.12.1    Released Fri 4 Dec 2026 10:00:00 IST
+================================================================================
+
+Update urgency: `HIGH`: There are critical bugs that may affect a subset of users.
+
+### Bug fixes
+
+- #16307 With TLS enabled, clients could hang in the TLS handshake (and stay in `CLIENT LIST`) once the server had more than 1024 connections, due to an out-of-bounds read in the event loop
+
+
 ===================================================================
 Redis 8.12 GA    Released Sun 22 Nov 2026 14:00:00 IST
 ===================================================================
