@@ -53,6 +53,41 @@ typedef ucontext_t sigcontext_t;
 #include <mach/mach.h>
 #endif
 
+#if defined(HAVE_PROC_MAPS)
+#include <sys/ioctl.h>
+#include <linux/fs.h>
+
+#ifndef PAGEMAP_SCAN
+struct redis_page_region {
+    uint64_t start;
+    uint64_t end;
+    uint64_t categories;
+};
+struct redis_pm_scan_arg {
+    uint64_t size;
+    uint64_t flags;
+    uint64_t start;
+    uint64_t end;
+    uint64_t walk_end;
+    uint64_t vec;
+    uint64_t vec_len;
+    uint64_t max_pages;
+    uint64_t category_inverted;
+    uint64_t category_mask;
+    uint64_t category_anyof_mask;
+    uint64_t return_mask;
+};
+#define PAGEMAP_SCAN _IOWR('f', 16, struct redis_pm_scan_arg)
+#else
+#define redis_page_region page_region
+#define redis_pm_scan_arg pm_scan_arg
+#endif
+
+#ifndef PAGE_IS_GUARD
+#define PAGE_IS_GUARD (1ULL << 8)
+#endif
+#endif /* HAVE_PROC_MAPS */
+
 /* Globals */
 static int bug_report_start = 0; /* True if bug report header was already logged. */
 static pthread_mutex_t bug_report_start_mutex;
@@ -2606,6 +2641,63 @@ void logCurrentClient(client *cc, const char *title) {
 
 #define MEMTEST_MAX_REGIONS 128
 
+/* Test an anonymous rw-p memory region while skipping any MADV_GUARD_INSTALL
+ * guard pages (which stay inside rw-p VMAs in /proc/self/maps on Linux 6.13+
+ * with glibc 2.42+). Uses PAGEMAP_SCAN with PAGE_IS_GUARD when supported,
+ * and falls back to testing the full region on older kernels where guard
+ * pages are not supported. */
+static int memtest_test_linux_region(int *pagemap_fd, size_t start, size_t size) {
+    if (*pagemap_fd == -1) {
+        return memtest_preserving_test((void*)(uintptr_t)start, size, 1);
+    }
+
+    int errors = 0;
+    size_t end = start + size;
+    size_t cur = start;
+    size_t scan_start = start;
+    struct redis_page_region vec[64];
+
+    while (scan_start < end) {
+        struct redis_pm_scan_arg arg;
+        memset(&arg, 0, sizeof(arg));
+        arg.size = sizeof(arg);
+        arg.start = (uint64_t)scan_start;
+        arg.end = (uint64_t)end;
+        arg.vec = (uint64_t)(uintptr_t)vec;
+        arg.vec_len = sizeof(vec) / sizeof(vec[0]);
+        arg.category_mask = PAGE_IS_GUARD;
+        arg.return_mask = PAGE_IS_GUARD;
+
+        int n = ioctl(*pagemap_fd, PAGEMAP_SCAN, &arg);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            /* PAGEMAP_SCAN or PAGE_IS_GUARD not supported by this kernel;
+             * disable pagemap scanning for remaining regions and fall back. */
+            close(*pagemap_fd);
+            *pagemap_fd = -1;
+            errors += memtest_preserving_test((void*)(uintptr_t)cur, end - cur, 1);
+            return errors;
+        }
+
+        for (int i = 0; i < n; i++) {
+            size_t g_start = (size_t)vec[i].start;
+            size_t g_end = (size_t)vec[i].end;
+            if (g_start > cur) {
+                errors += memtest_preserving_test((void*)(uintptr_t)cur, g_start - cur, 1);
+            }
+            if (g_end > cur) cur = g_end;
+        }
+
+        if (arg.walk_end <= (uint64_t)scan_start) break;
+        scan_start = (size_t)arg.walk_end;
+    }
+
+    if (cur < end) {
+        errors += memtest_preserving_test((void*)(uintptr_t)cur, end - cur, 1);
+    }
+    return errors;
+}
+
 /* A non destructive memory test executed during segfault. */
 int memtest_test_linux_anonymous_maps(void) {
     FILE *fp;
@@ -2626,6 +2718,8 @@ int memtest_test_linux_anonymous_maps(void) {
     }
     while(fgets(line,sizeof(line),fp) != NULL) {
         char *start, *end, *p = line;
+
+        if (regions >= MEMTEST_MAX_REGIONS) break;
 
         start = p;
         p = strchr(p,'-');
@@ -2655,6 +2749,8 @@ int memtest_test_linux_anonymous_maps(void) {
         regions++;
     }
 
+    int pagemap_fd = open("/proc/self/pagemap", O_RDONLY);
+
     /* This loop's time grows with memory size, but it takes no locks (the
      * memtest functions print only in --test-memory mode), so it can be slow
      * without being stuck. Pause the crash watchdog for it only, so the
@@ -2664,11 +2760,13 @@ int memtest_test_linux_anonymous_maps(void) {
     int errors = 0;
     for (j = 0; j < regions; j++) {
         if (write(fd,".",1) == -1) { /* Nothing to do. */ }
-        errors += memtest_preserving_test((void*)start_vect[j],size_vect[j],1);
+        errors += memtest_test_linux_region(&pagemap_fd, start_vect[j], size_vect[j]);
         if (write(fd, errors ? "E" : "O",1) == -1) { /* Nothing to do. */ }
     }
     crashWatchdogSet(crash_watchdog_timeout);
     if (write(fd,"\n",1) == -1) { /* Nothing to do. */ }
+
+    if (pagemap_fd != -1) close(pagemap_fd);
 
     /* NOTE: It is very important to close the file descriptor only now
      * because closing it before may result into unmapping of some memory
