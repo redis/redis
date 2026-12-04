@@ -327,6 +327,56 @@ OpenSSL support for named group configuration. When the feature is compiled
 out, the command-line option is not accepted, matching the behavior of other
 TLS options that depend on OpenSSL build capabilities.
 
+Post-quantum key exchange
+-------------------------
+
+Redis supports post-quantum (PQ) hybrid key exchange, such as
+`X25519MLKEM768`, through OpenSSL. Whether Redis can use it depends on the
+OpenSSL version Redis is linked against, not on the Redis version:
+
+- **OpenSSL 3.5 or newer** implements ML-KEM natively, and its default group
+  list puts `X25519MLKEM768` first. With `tls-groups` unset, Redis
+  negotiates `X25519MLKEM768` whenever the peer supports it. This applies to
+  client connections, replication and the cluster bus. A peer without PQ
+  support falls back to a classical group such as X25519, so PQ is used
+  opportunistically but not required.
+- **Older OpenSSL versions** have no native ML-KEM. Groups supplied by a
+  third-party OpenSSL provider loaded through the OpenSSL configuration can be
+  selected with `tls-groups`.
+
+PQ hybrid groups exist only in TLS 1.3. To require PQ key exchange, restrict
+both the groups and the protocol version:
+
+    tls-groups X25519MLKEM768
+    tls-protocols "TLSv1.3"
+
+Both settings are needed. `tls-groups` controls ECDHE and TLS 1.3 key
+exchange, but not the finite-field DHE key exchange available in TLS 1.2,
+which uses `tls-dh-params-file` or OpenSSL's built-in parameters. While
+TLS 1.2 stays enabled, a client can still complete a non-PQ DHE handshake.
+
+Requiring PQ rejects every peer that lacks it, including replicas, cluster
+nodes and clients built against older OpenSSL versions. Redis uses the same
+settings for its own outgoing connections, so upgrade OpenSSL on all nodes
+and clients first, then enforce PQ. To opt out of PQ instead, for example
+because of the larger TLS ClientHello it produces, list only classical
+groups:
+
+    tls-groups X25519:prime256v1
+
+To check which group a connection negotiated, use `openssl s_client` from
+OpenSSL 3.5 or newer:
+
+    openssl s_client -connect <host>:<port> \
+        -cert ./tests/tls/client.crt \
+        -key ./tests/tls/client.key \
+        -CAfile ./tests/tls/ca.crt 2>&1 | \
+        grep -E "Negotiated TLS1.3 group|Peer Temp Key"
+
+The output reads `Negotiated TLS1.3 group: X25519MLKEM768` when PQ key
+exchange is in use. A classical key exchange shows up as `Peer Temp Key`
+instead, for example `Peer Temp Key: X25519, 253 bits`.
+
 Connections
 -----------
 
