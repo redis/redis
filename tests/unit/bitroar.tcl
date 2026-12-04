@@ -3512,34 +3512,37 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
             set dense [string repeat "\x24" [expr {$len / 2}]]
             set zeros [string repeat "\x00" [expr {$len + 8195}]]
             foreach op {and or xor diff diff1 andor one} {
-                foreach alias {no yes} {
-                    r set bitop:chunks:a $sparse
-                    r set bitop:chunks:b $dense
-                    r set bitop:chunks:c $zeros
-                    r config set bitmap-default-roaring no
-                    set sources {bitop:chunks:missing bitop:chunks:empty bitop:chunks:a bitop:chunks:a bitop:chunks:missing bitop:chunks:a bitop:chunks:b bitop:chunks:c bitop:chunks:a}
-                    set reply [r bitop $op bitop:chunks:string {*}$sources]
-                    set expected [r get bitop:chunks:string]
+                foreach missing {no yes} {
+                    foreach alias {no yes} {
+                        r set bitop:chunks:a $sparse
+                        r set bitop:chunks:b $dense
+                        r set bitop:chunks:c $zeros
+                        r config set bitmap-default-roaring no
+                        set sources {bitop:chunks:a bitop:chunks:a bitop:chunks:b bitop:chunks:c bitop:chunks:a}
+                        if {$missing} {set sources [concat {bitop:chunks:missing bitop:chunks:empty} $sources {bitop:chunks:missing}]}
+                        set reply [r bitop $op bitop:chunks:string {*}$sources]
+                        set expected [r get bitop:chunks:string]
 
-                    r config set bitmap-default-roaring yes
-                    set dest [expr {$alias eq "yes" ? "bitop:chunks:a" : "bitop:chunks:native"}]
-                    assert_equal $reply [r bitop $op $dest {*}$sources]
-                    assert_equal bitmap [r type $dest]
-                    assert_equal $expected [r debug bitmap-raw $dest]
-                    if {$alias eq "no"} {assert_equal $sparse [r get bitop:chunks:a]}
-                    assert_equal $dense [r get bitop:chunks:b]
-                    assert_equal $zeros [r get bitop:chunks:c]
-                    assert_equal string [r type bitop:chunks:empty]
-                    assert_equal "" [r get bitop:chunks:empty]
+                        r config set bitmap-default-roaring yes
+                        set dest [expr {$alias eq "yes" ? "bitop:chunks:a" : "bitop:chunks:native"}]
+                        assert_equal $reply [r bitop $op $dest {*}$sources]
+                        assert_equal bitmap [r type $dest]
+                        assert_equal $expected [r debug bitmap-raw $dest]
+                        if {$alias eq "no"} {assert_equal $sparse [r get bitop:chunks:a]}
+                        assert_equal $dense [r get bitop:chunks:b]
+                        assert_equal $zeros [r get bitop:chunks:c]
+                        assert_equal string [r type bitop:chunks:empty]
+                        assert_equal "" [r get bitop:chunks:empty]
+                    }
                 }
             }
+            r set bitop:chunks:a $sparse
+            r config set bitmap-default-roaring no
+            r bitop not bitop:chunks:string bitop:chunks:a
+            r config set bitmap-default-roaring yes
+            r bitop not bitop:chunks:a bitop:chunks:a
+            assert_equal [r get bitop:chunks:string] [r debug bitmap-raw bitop:chunks:a]
         }
-        r set bitop:chunks:a "\x80\x24\x01"
-        r config set bitmap-default-roaring no
-        r bitop not bitop:chunks:string bitop:chunks:a
-        r config set bitmap-default-roaring yes
-        r bitop not bitop:chunks:a bitop:chunks:a
-        assert_equal [r get bitop:chunks:string] [r debug bitmap-raw bitop:chunks:a]
         # A short first source must not truncate the longer destination source.
         set tail "[string repeat "\x00" 8192]\x01"
         r set bitop:chunks:a "\x80"
