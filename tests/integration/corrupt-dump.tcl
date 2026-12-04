@@ -1074,5 +1074,130 @@ test {corrupt payload: stream with NACK shared between two consumers} {
     }
 }
 
+# Return the DUMP payload of a stream with entries 1-0, 2-0 and 3-0, and a
+# consumer group 'grp' in which 'id' (1-0 or 2-0) is in the PEL of the group
+# but in the PEL of no consumer. The other one of the two is pending for Alice,
+# and Bob is left with an empty PEL.
+#
+# No command leaves the PEL in this state, but a stream in this state can be
+# loaded when the payload is not sanitized, and it used to crash the commands
+# that reach such an entry, since they all assume that a pending entry has a
+# consumer.
+proc stream_payload_with_unowned_pel_entry {r key id} {
+    $r del $key
+    foreach e {1-0 2-0 3-0} {
+        $r xadd $key $e f v
+    }
+    $r xgroup create $key grp 0
+    foreach e {1-0 2-0} {
+        set consumer [expr {$e eq $id ? "Bob" : "Alice"}]
+        $r xreadgroup group grp $consumer count 1 streams $key >
+    }
+    set payload [$r dump $key]
+    $r del $key
+
+    # The ID is serialized twice: in the PEL of the group, and then in the PEL
+    # of its consumer, right after the PEL size. Drop it from the PEL of Bob,
+    # who is the last consumer in the payload.
+    set raw [binary format WW {*}[split $id -]]
+    set pos [string last $raw $payload]
+    assert_equal "\x01" [string index $payload [expr {$pos-1}]]
+    return "[string range $payload 0 [expr {$pos-2}]]\x00[string range $payload [expr {$pos+16}] end]"
+}
+
+# Check that 'unowned' was dropped from the PEL of 'grp' when the stream 'key'
+# was loaded, while 'owned' is still pending for Alice, and that the stream is
+# fully usable.
+proc assert_unowned_pel_entry_dropped {r key owned unowned} {
+    assert_equal [list 1 $owned $owned {{Alice 1}}] [$r xpending $key grp]
+    set group [lindex [dict get [$r xinfo stream $key full] groups] 0]
+    assert_equal 1 [dict get $group pel-count]
+    assert_equal [list $owned Alice] [lrange [lindex [dict get $group pending] 0] 0 1]
+    foreach consumer [dict get $group consumers] {
+        set pel_count [expr {[dict get $consumer name] eq "Alice" ? 1 : 0}]
+        assert_equal $pel_count [dict get $consumer pel-count]
+    }
+    verify_log_message 0 "*dropped 1 pending entries*not owned by any consumer*" 0
+
+    # The entry is not pending anymore, and the group doesn't reference it.
+    assert_equal 0 [$r xack $key grp $unowned]
+    assert_equal 1 [$r xdelex $key acked ids 1 $unowned]
+
+    # Before the entry was dropped, XAUTOCLAIM crashed when reaching it once
+    # the stream entry was deleted.
+    assert_equal [list 0-0 [list [list $owned {f v}]] {}] [$r xautoclaim $key grp Carol 0 0-0]
+
+    # The pending entries are claimed in delivery order, then the new ones are
+    # delivered.
+    set messages [lindex [$r xreadgroup group grp Dave claim 0 streams $key >] 0 1]
+    assert_equal [list $owned 3-0] [lmap m $messages {lindex $m 0}]
+    assert_equal [list 2 $owned 3-0 {{Dave 2}}] [$r xpending $key grp]
+    $r debug reload
+    assert_equal [list 2 $owned 3-0 {{Dave 2}}] [$r xpending $key grp]
+}
+
+test {corrupt payload: stream - XAUTOCLAIM after loading a PEL entry without consumer} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        r restore x 0 [stream_payload_with_unowned_pel_entry r x 2-0]
+
+        # This crashed the server: once the stream entry is deleted, XAUTOCLAIM
+        # removes its pending entry and propagates that with the name of the
+        # consumer owning it.
+        r xdel x 2-0
+        assert_equal {0-0 {{1-0 {f v}}} {}} [r xautoclaim x grp Carol 0 0-0]
+        assert_equal {1 1-0 1-0 {{Carol 1}}} [r xpending x grp]
+    }
+}
+
+foreach {owned unowned} {1-0 2-0 2-0 1-0} {
+    test "corrupt payload: stream - PEL entry without consumer is dropped on RESTORE (id $unowned)" {
+        start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+            r config set sanitize-dump-payload no
+            r debug set-skip-checksum-validation 1
+            r restore x 0 [stream_payload_with_unowned_pel_entry r x $unowned]
+            assert_unowned_pel_entry_dropped r x $owned $unowned
+        }
+    }
+
+    test "corrupt payload: stream - PEL entry without consumer is dropped loading an RDB file (id $unowned)" {
+        start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+            r config set sanitize-dump-payload no
+            r select 0
+            set payload [stream_payload_with_unowned_pel_entry r x $unowned]
+
+            # Wrap the stream in an RDB file. The payload is the value type and
+            # the value, followed by 2 bytes of RDB version and by a checksum.
+            binary scan [string range $payload end-9 end-8] s rdbver
+            set rdb [format "REDIS%04d" $rdbver]
+            append rdb "\xFE\x00"                       ;# SELECTDB 0
+            append rdb [string index $payload 0]        ;# value type
+            append rdb "\x01x"                          ;# key
+            append rdb [string range $payload 1 end-10] ;# value
+            append rdb "\xFF" [string repeat "\x00" 8]  ;# EOF, no checksum
+            set dir [lindex [r config get dir] 1]
+            set fd [open [file join $dir [lindex [r config get dbfilename] 1]] w]
+            fconfigure $fd -translation binary
+            puts -nonewline $fd $rdb
+            close $fd
+
+            r debug reload nosave
+            assert_unowned_pel_entry_dropped r x $owned $unowned
+        }
+    }
+}
+
+test {corrupt payload: stream - PEL entry without consumer is rejected when sanitizing} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r config set sanitize-dump-payload yes
+        r debug set-skip-checksum-validation 1
+        catch {r restore x 0 [stream_payload_with_unowned_pel_entry r x 2-0]} err
+        assert_match "*Bad data format*" $err
+        verify_log_message 0 "*Stream CG PEL entry without consumer*" 0
+        assert_equal 0 [r exists x]
+    }
+}
+
 } ;# tags
 
