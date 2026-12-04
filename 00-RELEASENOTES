@@ -21,6 +21,19 @@ The release notes contain PRs from multiple repositories:
 
 
 ================================================================================
+Redis 8.8.5    Released Fri 4 Dec 2026 10:00:00 IST
+================================================================================
+
+Update urgency: `HIGH`: There are critical bugs that may affect a subset of users.
+
+### Bug fixes
+
+- #16307 With TLS enabled, clients could hang in the TLS handshake (and stay in `CLIENT LIST`) once the server had more than 1024 connections, due to an out-of-bounds read in the event loop
+- #16109 Listpack entries with an encoded length of exactly 16383, 2097151 or 268435455 bytes written by 8.8.0 - 8.8.4 could not be read by other Redis versions (and vice versa); such data is now converted on load
+- #16153 `ZRANGESTORE` with the same source and destination key could cause a use-after-free when `key-memory-histograms` or `cluster-slot-stats-enabled` is enabled
+
+
+================================================================================
 Redis 8.8.4    Released Mon 26 Oct 2026 10:00:00 IST
 ================================================================================
 
