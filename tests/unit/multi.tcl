@@ -512,7 +512,10 @@ start_server {tags {"multi"}} {
         r set foo2 bar
         r replicaof localhost 9999
         r set foo3 bar
-        r exec
+        # Writes queued before the demotion are rejected at EXEC time too,
+        # consistent with how they are rejected once EXEC has returned.
+        catch {r exec} e
+        assert_match {*READONLY*} $e
         catch {r set foo4 bar} e
         assert_match {READONLY*} $e
         assert_replication_stream $repl {
