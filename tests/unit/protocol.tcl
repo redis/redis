@@ -416,6 +416,71 @@ start_server {tags {"protocol network"}} {
         $rd close
     }
 
+    test "Wide pipelined commands are parsed correctly and keep what they retain" {
+        # Commands with 64 arguments or more are pooled too, with their
+        # arguments recycled. 600 keys is past the size of a pooled argv array.
+        foreach nkeys {40 70 200 600} {
+            set proto ""
+            set expected {}
+            for {set i 0} {$i < 12} {incr i} {
+                set kv {}
+                set keys {}
+                set vals {}
+                for {set j 0} {$j < $nkeys} {incr j} {
+                    # The same lengths in every round, with different bytes.
+                    # The hash tag keeps the keys in one slot (--cluster-mode).
+                    set val [format "%04d:%04d" $i $j]
+                    lappend kv "{wide}:$j" $val
+                    lappend keys "{wide}:$j"
+                    lappend vals $val
+                }
+                append proto [formatCommand mset {*}$kv]
+                append proto [formatCommand exists {*}$keys]
+                append proto [formatCommand mget {*}$keys]
+                lappend expected OK $nkeys $vals
+            }
+            r write $proto
+            r flush
+            set got {}
+            foreach _ $expected {lappend got [r read]}
+            assert_equal $expected $got
+        }
+    }
+
+    test "An incomplete command does not hold the recycled arguments of a pooled command" {
+        # MGET returns its pending command to the pool with 1000 recycled
+        # arguments. A client that sends only the start of a command takes it
+        # from the pool and holds it until the rest arrives, and nothing of that
+        # counts in its memory usage.
+        set keys {}
+        # 40-byte keys, with a hash tag that keeps them in one slot (--cluster-mode).
+        for {set i 0} {$i < 1000} {incr i} {lappend keys [format "{k}:%036d" $i]}
+        set clients {}
+        set before [s used_memory]
+        for {set i 0} {$i < 20} {incr i} {
+            r mget {*}$keys
+            if {$::tls} {
+                set fd [::tls::socket [srv 0 host] [srv 0 port]]
+            } else {
+                set fd [socket [srv 0 host] [srv 0 port]]
+            }
+            fconfigure $fd -translation binary
+            puts -nonewline $fd "*1\r\n\$4\r\n"
+            flush $fd
+            lappend clients $fd
+            wait_for_condition 50 10 {
+                [s connected_clients] == [expr {$i + 2}]
+            } else {
+                fail "client $i did not connect"
+            }
+        }
+        set delta [expr {[s used_memory] - $before}]
+        foreach fd $clients {close $fd}
+        # A stalled client costs about 15KB (client struct, query buffer).
+        # Holding 1000 recycled 40-byte arguments and their argv array adds 55KB+.
+        assert_lessthan $delta [expr {20 * 30000}]
+    }
+
     test "A protocol error in a command parsed into recycled arguments" {
         # MSET returns its pending command to the pool with its name and keys
         # as recycled arguments. The next command is parsed into it and fails

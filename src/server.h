@@ -1439,12 +1439,24 @@ typedef struct pendingCommandList {
  * 60 commands, 3800 objects, in circulation). trimIdlePendingCommandPool()
  * frees the objects of the commands that stay idle at the bottom. */
 #define PENDING_COMMAND_POOL_MAX_KEPT (PENDING_COMMAND_POOL_MAX_SIZE * 16)
+/* A pooled command keeps its argv array. Commands with an array of more than
+ * PENDING_COMMAND_POOL_MAX_ARGV slots are not pooled, and the arrays of all
+ * pooled commands together hold PENDING_COMMAND_POOL_MAX_SLOTS slots (512KB),
+ * an average of 64 per command when the pool is at its maximum size. */
+#define PENDING_COMMAND_POOL_MAX_ARGV 1024
+#define PENDING_COMMAND_POOL_MAX_SLOTS (PENDING_COMMAND_POOL_MAX_SIZE * 64)
+/* An argv array of at least this many slots is cut down to what the command
+ * needs while it waits for the rest of its arguments, and freed once its pooled
+ * command stays idle (trimIdlePendingCommandPool()). Smaller ones are kept: a
+ * pooled command with a small array is cheap. */
+#define PENDING_COMMAND_ARGV_TRIM_MIN 64
 typedef struct pendingCommandPool {
     pendingCommand **pool;  /* Pool array for reusing pendingCommand objects */
     int size;               /* Current number of objects in pool */
     int capacity;           /* Current capacity of the pool array */
     int min_size;           /* Minimum size since last check (indicates peak usage) */
     int kept;               /* Sum of 'kept' over the pooled commands */
+    int slots;              /* Sum of 'argv_len' over the pooled commands */
 } pendingCommandPool;
 
 typedef enum {

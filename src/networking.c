@@ -3676,10 +3676,17 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
     }
 
     /* Still not ready to process the command. Until the rest arrives this
-     * client holds the pending command, and the recycled objects it has not
-     * overwritten yet do not count in the client's memory usage
-     * (maxmemory-clients), so they are freed. */
+     * client holds the pending command, and neither the recycled objects it
+     * has not overwritten yet nor its argv array count in the client's memory
+     * usage (maxmemory-clients). So free the former, and cut down a big argv
+     * array taken from the pool to what this command needs. */
     dropPendingCommandKept(pcmd, pcmd->argc);
+    if (pcmd->argv_len >= PENDING_COMMAND_ARGV_TRIM_MIN &&
+        pcmd->argv_len > pcmd->argc + c->multibulklen)
+    {
+        pcmd->argv_len = pcmd->argc + c->multibulklen;
+        pcmd->argv = zrealloc(pcmd->argv, sizeof(robj*) * pcmd->argv_len);
+    }
     pcmd->flags |= PENDING_CMD_FLAG_INCOMPLETE;
     return C_OK;
 
@@ -6068,6 +6075,7 @@ static pendingCommand *acquirePendingCommand(void) {
         pcmd = server.cmd_pool.pool[--server.cmd_pool.size];
         server.cmd_pool.pool[server.cmd_pool.size] = NULL;
         server.cmd_pool.kept -= pcmd->kept;
+        server.cmd_pool.slots -= pcmd->argv_len;
 
         /* Track minimum pool size for utilization calculation */
         if (server.cmd_pool.size < server.cmd_pool.min_size)
@@ -6103,14 +6111,23 @@ static int tryExpandPendingCommandPool(void) {
     return 1; /* Expansion succeeded */
 }
 
-/* Add a reset 'pcmd' to the pool, which tryExpandPendingCommandPool() made room
- * for. The recycled argv objects of all pooled commands are not owned by any
- * client, so their number is capped by PENDING_COMMAND_POOL_MAX_KEPT: past it
- * this command's are freed. */
+/* Whether a command with an argv array of 'argv_len' slots may go to the pool:
+ * a pooled command keeps its array, so the size of one array and the slots of
+ * all pooled arrays together are capped. */
+static inline int pendingCommandFitsPool(int argv_len) {
+    return argv_len <= PENDING_COMMAND_POOL_MAX_ARGV &&
+           server.cmd_pool.slots + argv_len <= PENDING_COMMAND_POOL_MAX_SLOTS;
+}
+
+/* Add a reset 'pcmd' to the pool. The caller checked pendingCommandFitsPool()
+ * and tryExpandPendingCommandPool() made room for it. The recycled argv objects
+ * of all pooled commands are not owned by any client, so their number is capped
+ * by PENDING_COMMAND_POOL_MAX_KEPT: past it this command's are freed. */
 static inline void pushPendingCommandToPool(pendingCommand *pcmd) {
     if (server.cmd_pool.kept + pcmd->kept > PENDING_COMMAND_POOL_MAX_KEPT)
         dropPendingCommandKept(pcmd, 0);
     server.cmd_pool.kept += pcmd->kept;
+    server.cmd_pool.slots += pcmd->argv_len;
     server.cmd_pool.pool[server.cmd_pool.size++] = pcmd;
 }
 
@@ -6119,7 +6136,8 @@ static inline void pushPendingCommandToPool(pendingCommand *pcmd) {
  * so it goes back to the pool with its recycled argv objects. */
 static void releaseUnusedPendingCommand(client *c, pendingCommand *pcmd) {
     serverAssert(pcmd->argc == 0 && pcmd->argv_len_sum == 0);
-    if (!server.io_threads_active && tryExpandPendingCommandPool())
+    if (!server.io_threads_active && pendingCommandFitsPool(pcmd->argv_len) &&
+        tryExpandPendingCommandPool())
         pushPendingCommandToPool(pcmd);
     else
         freePendingCommand(c, pcmd);
@@ -6132,12 +6150,12 @@ static void releaseUnusedPendingCommand(client *c, pendingCommand *pcmd) {
  *
  * A pooled command keeps its argv array and, as 'kept' recycled objects, the
  * arguments that are plain EMBSTRs nobody else references: the next command
- * parsed into it overwrites them in place. PENDING_COMMAND_POOL_MAX_KEPT caps
- * what the pool holds that way. */
+ * parsed into it overwrites them in place. The PENDING_COMMAND_POOL_MAX_*
+ * limits cap what the pool holds that way. */
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
     if (!server.io_threads_active) {
         /* Try to add to shared pool for reuse if argv isn't too large */
-        if (likely(pcmd->argv_len < 64)) {
+        if (likely(pendingCommandFitsPool(pcmd->argv_len))) {
             /* Check if pool needs expansion before attempting to add */
             if (!tryExpandPendingCommandPool()) {
                 /* Pool is at maximum capacity, can't expand further */
@@ -6335,6 +6353,7 @@ void shrinkPendingCommandPool(void) {
         pendingCommand *cmd = server.cmd_pool.pool[--server.cmd_pool.size];
         if (cmd) {
             server.cmd_pool.kept -= cmd->kept;
+            server.cmd_pool.slots -= cmd->argv_len;
             freePendingCommand(NULL, cmd);
             server.cmd_pool.pool[server.cmd_pool.size] = NULL;
         }
@@ -6347,11 +6366,12 @@ void shrinkPendingCommandPool(void) {
 }
 
 /* Free the recycled argv objects of the pooled commands that stayed idle for
- * the whole period since the last call. The pool is a stack, so the commands
- * below the lowest size it had in the period ('min_size') were not taken from
- * it at all. What they hold counts in no client's memory, and their recycled
- * objects use up PENDING_COMMAND_POOL_MAX_KEPT that the commands cycling at the
- * top of the pool could use. */
+ * the whole period since the last call, and their argv arrays of
+ * PENDING_COMMAND_ARGV_TRIM_MIN slots or more. The pool is a stack, so the
+ * commands below the lowest size it had in the period ('min_size') were not
+ * taken from it at all. What they hold counts in no client's memory, and their
+ * recycled objects use up PENDING_COMMAND_POOL_MAX_KEPT that the commands
+ * cycling at the top of the pool could use. */
 void trimIdlePendingCommandPool(void) {
     int idle = min(server.cmd_pool.min_size, server.cmd_pool.size);
     for (int i = 0; i < idle; i++) {
@@ -6359,5 +6379,13 @@ void trimIdlePendingCommandPool(void) {
         if (!cmd) continue;
         server.cmd_pool.kept -= cmd->kept;
         dropPendingCommandKept(cmd, 0);
+        if (cmd->argv_len >= PENDING_COMMAND_ARGV_TRIM_MIN) {
+            /* Leave it as a new pending command: the parser allocates the
+             * array it needs. */
+            server.cmd_pool.slots -= cmd->argv_len;
+            zfree(cmd->argv);
+            cmd->argv = NULL;
+            cmd->argv_len = 0;
+        }
     }
 }
