@@ -17,6 +17,7 @@
 #include "intset.h"  /* Compact integer set structure */
 #include "cluster_asm.h"
 #include "zset_btree.h"
+#include "hpack.h"
 #include <math.h>
 #include <ctype.h>
 
@@ -500,6 +501,12 @@ robj *createHashObject(void) {
     return o;
 }
 
+robj *createHashHpackObject(void) {
+    robj *o = createObject(OBJ_HASH, hpNew());
+    o->encoding = OBJ_ENCODING_HPACK;
+    return o;
+}
+
 robj *createZsetObject(void) {
     zset *zs = zmalloc(sizeof(*zs));
     robj *o;
@@ -816,6 +823,8 @@ void dismissHashObject(robj *o, size_t size_hint) {
         dismissDictBucketsMemory(d);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         dismissMemory(o->ptr, lpBytes((unsigned char*)o->ptr));
+    } else if (o->encoding == OBJ_ENCODING_HPACK) {
+        dismissMemory(o->ptr, hpBytes((unsigned char*)o->ptr));
     } else if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
         listpackEx *lpt = o->ptr;
         dismissMemory(lpt->lp, lpBytes((unsigned char*)lpt->lp));
@@ -1342,6 +1351,7 @@ char *strEncoding(int encoding) {
     case OBJ_ENCODING_TMPL_ARRAY: return "template-array";
     case OBJ_ENCODING_BITMAP_ROARING: return "bitmap-roaring";
     case OBJ_ENCODING_BTREE: return "btree";
+    case OBJ_ENCODING_HPACK: return "hpack";
     default: return "unknown";
     }
 }

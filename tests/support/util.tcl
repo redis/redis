@@ -1691,3 +1691,14 @@ proc generate_largevalue_test_array {} {
     set largevalue(quicklist) [string repeat "x" 8192]
     return [array get largevalue]
 }
+
+# The encoding a new small hash gets: hpack, unless hash-packed-encoding is
+# off or the listpack limits go past what an hpack holds.
+proc small_hash_encoding {{client r}} {
+    if {[lindex [$client config get hash-packed-encoding] 1] eq "yes" &&
+        [lindex [$client config get hash-max-listpack-value] 1] <= 127 &&
+        [lindex [$client config get hash-max-listpack-entries] 1] <= 65535} {
+        return hpack
+    }
+    return listpack
+}
