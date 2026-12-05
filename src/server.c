@@ -1260,6 +1260,9 @@ void pendingCommandPoolCron(void) {
     /* Only shrink pool when IO threads are not active */
     if (server.io_threads_active) return;
 
+    /* Free what the commands left idle at the bottom of the pool hold. */
+    trimIdlePendingCommandPool();
+
     /* Calculate utilization rate based on minimum pool size reached */
     if (server.cmd_pool.capacity > PENDING_COMMAND_POOL_SIZE) {
         /* If utilization is below threshold, shrink the pool */
@@ -3284,6 +3287,7 @@ void initServer(void) {
     server.cmd_pool.capacity = PENDING_COMMAND_POOL_SIZE;
     server.cmd_pool.pool = zmalloc(sizeof(pendingCommand*) * PENDING_COMMAND_POOL_SIZE);
     server.cmd_pool.min_size = 0;
+    server.cmd_pool.kept = 0;
 
     /* Create the timer callback, this is our way to process many background
      * operations incrementally, like clients timeout, eviction of unaccessed
