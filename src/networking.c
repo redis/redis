@@ -37,6 +37,7 @@ static inline int _writeToClientNonSlave(client *c, ssize_t *nwritten);
 static inline int _writeToClientSlave(client *c, ssize_t *nwritten);
 static pendingCommand *acquirePendingCommand(void);
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd);
+static void releaseUnusedPendingCommand(client *c, pendingCommand *pcmd);
 static size_t getClientOutputBufferLogicalSize(client *c);
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
@@ -3261,6 +3262,19 @@ void unprotectClient(client *c) {
     }
 }
 
+/* The allocator size classes are this many bytes apart in the range EMBSTRs use
+ * (jemalloc's for 16..128 bytes, and libc malloc's chunks): a recycled EMBSTR
+ * is overwritten in place only by an argument of its own size class. */
+#define EMBSTR_ALLOC_CLASS_STEP 16
+
+/* Free the recycled argv objects of 'pcmd' at positions [from, kept) and
+ * forget the rest: slots below 'from' are live arguments of the current command. */
+static inline void dropPendingCommandKept(pendingCommand *pcmd, int from) {
+    for (int j = from; j < pcmd->kept; j++)
+        if (pcmd->argv[j]) decrRefCount(pcmd->argv[j]);
+    pcmd->kept = 0;
+}
+
 /* Like processMultibulkBuffer(), but for the inline protocol instead of RESP,
  * this function consumes the client query buffer and creates a command ready
  * to be executed inside the client structure. Returns C_OK if the command
@@ -3331,6 +3345,7 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
     /* Move querybuffer position to the next query in the buffer. */
     c->qb_pos += querylen+linefeed_chars;
 
+    dropPendingCommandKept(pcmd, 0);
     /* Setup argv array on client structure */
     if (argc) {
         /* Create new argv if space is insufficient. */
@@ -3458,7 +3473,10 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
 
         c->qb_pos = (newline-c->querybuf)+2;
 
-        if (ll <= 0) return C_OK;
+        if (ll <= 0) {
+            dropPendingCommandKept(pcmd, 0);
+            return C_OK;
+        }
 
         c->multibulklen = ll;
         c->bulklen = -1;
@@ -3466,6 +3484,7 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
         /* Setup argv array on pending command structure.
          * Reallocate argv array when the requested size is greater than current size. */
         if (c->multibulklen > pcmd->argv_len) {
+            dropPendingCommandKept(pcmd, 0);
             zfree(pcmd->argv);
             pcmd->argv_len = min(c->multibulklen, 1024);
             pcmd->argv = zmalloc(sizeof(robj*)*(pcmd->argv_len));
@@ -3592,6 +3611,10 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
                 c->bulklen >= PROTO_MBULK_BIG_ARG &&
                 querybuf_len == (size_t)(c->bulklen+2))
             {
+                if (pcmd->argc < pcmd->kept && pcmd->argv[pcmd->argc]) {
+                    decrRefCount(pcmd->argv[pcmd->argc]);
+                    pcmd->argv[pcmd->argc] = NULL;
+                }
                 (pcmd->argv)[(pcmd->argc)++] = createObject(OBJ_STRING,c->querybuf);
                 pcmd->argv_len_sum += c->bulklen;
                 c->all_argv_len_sum += c->bulklen;
@@ -3606,8 +3629,34 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
                 sdsclear(c->querybuf);
                 querybuf_len = sdslen(c->querybuf); /* Update cached length */
             } else {
-                (pcmd->argv)[(pcmd->argc)++] =
-                    createStringObject(c->querybuf+c->qb_pos,c->bulklen);
+                robj *o = NULL;
+                if (pcmd->argc < pcmd->kept && (o = pcmd->argv[pcmd->argc]) != NULL) {
+                    sds s = o->ptr;
+                    /* An EMBSTR always has a TYPE_8 sds header: use it directly,
+                     * sdsalloc() and sdssetlen() dispatch on the header type. */
+                    struct sdshdr8 *sh = SDS_HDR(8, s);
+                    debugServerAssert(sdsType(s) == SDS_TYPE_8);
+                    size_t alloc = sh->alloc;
+                    /* Recycled EMBSTR with refcount 1: overwrite it in place if
+                     * the argument fits and needs the same allocator size class,
+                     * so that a short argument the command retains does not pin a
+                     * bigger block. */
+                    if ((size_t)c->bulklen <= alloc && alloc - c->bulklen < EMBSTR_ALLOC_CLASS_STEP) {
+                        memcpy(s, c->querybuf+c->qb_pos, c->bulklen);
+                        s[c->bulklen] = '\0';
+                        sh->len = c->bulklen;
+                        /* A value argument may have taken an LRU/LFU stamp
+                         * (e.g. dbSetValue() copies the old key's lru into it).
+                         * metabits are only set on kvobjs, which are never kept. */
+                        o->lru = 0;
+                        debugServerAssert(o->metabits == 0);
+                    } else {
+                        decrRefCount(o);
+                        o = NULL;
+                    }
+                }
+                if (!o) o = createStringObject(c->querybuf+c->qb_pos,c->bulklen);
+                (pcmd->argv)[(pcmd->argc)++] = o;
                 pcmd->argv_len_sum += c->bulklen;
                 c->all_argv_len_sum += c->bulklen;
                 c->qb_pos += c->bulklen+2;
@@ -3622,10 +3671,22 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
         /* Per-slot network bytes-in calculation, 3rd and 4th components. */
         pcmd->input_bytes += (pcmd->argv_len_sum + (pcmd->argc * 2));
         pcmd->flags &= ~PENDING_CMD_FLAG_INCOMPLETE;
+        dropPendingCommandKept(pcmd, pcmd->argc);
         return C_OK;
     }
 
-    /* Still not ready to process the command */
+    /* Still not ready to process the command. Until the rest arrives this
+     * client holds the pending command, and neither the recycled objects it
+     * has not overwritten yet nor its argv array count in the client's memory
+     * usage (maxmemory-clients). So free the former, and cut down a big argv
+     * array taken from the pool to what this command needs. */
+    dropPendingCommandKept(pcmd, pcmd->argc);
+    if (pcmd->argv_len >= PENDING_COMMAND_ARGV_TRIM_MIN &&
+        pcmd->argv_len > pcmd->argc + c->multibulklen)
+    {
+        pcmd->argv_len = pcmd->argc + c->multibulklen;
+        pcmd->argv = zrealloc(pcmd->argv, sizeof(robj*) * pcmd->argv_len);
+    }
     pcmd->flags |= PENDING_CMD_FLAG_INCOMPLETE;
     return C_OK;
 
@@ -3911,7 +3972,7 @@ int processInputBuffer(client *c) {
                 if (processInlineBuffer(c, pcmd) == C_ERR && !pcmd->read_error) {
                     /* If it fails but there are no errors, it means that it might just be
                      * that the desired content cannot be parsed. At this point, we exit and wait for the next time. */
-                    freePendingCommand(c, pcmd);
+                    releaseUnusedPendingCommand(c, pcmd);
                     break;
                 }
             } else if (c->reqtype == PROTO_REQ_MULTIBULK) {
@@ -3925,7 +3986,7 @@ int processInputBuffer(client *c) {
                 if (processMultibulkBuffer(c, pcmd) == C_ERR && !pcmd->read_error) {
                     /* If it fails but there are no errors, it means that it might just be
                      * that the desired content cannot be parsed. At this point, we exit and wait for the next time. */
-                    freePendingCommand(c, pcmd);
+                    releaseUnusedPendingCommand(c, pcmd);
                     break;
                 }
             } else {
@@ -6013,6 +6074,8 @@ static pendingCommand *acquirePendingCommand(void) {
         /* Shared pool is available. */
         pcmd = server.cmd_pool.pool[--server.cmd_pool.size];
         server.cmd_pool.pool[server.cmd_pool.size] = NULL;
+        server.cmd_pool.kept -= pcmd->kept;
+        server.cmd_pool.slots -= pcmd->argv_len;
 
         /* Track minimum pool size for utilization calculation */
         if (server.cmd_pool.size < server.cmd_pool.min_size)
@@ -6048,23 +6111,70 @@ static int tryExpandPendingCommandPool(void) {
     return 1; /* Expansion succeeded */
 }
 
+/* Whether a command with an argv array of 'argv_len' slots may go to the pool:
+ * a pooled command keeps its array, so the size of one array and the slots of
+ * all pooled arrays together are capped. */
+static inline int pendingCommandFitsPool(int argv_len) {
+    return argv_len <= PENDING_COMMAND_POOL_MAX_ARGV &&
+           server.cmd_pool.slots + argv_len <= PENDING_COMMAND_POOL_MAX_SLOTS;
+}
+
+/* Add a reset 'pcmd' to the pool. The caller checked pendingCommandFitsPool()
+ * and tryExpandPendingCommandPool() made room for it. The recycled argv objects
+ * of all pooled commands are not owned by any client, so their number is capped
+ * by PENDING_COMMAND_POOL_MAX_KEPT: past it this command's are freed. */
+static inline void pushPendingCommandToPool(pendingCommand *pcmd) {
+    if (server.cmd_pool.kept + pcmd->kept > PENDING_COMMAND_POOL_MAX_KEPT)
+        dropPendingCommandKept(pcmd, 0);
+    server.cmd_pool.kept += pcmd->kept;
+    server.cmd_pool.slots += pcmd->argv_len;
+    server.cmd_pool.pool[server.cmd_pool.size++] = pcmd;
+}
+
+/* Give back a pending command nothing was parsed into (the query buffer did not
+ * hold a whole header yet). It is still as acquirePendingCommand() returned it,
+ * so it goes back to the pool with its recycled argv objects. */
+static void releaseUnusedPendingCommand(client *c, pendingCommand *pcmd) {
+    serverAssert(pcmd->argc == 0 && pcmd->argv_len_sum == 0);
+    if (!server.io_threads_active && pendingCommandFitsPool(pcmd->argv_len) &&
+        tryExpandPendingCommandPool())
+        pushPendingCommandToPool(pcmd);
+    else
+        freePendingCommand(c, pcmd);
+}
+
 /* Reclaim a pending command by adding it to the shared pool for reuse or freeing it.
  * The shared pool is only used when IO threads are inactive to avoid race conditions
  * between multiple clients. Additionally, pool reuse provides minimal benefit in
- * multi-threaded scenarios, so we only use it in single-threaded mode. */
+ * multi-threaded scenarios, so we only use it in single-threaded mode.
+ *
+ * A pooled command keeps its argv array and, as 'kept' recycled objects, the
+ * arguments that are plain EMBSTRs nobody else references: the next command
+ * parsed into it overwrites them in place. The PENDING_COMMAND_POOL_MAX_*
+ * limits cap what the pool holds that way. */
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
     if (!server.io_threads_active) {
         /* Try to add to shared pool for reuse if argv isn't too large */
-        if (likely(pcmd->argv_len < 64)) {
+        if (likely(pendingCommandFitsPool(pcmd->argv_len))) {
             /* Check if pool needs expansion before attempting to add */
             if (!tryExpandPendingCommandPool()) {
                 /* Pool is at maximum capacity, can't expand further */
                 goto free_command;
             }
 
-            /* Clean up command resources before adding to pool */
-            for (int j = 0; j < pcmd->argc; j++)
-                decrRefCount(pcmd->argv[j]);
+            /* Clean up command resources before adding to pool. Plain EMBSTR
+             * arguments nobody else references are kept for in-place reuse. */
+            dropPendingCommandKept(pcmd, pcmd->argc);
+            for (int j = 0; j < pcmd->argc; j++) {
+                robj *o = pcmd->argv[j];
+                if (!o) continue;
+                if (o->refcount == 1 && o->type == OBJ_STRING &&
+                    o->encoding == OBJ_ENCODING_EMBSTR && !o->iskvobj)
+                    continue;
+                decrRefCount(o);
+                pcmd->argv[j] = NULL;
+            }
+            int kept = pcmd->argc;
 
             getKeysFreeResult(&pcmd->keys_result);
 
@@ -6074,15 +6184,25 @@ static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
                 pcmd->argv_len_sum = 0;
             }
 
-            /* Reset the pending command while preserving the argv array for shared pool reuse */
-            robj **argv = pcmd->argv;
-            int argv_len = pcmd->argv_len;
-            memset(pcmd, 0, sizeof(pendingCommand));
-            pcmd->argv = argv;
-            pcmd->argv_len = argv_len;
+            /* Reset the pending command for shared pool reuse, keeping its
+             * argv array. The fields are set one by one: this runs for every
+             * command, and a memset() of the whole struct costs more than these
+             * stores. keys_result.keysbuf and keys_result.size need no reset,
+             * preprocessCommand() initializes the result before using it. */
+            pcmd->argc = 0;
+            pcmd->argv_len_sum = 0;
+            pcmd->input_bytes = 0;
+            pcmd->cmd = NULL;
+            pcmd->keys_result.numkeys = 0;
+            pcmd->keys_result.keys = NULL;
+            pcmd->reploff = 0;
+            pcmd->flags = 0;
             pcmd->slot = INVALID_CLUSTER_SLOT;
+            pcmd->read_error = 0;
+            pcmd->kept = kept;
+            pcmd->next = pcmd->prev = NULL;
 
-            server.cmd_pool.pool[server.cmd_pool.size++] = pcmd;
+            pushPendingCommandToPool(pcmd);
             return; /* Successfully added to shared pool for reuse */
         }
     } else {
@@ -6125,9 +6245,13 @@ void freePendingCommand(client *c, pendingCommand *pcmd) {
     getKeysFreeResult(&pcmd->keys_result);
 
     if (pcmd->argv) {
-        for (int j = 0; j < pcmd->argc; j++) {
+        /* Free the arguments and the recycled objects past them. A slot is
+         * NULL where its object was already released (see
+         * reclaimPendingCommand() and the parser). */
+        int n = pcmd->argc > pcmd->kept ? pcmd->argc : pcmd->kept;
+        for (int j = 0; j < n; j++) {
             robj *o = pcmd->argv[j];
-            if (!o) continue; /* argv[j] may be NULL when called from reclaimPendingCommand */
+            if (!o) continue;
             decrRefCount(o);
         }
 
@@ -6228,6 +6352,8 @@ void shrinkPendingCommandPool(void) {
     while (server.cmd_pool.size > target_size) {
         pendingCommand *cmd = server.cmd_pool.pool[--server.cmd_pool.size];
         if (cmd) {
+            server.cmd_pool.kept -= cmd->kept;
+            server.cmd_pool.slots -= cmd->argv_len;
             freePendingCommand(NULL, cmd);
             server.cmd_pool.pool[server.cmd_pool.size] = NULL;
         }
@@ -6237,4 +6363,29 @@ void shrinkPendingCommandPool(void) {
     server.cmd_pool.capacity = target_size;
     server.cmd_pool.pool = zrealloc(server.cmd_pool.pool, sizeof(pendingCommand*) * target_size);
     serverLog(LL_DEBUG, "Shrunk pending command pool: capacity %d->%d", old_capacity, server.cmd_pool.capacity);
+}
+
+/* Free the recycled argv objects of the pooled commands that stayed idle for
+ * the whole period since the last call, and their argv arrays of
+ * PENDING_COMMAND_ARGV_TRIM_MIN slots or more. The pool is a stack, so the
+ * commands below the lowest size it had in the period ('min_size') were not
+ * taken from it at all. What they hold counts in no client's memory, and their
+ * recycled objects use up PENDING_COMMAND_POOL_MAX_KEPT that the commands
+ * cycling at the top of the pool could use. */
+void trimIdlePendingCommandPool(void) {
+    int idle = min(server.cmd_pool.min_size, server.cmd_pool.size);
+    for (int i = 0; i < idle; i++) {
+        pendingCommand *cmd = server.cmd_pool.pool[i];
+        if (!cmd) continue;
+        server.cmd_pool.kept -= cmd->kept;
+        dropPendingCommandKept(cmd, 0);
+        if (cmd->argv_len >= PENDING_COMMAND_ARGV_TRIM_MIN) {
+            /* Leave it as a new pending command: the parser allocates the
+             * array it needs. */
+            server.cmd_pool.slots -= cmd->argv_len;
+            zfree(cmd->argv);
+            cmd->argv = NULL;
+            cmd->argv_len = 0;
+        }
+    }
 }
