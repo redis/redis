@@ -57,6 +57,13 @@ typedef enum bitroarOp {
     BITOP_ONE
 } bitroarOp;
 
+/* RoaringFormatSpec portable layouts accepted by BITIMPORT and produced by
+ * BITEXPORT. The two are byte-incompatible, so callers always name one. */
+typedef enum bitroarFormat {
+    BITROAR_FORMAT_ROARING64 = 0, /* 64-bit layout, the one RDB uses. */
+    BITROAR_FORMAT_ROARING32      /* 32-bit layout most libraries emit. */
+} bitroarFormat;
+
 /* Called on invocation, per-bit visitor for bitroarVisitSetBitRanges().
  * Reports one maximal run of set bits as [start, end) bit offsets. */
 typedef void bitroarRangeCallback(uint64_t start, uint64_t end, void *privdata);
@@ -73,6 +80,7 @@ void bitroarInit(void);
 robj *bitroarCreate(void);
 robj *bitroarCreateFromString(const unsigned char *buf, size_t len);
 robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t byte_len);
+robj *bitroarCreateFromImport(const unsigned char *buf, size_t len, bitroarFormat format);
 robj *bitroarDup(const robj *o);
 void bitroarFree(robj *o);
 
@@ -101,6 +109,7 @@ int bitroarBitopNotWithinMissingChunkLimit(const robj *o, uint64_t max_missing);
 /* Write operations */
 int bitroarSetBit(robj *o, uint64_t bitoffset, int on);
 int bitroarSetUnsignedBitfield(robj *o, uint64_t offset, uint64_t bits, uint64_t value);
+int bitroarMerge(robj *dst, const robj *src);
 robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxlen,
                      int try_alloc);
 
@@ -110,5 +119,11 @@ robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxl
  * size tracks resident data rather than the logical length. */
 sds bitroarMaterializeForDebug(const robj *o);
 sds bitroarSerializePortable(const robj *o);
+
+/* BITEXPORT: serialize the set bits of a native bitmap in the closed bit
+ * interval [start, end] in 'format'. Return C_ERR, leaving *out untouched,
+ * when ROARING32 cannot encode one of them because its offset is 2^32 or
+ * above. */
+int bitroarExport(const robj *o, uint64_t start, uint64_t end, bitroarFormat format, sds *out);
 
 #endif /* __BITROAR_H */

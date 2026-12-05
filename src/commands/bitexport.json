@@ -1,0 +1,89 @@
+{
+    "BITEXPORT": {
+        "summary": "Returns the set bits of a Roaring bitmap as a Roaring portable-format payload.",
+        "complexity": "O(N) where N is the size of the returned payload.",
+        "group": "bitmap",
+        "since": "8.14.0",
+        "arity": -2,
+        "function": "bitexportCommand",
+        "command_flags": [
+            "READONLY"
+        ],
+        "acl_categories": [
+            "BITMAP"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RO",
+                    "ACCESS"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "range",
+                "token": "RANGE",
+                "type": "block",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "start",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "end",
+                        "type": "integer"
+                    }
+                ]
+            },
+            {
+                "name": "format",
+                "token": "FORMAT",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "roaring64",
+                        "type": "pure-token",
+                        "token": "ROARING64"
+                    },
+                    {
+                        "name": "roaring32",
+                        "type": "pure-token",
+                        "token": "ROARING32"
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "oneOf": [
+                {
+                    "description": "The set bits as a portable-format payload, in ROARING64 layout unless FORMAT ROARING32 is given. With RANGE, only the bits whose offsets are in the closed interval [start, end] are included.",
+                    "type": "string"
+                },
+                {
+                    "description": "The key does not exist.",
+                    "type": "null"
+                }
+            ]
+        }
+    }
+}

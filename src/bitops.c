@@ -2222,6 +2222,161 @@ void bitrangeintarrayCommand(client *c) {
     setDeferredArrayLen(c, arraylen, reply.emitted);
 }
 
+/* Parse a FORMAT ROARING64|ROARING32 argument at c->argv[*j], advancing *j
+ * past its value. Returns C_ERR after replying on a syntax error. */
+static int bitroarParseFormat(client *c, int *j, bitroarFormat *format) {
+    if ((c->argc - 1) - *j < 1) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return C_ERR;
+    }
+    const char *name = c->argv[++*j]->ptr;
+    if (!strcasecmp(name, "roaring64")) {
+        *format = BITROAR_FORMAT_ROARING64;
+    } else if (!strcasecmp(name, "roaring32")) {
+        *format = BITROAR_FORMAT_ROARING32;
+    } else {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return C_ERR;
+    }
+    return C_OK;
+}
+
+/* BITIMPORT key payload [FORMAT ROARING64|ROARING32]
+ *
+ * ORs the bits of a RoaringFormatSpec portable payload into the key and
+ * replies OK. It never replaces the value and never touches the TTL, so
+ * repeated calls load a bitmap in chunks.
+ *
+ * Only native bitmaps are supported: a string key, string bitmap included,
+ * fails with WRONGTYPE. A missing key is created as a native bitmap from the
+ * payload (unless it is empty), independently of bitmap-default-roaring. The
+ * result is a pure function of the arguments and the current value, so the
+ * command replicates verbatim. The whole payload is validated before the
+ * keyspace is touched. */
+void bitimportCommand(client *c) {
+    bitroarFormat format = BITROAR_FORMAT_ROARING64;
+
+    for (int j = 3; j < c->argc; j++) {
+        if (!strcasecmp(c->argv[j]->ptr, "format")) {
+            if (bitroarParseFormat(c, &j, &format) != C_OK) return;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    robj *payload = getDecodedObject(c->argv[2]);
+    robj *src = bitroarCreateFromImport(payload->ptr, sdslen(payload->ptr), format);
+    decrRefCount(payload);
+    if (src == NULL) {
+        addReplyErrorFormat(c, "payload is not a valid %s portable bitmap",
+                            format == BITROAR_FORMAT_ROARING32 ? "ROARING32" : "ROARING64");
+        return;
+    }
+
+    /* Keep the offset limit SETBIT applies. The master and the AOF replay
+     * accepted writes, like they do for offsets parsed from arguments. */
+    if (!bitopMustObey(c) && bitroarLen(src) > (uint64_t)server.proto_max_bulk_len) {
+        decrRefCount(src);
+        addReplyError(c, "bit offset is out of range");
+        return;
+    }
+
+    dictEntryLink link = NULL;
+    kvobj *o = lookupKeyWriteWithLink(c->db, c->argv[1], &link);
+    if (checkType(c, o, OBJ_BITMAP)) {
+        decrRefCount(src);
+        return;
+    }
+
+    if (o == NULL) {
+        /* An empty payload has nothing to create. */
+        if (bitroarLen(src) == 0) {
+            decrRefCount(src);
+            addReply(c, shared.ok);
+            return;
+        }
+        bitroarPropagateCurrentCommand(c);
+        dbAddByLink(c->db, c->argv[1], &src, &link);
+        /* dbAddByLink() emitted NOTIFY_NEW: don't keep 'src' across it. */
+        keyModified(c, c->db, c->argv[1], NULL, 1);
+        notifyKeyspaceEvent(NOTIFY_BITMAP, "bitimport", c->argv[1], c->db->id);
+    } else {
+        uint64_t oldlen = bitroarLen(o);
+        size_t oldAllocSize = 0;
+        if (server.memory_tracking_enabled)
+            oldAllocSize = kvobjAllocSize(o);
+        int changed = bitroarMerge(o, src);
+        decrRefCount(src);
+
+        /* Nothing new: don't write, propagate or notify. */
+        if (!changed) {
+            addReply(c, shared.ok);
+            return;
+        }
+        bitroarPropagateCurrentCommand(c);
+        if (bitroarLen(o) != oldlen)
+            updateKeysizesHist(c->db, OBJ_BITMAP, oldlen, bitroarLen(o));
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldAllocSize, kvobjAllocSize(o));
+        keyModified(c, c->db, c->argv[1], o, 1);
+        notifyKeyspaceEvent(NOTIFY_BITMAP, "bitimport", c->argv[1], c->db->id);
+    }
+
+    server.dirty++;
+    addReply(c, shared.ok);
+}
+
+/* BITEXPORT key [RANGE start end] [FORMAT ROARING64|ROARING32]
+ *
+ * Returns the set bits of a native bitmap as a RoaringFormatSpec portable
+ * payload that BITIMPORT and Roaring libraries can read. RANGE limits the
+ * export to the closed interval of bit offsets [start, end], so a large bitmap
+ * can be exported in chunks. ROARING32 fails if an exported offset is 2^32 or
+ * above. A missing key returns null; a string key, string
+ * bitmap included, fails with WRONGTYPE. */
+void bitexportCommand(client *c) {
+    bitroarFormat format = BITROAR_FORMAT_ROARING64;
+    uint64_t start = 0, end = UINT64_MAX;
+
+    for (int j = 2; j < c->argc; j++) {
+        int moreargs = (c->argc - 1) - j;
+        if (!strcasecmp(c->argv[j]->ptr, "range") && moreargs >= 2) {
+            long long s, e;
+            if (getLongLongFromObjectOrReply(c, c->argv[j+1], &s, NULL) != C_OK ||
+                getLongLongFromObjectOrReply(c, c->argv[j+2], &e, NULL) != C_OK)
+                return;
+            if (s < 0 || e < 0) {
+                addReplyError(c, "RANGE start and end must be non-negative bit offsets");
+                return;
+            }
+            start = (uint64_t)s;
+            end = (uint64_t)e;
+            j += 2;
+        } else if (!strcasecmp(c->argv[j]->ptr, "format")) {
+            if (bitroarParseFormat(c, &j, &format) != C_OK) return;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    kvobj *o = lookupKeyRead(c->db, c->argv[1]);
+    if (checkType(c, o, OBJ_BITMAP)) return;
+    if (o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    sds out;
+    if (bitroarExport(o, start, end, format, &out) != C_OK) {
+        addReplyError(c, "ROARING32 cannot encode bit offsets of 2^32 or above, "
+                         "use ROARING64 or a RANGE below 2^32");
+        return;
+    }
+    addReplyBulkSds(c, out);
+}
+
 /* Normalize the raw START/END arguments against a value of 'strlen' bytes,
  * clamping 'start'/'end' to byte coordinates, and derive the half-open bit
  * interval used by Roaring bitmap range operations ('bit_start'/'bit_end')

@@ -1,0 +1,70 @@
+{
+    "BITIMPORT": {
+        "summary": "Merges a Roaring portable-format payload into a Roaring bitmap. Creates the key if it doesn't exist.",
+        "complexity": "O(N) where N is the size of the payload.",
+        "group": "bitmap",
+        "since": "8.14.0",
+        "arity": -3,
+        "function": "bitimportCommand",
+        "command_flags": [
+            "WRITE",
+            "DENYOOM"
+        ],
+        "acl_categories": [
+            "BITMAP"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "INSERT"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "payload",
+                "type": "string"
+            },
+            {
+                "name": "format",
+                "token": "FORMAT",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "roaring64",
+                        "type": "pure-token",
+                        "token": "ROARING64"
+                    },
+                    {
+                        "name": "roaring32",
+                        "type": "pure-token",
+                        "token": "ROARING32"
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "description": "The payload was merged. The value never shrinks and its TTL is kept. An empty payload does not create a missing key.",
+            "const": "OK"
+        }
+    }
+}
