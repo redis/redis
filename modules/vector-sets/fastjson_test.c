@@ -399,7 +399,7 @@ void run_recursion_depth_tests(void) {
         exprtoken *token = safe_extract_field(json, pos, field, strlen(field));
 
         int expect_reject = depth >= MAX_RECURSION_DEPTH_LIMIT;
-        if ((token == NULL) == expect_reject) {
+        if (!boundary_violation && (token == NULL) == expect_reject) {
             printf("PASS: Depth %d correctly %s\n", depth,
                    expect_reject ? "rejected" : "accepted");
             recursion_tests_passed++;
