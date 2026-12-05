@@ -146,6 +146,9 @@
  *   1b 00 00 00 02 00 00 00  5c 3e  04 05 03 81  "name" "alice" "age" 1e
  *   header                   tags   lens         data
  *
+ * A small hash whose entries are all integers or strings of up to 63 bytes,
+ * the common case, takes a faster walk that falls back to the general one
+ * for anything else.
  * The hpack is written into the listpack's own allocation, which it rarely
  * outgrows. A listpack that can't be an hpack (a repeated
  * field, an entry over HP_MAX_LEN bytes, too many pairs, corruption) is left
@@ -810,28 +813,251 @@ done:
 /* Written on the stack up to this size, then copied where it goes. */
 #define HP_CONV_STACK 4096
 
+/* The fast writer takes the common small hash: up to HP_FAST_PAIRS pairs
+ * whose entries are all integers or strings of up to 63 bytes, the
+ * listpack's shortest string encoding. Anything else, a repeated field
+ * and corruption included, makes it return 0 and is left to the general
+ * writer, which decides. It writes into the HP_CONV_STACK buffer, which such
+ * entries can't overflow, corrupt or not, so the walk checks only that each
+ * entry ends before the terminator. It doesn't read the backlens, which the
+ * hpack doesn't keep. A RESTORE of an older payload runs it on every call:
+ * on a hash of 3 short pairs it takes half the instructions of the general
+ * writer. */
+#define HP_FAST_PAIRS 16
+#define HP_FAST_SLACK 16 /* A copy may write this many bytes past an entry. */
+static_assert(HP_HDR_SIZE + 3 * HP_FAST_PAIRS + 2 * HP_FAST_PAIRS * 63 + HP_FAST_SLACK <=
+              HP_CONV_STACK, "the fast writer can't write past the stack buffer");
+
+/* hpTagFor() with XXH3's short path inline: XXH3_64bits_withSeed() returns
+ * the same hash for up to 16 bytes, through a call and a dispatch on the
+ * length. */
+static inline unsigned char hpFastTag(const unsigned char *s, size_t len) {
+    if (likely(len <= 16))
+        return (unsigned char)(XXH3_len_0to16_64b(s, len, XXH3_kSecret, HP_TAG_SEED) >> 56);
+    return hpTagFor(s, len);
+}
+
+/* The decimal form of 'v', -9999 to 9999, at 'buf', as ll2string() writes
+ * it. Returns its length. */
+static inline unsigned int hpSmallIntString(int v, unsigned char *buf) {
+    unsigned char *p = buf;
+    unsigned int u = (unsigned int)v;
+    if (v < 0) {
+        *p++ = '-';
+        u = (unsigned int)-v;
+    }
+    if (u >= 1000) {
+        *p++ = '0' + u / 1000;
+        u %= 1000;
+        goto hundreds;
+    }
+    if (u >= 100) {
+hundreds:
+        *p++ = '0' + u / 100;
+        u %= 100;
+        goto tens;
+    }
+    if (u >= 10) {
+tens:
+        *p++ = '0' + u / 10;
+        u %= 10;
+    }
+    *p++ = '0' + u;
+    return (unsigned int)(p - buf);
+}
+
+/* Read the integer entry at *pp, before the terminator at 'last', and move
+ * *pp past it. Returns 0 for any other entry, the terminator included. */
+static inline int hpFastInt(const unsigned char **pp, const unsigned char *last, int64_t *v) {
+    const unsigned char *q = *pp;
+    const unsigned int b = q[0];
+    if (b < 0x80) { /* 7-bit unsigned integer, and its backlen. */
+        if (q + 2 > last) return 0;
+        *v = b;
+        *pp = q + 2;
+        return 1;
+    }
+    if ((b & 0xE0) == 0xC0) { /* 13-bit signed integer, and its backlen. */
+        if (q + 3 > last) return 0;
+        const int x = (int)(((b & 0x1F) << 8) | q[1]);
+        *v = x >= (1 << 12) ? x - (1 << 13) : x;
+        *pp = q + 3;
+        return 1;
+    }
+    /* 0xF1 to 0xF4: a 16, 24, 32 or 64-bit signed little-endian integer,
+     * and its backlen. */
+    static const unsigned char width[4] = {2, 3, 4, 8};
+    if (b < 0xF1 || b > 0xF4) return 0;
+    const unsigned int w = width[b - 0xF1];
+    if (q + w + 2 > last) return 0;
+    *v = hpLoadInt(q + 1, w);
+    *pp = q + w + 2;
+    return 1;
+}
+
+/* Write integer 'v' at 'd' in its smallest width. Returns its lens[] byte. */
+static inline unsigned char hpFastWriteInt(unsigned char *d, int64_t v) {
+    const unsigned int w = hpIntWidth(v);
+    hpStoreInt(d, v, w);
+    return HP_LEN_INT | w;
+}
+
+/* Write the listpack string (s, len), at most 63 bytes, at 'd' the way an
+ * hpack stores it, and return its lens[] byte. It is an integer if it is the
+ * canonical form of an int64, which a listpack written by Redis never holds
+ * as a string but a payload can, so only a string that starts with '-' or a
+ * digit is parsed. The one compare also takes '.' and '/', which aren't
+ * numbers, and reads the backlen (1) of an empty string, which it rejects.
+ * A string with 8 or 16 bytes after its start, before the end of the
+ * listpack 'end', is copied with one move of that size: the extra bytes go
+ * where the next entries go, or into HP_FAST_SLACK. */
+static inline unsigned char hpFastWriteString(unsigned char *d, const unsigned char *s,
+                                              unsigned int len, const unsigned char *end)
+{
+    long long v;
+    if (unlikely((unsigned char)(s[0] - '-') <= '9' - '-') && hpIsInt(s, len, &v))
+        return hpFastWriteInt(d, v);
+    if (len <= 8 && s + 8 <= end) {
+        uint64_t x;
+        memcpy(&x, s, 8);
+        memcpy(d, &x, 8);
+    } else if (len <= 16 && s + 16 <= end) {
+        unsigned char x[16];
+        memcpy(x, s, 16);
+        memcpy(d, x, 16);
+    } else {
+        memcpy(d, s, len);
+    }
+    return (unsigned char)len;
+}
+
+/* Whether field i, just written at 'd' with lens[] byte 'lf' and tag 'tag',
+ * repeats one of the fields before it. The stored forms are canonical, so a
+ * repeat has the same tag, length byte and bytes. Called only when a field's
+ * tag was seen before. */
+static __attribute__((noinline)) int
+hpFastRepeat(const unsigned char *tags, const unsigned char *lens, const unsigned char *data,
+             unsigned int i, unsigned char tag, unsigned char lf, const unsigned char *d)
+{
+    for (unsigned int j = 0; j < i; j++) {
+        if (tags[j] == tag && lens[2 * j] == lf &&
+            memcmp(data + hpSumLens(lens, 0, 2 * (size_t)j), d, lf & HP_LEN_MASK) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static inline size_t hpLpBytes(const unsigned char *lp) {
+    return (size_t)lp[0] | ((size_t)lp[1] << 8) | ((size_t)lp[2] << 16) | ((size_t)lp[3] << 24);
+}
+
+/* The fast writer (see above), into the HP_CONV_STACK buffer 'hp'. Returns
+ * the hpack's size, or 0 if the general writer must decide. Out of line on
+ * purpose: inlined into hpFromListpackTake(), 'hp' is its stack buffer, and
+ * with _FORTIFY_SOURCE=3, the default of Ubuntu's GCC, the compiler then
+ * keeps the bytes left in the buffer up to date at every step of the walk,
+ * for the checked copies: 10% more instructions on 3 pairs, 90% on 50. */
+static __attribute__((noinline)) size_t
+hpWriteFromListpackFast(const unsigned char *lp, unsigned int n, unsigned char *hp) {
+    const unsigned char *end = lp + hpLpBytes(lp), *last = end - 1;
+    const unsigned char *p = lp + 6; /* After the listpack header. */
+    unsigned char *tags = hp + HP_HDR_SIZE, *lens = tags + n, *data = lens + 2 * (size_t)n;
+    unsigned char *d = data;
+    uint64_t seen[4] = {0, 0, 0, 0}; /* The tags so far, a bit each. */
+
+    for (unsigned int i = 0; i < n; i++) {
+        unsigned char tag, lf, lv;
+        int64_t v;
+
+        /* The field, and the tag of its string form. A listpack string is
+         * that form even when it is stored as an integer. */
+        unsigned int b = p[0];
+        if ((b & 0xC0) == 0x80) { /* String of up to 63 bytes. */
+            const unsigned int l = b & 0x3F;
+            const unsigned char *s = p + 1;
+            p = s + l + 1; /* After its backlen. */
+            if (p > last) return 0;
+            tag = hpFastTag(s, l);
+            lf = hpFastWriteString(d, s, l, end);
+        } else {
+            if (!hpFastInt(&p, last, &v)) return 0;
+            unsigned char buf[HP_ENTRY_BUF];
+            const size_t len = v >= -9999 && v <= 9999 ? hpSmallIntString((int)v, buf)
+                                                       : (size_t)ll2string((char *)buf, sizeof(buf), v);
+            tag = hpTagFor(buf, len);
+            lf = hpFastWriteInt(d, v);
+        }
+        const uint64_t bit = (uint64_t)1 << (tag & 63);
+        if (unlikely(seen[tag >> 6] & bit) && hpFastRepeat(tags, lens, data, i, tag, lf, d))
+            return 0;
+        seen[tag >> 6] |= bit;
+        tags[i] = tag;
+        lens[2 * i] = lf;
+        d += lf & HP_LEN_MASK;
+
+        /* The value. */
+        b = p[0];
+        if ((b & 0xC0) == 0x80) {
+            const unsigned int l = b & 0x3F;
+            const unsigned char *s = p + 1;
+            p = s + l + 1;
+            if (p > last) return 0;
+            lv = hpFastWriteString(d, s, l, end);
+        } else {
+            if (!hpFastInt(&p, last, &v)) return 0;
+            lv = hpFastWriteInt(d, v);
+        }
+        lens[2 * i + 1] = lv;
+        d += lv & HP_LEN_MASK;
+    }
+    if (*p != 0xFF) return 0; /* More entries than the header count. */
+    const size_t nbytes = (size_t)(d - hp);
+    hpSetBytes(hp, (uint32_t)nbytes);
+    hpSetCount(hp, n);
+    hp[6] = hp[7] = 0;
+    return nbytes;
+}
+
 unsigned char *hpFromListpackTake(unsigned char *lp) {
     unsigned char stackbuf[HP_CONV_STACK];
     unsigned int n;
     const size_t bound = hpListpackConvBound(lp, &n);
     if (bound == 0) return NULL;
-    unsigned char *buf = bound <= sizeof(stackbuf) ? stackbuf : zmalloc(bound);
-    const size_t nbytes = hpWriteFromListpack(lp, n, buf, bound);
+    unsigned char *buf = stackbuf;
+    size_t nbytes = n <= HP_FAST_PAIRS ? hpWriteFromListpackFast(lp, n, buf) : 0;
     if (nbytes == 0) {
-        if (buf != stackbuf) zfree(buf);
-        return NULL;
+        if (bound > sizeof(stackbuf)) buf = zmalloc(bound);
+        nbytes = hpWriteFromListpack(lp, n, buf, bound);
+        if (nbytes == 0) {
+            if (buf != stackbuf) zfree(buf);
+            return NULL;
+        }
     }
     /* Into the listpack's own allocation, which an hpack rarely outgrows.
      * It shrinks only when it would leave a size class: classes are at
      * least 16 bytes apart up to 128 bytes and wider above, so less than 16
      * bytes left over never frees anything, and a realloc call costs as much
-     * as the rest of a small conversion. */
-    const size_t lpbytes = lpBytes(lp);
+     * as the rest of a small conversion. A listpack is allocated at its size
+     * (the RDB loader allocates exactly the bytes it reads), so an hpack that
+     * rounds up to the same multiple of 16 is in its size class, and the
+     * allocator isn't asked. */
+    const size_t lpbytes = hpLpBytes(lp);
     if (nbytes > lpbytes) lp = zrealloc(lp, nbytes);
     memcpy(lp, buf, nbytes);
-    if (nbytes < lpbytes && zmalloc_usable_size(lp) - nbytes >= 16) lp = zrealloc(lp, nbytes);
+    if (nbytes < lpbytes && (nbytes + 15) / 16 != (lpbytes + 15) / 16 &&
+        zmalloc_usable_size(lp) - nbytes >= 16)
+        lp = zrealloc(lp, nbytes);
     if (buf != stackbuf) zfree(buf);
     return lp;
+}
+
+unsigned char *hpFromListpackLoad(unsigned char *lp, size_t size, size_t max_pairs) {
+    /* lpValidateIntegrity() without deep: the header can be read, its size
+     * is the allocation's, and the last byte is the terminator. */
+    if (size < 7 || hpLpBytes(lp) != size || lp[size - 1] != 0xFF) return NULL;
+    const unsigned int count = (unsigned int)lp[4] | ((unsigned int)lp[5] << 8);
+    if (count == 0 || count == UINT16_MAX || count / 2 > max_pairs) return NULL;
+    return hpFromListpackTake(lp);
 }
 
 /* hpWriteListpack() writes the listpack hpToListpack() returns into 'buf',

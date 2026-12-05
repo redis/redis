@@ -214,6 +214,13 @@ unsigned char *hpBuildFinish(hpBuilder *b);
  * are too many, and when an entry or the header count is corrupt. */
 unsigned char *hpFromListpackTake(unsigned char *lp);
 
+/* hpFromListpackTake() of a hash listpack of 'size' bytes read from an RDB
+ * file or a RESTORE payload without deep sanitization: it first checks the
+ * header as lpValidateIntegrity() does then. Returns NULL, leaving the
+ * listpack alone, if that check fails, if the listpack is empty or holds
+ * more than 'max_pairs' pairs, and when hpFromListpackTake() does. */
+unsigned char *hpFromListpackLoad(unsigned char *lp, size_t size, size_t max_pairs);
+
 /* Conversion to a listpack: the pairs keep their order and bytes. */
 unsigned char *hpToListpack(const unsigned char *hp);
 

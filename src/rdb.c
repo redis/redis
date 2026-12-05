@@ -4089,6 +4089,24 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             case RDB_TYPE_HASH_LISTPACK:
             case RDB_TYPE_HASH_LISTPACK_EX_PRE_GA:
             case RDB_TYPE_HASH_LISTPACK_EX:
+                /* A plain hash, when small hashes are hpacks (the RESTORE of
+                 * a payload of an older version, the load of its RDB): the
+                 * conversion checks every entry, so without deep sanitization
+                 * it is done first, and the listpack is checked as below only
+                 * if it stays one. */
+                if (rdbtype == RDB_TYPE_HASH_LISTPACK && !deep_integrity_validation &&
+                    rdb_load_tmpl_ctx == NULL && hashSmallEncoding() == OBJ_ENCODING_HPACK)
+                {
+                    unsigned char *hp = hpFromListpackLoad(encoded, encoded_len,
+                                                           server.hash_max_listpack_entries);
+                    if (hp) {
+                        o->type = OBJ_HASH;
+                        o->encoding = OBJ_ENCODING_HPACK;
+                        o->ptr = hp;
+                        break;
+                    }
+                }
+
                 /* listpack-encoded hash with TTL requires its own struct
                  * pointed to by o->ptr */
                 o->type = OBJ_HASH;
