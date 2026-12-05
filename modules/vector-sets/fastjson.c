@@ -38,16 +38,12 @@
 #include <ctype.h>
 #include <string.h>
 
-typedef unsigned short recursion_depth_t;
-
-// Don't see much point in making the depth configurable by the caller
-// Making it hardcoded to simplify the callers usage
-// Used to avoid getting into a stack overflow in case of malicious json input
+/* Max array nesting depth, to avoid stack overflows with malicious JSON. */
 #define MAX_RECURSION_DEPTH_LIMIT 1000
 
 // Forward declarations.
 static int jsonSkipValue(const char **p, const char *end);
-static exprtoken *jsonParseValueToken(const char **p, const char *end, recursion_depth_t current);
+static exprtoken *jsonParseValueToken(const char **p, const char *end, int depth);
 
 /* Similar to ctype.h isdigit() but covers the whole JSON number charset,
  * including exp form. */
@@ -275,7 +271,7 @@ static exprtoken *jsonParseLiteralToken(const char **p, const char *end, const c
     return t;
 }
 
-static exprtoken *jsonParseArrayToken(const char **p, const char *end, recursion_depth_t current) {
+static exprtoken *jsonParseArrayToken(const char **p, const char *end, int depth) {
     if (*p >= end || **p != '[') return NULL;
     (*p)++; // Skip '['.
     jsonSkipWhiteSpaces(p,end);
@@ -291,7 +287,7 @@ static exprtoken *jsonParseArrayToken(const char **p, const char *end, recursion
 
     // Parse array elements.
     while (1) {
-        exprtoken *ele = jsonParseValueToken(p,end, current + 1);
+        exprtoken *ele = jsonParseValueToken(p,end,depth+1);
         if (!ele) {
             exprTokenRelease(t); // Clean up partially built array token.
             return NULL;
@@ -338,17 +334,14 @@ static exprtoken *jsonParseArrayToken(const char **p, const char *end, recursion
 }
 
 /* Turn a JSON value into an expr token. */
-static exprtoken *jsonParseValueToken(const char **p, const char *end, recursion_depth_t current) {
-    if (current >= MAX_RECURSION_DEPTH_LIMIT) {
-        // protect from stack overflow
-        return NULL;
-    }
+static exprtoken *jsonParseValueToken(const char **p, const char *end, int depth) {
+    if (depth >= MAX_RECURSION_DEPTH_LIMIT) return NULL;
     jsonSkipWhiteSpaces(p,end);
     if (*p >= end) return NULL;
 
     switch (**p) {
     case '"': return jsonParseStringToken(p,end);
-    case '[':  return jsonParseArrayToken(p,end,current);
+    case '[':  return jsonParseArrayToken(p,end,depth);
     case '{':  return NULL; // No nested elements support for now.
     case 't':  return jsonParseLiteralToken(p,end,"true",EXPR_TOKEN_NUM,1);
     case 'f':  return jsonParseLiteralToken(p,end,"false",EXPR_TOKEN_NUM,0);
@@ -449,5 +442,5 @@ exprtoken *jsonExtractField(const char *json, size_t json_len,
 
     /* Key found, valptr points to the start of the value.
      * Convert it into an expression token object. */
-    return jsonParseValueToken(&valptr,end, 0);
+    return jsonParseValueToken(&valptr,end,0);
 }
