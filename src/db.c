@@ -3188,8 +3188,16 @@ keyStatus expireIfNeeded(redisDb *db, robj *key, kvobj *kv, int flags) {
 
     /* If 'expire' action is paused, for whatever reason, then don't expire any key.
      * Typically, at the end of the pause we will properly expire the key OR we
-     * will have failed over and the new primary will send us the expire. */
-    if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) return KEY_EXPIRED;
+     * will have failed over and the new primary will send us the expire.
+     *
+     * Exception: a write lookup (EXPIRE_FORCE_DELETE_EXPIRED) must still delete
+     * the expired key even while paused. The caller treats the key as missing
+     * and inserts a new value for it, so the stale entry has to go: leaving it
+     * in place creates a duplicate keyspace entry (#16279). Writes are held
+     * back while a pause is active unless they run inside MULTI/EXEC, where
+     * client_pause_in_transaction keeps the propagated DEL legal. */
+    if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE) &&
+        !(flags & EXPIRE_FORCE_DELETE_EXPIRED)) return KEY_EXPIRED;
 
     /* Perform deletion */
     if (key) {

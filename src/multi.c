@@ -221,6 +221,16 @@ void execCommand(client *c) {
                 "transaction was accumulated and the EXEC call. "
                 "This command is no longer allowed for the "
                 "following reason: %s", reason);
+        } else if (server.masterhost && server.repl_slave_ro &&
+                   !mustObeyClient(c) && (getCommandFlags(c) & CMD_WRITE))
+        {
+            /* The replica read-only state may have changed after the commands
+             * were queued (e.g. CONFIG SET replica-read-only inside this
+             * transaction), so write commands are rejected at execution time
+             * too, mirroring the queue-time check in processCommand. Without
+             * this, a write queued while the replica was writable would run
+             * after it became read-only (#16279). */
+            addReplyErrorObject(c, shared.roslaveerr);
         } else {
             c->mstate.executing_cmd = j;
             if (c->id == CLIENT_ID_AOF)
