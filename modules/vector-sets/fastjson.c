@@ -38,9 +38,12 @@
 #include <ctype.h>
 #include <string.h>
 
+/* Max array nesting depth, to avoid stack overflows with malicious JSON. */
+#define MAX_RECURSION_DEPTH_LIMIT 1000
+
 // Forward declarations.
 static int jsonSkipValue(const char **p, const char *end);
-static exprtoken *jsonParseValueToken(const char **p, const char *end);
+static exprtoken *jsonParseValueToken(const char **p, const char *end, int depth);
 
 /* Similar to ctype.h isdigit() but covers the whole JSON number charset,
  * including exp form. */
@@ -268,7 +271,7 @@ static exprtoken *jsonParseLiteralToken(const char **p, const char *end, const c
     return t;
 }
 
-static exprtoken *jsonParseArrayToken(const char **p, const char *end) {
+static exprtoken *jsonParseArrayToken(const char **p, const char *end, int depth) {
     if (*p >= end || **p != '[') return NULL;
     (*p)++; // Skip '['.
     jsonSkipWhiteSpaces(p,end);
@@ -284,7 +287,7 @@ static exprtoken *jsonParseArrayToken(const char **p, const char *end) {
 
     // Parse array elements.
     while (1) {
-        exprtoken *ele = jsonParseValueToken(p,end);
+        exprtoken *ele = jsonParseValueToken(p,end,depth+1);
         if (!ele) {
             exprTokenRelease(t); // Clean up partially built array token.
             return NULL;
@@ -331,13 +334,14 @@ static exprtoken *jsonParseArrayToken(const char **p, const char *end) {
 }
 
 /* Turn a JSON value into an expr token. */
-static exprtoken *jsonParseValueToken(const char **p, const char *end) {
+static exprtoken *jsonParseValueToken(const char **p, const char *end, int depth) {
+    if (depth >= MAX_RECURSION_DEPTH_LIMIT) return NULL;
     jsonSkipWhiteSpaces(p,end);
     if (*p >= end) return NULL;
 
     switch (**p) {
     case '"': return jsonParseStringToken(p,end);
-    case '[':  return jsonParseArrayToken(p,end);
+    case '[':  return jsonParseArrayToken(p,end,depth);
     case '{':  return NULL; // No nested elements support for now.
     case 't':  return jsonParseLiteralToken(p,end,"true",EXPR_TOKEN_NUM,1);
     case 'f':  return jsonParseLiteralToken(p,end,"false",EXPR_TOKEN_NUM,0);
@@ -438,5 +442,5 @@ exprtoken *jsonExtractField(const char *json, size_t json_len,
 
     /* Key found, valptr points to the start of the value.
      * Convert it into an expression token object. */
-    return jsonParseValueToken(&valptr,end);
+    return jsonParseValueToken(&valptr,end,0);
 }

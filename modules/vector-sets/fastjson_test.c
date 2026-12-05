@@ -25,6 +25,7 @@
 #define NUM_TEST_ITERATIONS 100000
 #define NUM_CORRUPTION_TESTS 10000
 #define NUM_BOUNDARY_TESTS 10000
+#define NUM_RECURSION_DEPTH_TESTS 7
 
 /* Test state tracking */
 static char *safe_page = NULL;       /* Start of readable/writable page */
@@ -35,6 +36,7 @@ static int tests_passed = 0;
 static int tests_failed = 0;
 static int corruptions_passed = 0;
 static int boundary_tests_passed = 0;
+static int recursion_tests_passed = 0;
 
 /* Test metadata for tracking */
 typedef struct {
@@ -53,6 +55,7 @@ void cleanup_test_memory(void);
 void run_normal_tests(void);
 void run_corruption_tests(void);
 void run_boundary_tests(void);
+void run_recursion_depth_tests(void);
 void print_test_summary(void);
 
 /* Signal handler for segmentation violations */
@@ -368,12 +371,55 @@ void run_boundary_tests(void) {
     }
 }
 
+/* Run tests for recursion depth protection */
+void run_recursion_depth_tests(void) {
+    printf("Running recursion depth protection tests...\n");
+
+    const int test_depths[] = {100, 500, 999, 1000, 1001, 1500, 2000};
+    const int num_depth_tests = sizeof(test_depths) / sizeof(test_depths[0]);
+
+    for (int t = 0; t < num_depth_tests; t++) {
+        int depth = test_depths[t];
+
+        /* Build {"testfield": [[[...42...]]]} nested 'depth' levels. */
+        size_t json_size = depth * 2 + 100;
+        char *json = malloc(json_size);
+        if (!json) {
+            perror("malloc");
+            exit(EXIT_FAILURE);
+        }
+
+        size_t pos = snprintf(json, json_size, "{\"testfield\": ");
+        for (int i = 0; i < depth; i++) json[pos++] = '[';
+        pos += snprintf(json + pos, json_size - pos, "42");
+        for (int i = 0; i < depth; i++) json[pos++] = ']';
+        pos += snprintf(json + pos, json_size - pos, "}");
+
+        const char *field = "testfield";
+        exprtoken *token = safe_extract_field(json, pos, field, strlen(field));
+
+        int expect_reject = depth >= MAX_RECURSION_DEPTH_LIMIT;
+        if (!boundary_violation && (token == NULL) == expect_reject) {
+            printf("PASS: Depth %d correctly %s\n", depth,
+                   expect_reject ? "rejected" : "accepted");
+            recursion_tests_passed++;
+        } else {
+            printf("FAIL: Depth %d was wrongly %s\n", depth,
+                   expect_reject ? "accepted" : "rejected");
+            tests_failed++;
+        }
+        if (token) exprTokenRelease(token);
+        free(json);
+    }
+}
+
 /* Print summary of test results */
 void print_test_summary(void) {
     printf("\n===== FASTJSON PARSER TEST SUMMARY =====\n");
     printf("Normal tests passed: %d/%d\n", tests_passed, NUM_TEST_ITERATIONS * 2);
     printf("Corruption tests passed: %d/%d\n", corruptions_passed, NUM_CORRUPTION_TESTS);
     printf("Boundary tests passed: %d/%d\n", boundary_tests_passed, NUM_BOUNDARY_TESTS);
+    printf("Recursion depth tests passed: %d/%d\n", recursion_tests_passed, NUM_RECURSION_DEPTH_TESTS);
     printf("Failed tests: %d\n", tests_failed);
 
     if (tests_failed == 0) {
@@ -383,8 +429,8 @@ void print_test_summary(void) {
     }
 }
 
-/* Entry point for fastjson parser test */
-void run_fastjson_test(void) {
+/* Entry point for fastjson parser test. Returns the number of failed tests. */
+int run_fastjson_test(void) {
     printf("Starting fastjson parser stress test...\n");
 
     /* Seed the random number generator */
@@ -397,10 +443,12 @@ void run_fastjson_test(void) {
     run_normal_tests();
     run_corruption_tests();
     run_boundary_tests();
+    run_recursion_depth_tests();
 
     /* Print summary */
     print_test_summary();
 
     /* Cleanup */
     cleanup_test_memory();
+    return tests_failed;
 }
