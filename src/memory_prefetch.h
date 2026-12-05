@@ -26,6 +26,7 @@ int determinePrefetchCount(int len);
 int addCommandToBatch(struct client *c);
 void resetCommandsBatch(void);
 void prefetchCommands(void);
+void prefetchCommandsParsedLocally(void);
 
 /* Intra-command prefetch: prefetch dict lookup data for an array of keys.
  * Reuses the same state machine as the cross-command path. The dict's

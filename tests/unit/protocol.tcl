@@ -57,6 +57,48 @@ start_server {tags {"protocol network"}} {
 
     # A length line of 1..18 digits without a leading zero is read by a fast
     # path, any other one by the generic code: the two must report the same.
+    test "Length lines outside the fast path are rejected as before" {
+        foreach {input err} [list \
+            "*-0\r\n"                                 "*invalid multibulk length*" \
+            "*\r\n"                                   "*invalid multibulk length*" \
+            "*+1\r\n"                                 "*invalid multibulk length*" \
+            "*01\r\n"                                 "*invalid multibulk length*" \
+            "*1x\r\n"                                 "*invalid multibulk length*" \
+            "*100000000000000000\r\n"                 "*invalid multibulk length*" \
+            "*1000000000000000000\r\n"                "*invalid multibulk length*" \
+            "*1\r\n\$-0\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$\r\n"                            "*invalid bulk length*" \
+            "*1\r\n\$+4\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$04\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$4x\r\n"                          "*invalid bulk length*" \
+            "*1\r\n\$100000000000000000\r\n"          "*invalid bulk length*" \
+            "*1\r\n\$1000000000000000000\r\n"         "*invalid bulk length*" \
+        ] {
+            reconnect
+            r write $input
+            r flush
+            assert_error $err {r read}
+        }
+    }
+
+    test "Empty multibulk and length lines split before their LF" {
+        reconnect
+        r write "*0\r\n"
+        r flush
+        assert_equal PONG [r ping]
+        # The fast path needs the byte after the CR: without it the line waits
+        # for the next read.
+        foreach {first rest} [list "*1\r" "\n\$4\r\nPING\r\n" \
+                                   "*1\r\n\$4\r" "\nPING\r\n"] {
+            r write $first
+            r flush
+            after 100
+            r write $rest
+            r flush
+            assert_equal PONG [r read]
+        }
+    }
+
     # The parser keeps a partially parsed command around between reads. A
     # protocol error detected on a later read used to be recorded on that
     # carried over command but never reported, leaving the client hanging
@@ -445,6 +487,32 @@ start_server {tags {"protocol network"}} {
             foreach _ $expected {lappend got [r read]}
             assert_equal $expected $got
         }
+    }
+
+    test "Command split inside its multibulk and bulk length lines" {
+        set id [r client id]
+        set other [redis_client]
+        r write "*"
+        r flush
+        # The server has read the "*" alone and waits for the rest of the line.
+        wait_for_condition 50 10 {
+            [string match "*qbuf=1 *argv-mem=0 *" [$other client list id $id]]
+        } else {
+            fail "the start of the command was not read alone: [$other client list id $id]"
+        }
+        r write "3\r\n\$3\r\nSET\r\n\$3\r\nkey\r\n\$"
+        r flush
+        # SET and key are parsed, and the "$" of the value waits for its length.
+        wait_for_condition 50 10 {
+            [string match "*qbuf=1 *argv-mem=6 *" [$other client list id $id]]
+        } else {
+            fail "the command was not parsed up to the \"\$\": [$other client list id $id]"
+        }
+        r write "5\r\nvalue\r\n"
+        r flush
+        assert_equal OK [r read]
+        assert_equal value [r get key]
+        $other close
     }
 
     test "An incomplete command does not hold the recycled arguments of a pooled command" {

@@ -253,15 +253,8 @@ int determinePrefetchCount(int len) {
     return len < (int)batch->max_prefetch_size ? len : config_size;
 }
 
-/* Prefetch command-related data:
- * 1. Prefetch the command arguments allocated by the I/O thread to bring them
- *    closer to the L1 cache.
- * 2. Prefetch the io_deferred_objects for all clients.
- * 3. Prefetch the keys and values for all commands in the current batch from
- *    the main dictionaries. */
-void prefetchCommands(void) {
-    if (!batch || server.loading) return;
-
+/* Prefetch the arguments of all commands in the current batch. */
+static void prefetchCommandsArgv(void) {
     /* Prefetch argv's for all pending commands */
     for (size_t i = 0; i < batch->pcmd_count; i++) {
         pendingCommand *pcmd = batch->pending_cmds[i];
@@ -282,7 +275,11 @@ void prefetchCommands(void) {
             }
         }
     }
+}
 
+/* Prefetch the io_deferred_objects of all clients in the current batch, and the
+ * keys and values of all its commands from the main dictionaries. */
+static void prefetchCommandsData(void) {
     /* Prefetch io_deferred_objects for all clients */
     for (size_t i = 0; i < batch->client_count; i++) {
         client *c = batch->clients[i];
@@ -305,6 +302,25 @@ void prefetchCommands(void) {
         dictPrefetcherReset(&batch->prefetcher, batch->keys_dicts, batch->keys, batch->key_count);
         dictPrefetcherRun(&batch->prefetcher);
     }
+}
+
+/* Prefetch command-related data:
+ * 1. Prefetch the command arguments allocated by the I/O thread to bring them
+ *    closer to the L1 cache.
+ * 2. Prefetch the io_deferred_objects for all clients.
+ * 3. Prefetch the keys and values for all commands in the current batch from
+ *    the main dictionaries. */
+void prefetchCommands(void) {
+    if (!batch || server.loading) return;
+    prefetchCommandsArgv();
+    prefetchCommandsData();
+}
+
+/* Like prefetchCommands(), for commands the calling thread has just parsed
+ * itself: their arguments are in its cache already, so step 1 is skipped. */
+void prefetchCommandsParsedLocally(void) {
+    if (!batch || server.loading) return;
+    prefetchCommandsData();
 }
 
 /* Adds the client's command to the current batch.
