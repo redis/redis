@@ -32,6 +32,16 @@ ifeq ($(OPTIMIZATION),-O3)
 	else
 		ENABLE_LTO=-flto=auto -ffat-lto-objects
 	endif
+	# clang's plain -flto and ASan do not mix: the ASan module constructor lands
+	# in an LTO section the linker discards ("asan.module_ctor ... defined in
+	# discarded section"). Clear it whenever a sanitizer is requested, whether it
+	# comes from SANITIZER= or from a -fsanitize flag the caller already passed.
+	# gcc's -flto=auto -ffat-lto-objects links fine, so it is left alone.
+	ifeq ($(ENABLE_LTO),-flto)
+	ifneq (,$(SANITIZER)$(findstring -fsanitize,$(CFLAGS) $(LDFLAGS)))
+		ENABLE_LTO=
+	endif
+	endif
 	OPTIMIZATION+=$(ENABLE_LTO)
 endif
 ifneq ($(OPTIMIZATION),-O0)
@@ -137,6 +147,16 @@ endif
 endif
 endif
 endif
+endif
+
+# LTO and sanitizers do not mix. With clang, the ASan module constructor is
+# emitted into an LTO section that the linker discards, so the link fails with
+# "asan.module_ctor ... defined in discarded section". Keep LTO out of
+# sanitizer builds, whether the sanitizer comes from SANITIZER or from a
+# -fsanitize flag in CFLAGS/LDFLAGS.
+ifneq (,$(SANITIZER)$(findstring -fsanitize,$(CFLAGS) $(LDFLAGS)))
+	OPTIMIZATION:=$(filter-out -flto -flto=auto -ffat-lto-objects,$(OPTIMIZATION))
+	ENABLE_LTO=
 endif
 
 # Special case of forcing defrag to run even though we have no Jemlloc support
