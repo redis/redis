@@ -3291,6 +3291,10 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
 
     /* Split the input buffer up to the \r\n */
     querylen = newline-(c->querybuf+c->qb_pos);
+    if (memchr(c->querybuf+c->qb_pos,'\0',querylen) != NULL) {
+        pcmd->read_error = CLIENT_READ_NUL_IN_INLINE_REQUEST;
+        return C_ERR;
+    }
     aux = sdsnewlen(c->querybuf+c->qb_pos,querylen);
     argv = sdssplitargs(aux,&argc);
     sdsfree(aux);
@@ -3772,6 +3776,10 @@ void handleClientReadError(client *c) {
         case CLIENT_READ_UNBALANCED_QUOTES:
             addReplyError(c,"Protocol error: unbalanced quotes in request");
             setProtocolError("unbalanced quotes in request",c);
+            break;
+        case CLIENT_READ_NUL_IN_INLINE_REQUEST:
+            addReplyError(c,"Protocol error: NUL byte in inline request");
+            setProtocolError("NUL byte in inline request",c);
             break;
         case CLIENT_READ_MASTER_USING_INLINE_PROTOCOL:
             serverLog(LL_WARNING,"WARNING: Receiving inline protocol from master, master stream corruption? Closing the master connection and discarding the cached master.");

@@ -64,10 +64,11 @@ start_server {tags {"protocol network"}} {
 
     test "NUL byte in inline command" {
         reconnect
-        r write "PIN\x00G\r\n"
+        r write "SET k v\x00 EX 100\r\n"
         r flush
-        assert_error "*unknown command*" {r read}
-        assert_equal PONG [r ping]
+        assert_error "*NUL byte in inline request*" {r read}
+        reconnect
+        assert_equal 0 [r exists k]
     }
 
     # The parser keeps a partially parsed command around between reads. A
