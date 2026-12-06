@@ -19,6 +19,7 @@
 #include <time.h>
 #include <ctype.h>
 #include <errno.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <assert.h>
@@ -405,46 +406,245 @@ void dictListDestructor(dict *d, void *val)
     listRelease((list*)val);
 }
 
+/*------------------------------------------------------------------------------
+ * Live view of the keyspace scans (--keystats, --bigkeys, --memkeys, --hotkeys)
+ *--------------------------------------------------------------------------- */
+
+/* Where the output of a keyspace scan goes:
+ *
+ *                terminal                        file or pipe
+ * scan starts    header                          header
+ * during scan    header and report, redrawn      progress log lines
+ *                on the alternate screen         (none with --keystats)
+ * scan ends      final report, on the normal     final report
+ *                screen, below the header
+ *
+ * The live view is the terminal side of a running scan: each refresh redraws
+ * the report on the alternate screen, from its top-left corner and cut to the
+ * window size. Long lines, a window resize or a report taller than the window
+ * can then not leave stale rows behind. When the scan ends, the normal screen
+ * comes back and the final report is printed there.
+ *
+ * Three pairs of functions, from the scan down to the screen:
+ *
+ *   scanReportBegin()      / scanReportEnd()        once per scan
+ *   liveViewRefreshBegin() / liveViewRefreshEnd()   around each refresh
+ *   liveViewEnter()        / liveViewLeave()        the alternate screen
+ *
+ * Report lines are printed with reportPrintfln() on both sides: cut to the
+ * window while a refresh is drawn, as they are otherwise. */
+
+/* Terminal escape sequences. */
+#define TERM_ALT_SCREEN_ON  "\033[?1049h" /* Switch to the alternate screen. */
+#define TERM_ALT_SCREEN_OFF "\033[?1049l" /* Back to the normal screen. */
+#define TERM_CURSOR_HOME    "\033[H"      /* Cursor to the top-left corner. */
+#define TERM_CLEAR_LINE     "\033[2K"     /* Erase the current row. */
+#define TERM_CLEAR_BELOW    "\033[0J"     /* Erase from the cursor to the end of the screen. */
+
 /* Erase the current terminal row and return the cursor to its beginning. */
 static void clearCurrentLine(void) {
     if (IS_TTY_OR_FAKETTY()) {
-        printf("\033[2K\r");
+        printf(TERM_CLEAR_LINE "\r");
     }
 }
 
-/* Erase from the cursor to the end of the terminal screen without moving it. */
-static void clearToEndOfScreen(void) {
-    if (IS_TTY_OR_FAKETTY()) {
-        printf("\033[0J");
+/* State of the live view. */
+static struct {
+    const char *header;     /* Usage notes of the scan, shown above its report. */
+    long long last_refresh; /* Time of the last refresh, in milliseconds. */
+    int active;             /* The alternate screen is in use. */
+    int cols;               /* Columns a line may use in this refresh. */
+    int rows_left;          /* Rows still free in this refresh. */
+} live_view;
+
+/* An error message printed on the alternate screen would vanish with it.
+ * While the alternate screen is in use, stderr is kept in a temporary file,
+ * and printed once the normal screen is back. */
+static struct {
+    int saved_fd; /* The terminal's stderr while it is held, or -1. */
+    FILE *log;    /* What was written to stderr while it is held. */
+} stderr_hold = {-1, NULL};
+
+static void stderrHoldBegin(void) {
+    /* Only when stdout and stderr are both the terminal. Otherwise the
+     * message does not land on the alternate screen: stderr is redirected,
+     * or stdout is not a terminal and FAKETTY is set. */
+    if (!isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO)) return;
+
+    FILE *log = tmpfile();
+    int saved = log ? dup(STDERR_FILENO) : -1;
+
+    if (saved != -1 && dup2(fileno(log), STDERR_FILENO) != -1) {
+        stderr_hold.saved_fd = saved;
+        stderr_hold.log = log;
+    } else {
+        if (saved != -1) close(saved);
+        if (log) fclose(log);
     }
 }
 
-/* Erase the lines before printing, and returns the number of lines printed */
-int cleanPrintfln(char *fmt, ...) {
+static void stderrHoldEnd(void) {
+    char buf[4096];
+    size_t n;
+
+    if (!stderr_hold.log) return;
+
+    fflush(stderr);
+    dup2(stderr_hold.saved_fd, STDERR_FILENO);
+    close(stderr_hold.saved_fd);
+    rewind(stderr_hold.log);
+    while ((n = fread(buf, 1, sizeof(buf), stderr_hold.log)) > 0) {
+        if (fwrite(buf, 1, n, stderr) != n) break;
+    }
+    fclose(stderr_hold.log);
+    stderr_hold.log = NULL;
+    stderr_hold.saved_fd = -1;
+}
+
+/* Leave the alternate screen, then print what stderr received while it was
+ * in use. Also runs at exit, so the terminal is restored when an error stops
+ * the scan. */
+static void liveViewLeave(void) {
+    if (!live_view.active) return;
+    printf(TERM_ALT_SCREEN_OFF);
+    fflush(stdout);
+    live_view.active = 0;
+    stderrHoldEnd();
+}
+
+/* Switch to the alternate screen, once per scan. */
+static void liveViewEnter(void) {
+    if (live_view.active) return;
+    atexit(liveViewLeave); /* Restore the terminal however the process exits. */
+    stderrHoldBegin();
+    printf(TERM_ALT_SCREEN_ON);
+    live_view.active = 1;
+}
+
+/* Length of the escape sequence at the start of s, 0 if there is none. A
+ * sequence (CSI) is "ESC [", then parameter bytes, then one final byte in
+ * the range 0x40-0x7e. One cut short by the end of the line runs up to it. */
+static int csiSequenceLen(const char *s, int len) {
+    int i = 2;
+
+    if (len < 2 || s[0] != '\033' || s[1] != '[') return 0;
+    while (i < len && (s[i] < 0x40 || s[i] > 0x7e)) i++;
+    return i < len ? i + 1 : len;
+}
+
+/* Print one line of a report in the live view: cut to the window width, and
+ * dropped once the window is full. Escape sequences (colors) take no column
+ * and are always kept, so a color is reset even after a cut. Any other byte
+ * takes one column, as report lines are ASCII (key names are printed
+ * escaped), except a tab, which moves to the next multiple of 8 columns. */
+static void liveViewPrintLine(const char *line, int len) {
+    int col = 0, i = 0;
+
+    if (live_view.rows_left == 0) return;
+    live_view.rows_left--;
+
+    printf(TERM_CLEAR_LINE);
+    while (i < len) {
+        int seq = csiSequenceLen(line + i, len - i);
+
+        if (seq) {
+            printf("%.*s", seq, line + i);
+            i += seq;
+            continue;
+        }
+        col += line[i] == '\t' ? 8 - col % 8 : 1;
+        if (col <= live_view.cols) putchar(line[i]);
+        i++;
+    }
+    putchar('\n');
+}
+
+/* Print one line of a report: in the live view while a refresh is drawn, as
+ * it is otherwise (the final report, a file or a pipe). */
+static void reportPrintLine(const char *line, int len) {
+    if (live_view.active) {
+        liveViewPrintLine(line, len);
+    } else {
+        printf("%.*s\n", len, line);
+    }
+}
+
+/* Print a report line, formatted like printf() and followed by a newline.
+ * Each line of the text goes through reportPrintLine(), so it fits the live
+ * view while a scan is being refreshed. */
+static void reportPrintfln(const char *fmt, ...) {
     va_list args;
     char buf[1024]; /* limitation */
-    int char_count, line_count = 0;
-
-    clearCurrentLine();
+    int char_count;
 
     va_start(args, fmt);
     char_count = vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
 
     if (char_count >= (int)sizeof(buf)) {
-        fprintf(stderr, "Warning: String was trimmed in cleanPrintln\n");
+        fprintf(stderr, "Warning: String was trimmed in reportPrintfln\n");
     }
 
     char *position, *string = buf;
     while ((position = strchr(string, '\n')) != NULL) {
-        int line_length = (int)(position - string);
-        printf("%.*s\n", line_length, string);
+        reportPrintLine(string, (int)(position - string));
         string = position + 1;
-        line_count++;
+    }
+    reportPrintLine(string, (int)strlen(string));
+}
+
+/* Start a refresh if one is due: on a terminal, every REFRESH_INTERVAL.
+ * Return 1 when the caller has to draw the report, then call
+ * liveViewRefreshEnd(). Return 0 when there is nothing to draw. */
+static int liveViewRefreshBegin(void) {
+    struct winsize ws;
+
+    if (!IS_TTY_OR_FAKETTY()) return 0;
+    if (mstime() <= live_view.last_refresh + REFRESH_INTERVAL) return 0;
+    live_view.last_refresh = mstime();
+    liveViewEnter();
+
+    /* No limit when the window size is unknown. */
+    live_view.cols = INT_MAX;
+    live_view.rows_left = INT_MAX;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        /* Stay one column short of the right edge, where some terminals
+         * wrap at once, and leave the last row free, as a newline there
+         * would scroll the screen. */
+        live_view.cols = ws.ws_col > 1 ? ws.ws_col - 1 : 1;
+        live_view.rows_left = ws.ws_row - 1;
     }
 
-    printf("%s\n", string);
-    return line_count + 1;
+    /* Go to the top-left corner and draw the header of the scan, so its
+     * usage notes (Ctrl-C, -i, ...) stay in view. */
+    printf(TERM_CURSOR_HOME);
+    reportPrintfln("%s", live_view.header);
+    reportPrintfln("");
+    return 1;
+}
+
+/* End a refresh: erase whatever the previous one left below. */
+static void liveViewRefreshEnd(void) {
+    printf(TERM_CLEAR_BELOW);
+    fflush(stdout);
+}
+
+/* Called before a scan starts: print its header. On a terminal, each live
+ * refresh then draws it again at the top of the alternate screen, and the
+ * normal screen comes back with it when the scan ends, above the final
+ * report. */
+static void scanReportBegin(const char *header) {
+    live_view.header = header;
+    live_view.last_refresh = mstime();
+    printf("\n%s\n\n", header);
+}
+
+/* Called once a scan is over, before its final report: leave the live view,
+ * then erase the current row of the normal screen, where the terminal may
+ * have echoed "^C" if the scan was interrupted before its first refresh. */
+static void scanReportEnd(void) {
+    liveViewLeave();
+    clearCurrentLine();
 }
 
 /*------------------------------------------------------------------------------
@@ -10042,8 +10242,14 @@ static void sendNoTouch(void) {
     freeReplyObject(reply);
 }
 
-static int displayKeyStatsProgressbar(unsigned long long sampled,
-                                      unsigned long long total_keys);
+static void displayKeyStatsProgressbar(unsigned long long sampled,
+                                       unsigned long long total_keys);
+
+/* Shown above the --bigkeys and --memkeys scan, and in each live refresh. */
+static const char bigkeys_header[] =
+    "# Scanning the entire keyspace to find biggest keys as well as\n"
+    "# average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec\n"
+    "# per 100 SCAN commands (not usually needed).";
 
 static void findBigKeys(int memkeys, long long memkeys_samples) {
     unsigned long long sampled = 0, total_keys, totlen=0, *sizes=NULL, it=0, scan_loops = 0;
@@ -10053,7 +10259,6 @@ static void findBigKeys(int memkeys, long long memkeys_samples) {
     dictEntry *de;
     typeinfo **types = NULL;
     double pct;
-    long long refresh_time = mstime();
 
     dict *types_dict = dictCreate(&typeinfoDictType);
     typeinfo_add(types_dict, "string", &type_string);
@@ -10069,9 +10274,7 @@ static void findBigKeys(int memkeys, long long memkeys_samples) {
     total_keys = getDbSize();
 
     /* Status message */
-    printf("\n# Scanning the entire keyspace to find biggest keys as well as\n");
-    printf("# average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec\n");
-    printf("# per 100 SCAN commands (not usually needed).\n\n");
+    scanReportBegin(bigkeys_header);
     
     /* Use readonly in cluster */
     sendReadOnly();
@@ -10142,28 +10345,24 @@ static void findBigKeys(int memkeys, long long memkeys_samples) {
             if (sampled % 1000000 == 0 && !IS_TTY_OR_FAKETTY()) {
                 printf("[%05.2f%%] Sampled %llu keys so far\n", pct, sampled);
             }
+        }
 
-            /* Show the progress bar in TTY */
-            if (mstime() > refresh_time + REFRESH_INTERVAL && IS_TTY_OR_FAKETTY()) {
-                int line_count = 0;
-                refresh_time = mstime();
+        /* Show the progress bar in TTY */
+        if (liveViewRefreshBegin()) {
+            displayKeyStatsProgressbar(sampled, total_keys);
+            reportPrintfln("");
 
-                line_count = displayKeyStatsProgressbar(sampled, total_keys);
-                line_count += cleanPrintfln("");
-
-                dictInitIterator(&di, types_dict);
-                while ((de = dictNext(&di))) {
-                    typeinfo *current_type = dictGetVal(de);
-                    if (current_type->biggest_key) {
-                        line_count += cleanPrintfln("Biggest %-9s found so far %s with %llu %s",
-                            current_type->name, current_type->biggest_key, current_type->biggest,
-                            !memkeys? current_type->sizeunit: "bytes");
-                    }
+            dictInitIterator(&di, types_dict);
+            while ((de = dictNext(&di))) {
+                typeinfo *current_type = dictGetVal(de);
+                if (current_type->biggest_key) {
+                    reportPrintfln("Biggest %-9s found so far %s with %llu %s",
+                        current_type->name, current_type->biggest_key, current_type->biggest,
+                        !memkeys? current_type->sizeunit: "bytes");
                 }
-                dictResetIterator(&di);
-
-                printf("\033[%dA\r", line_count);
             }
+            dictResetIterator(&di);
+            liveViewRefreshEnd();
         }
 
         /* Sleep if we've been directed to do so */
@@ -10174,17 +10373,11 @@ static void findBigKeys(int memkeys, long long memkeys_samples) {
         freeReplyObject(reply);
     } while(force_cancel_loop == 0 && it != 0);
 
-    /* Final progress bar if TTY */
+    scanReportEnd();
+
+    /* Final progress bar if TTY, on the normal screen */
     if (IS_TTY_OR_FAKETTY()) {
         displayKeyStatsProgressbar(sampled, total_keys);
-
-        /* Clean the types info shown during the progress bar */
-        int line_count = 0;
-        dictInitIterator(&di, types_dict);
-        while ((de = dictNext(&di)))
-            line_count += cleanPrintfln("");
-        dictResetIterator(&di);
-        printf("\033[%dA\r", line_count);
     }
 
     if(types) zfree(types);
@@ -10268,6 +10461,12 @@ static void getKeyFreqs(redisReply *keys, unsigned long long *freqs) {
 }
 
 #define HOTKEYS_SAMPLE 16
+/* Shown above the --hotkeys scan, and in each live refresh. */
+static const char hotkeys_header[] =
+    "# Scanning the entire keyspace to find hot keys as well as\n"
+    "# average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec\n"
+    "# per 100 SCAN commands (not usually needed).";
+
 static void findHotKeys(void) {
     redisReply *keys, *reply;
     unsigned long long counters[HOTKEYS_SAMPLE] = {0};
@@ -10276,16 +10475,13 @@ static void findHotKeys(void) {
     unsigned int arrsize = 0, i;
     int k;
     double pct;
-    long long refresh_time = mstime();
 
     signal(SIGINT, longStatLoopModeStop);
     /* Total keys pre scanning */
     total_keys = getDbSize();
 
     /* Status message */
-    printf("\n# Scanning the entire keyspace to find hot keys as well as\n");
-    printf("# average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec\n");
-    printf("# per 100 SCAN commands (not usually needed).\n\n");
+    scanReportBegin(hotkeys_header);
 
     /* Use readonly in cluster */
     sendReadOnly();
@@ -10347,21 +10543,17 @@ static void findHotKeys(void) {
         }
 
         /* Show the progress bar in TTY */
-        if (mstime() > refresh_time + REFRESH_INTERVAL && IS_TTY_OR_FAKETTY()) {
-            int line_count = 0;
-            refresh_time = mstime();
-
-            line_count = displayKeyStatsProgressbar(sampled, total_keys);
-            line_count += cleanPrintfln("");
+        if (liveViewRefreshBegin()) {
+            displayKeyStatsProgressbar(sampled, total_keys);
+            reportPrintfln("");
 
             for (k = HOTKEYS_SAMPLE - 1; k >= 0; k--) {
                 if (counters[k] > 0) {
-                    line_count += cleanPrintfln("hot key found with counter: %llu\tkeyname: %s", 
+                    reportPrintfln("hot key found with counter: %llu\tkeyname: %s",
                         counters[k], hotkeys[k]);
                 }
             }
-
-            printf("\033[%dA\r", line_count);
+            liveViewRefreshEnd();
         }
 
         /* Sleep if we've been directed to do so */
@@ -10372,15 +10564,11 @@ static void findHotKeys(void) {
         freeReplyObject(reply);
     } while(force_cancel_loop ==0 && it != 0);
 
-    /* Final progress bar in TTY */
+    scanReportEnd();
+
+    /* Final progress bar in TTY, on the normal screen */
     if (IS_TTY_OR_FAKETTY()) {
         displayKeyStatsProgressbar(sampled, total_keys);
-
-        /* clean the types info shown during the progress bar */
-        int line_count = 0;
-        for (k = 0; k <= HOTKEYS_SAMPLE; k++)
-            line_count += cleanPrintfln("");
-        printf("\033[%dA\r", line_count);
     }
 
     if (freqs) zfree(freqs);
@@ -10890,13 +11078,12 @@ static void addSizeDist(size_dist *dist, unsigned long long size) {
     dist->size_dist[j].count++;
 }
 
-static int displayKeyStatsLengthDist(size_dist *dist) {
-    int line_count = 0;
+static void displayKeyStatsLengthDist(size_dist *dist) {
     unsigned long long total_keys = 0, size;
     char buf[2][256];
 
-    line_count += cleanPrintfln("Key name length Percentile Total keys");
-    line_count += cleanPrintfln("--------------- ---------- -----------");
+    reportPrintfln("Key name length Percentile Total keys");
+    reportPrintfln("--------------- ---------- -----------");
 
     for (int i=0; dist->size_dist[i].size; i++) {
         if (dist->size_dist[i].count) {
@@ -10906,7 +11093,7 @@ static int displayKeyStatsLengthDist(size_dist *dist) {
                 size = dist->size_dist[i].size;
             }
             total_keys += dist->size_dist[i].count;
-            line_count += cleanPrintfln("%15s %9.4f%% %11llu",
+            reportPrintfln("%15s %9.4f%% %11llu",
                 bytesToHuman(buf[1], sizeof(buf[1]), size),
                 (double)100 * total_keys / dist->total_count,
                 total_keys);
@@ -10914,21 +11101,18 @@ static int displayKeyStatsLengthDist(size_dist *dist) {
     }
 
     if (total_keys < dist->total_count) {
-        line_count += cleanPrintfln("           inf %9.4f%% %11llu", 100.0, dist->total_count);
+        reportPrintfln("           inf %9.4f%% %11llu", 100.0, dist->total_count);
     }
 
-    line_count += cleanPrintfln("Total key length is %s (%s avg)",
+    reportPrintfln("Total key length is %s (%s avg)",
         bytesToHuman(buf[0], sizeof(buf[0]), dist->total_size),
         dist->total_count ? bytesToHuman(buf[1], sizeof(buf[1]), dist->total_size/dist->total_count) : "0");
-
-    return line_count;
 }
 
 #define PROGRESSBAR_WIDTH 60
-static int displayKeyStatsProgressbar(unsigned long long sampled,
-                                      unsigned long long total_keys)
+static void displayKeyStatsProgressbar(unsigned long long sampled,
+                                       unsigned long long total_keys)
 {
-    int line_count = 0;
     char progressbar[512];
     char buf[2][128];
 
@@ -10955,40 +11139,34 @@ static int displayKeyStatsProgressbar(unsigned long long sampled,
         snprintf(progressbar, sizeof(progressbar), "%s", "keys scanned");
     }
 
-    line_count += cleanPrintfln("%6.2f%% %s", completion_pct * 100, progressbar);
-    line_count += cleanPrintfln("Keys sampled: %llu", sampled);
-
-    return line_count;
+    reportPrintfln("%6.2f%% %s", completion_pct * 100, progressbar);
+    reportPrintfln("Keys sampled: %llu", sampled);
 }
 
-static int displayKeyStatsSizeType(dict *memkeys_types_dict) {
+static void displayKeyStatsSizeType(dict *memkeys_types_dict) {
     dictIterator di;
     dictEntry *de;
-    int line_count = 0;
     char buf[256];
 
-    line_count += cleanPrintfln("--- Top size per type ---");
+    reportPrintfln("--- Top size per type ---");
     dictInitIterator(&di, memkeys_types_dict);
     while ((de = dictNext(&di))) {
         typeinfo *type = dictGetVal(de);
         if (type->biggest_key) {
-            line_count += cleanPrintfln("%-10s %s is %s",
+            reportPrintfln("%-10s %s is %s",
                 type->name, type->biggest_key,
                 bytesToHuman(buf, sizeof(buf),type->biggest));
         }
     }
     dictResetIterator(&di);
-
-    return line_count;
 }
 
-static int displayKeyStatsLengthType(dict *bigkeys_types_dict) {
+static void displayKeyStatsLengthType(dict *bigkeys_types_dict) {
     dictIterator di;
     dictEntry *de;
-    int line_count = 0;
     char buf[256];
 
-    line_count += cleanPrintfln("--- Top length and cardinality per type ---");
+    reportPrintfln("--- Top length and cardinality per type ---");
     dictInitIterator(&di, bigkeys_types_dict);
     while ((de = dictNext(&di))) {
         typeinfo *type = dictGetVal(de);
@@ -10998,30 +11176,27 @@ static int displayKeyStatsLengthType(dict *bigkeys_types_dict) {
             } else {
                 snprintf(buf, sizeof(buf), "%llu %s", type->biggest, type->sizeunit);
             }
-            line_count += cleanPrintfln("%-10s %s has %s", type->name, type->biggest_key, buf);
+            reportPrintfln("%-10s %s has %s", type->name, type->biggest_key, buf);
         }
     }
     dictResetIterator(&di);
-
-    return line_count;
 }
 
-static int displayKeyStatsSizeDist(struct hdr_histogram *keysize_histogram) {
-    int line_count = 0;
+static void displayKeyStatsSizeDist(struct hdr_histogram *keysize_histogram) {
     double percentile;
     char size[32], mean[32], stddev[32];
     struct hdr_iter iter;
     int64_t last_displayed_cumulative_count = 0;
 
     if (keysize_histogram->total_count == 0) {
-        line_count += cleanPrintfln("No key size samples collected");
-        return line_count;
+        reportPrintfln("No key size samples collected");
+        return;
     }
 
     hdr_iter_percentile_init(&iter, keysize_histogram, 1);
 
-    line_count += cleanPrintfln("Key size Percentile Total keys");
-    line_count += cleanPrintfln("-------- ---------- -----------");
+    reportPrintfln("Key size Percentile Total keys");
+    reportPrintfln("-------- ---------- -----------");
 
     while (hdr_iter_next(&iter)) {
         /* Skip repeat in hdr_histogram cumulative_count. For instance:
@@ -11035,7 +11210,7 @@ static int displayKeyStatsSizeDist(struct hdr_histogram *keysize_histogram) {
         if (iter.cumulative_count != last_displayed_cumulative_count) {
             percentile = (100.0 * (double) iter.cumulative_count) / iter.h->total_count;
 
-            line_count += cleanPrintfln("%8s %9.4f%% %11lld",
+            reportPrintfln("%8s %9.4f%% %11lld",
                 bytesToHuman(size, sizeof(size), iter.highest_equivalent_value),
                 percentile,
                 iter.cumulative_count);
@@ -11046,22 +11221,19 @@ static int displayKeyStatsSizeDist(struct hdr_histogram *keysize_histogram) {
 
     bytesToHuman(mean, sizeof(mean),hdr_mean(keysize_histogram));
     bytesToHuman(stddev, sizeof(stddev),hdr_stddev(keysize_histogram));
-    line_count += cleanPrintfln("Note: 0.01%% size precision, Mean: %s, StdDeviation: %s", mean, stddev);
-
-    return line_count;
+    reportPrintfln("Note: 0.01%% size precision, Mean: %s, StdDeviation: %s", mean, stddev);
 }
 
-static int displayKeyStatsType(unsigned long long sampled,
-                               dict *memkeys_types_dict,
-                               dict *bigkeys_types_dict)
+static void displayKeyStatsType(unsigned long long sampled,
+                                dict *memkeys_types_dict,
+                                dict *bigkeys_types_dict)
 {
     dictIterator di;
     dictEntry *de;
-    int line_count = 0;
     char total_size[64], size_avg[64], total_length[64], length_avg[64];
 
-    line_count += cleanPrintfln("Type        Total keys  Keys %% Tot size Avg size  Total length/card Avg ln/card");
-    line_count += cleanPrintfln("--------- ------------ ------- -------- -------- ------------------ -----------");
+    reportPrintfln("Type        Total keys  Keys %% Tot size Avg size  Total length/card Avg ln/card");
+    reportPrintfln("--------- ------------ ------- -------- -------- ------------------ -----------");
 
     dictInitIterator(&di, memkeys_types_dict);
     while ((de = dictNext(&di))) {
@@ -11090,15 +11262,13 @@ static int displayKeyStatsType(unsigned long long sampled,
                 }
             }
             /* Print the line for the given Redis type */
-            line_count += cleanPrintfln("%-10s %11llu %6.2f%% %8s %8s %18s %11s",
+            reportPrintfln("%-10s %11llu %6.2f%% %8s %8s %18s %11s",
                 memkey_type->name, memkey_type->count,
                 sampled ? 100 * (double)memkey_type->count/sampled : 0,
                 total_size, size_avg, total_length, length_avg);
         }
     }
     dictResetIterator(&di);
-
-    return line_count;
 }
 
 typedef struct key_info {
@@ -11107,21 +11277,19 @@ typedef struct key_info {
     sds key_name;
 } key_info;
 
-static int displayKeyStatsTopSizes(list *top_key_sizes, unsigned long top_sizes_limit) {
-    int line_count = 0, i = 0;
+static void displayKeyStatsTopSizes(list *top_key_sizes, unsigned long top_sizes_limit) {
+    int i = 0;
 
-    line_count += cleanPrintfln("--- Top %llu key sizes ---", top_sizes_limit);
+    reportPrintfln("--- Top %llu key sizes ---", top_sizes_limit);
     char buffer[32];
     listIter iter;
     listNode *node;
     listRewind(top_key_sizes, &iter);
     while ((node = listNext(&iter)) != NULL) {
         key_info *key = (key_info*) listNodeValue(node);
-        line_count += cleanPrintfln("%3d %8s %-10s %s", ++i, bytesToHuman(buffer, sizeof(buffer), key->size),
+        reportPrintfln("%3d %8s %-10s %s", ++i, bytesToHuman(buffer, sizeof(buffer), key->size),
                                     key->type_name, key->key_name);
     }
-
-    return line_count;
 }
 
 static key_info *createKeySizeInfo(char *key_name, size_t key_name_len, char *key_type, unsigned long long size) {
@@ -11178,27 +11346,29 @@ static int updateTopSizes(char *key_name, size_t key_name_len, unsigned long lon
     return 1;
 }
 
+/* Shown above the --keystats scan, and in each live refresh. */
+static const char keystats_header[] =
+    "# Scanning the entire keyspace to find the biggest keys and distribution information.\n"
+    "# Use -i 0.1 to sleep 0.1 sec per 100 SCAN commands (not usually needed).\n"
+    "# Use --cursor <n> to start the scan at the cursor <n> (usually after a Ctrl-C).\n"
+    "# Use --top <n> to display <n> top key sizes (default is 10).\n"
+    "# Ctrl-C to stop the scan.";
+
 static void displayKeyStats(unsigned long long sampled, unsigned long long total_keys,
                             unsigned long long total_size, dict *memkeys_types_dict,
                             dict *bigkeys_types_dict, list *top_key_sizes,
-                            unsigned long top_sizes_limit, int move_cursor_up)
+                            unsigned long top_sizes_limit)
 {
-    int line_count = 0;
     char buf[256];
 
-    line_count += displayKeyStatsProgressbar(sampled, total_keys);
-    line_count += cleanPrintfln("Keys size:    %s", bytesToHuman(buf, sizeof(buf), total_size));
-    line_count += cleanPrintfln("");
-    line_count += displayKeyStatsTopSizes(top_key_sizes, top_sizes_limit);
-    line_count += cleanPrintfln("");
-    line_count += displayKeyStatsSizeType(memkeys_types_dict);
-    line_count += cleanPrintfln("");
-    line_count += displayKeyStatsLengthType(bigkeys_types_dict);
-
-    /* If we need to refresh the stats */
-    if (move_cursor_up) {
-        printf("\033[%dA\r", line_count);
-    }
+    displayKeyStatsProgressbar(sampled, total_keys);
+    reportPrintfln("Keys size:    %s", bytesToHuman(buf, sizeof(buf), total_size));
+    reportPrintfln("");
+    displayKeyStatsTopSizes(top_key_sizes, top_sizes_limit);
+    reportPrintfln("");
+    displayKeyStatsSizeType(memkeys_types_dict);
+    reportPrintfln("");
+    displayKeyStatsLengthType(bigkeys_types_dict);
 
     fflush(stdout);
 }
@@ -11228,7 +11398,6 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     unsigned int array_size = 0, i;
     typeinfo **memkeys_types = NULL, **bigkeys_types = NULL;
     list *top_sizes;
-    long long refresh_time = mstime();
 
     /* Skip setup and scanning when the selected database is empty. */
     total_keys = getDbSize();
@@ -11291,11 +11460,7 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     signal(SIGINT, longStatLoopModeStop);
 
     /* Status message */
-    printf("\n# Scanning the entire keyspace to find the biggest keys and distribution information.\n");
-    printf("# Use -i 0.1 to sleep 0.1 sec per 100 SCAN commands (not usually needed).\n");
-    printf("# Use --cursor <n> to start the scan at the cursor <n> (usually after a Ctrl-C).\n");
-    printf("# Use --top <n> to display <n> top key sizes (default is 10).\n");
-    printf("# Ctrl-C to stop the scan.\n\n");
+    scanReportBegin(keystats_header);
 
     /* Use readonly in cluster */
     sendReadOnly();
@@ -11356,10 +11521,10 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
         }
 
         /* Refresh keystats info on regular basis */
-        if (mstime() > refresh_time + REFRESH_INTERVAL && IS_TTY_OR_FAKETTY()) {
+        if (liveViewRefreshBegin()) {
             displayKeyStats(sampled, total_keys, total_size, memkeys_types_dict, bigkeys_types_dict,
-                top_sizes, top_sizes_limit, 1);
-            refresh_time = mstime();
+                top_sizes, top_sizes_limit);
+            liveViewRefreshEnd();
         }
 
         /* Sleep if we've been directed to do so */
@@ -11370,6 +11535,9 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
         freeReplyObject(reply);
     } while(force_cancel_loop == 0 && it != 0);
 
+    /* Back to the normal screen, where the final report is printed once. */
+    scanReportEnd();
+
     /* With a pattern, an empty sample means nothing matched: replace the empty
      * report with an explanation. Without a pattern, keep the report even when
      * nothing was sampled (keys expired or deleted mid-scan, or an empty
@@ -11377,38 +11545,33 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     int no_match = config.pattern && sampled == 0;
 
     if (no_match) {
-        /* Clear leftover rows when replacing the live stats with a shorter message. */
-        clearToEndOfScreen();
-        
         if (it != 0) {
-            cleanPrintfln("Scan interrupted: no keys matched the specified pattern in the scanned portion.");
+            reportPrintfln("Scan interrupted: no keys matched the specified pattern in the scanned portion.");
         } else if (cursor != 0) {
-            cleanPrintfln("No keys matched the specified pattern in the scanned portion of the keyspace.");
+            reportPrintfln("No keys matched the specified pattern in the scanned portion of the keyspace.");
         } else {
-            cleanPrintfln("No keys matched the specified pattern.");
+            reportPrintfln("No keys matched the specified pattern.");
         }
     } else {
         displayKeyStats(sampled, total_keys, total_size, memkeys_types_dict, bigkeys_types_dict, top_sizes,
-                        top_sizes_limit, 0);
+                        top_sizes_limit);
 
-        /* Additional data, only printed once the SCAN loop is done. It lands
-         * below the live report, so it needs no clearing; cleanPrintfln keeps
-         * it ready to be added to the live refresh. */
-        cleanPrintfln("");
+        /* Additional data, only printed once the SCAN loop is done. */
+        reportPrintfln("");
         displayKeyStatsSizeDist(keysize_histogram);
-        cleanPrintfln("");
+        reportPrintfln("");
         displayKeyStatsLengthDist(&key_length_dist);
-        cleanPrintfln("");
+        reportPrintfln("");
         displayKeyStatsType(sampled, memkeys_types_dict, bigkeys_types_dict);
         
         if (it != 0) {
-            cleanPrintfln("");
-            cleanPrintfln("Scan interrupted.");
+            reportPrintfln("");
+            reportPrintfln("Scan interrupted.");
         }
     }
 
     if (it != 0) {
-        cleanPrintfln("Use 'redis-cli --keystats --cursor %llu' to restart from the last cursor.", it);
+        reportPrintfln("Use 'redis-cli --keystats --cursor %llu' to restart from the last cursor.", it);
     }
 
     if (memkeys_types) zfree(memkeys_types);
