@@ -256,6 +256,25 @@ void trackingRememberKeys(client *tracking, client *executing) {
  *   applicable clients
  * - Following a flush command, to send a single RESP NULL to indicate
  *   that all keys are now invalid. */
+static inline int trackingRedirectAccepted(client *from, client *target) {
+    return from == target || (target->flags & CLIENT_TRACKING_ACCEPT_REDIRECT);
+}
+
+/* Return non-zero if client 'target' accepts tracking invalidation messages
+ * redirected from client 'from'. The target may be owned by an IO thread that
+ * writes other bits of its flags, so read them with that thread paused. */
+int clientAcceptsTrackingRedirect(client *from, client *target) {
+    if (from == target) return 1;
+    int paused = 0;
+    if (target->running_tid != IOTHREAD_MAIN_THREAD_ID) {
+        pauseIOThread(target->running_tid);
+        paused = 1;
+    }
+    int accepts = trackingRedirectAccepted(from, target);
+    if (paused) resumeIOThread(target->running_tid);
+    return accepts;
+}
+
 void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
     int paused = 0;
     uint64_t old_flags = c->flags;
@@ -264,27 +283,34 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
     int using_redirection = 0;
     if (c->client_tracking_redirection) {
         client *redir = lookupClientByID(c->client_tracking_redirection);
-        if (!redir) {
+        /* Start to touch another client data. */
+        if (redir && redir->running_tid != IOTHREAD_MAIN_THREAD_ID) {
+            pauseIOThread(redir->running_tid);
+            paused = 1;
+        }
+        /* The redirection is broken when the target no longer exists, or when
+         * it is a different client that stopped accepting redirected messages. */
+        int refused = !redir || !trackingRedirectAccepted(c, redir);
+        if (refused) {
             c->flags |= CLIENT_TRACKING_BROKEN_REDIR;
             /* We need to signal to the original connection that we
              * are unable to send invalidation messages to the redirected
-             * connection, because the client no longer exist. */
+             * connection, because the client no longer exist, or because
+             * it no longer accepts redirected messages. */
             if (c->resp > 2) {
                 addReplyPushLen(c,2);
                 addReplyBulkCBuffer(c,"tracking-redir-broken",21);
                 addReplyLongLong(c,c->client_tracking_redirection);
             }
             if (!(old_flags & CLIENT_PUSHING)) c->flags &= ~CLIENT_PUSHING;
+            if (paused) resumeIOThread(redir->running_tid);
             return;
         }
+        /* The target may accept redirects again after it revoked them. */
+        c->flags &= ~CLIENT_TRACKING_BROKEN_REDIR;
         if (!(old_flags & CLIENT_PUSHING)) c->flags &= ~CLIENT_PUSHING;
         c = redir;
         using_redirection = 1;
-        /* Start to touch another client data. */
-        if (c->running_tid != IOTHREAD_MAIN_THREAD_ID) {
-            pauseIOThread(c->running_tid);
-            paused = 1;
-        }
         old_flags = c->flags;
         c->flags |= CLIENT_PUSHING;
     }

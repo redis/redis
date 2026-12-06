@@ -2820,6 +2820,8 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set rd_redirection [redis_deferring_client]
         $rd_redirection client id
         set redir_id [$rd_redirection read]
+        $rd_redirection CLIENT TRACKING-ACCEPT-REDIRECT on
+        $rd_redirection read ; # Consume the TRACKING-ACCEPT-REDIRECT reply.
         $rd_redirection subscribe __redis__:invalidate
         $rd_redirection read ; # Consume the SUBSCRIBE reply.
 

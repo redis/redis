@@ -494,6 +494,8 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
                                              provenance stamp (see pubsubStampCurrentUser). Fast-path
                                              hint: while unset, every subscription is owned by
                                              c->user, so ACL scans can skip the client in O(1). */
+#define CLIENT_TRACKING_ACCEPT_REDIRECT (1ULL<<56) /* Client accepts tracking invalidation
+                                                       messages redirected from other clients. */
 
 /* Any flag that does not let optimize FLUSH SYNC to run it in bg as blocking client ASYNC */
 #define CLIENT_AVOID_BLOCKING_ASYNC_FLUSH (CLIENT_DENY_BLOCKING|CLIENT_MULTI|CLIENT_LUA_DEBUG|CLIENT_LUA_DEBUG_SYNC|CLIENT_MODULE)
@@ -3659,6 +3661,7 @@ void addReplyStatusFormat(client *c, const char *fmt, ...);
 /* Client side caching (tracking mode) */
 void enableTracking(client *c, uint64_t redirect_to, uint64_t options, robj **prefix, size_t numprefix);
 void disableTracking(client *c);
+int clientAcceptsTrackingRedirect(client *from, client *target);
 void trackingRememberKeys(client *tracking, client *executing);
 void trackingInvalidateKey(client *c, robj *keyobj, int bcast);
 void trackingScheduleKeyInvalidation(uint64_t client_id, robj *keyobj);

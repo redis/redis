@@ -2208,7 +2208,8 @@ void clearClientConnectionState(client *c) {
     
     /* Selectively clear state flags not covered above */
     c->flags &= ~(CLIENT_ASKING|CLIENT_READONLY|CLIENT_REPLY_OFF|
-                  CLIENT_REPLY_SKIP_NEXT|CLIENT_NO_TOUCH|CLIENT_NO_EVICT);
+                  CLIENT_REPLY_SKIP_NEXT|CLIENT_NO_TOUCH|CLIENT_NO_EVICT|
+                  CLIENT_TRACKING_ACCEPT_REDIRECT);
 }
 
 void deauthenticateAndCloseClient(client *c) {
@@ -4282,7 +4283,7 @@ static inline int isCrashing(void) {
 /* Concatenate a string representing the state of a client in a human
  * readable format, into the sds string 's'. */
 sds catClientInfoString(sds s, client *client) {
-    char flags[17], events[3], conninfo[CONN_INFO_LEN], *p;
+    char flags[18], events[3], conninfo[CONN_INFO_LEN], *p;
 
     /* Pause IO thread to access data of the client safely. */
     int paused = 0;
@@ -4315,6 +4316,7 @@ sds catClientInfoString(sds s, client *client) {
     if (client->flags & CLIENT_TRACKING) *p++ = 't';
     if (client->flags & CLIENT_TRACKING_BROKEN_REDIR) *p++ = 'R';
     if (client->flags & CLIENT_TRACKING_BCAST) *p++ = 'B';
+    if (client->flags & CLIENT_TRACKING_ACCEPT_REDIRECT) *p++ = 'a';
     if (client->flags & CLIENT_DIRTY_CAS) *p++ = 'd';
     if (client->flags & CLIENT_CLOSE_AFTER_REPLY) *p++ = 'c';
     if (client->flags & CLIENT_UNBLOCKED) *p++ = 'u';
@@ -4596,6 +4598,8 @@ void clientCommand(client *c) {
 "    Control server assisted client side caching.",
 "TRACKINGINFO",
 "    Report tracking status for the current connection.",
+"TRACKING-ACCEPT-REDIRECT (ON|OFF)",
+"    Control whether other clients may redirect tracking messages to this connection.",
 "NO-EVICT (ON|OFF)",
 "    Protect current client connection from eviction.",
 "NO-TOUCH (ON|OFF)",
@@ -4892,9 +4896,18 @@ NULL
                 /* We will require the client with the specified ID to exist
                  * right now, even if it is possible that it gets disconnected
                  * later. Still a valid sanity check. */
-                if (lookupClientByID(redir) == NULL) {
+                client *redir_client = lookupClientByID(redir);
+                if (redir_client == NULL) {
                     addReplyError(c,"The client ID you want redirect to "
                                     "does not exist");
+                    zfree(prefix);
+                    return;
+                }
+                /* A connection only receives invalidation messages redirected
+                 * from other clients after it opted in. */
+                if (!clientAcceptsTrackingRedirect(c,redir_client)) {
+                    addReplyError(c,"The client ID you want to redirect to did "
+                                    "not enable CLIENT TRACKING-ACCEPT-REDIRECT");
                     zfree(prefix);
                     return;
                 }
@@ -5083,6 +5096,17 @@ NULL
             raxStop(&ri);
         } else {
             addReplyArrayLen(c,0);
+        }
+    } else if (!strcasecmp(c->argv[1]->ptr,"tracking-accept-redirect")) {
+        /* CLIENT TRACKING-ACCEPT-REDIRECT ON|OFF */
+        if (!strcasecmp(c->argv[2]->ptr,"on")) {
+            c->flags |= CLIENT_TRACKING_ACCEPT_REDIRECT;
+            addReply(c,shared.ok);
+        } else if (!strcasecmp(c->argv[2]->ptr,"off")) {
+            c->flags &= ~CLIENT_TRACKING_ACCEPT_REDIRECT;
+            addReply(c,shared.ok);
+        } else {
+            addReplyErrorObject(c,shared.syntaxerr);
         }
     } else if (!strcasecmp(c->argv[1]->ptr, "no-touch")) {
         /* CLIENT NO-TOUCH ON|OFF */

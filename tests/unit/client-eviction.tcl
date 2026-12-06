@@ -233,6 +233,7 @@ start_server {} {
         set redirected_c [redis_client]
         $redirected_c client setname redirected_client
         set redir_id [$redirected_c client id]
+        $redirected_c CLIENT TRACKING-ACCEPT-REDIRECT on
         $redirected_c SUBSCRIBE __redis__:invalidate
         $rr client tracking on redirect $redir_id bcast
         # Use a big key name to fill the redirected tracking client's buffer quickly

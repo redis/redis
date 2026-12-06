@@ -5,6 +5,8 @@ start_server {tags {"tracking network logreqres:skip"}} {
     set rd_redirection [redis_deferring_client]
     $rd_redirection client id
     set redir_id [$rd_redirection read]
+    $rd_redirection CLIENT TRACKING-ACCEPT-REDIRECT on
+    $rd_redirection read ; # Consume the TRACKING-ACCEPT-REDIRECT reply.
     $rd_redirection subscribe __redis__:invalidate
     $rd_redirection read ; # Consume the SUBSCRIBE reply.
 
@@ -28,6 +30,8 @@ start_server {tags {"tracking network logreqres:skip"}} {
             set rd_redirection [redis_deferring_client]
             $rd_redirection client id
             set redir_id [$rd_redirection read]
+            $rd_redirection CLIENT TRACKING-ACCEPT-REDIRECT on
+            $rd_redirection read ; # Consume the TRACKING-ACCEPT-REDIRECT reply.
             $rd_redirection subscribe __redis__:invalidate
             $rd_redirection read ; # Consume the SUBSCRIBE reply.
             r FLUSHALL
@@ -272,6 +276,8 @@ start_server {tags {"tracking network logreqres:skip"}} {
         set rd_redirection [redis_deferring_client]
         $rd_redirection CLIENT ID
         set redir_id [$rd_redirection read]
+        $rd_redirection CLIENT TRACKING-ACCEPT-REDIRECT on
+        $rd_redirection read ; # Consume the TRACKING-ACCEPT-REDIRECT reply.
         $rd_redirection SUBSCRIBE __redis__:invalidate
         $rd_redirection read ; # Consume the SUBSCRIBE reply
     }
@@ -842,6 +848,8 @@ start_server {tags {"tracking network logreqres:skip"}} {
 
         $rd_redir client id
         set rd_redir_id [$rd_redir read]
+        $rd_redir CLIENT TRACKING-ACCEPT-REDIRECT on
+        $rd_redir read
 
         $rd client tracking on redirect $rd_redir_id
         $rd read
@@ -1007,6 +1015,104 @@ start_server {tags {"tracking network logreqres:skip"}} {
         r ACL DELUSER setu
     }
 
+    test {CLIENT TRACKING ON REDIRECT to a non-consenting client is refused} {
+        clean_all
+        set plain [redis_deferring_client]
+        $plain CLIENT ID
+        set plain_id [$plain read]
+        catch {r CLIENT TRACKING on REDIRECT $plain_id} err
+        assert_match "*did not enable CLIENT TRACKING-ACCEPT-REDIRECT*" $err
+        # The connection that was refused keeps its previous state.
+        assert_equal -1 [r CLIENT GETREDIR]
+        assert_match "*flags off*" [r CLIENT TRACKINGINFO]
+        $plain close
+    }
+
+    test {A refused REDIRECT leaves the current redirect alone} {
+        clean_all
+        assert_equal OK [r CLIENT TRACKING on REDIRECT $redir_id]
+        set plain [redis_deferring_client]
+        $plain CLIENT ID
+        set plain_id [$plain read]
+        catch {r CLIENT TRACKING on REDIRECT $plain_id} err
+        assert_match "*did not enable CLIENT TRACKING-ACCEPT-REDIRECT*" $err
+        assert_equal $redir_id [r CLIENT GETREDIR]
+        $plain close
+    }
+
+    test {Client can redirect invalidations to itself with no opt-in} {
+        clean_all
+        r HELLO 3
+        set myid [r CLIENT ID]
+        assert_equal OK [r CLIENT TRACKING on REDIRECT $myid]
+        $rd_sg SET key1 1
+        r GET key1
+        $rd_sg SET key1 2
+        assert_equal {invalidate key1} [r read]
+    }
+
+    test {Revoking acceptance stops delivery and notifies the redirecting client} {
+        clean_all
+        # A RESP3 target, so acceptance can be toggled at any time: a RESP2
+        # connection in Pub/Sub mode only accepts subscription commands.
+        set receiver [redis_deferring_client]
+        $receiver HELLO 3
+        $receiver read
+        $receiver CLIENT ID
+        set receiver_id [$receiver read]
+        $receiver CLIENT TRACKING-ACCEPT-REDIRECT on
+        assert_equal OK [$receiver read]
+
+        r HELLO 3
+        assert_equal OK [r CLIENT TRACKING on REDIRECT $receiver_id]
+        $rd_sg SET key1 1
+        r GET key1
+
+        $receiver CLIENT TRACKING-ACCEPT-REDIRECT off
+        assert_equal OK [$receiver read]
+        $rd_sg SET key1 2
+        set MAX_TRIES 100
+        set res -1
+        for {set i 0} {$i <= $MAX_TRIES && $res < 0} {incr i} {
+            set res [lsearch -exact [r PING] "tracking-redir-broken"]
+        }
+        assert {$res >= 0}
+        assert_equal PONG [r read]
+        set flags [dict get [r CLIENT TRACKINGINFO] flags]
+        assert {[lsearch -exact $flags broken_redirect] >= 0}
+
+        # Consenting again makes deliveries resume, and the redirect is
+        # not broken anymore.
+        $receiver CLIENT TRACKING-ACCEPT-REDIRECT on
+        assert_equal OK [$receiver read]
+        $rd_sg SET key1 3
+        r GET key1
+        $rd_sg SET key1 4
+        assert_equal {invalidate key1} [$receiver read]
+        set flags [dict get [r CLIENT TRACKINGINFO] flags]
+        assert {[lsearch -exact $flags on] >= 0}
+        assert {[lsearch -exact $flags broken_redirect] == -1}
+        $receiver close
+    }
+
+    test {RESET withdraws redirect acceptance} {
+        clean_all
+        set receiver [redis_deferring_client]
+        $receiver HELLO 3
+        $receiver read
+        $receiver CLIENT ID
+        set receiver_id [$receiver read]
+        $receiver CLIENT TRACKING-ACCEPT-REDIRECT on
+        assert_equal OK [$receiver read]
+        assert_equal OK [r CLIENT TRACKING on REDIRECT $receiver_id]
+        $receiver RESET
+        assert_equal RESET [$receiver read]
+        r CLIENT TRACKING off
+        catch {r CLIENT TRACKING on REDIRECT $receiver_id} err
+        assert_match "*did not enable CLIENT TRACKING-ACCEPT-REDIRECT*" $err
+        $receiver close
+    }
+
     $rd_redirection close
     $rd_sg close
     $rd close
@@ -1019,6 +1125,8 @@ start_server {tags {"tracking network"}} {
         set rd_redirection [redis_deferring_client]
         $rd_redirection client id
         set redir_id [$rd_redirection read]
+        $rd_redirection CLIENT TRACKING-ACCEPT-REDIRECT on
+        $rd_redirection read
         assert_equal {OK} [r CLIENT TRACKING on OPTIN REDIRECT $redir_id]
         assert_equal {OK} [r CLIENT CACHING yes]
         r CLIENT TRACKING off

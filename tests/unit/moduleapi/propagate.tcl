@@ -1020,6 +1020,8 @@ test {CLIENT TRACKING REDIRECT to a client on an IO thread survives invalidation
         $R read
         $R CLIENT ID
         set rid [$R read]
+        $R CLIENT TRACKING-ACCEPT-REDIRECT on
+        $R read ; # Consume the TRACKING-ACCEPT-REDIRECT reply.
 
         # A enables tracking redirected to R, then registers "thread-call" for tracking.
         r CLIENT TRACKING on REDIRECT $rid
