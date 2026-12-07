@@ -9998,6 +9998,14 @@ static void getKeySizes(redisReply *keys, typeinfo **types,
             fprintf(stderr, "Error getting size for key '%s' (%d: %s)\n",
                 keys->element[i]->str, context->err, context->errstr);
             exit(1);
+        } else if (memkeys && reply->type == REDIS_REPLY_ERROR) {
+            fprintf(stderr, "MEMORY USAGE returned an error: %s\n", reply->str);
+            freeReplyObject(reply);
+            exit(1);
+        } else if (memkeys && reply->type == REDIS_REPLY_NIL) {
+            /* A key removed after TYPE has no valid memory measurement. */
+            types[i] = NULL;
+            sizes[i] = 0;
         } else if(reply->type != REDIS_REPLY_INTEGER) {
             /* Theoretically the key could have been removed and
              * added as a different type between TYPE and SIZE */
