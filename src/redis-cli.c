@@ -2957,31 +2957,25 @@ static int parseOptions(int argc, char **argv) {
                exit(1);
             }
         } else if (!strcmp(argv[i],"--cursor") && !lastarg) {
-            i++;
-            char sign = *argv[i];
+            const char *value = argv[++i];
             char *endptr;
-            config.cursor = strtoull(argv[i], &endptr, 10);
-            if (*endptr) {
-               fprintf(stderr, "--cursor conversion error.\n");
-               exit(1);
-            }
-            if (sign == '-' && config.cursor != 0) {
-                fprintf(stderr, "--cursor should be followed by a positive integer.\n");
+            errno = 0;
+            unsigned long long cursor = strtoull(value, &endptr, 10);
+            if (!isdigit((unsigned char)value[0]) || *endptr || errno == ERANGE) {
+                fprintf(stderr, "--cursor conversion error.\n");
                 exit(1);
             }
+            config.cursor = cursor;
         } else if (!strcmp(argv[i],"--top") && !lastarg) {
-            i++;
-            char sign = *argv[i];
+            const char *value = argv[++i];
             char *endptr;
-            config.top_sizes_limit = strtoull(argv[i], &endptr, 10);
-            if (*endptr) {
-               fprintf(stderr, "--top conversion error.\n");
-               exit(1);
-            }
-            if (sign == '-' && config.top_sizes_limit != 0) {
-                fprintf(stderr, "--top should be followed by a positive integer.\n");
+            errno = 0;
+            unsigned long top = strtoul(value, &endptr, 10);
+            if (!isdigit((unsigned char)value[0]) || *endptr || errno == ERANGE) {
+                fprintf(stderr, "--top conversion error.\n");
                 exit(1);
             }
+            config.top_sizes_limit = top;
         } else if (!strcmp(argv[i],"--eval") && !lastarg) {
             config.eval = argv[++i];
         } else if (!strcmp(argv[i],"--ldb")) {
