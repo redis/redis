@@ -16,6 +16,7 @@
 #define MEMORY_PREFETCH_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct client;
 struct dict;
@@ -35,6 +36,9 @@ void prefetchCommands(void);
  * nkeys must be <= DICT_PREFETCH_MAX_SIZE (the function asserts this).
  * Callers should batch larger inputs into chunks of this size or smaller. */
 #define DICT_PREFETCH_MAX_SIZE 64
-void dictPrefetchKeys(struct dict **dicts, void **keys, size_t nkeys);
+/* If 'hashes' is not NULL, hashes[i] is set to the dict hash of keys[i] for
+ * every i with a non-NULL dicts[i], so the caller can look the keys up with
+ * dictFindLinkWithHash() and friends without hashing them again. */
+void dictPrefetchKeys(struct dict **dicts, void **keys, size_t nkeys, uint64_t *hashes);
 
 #endif /* MEMORY_PREFETCH_H */
