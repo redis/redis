@@ -407,7 +407,7 @@ static int tryAddPayload(client *c, char *buf, size_t *used, size_t size, uint8_
 }
 
 static inline void countPushBytes(client *c, size_t *buf_push_bytes, size_t len) {
-    if (likely(!(c->flags & CLIENT_PUSHING)) || !c->conn || clientTypeIsSlave(c)) return;
+    if (likely(!(c->flags & CLIENT_PUSHING)) || !c->conn) return;
     *buf_push_bytes += len;
     c->push_pending += len;
 }
@@ -436,10 +436,10 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         if (unlikely(tail->buf_encoded)) {
             /* Try to add to encoded buffer */
             if (tryAddPayload(c, tail->buf, &tail->used, tail->size, payload_type, (void *)payload, len)) {
-                if (!encoded) countPushBytes(c, &tail->push_bytes, len);
                 /* For BULK_STR_REF payloads, tryAddPayload updates shared reply bytes
                  * which accounts for referenced strings. */
                 if (encoded) closeClientOnOutputBufferLimitReached(c, 1);
+                else countPushBytes(c, &tail->push_bytes, len);
                 return;
             }
         } else if (!encoded) {
@@ -5665,7 +5665,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     if (reached) {
         sds client = catClientInfoString(sdsempty(),c);
         const char *limit = reached == OBUF_PUSH_LIMIT_REACHED ?
-                            "push output buffer limits" : "output buffer limits";
+                            "output buffer limits (push)" : "output buffer limits";
 
         if (async) {
             freeClientAsync(c);
@@ -5680,8 +5680,6 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
         }
         sdsfree(client);
         server.stat_client_outbuf_limit_disconnections++;
-        if (reached == OBUF_PUSH_LIMIT_REACHED)
-            server.stat_client_push_outbuf_limit_disconnections++;
         return  1;
     }
     return 0;
