@@ -690,9 +690,11 @@ void getrangeCommand(client *c) {
  * dictPrefetchKeys. 'stride' is 1 for keys-only args (MGET) or 2 for
  * key/value pairs (MSET). Returns the chosen batch size in items.
  * If 'hashes' is not NULL and the batch was prefetched, the keys' dict
- * hashes are stored there and *hashed is set to 1 (0 otherwise). */
+ * hashes are stored there and *hashed is set to 1 (0 otherwise). If 'found'
+ * is not NULL, the prefetch also completes the lookups (see dictPrefetchKeys())
+ * and *resolved is set to 1 when found[] holds their results. */
 static int prefetchKeysBatch(client *c, int slot, int start, int stride,
-                             uint64_t *hashes, int *hashed) {
+                             uint64_t *hashes, void **found, int *hashed, int *resolved) {
     int batch = (c->argc - start) / stride;
 
     /* If at least two full batches remain, take one; otherwise fall
@@ -700,6 +702,7 @@ static int prefetchKeysBatch(client *c, int slot, int start, int stride,
     if (batch >= PREFETCH_BATCH_SIZE*2) batch = PREFETCH_BATCH_SIZE;
 
     if (hashed) *hashed = 0;
+    if (resolved) *resolved = 0;
     dict *d = kvstoreGetDict(c->db->keys, slot);
     if (d != NULL && dictSize(d) > 0) {
         void *keys[PREFETCH_BATCH_SIZE*2];
@@ -708,8 +711,9 @@ static int prefetchKeysBatch(client *c, int slot, int start, int stride,
             keys[k]  = c->argv[start + k * stride]->ptr;
             dicts[k] = d;
         }
-        dictPrefetchKeys(dicts, keys, batch, hashes);
+        int r = dictPrefetchKeys(dicts, keys, batch, hashes, found);
         if (hashed && hashes) *hashed = 1;
+        if (resolved) *resolved = r;
     }
     return batch;
 }
@@ -727,14 +731,15 @@ static int crossBatchPrefetchedKeys(client *c, int numkeys) {
  * prefetchKeysBatch()). The first 'warm' keys, already prefetched by the
  * cross-command batch, form one batch of their own. After them, take one
  * prefetch batch if 'prefetch' is set, otherwise all remaining items.
- * 'hashes' and 'hashed' go to prefetchKeysBatch(); *hashed stays 0 for the
- * warm batch and when not prefetching. */
+ * 'hashes', 'found', 'hashed' and 'resolved' go to prefetchKeysBatch();
+ * *hashed and *resolved stay 0 for the warm batch and when not prefetching. */
 static int nextKeysBatch(client *c, int slot, int start, int stride, int warm, int prefetch,
-                         uint64_t *hashes, int *hashed) {
+                         uint64_t *hashes, void **found, int *hashed, int *resolved) {
     if (hashed) *hashed = 0;
+    if (resolved) *resolved = 0;
     int idx = (start - 1) / stride;
     if (idx < warm) return warm - idx;
-    return prefetch ? prefetchKeysBatch(c, slot, start, stride, hashes, hashed)
+    return prefetch ? prefetchKeysBatch(c, slot, start, stride, hashes, found, hashed, resolved)
                     : (c->argc - start) / stride;
 }
 
@@ -761,17 +766,29 @@ void mgetCommand(client *c) {
     int do_prefetch = server.prefetch_batch_max_size && numkeys - warm > 1;
 
     uint64_t hashes[PREFETCH_BATCH_SIZE*2];
+    void *found[PREFETCH_BATCH_SIZE*2];
+    /* A keymiss callback of a module could change the keyspace. */
+    const int keymiss_hooks = moduleHasSubscribersForKeyspaceEvent(NOTIFY_KEY_MISS);
     int j = 1;
     while (j < c->argc) {
         /* The prefetch hands back the keys' hashes, so the lookups skip
-         * hashing them again. */
-        int hashed = 0;
-        int batch = nextKeysBatch(c, slot, j, 1, warm, do_prefetch, hashes, &hashed);
+         * hashing, and the lookup results themselves ('resolved'). */
+        int hashed = 0, resolved = 0;
+        int batch = nextKeysBatch(c, slot, j, 1, warm, do_prefetch, hashes, found, &hashed, &resolved);
 
         for (int k = 0; k < batch; k++) {
             robj *key = c->argv[j + k];
-            kvobj *o = hashed ? lookupKeyReadWithHash(c->db, key, hashes[k])
-                              : lookupKeyRead(c->db, key);
+            kvobj *o;
+            if (resolved) {
+                o = lookupKeyReadFound(c->db, key, found[k]);
+                /* The batch results stay valid until the keyspace may have
+                 * changed: an expired key got deleted (and notified), or a
+                 * module saw a keymiss. Look the rest of the batch up again. */
+                if ((found[k] && !o) || (!found[k] && keymiss_hooks)) resolved = 0;
+            } else {
+                o = hashed ? lookupKeyReadWithHash(c->db, key, hashes[k])
+                           : lookupKeyRead(c->db, key);
+            }
             if (o == NULL || o->type != OBJ_STRING)
                 addReplyNull(c);
             else
@@ -804,7 +821,7 @@ void msetGenericCommand(client *c, int nx) {
     if (nx) {
         int j = 1;
         while (j < c->argc) {
-            int batch = nextKeysBatch(c, slot, j, 2, warm, do_prefetch, NULL, NULL);
+            int batch = nextKeysBatch(c, slot, j, 2, warm, do_prefetch, NULL, NULL, NULL, NULL);
             for (int k = 0; k < batch; k++) {
                 if (lookupKeyWrite(c->db, c->argv[j + k * 2]) != NULL) {
                     addReply(c, shared.czero);
@@ -820,7 +837,7 @@ void msetGenericCommand(client *c, int nx) {
 
     int j = 1;
     while (j < c->argc) {
-        int batch = nextKeysBatch(c, slot, j, 2, warm, do_prefetch, NULL, NULL);
+        int batch = nextKeysBatch(c, slot, j, 2, warm, do_prefetch, NULL, NULL, NULL, NULL);
         for (int k = 0; k < batch; k++) {
             int i = j + k * 2;
             c->argv[i + 1] = tryObjectEncoding(c->argv[i + 1]);

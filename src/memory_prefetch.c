@@ -32,61 +32,58 @@
  * used by both the cross-command batch path and the intra-command
  * dictPrefetchKeys() API. */
 typedef struct dictPrefetcher {
-    size_t cur_idx;              /* Cursor; advances on each prefetch issue */
-    size_t nkeys;                /* Total key lookups in this batch */
-    size_t remaining;            /* Number of in-flight key lookups (not yet done) */
+    size_t pos;                  /* Cursor into active[]; advances on each prefetch issue */
+    size_t nactive;              /* Number of in-flight key lookups (entries in active[]) */
     dictPrefetchState *lookups;  /* Per-key lookup state, capacity == max_keys */
-    size_t max_keys;             /* Capacity of lookups[] */
+    uint32_t *active;            /* Indexes of the in-flight lookups, capacity == max_keys */
+    size_t max_keys;             /* Capacity of lookups[] and active[] */
 } dictPrefetcher;
 
-/* Issue a software prefetch for `addr`, then yield to the next lookup by
- * advancing the cursor. */
+/* Issue a software prefetch for `addr`, then yield to the next in-flight
+ * lookup by advancing the cursor. */
 static inline void dictPrefetchAdvance(dictPrefetcher *p, void *addr) {
     redis_prefetch_read(addr);
-    if (++p->cur_idx >= p->nkeys) p->cur_idx = 0;
+    if (++p->pos >= p->nactive) p->pos = 0;
 }
 
+/* Retire the current lookup. It is swap-removed from active[], so the cursor
+ * now names the next in-flight lookup: finished lookups are never rescanned. */
 static inline void dictPrefetchMarkDone(dictPrefetcher *p) {
-    p->remaining--;
+    p->active[p->pos] = p->active[--p->nactive];
+    if (p->pos >= p->nactive) p->pos = 0;
     server.stat_total_prefetch_entries++;
-}
-
-/* Return the next in-flight lookup that still needs work, or NULL if all done. */
-static inline dictPrefetchState *dictPrefetchNextInFlight(dictPrefetcher *p) {
-    if (p->remaining == 0) return NULL;
-    while (p->lookups[p->cur_idx].done) {
-        if (++p->cur_idx >= p->nkeys) p->cur_idx = 0;
-    }
-    return &p->lookups[p->cur_idx];
 }
 
 /* Allocate the per-key lookup array. The prefetcher can then be reused across
  * many batches by repeated dictPrefetcherReset / dictPrefetcherRun calls. */
 static void dictPrefetcherInit(dictPrefetcher *p, size_t max_keys) {
     p->lookups = zcalloc(max_keys * sizeof(dictPrefetchState));
+    p->active = zcalloc(max_keys * sizeof(uint32_t));
     p->max_keys = max_keys;
 }
 
 static void dictPrefetcherFree(dictPrefetcher *p) {
     zfree(p->lookups);
+    zfree(p->active);
     p->lookups = NULL;
+    p->active = NULL;
     p->max_keys = 0;
 }
 
 /* Configure the prefetcher for a single batch and seed every lookup's
  * starting state. The dicts and keys must remain valid until
- * dictPrefetcherRun returns; only the pointers are stored. */
-static void dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, size_t nkeys) {
+ * dictPrefetcherRun returns; only the pointers are stored. If `find` is set,
+ * the lookups also find their keys, see dictPrefetchFound(). */
+static void dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, size_t nkeys, int find) {
     serverAssert(nkeys <= p->max_keys);
-    p->nkeys = nkeys;
-    p->cur_idx = 0;
+    p->pos = 0;
 
-    size_t remaining = 0;
+    size_t nactive = 0;
     for (size_t i = 0; i < nkeys; i++) {
-        dictPrefetchInit(&p->lookups[i], dicts[i], keys[i]);
-        if (!p->lookups[i].done) remaining++;
+        dictPrefetchInit(&p->lookups[i], dicts[i], keys[i], find);
+        if (!p->lookups[i].done) p->active[nactive++] = (uint32_t)i;
     }
-    p->remaining = remaining;
+    p->nactive = nactive;
 }
 
 /* Drive the prefetch state machine across all dict lookups until every lookup
@@ -105,11 +102,16 @@ static void dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, si
  * Any prefetching of the entry's value payload (e.g. kv->ptr for a RAW
  * string) is delegated to dictType->prefetchEntryValue. */
 static void dictPrefetcherRun(dictPrefetcher *p) {
-    dictPrefetchState *lk;
-    while ((lk = dictPrefetchNextInFlight(p))) {
+    while (p->nactive) {
+        dictPrefetchState *lk = &p->lookups[p->active[p->pos]];
         void *addr = dictPrefetchNext(lk);
-        if (lk->done) dictPrefetchMarkDone(p);
-        if (addr) dictPrefetchAdvance(p, addr);
+        if (lk->done) {
+            /* The value payload: the cursor already names the next lookup. */
+            if (addr) redis_prefetch_read(addr);
+            dictPrefetchMarkDone(p);
+        } else if (addr) {
+            dictPrefetchAdvance(p, addr);
+        }
     }
 }
 
@@ -132,20 +134,20 @@ static void dictPrefetcherRun(dictPrefetcher *p) {
  *               keys[k] = c->argv[j+k+1]->ptr;
  *               dicts[k] = d;
  *           }
- *           dictPrefetchKeys(dicts, keys, n, NULL);
+ *           dictPrefetchKeys(dicts, keys, n, NULL, NULL);
  *           // Now process these n keys — dict bucket / entry (the kvobj)
  *           // (and value payload, if dictType->prefetchEntryValue is set)
  *           // are warm in cache.
  *       }
  *   }
  * ----------------------------------------------------------------------- */
-void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys, uint64_t *hashes) {
+int dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys, uint64_t *hashes, void **found) {
     /* Single-key prefetch has no benefit — nothing to interleave with.
      * Callers passing nkeys==1 (e.g. tail of a multi-key batch) should
      * fall through to a direct lookup. */
     if (nkeys <= 1) {
         if (hashes && nkeys == 1 && dicts[0]) hashes[0] = dictGetHash(dicts[0], keys[0]);
-        return;
+        return 0;
     }
 
     /* Guard the fixed-size stack array below; callers must batch larger
@@ -154,8 +156,9 @@ void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys, uint64_t *hashes)
     server.stat_total_prefetch_batches++;
 
     dictPrefetchState lookups[DICT_PREFETCH_MAX_SIZE];
-    dictPrefetcher p = { .lookups = lookups, .max_keys = nkeys };
-    dictPrefetcherReset(&p, dicts, keys, nkeys);
+    uint32_t active[DICT_PREFETCH_MAX_SIZE];
+    dictPrefetcher p = { .lookups = lookups, .active = active, .max_keys = nkeys };
+    dictPrefetcherReset(&p, dicts, keys, nkeys, found != NULL);
     if (hashes) {
         /* Hand the hashes to the caller so its lookups can skip hashFunction(). */
         for (size_t i = 0; i < nkeys; i++) {
@@ -164,6 +167,13 @@ void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys, uint64_t *hashes)
         }
     }
     dictPrefetcherRun(&p);
+    if (found) {
+        for (size_t i = 0; i < nkeys; i++) {
+            dictEntry *de = dictPrefetchFound(&lookups[i]);
+            found[i] = de ? dictGetKey(de) : NULL;
+        }
+    }
+    return found != NULL;
 }
 
 /* --------------------------------------------------------------------------
@@ -312,7 +322,7 @@ void prefetchCommands(void) {
         server.stat_total_prefetch_batches++;
         /* Prefetch keys from the main dict — value-side prefetch (if any)
          * is driven by dbDictType->prefetchEntryValue. */
-        dictPrefetcherReset(&batch->prefetcher, batch->keys_dicts, batch->keys, batch->key_count);
+        dictPrefetcherReset(&batch->prefetcher, batch->keys_dicts, batch->keys, batch->key_count, 0);
         dictPrefetcherRun(&batch->prefetcher);
     }
 }

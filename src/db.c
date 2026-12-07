@@ -364,6 +364,13 @@ kvobj *lookupKey(redisDb *db, robj *key, int flags, dictEntryLink *link) {
     return lookupKeyFound(db, key, flags, link, val);
 }
 
+/* Like lookupKeyRead(), for a caller that already found the key in the
+ * keyspace dict (kv, or NULL if absent) and nothing changed the keyspace
+ * since. Applies the usual side effects (expire, LRU/LFU, stats, keymiss). */
+kvobj *lookupKeyReadFound(redisDb *db, robj *key, kvobj *kv) {
+    return lookupKeyFound(db, key, LOOKUP_NONE, NULL, kv);
+}
+
 /* Like lookupKeyRead(), for a caller that already computed the key's dict
  * hash (for example via dictPrefetchKeys()). 'hash' must be the hash of
  * key->ptr in the keyspace dicts, or the wrong bucket is searched. */

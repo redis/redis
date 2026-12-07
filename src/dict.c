@@ -2542,8 +2542,10 @@ enum {
 };
 
 /* Initialize the state of a prefetch lookup of `key` in `d`. The lookup is
- * done right away if `d` is NULL or empty. */
-void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key) {
+ * done right away if `d` is NULL or empty. If `find` is set, the lookup does
+ * not presume a hit for a lone tag match: it compares the keys, and once it
+ * is done dictPrefetchFound() tells whether and where it found the key. */
+void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key, int find) {
     st->d = d;
     st->key = key;
     st->hash = 0;
@@ -2552,6 +2554,7 @@ void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key) {
     st->candidates = 0;
     st->ht_idx = -1;
     st->lone = 0;
+    st->find = find != 0;
     if (!d || dictSize(d) == 0) {
         st->stage = PREFETCH_DONE;
         st->done = 1;
@@ -2594,6 +2597,7 @@ void *dictPrefetchNext(dictPrefetchState *st) {
                     break;
                 }
                 if (table > 1) {
+                    st->current_entry = NULL; /* Not found */
                     st->stage = PREFETCH_DONE;
                     st->done = 1;
                     return NULL;
@@ -2606,7 +2610,7 @@ void *dictPrefetchNext(dictPrefetchState *st) {
             case PREFETCH_MATCH: {
                 dictBucket *b = st->bucket;
                 st->candidates = b->presence & findHashMatches(b->hashes, hashTag(st->hash));
-                st->lone = (st->candidates && (st->candidates & (st->candidates - 1)) == 0 &&
+                st->lone = (!st->find && st->candidates && (st->candidates & (st->candidates - 1)) == 0 &&
                             !b->chained && !dictIsRehashing(d));
                 st->stage = PREFETCH_CANDIDATE;
                 break;
@@ -3193,8 +3197,9 @@ static int prefetchLookupReads(dict *d, uint64_t hash, const void *addr) {
 
 /* Runs a prefetch lookup of `key` to its end and checks it against dictFind():
  * it ends, reads only what dictFind() reads, changes nothing, and finds the
- * same entry. Returns 1 if it took the shortcut of a lone tag match. */
-static int prefetchCheckLookup(dict *d, const void *key, int present) {
+ * same entry. With `find`, it also reports exactly what dictFind() finds.
+ * Returns 1 if it took the shortcut of a lone tag match. */
+static int prefetchCheckLookup(dict *d, const void *key, int present, int find) {
     const unsigned long size = dictSize(d), children = dictChildBuckets(d);
     const unsigned long used0 = d->ht_used[0], used1 = d->ht_used[1];
     const long rehashidx = d->rehashidx;
@@ -3206,7 +3211,7 @@ static int prefetchCheckLookup(dict *d, const void *key, int present) {
 
     prefetch_value_entry = NULL;
     prefetch_value_calls = 0;
-    dictPrefetchInit(&st, d, key);
+    dictPrefetchInit(&st, d, key, find);
     assert(st.done || dictPrefetchHash(&st) == hash);
     while (!st.done) {
         addr = dictPrefetchNext(&st);
@@ -3227,6 +3232,7 @@ static int prefetchCheckLookup(dict *d, const void *key, int present) {
         assert(prefetch_value_calls == 1 && prefetch_value_entry == found);
         assert(addr == &prefetch_value_calls);
     }
+    if (find) assert(dictPrefetchFound(&st) == found && !st.lone);
     return found && st.lone;
 }
 
@@ -3258,7 +3264,8 @@ static int dictPrefetchTest(dictType *type, int n, int chains, int rehashing) {
     dictVerify(d);
     for (int i = 0; i < 2 * n; i++) {
         char *key = keyForId(i);
-        lone += prefetchCheckLookup(d, key, i < n);
+        lone += prefetchCheckLookup(d, key, i < n, 0);
+        assert(!prefetchCheckLookup(d, key, i < n, 1));
         zfree(key);
     }
     if (rehashing) dictResumeRehashing(d);
