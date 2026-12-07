@@ -2087,6 +2087,25 @@ start_server {tags {"external:skip needs:debug"}} {
                 assert_equal [r httl h1 FIELDS 2 f1 f2] {-2 -1}
                 r debug set-active-expire 1
             } {OK} {needs:debug}
+
+            test {HEXPIRE extending a TTL is replayed from AOF after the old field expiry time} {
+                assert_with_retry 3 iter {
+                    set ttl [expr {50 << ($iter - 1)}]
+                    r flushall
+                    r hset h1 f1 v1 f2 v2
+                    r hpexpire h1 $ttl FIELDS 1 f1
+                    # Extended before the first TTL passes on the live server
+                    set res [r hpexpire h1 600000 FIELDS 1 f1]
+                } {$res eq {1}}
+                after [expr {$ttl + 50}]
+
+                # On replay the first HPEXPIREAT is already in the past, the
+                # second one must still be applied.
+                r debug loadaof
+                assert_equal [r hget h1 f1] v1
+                assert_range [r hpttl h1 FIELDS 1 f1] 1 600000
+                assert_equal [lsort [r hkeys h1]] {f1 f2}
+            } {} {needs:debug}
         }
 
         # Based on test, with same name, at expire.tcl:
