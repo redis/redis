@@ -700,6 +700,33 @@ tags {"external:skip"} {
         clean_aof_persistence $aof_dirpath
     }
 
+    test {Multi Part AOF can handle appendfilename contains a single quote} {
+        start_server [list overrides [list appendonly yes appendfilename "\"it's.aof\""]] {
+            set dir [get_redis_dir]
+            set aof_manifest_name [format "%s/%s/%s%s" $dir "appendonlydir" "it's.aof" $::manifest_suffix]
+            set redis [redis [srv host] [srv port] 0 $::tls]
+
+            assert_equal OK [$redis set k1 v1]
+
+            $redis bgrewriteaof
+            waitForBgrewriteaof $redis
+
+            # The manifest is read back with sdssplitargs(), which opens a
+            # quoted string at a single quote, so the name must be quoted.
+            assert_aof_manifest_content $aof_manifest_name {
+                {file "it's.aof.2.base.rdb" seq 2 type b}
+                {file "it's.aof.2.incr.aof" seq 2 type i}
+            }
+
+            set d1 [$redis debug digest]
+            $redis debug loadaof
+            set d2 [$redis debug digest]
+            assert {$d1 eq $d2}
+        }
+
+        clean_aof_persistence $aof_dirpath
+    }
+
     test {Multi Part AOF can create BASE (RDB format) when redis starts from empty} {
         start_server_aof [list dir $server_path] {
             set client [redis [srv host] [srv port] 0 $::tls]
