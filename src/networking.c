@@ -493,7 +493,8 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         listAddNodeTail(reply_list, tail);
         c->reply_bytes += tail->size;
 
-        closeClientOnOutputBufferLimitReached(c, 1);
+        if (!(c->flags & CLIENT_PUSHING) || !c->conn)
+            closeClientOnOutputBufferLimitReached(c, 1);
     }
 }
 
@@ -5626,7 +5627,7 @@ int checkClientOutputBufferLimits(client *c) {
     if (check_push) {
         class = CLIENT_TYPE_NORMAL;
         push_pending = getClientPushPending(c);
-        used_mem = used_mem > push_pending ? used_mem - push_pending : 0;
+        used_mem = used_mem > c->push_pending ? used_mem - c->push_pending : 0;
     }
 
     /* Note that neither the soft nor the hard output buffer limit for replica
