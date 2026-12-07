@@ -1,0 +1,6 @@
+# Agent token reservation reference
+Use a unique, non-reused Redis hash key per tenant/run budget window. EVAL the script with one key; initialize with limit and TTL in milliseconds, reserve with a stable reservation ID and positive maximum token count, and settle with actual tokens (zero permitted).
+Example: redis-cli --eval utils/agent-token-budget.lua agent:budget:run42 , init 100000 600000
+Then reserve call1 4000 and settle call1 2500 using the same invocation shape. Reserve retries with the same amount do not debit twice. Settlement retries with the same actual cost do not refund twice. Conflicting amounts, unknown IDs, and overruns fail closed; capacity is 10,000 reservations per window.
+Admission is atomic on the executing Redis primary, not globally durable across failover/eviction. The caller must constrain provider consumption to the reservation, enforce authentication and prevent direct writes. Never reuse expired keys, and treat missing state as denial. Unsettled reservations remain charged until expiry. A returned "settled" response is terminal, not permission to execute again. This is a reference script, not a new server command.
+Test: ./runtest --single unit/agent-token-budget
