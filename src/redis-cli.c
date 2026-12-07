@@ -9822,9 +9822,9 @@ static redisReply *sendScan(unsigned long long *it) {
     return reply;
 }
 
-static int getDbSize(void) {
+static unsigned long long getDbSize(void) {
     redisReply *reply;
-    int size;
+    unsigned long long size;
 
     reply = redisCommand(context, "DBSIZE");
 
@@ -9834,8 +9834,9 @@ static int getDbSize(void) {
     } else if (reply->type == REDIS_REPLY_ERROR) {
         fprintf(stderr, "Couldn't determine DBSIZE: %s\n", reply->str);
         exit(1);
-    } else if (reply->type != REDIS_REPLY_INTEGER) {
-        fprintf(stderr, "Non INTEGER response from DBSIZE!\n");
+    } else if (reply->type != REDIS_REPLY_INTEGER || reply->integer < 0) {
+        fprintf(stderr, "Invalid DBSIZE reply!\n");
+        freeReplyObject(reply);
         exit(1);
     }
 
