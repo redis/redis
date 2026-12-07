@@ -420,6 +420,25 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "external:skip" "clu
     }
 }
 
+start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "external:skip" "cluster:skip"} overrides {key-memory-histograms yes}} {
+    test {BITIMPORT that adds no bits keeps per-slot memory stats in step} {
+        # Consecutive bits import as a run container. Merging it into itself
+        # adds nothing but grows the target's run array, which the slot's
+        # alloc_size must follow. The assertion panics on any mismatch.
+        r debug allocsize-slots-assert 1
+        r del bi:slotmem
+        set run {}
+        for {set i 0} {$i < 100} {incr i} { lappend run $i }
+        for {set i 0} {$i < 3} {incr i} {
+            assert_equal OK [r bitimport bi:slotmem [roaring64_payload $run]]
+        }
+        assert_equal 100 [r bitcount bi:slotmem]
+        assert_equal 1 [r del bi:slotmem]
+        assert_equal PONG [r ping]
+        r debug allocsize-slots-assert 0
+    }
+}
+
 start_server {tags {"bitmap" "bitmap-roaring" "repl" "external:skip" "cluster:skip"}} {
     start_server {} {
         set master [srv -1 client]

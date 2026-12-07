@@ -2309,6 +2309,11 @@ void bitimportCommand(client *c) {
         int changed = bitroarMerge(o, src);
         decrRefCount(src);
 
+        /* A merge that adds no bit can still reallocate or convert
+         * containers, so account for memory before the no-op return. */
+        if (server.memory_tracking_enabled)
+            updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldAllocSize, kvobjAllocSize(o));
+
         /* Nothing new: don't write, propagate or notify. */
         if (!changed) {
             addReply(c, shared.ok);
@@ -2317,8 +2322,6 @@ void bitimportCommand(client *c) {
         bitroarPropagateCurrentCommand(c);
         if (bitroarLen(o) != oldlen)
             updateKeysizesHist(c->db, OBJ_BITMAP, oldlen, bitroarLen(o));
-        if (server.memory_tracking_enabled)
-            updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldAllocSize, kvobjAllocSize(o));
         keyModified(c, c->db, c->argv[1], o, 1);
         notifyKeyspaceEvent(NOTIFY_BITMAP, "bitimport", c->argv[1], c->db->id);
     }
