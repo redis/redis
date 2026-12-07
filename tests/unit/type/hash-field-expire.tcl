@@ -146,6 +146,21 @@ start_server {tags {"external:skip needs:debug"}} {
             assert_equal [r HPEXPIREAT myhash 1000 FIELDS 2 a b] [list $E_NO_FIELD $E_NO_FIELD]
         }
 
+        test "HEXPIRE - does not revive a field that already expired ($type)" {
+            r debug set-active-expire 0
+            foreach cond {"" XX GT} {
+                r del myhash
+                r hset myhash f secret g other
+                r hpexpire myhash 1 FIELDS 1 f
+                after 10
+                assert_equal [r hexpire myhash 100 {*}$cond FIELDS 1 f] [list $E_NO_FIELD]
+                assert_equal [r hget myhash f] {}
+                assert_equal [r httl myhash FIELDS 1 f] [list $E_NO_FIELD]
+                assert_equal [r hlen myhash] 1
+            }
+            r debug set-active-expire 1
+        }
+
         test "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Verify that the expire time does not overflow" {
             r del myhash
             r hset myhash f1 v1

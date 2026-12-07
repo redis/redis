@@ -6630,14 +6630,32 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
     int removeCount = 0;
 
     /* Track fields for subkey notifications. */
-    fieldvec fvupdated, fvdeleted;
+    fieldvec fvupdated, fvdeleted, fvexpired;
     vec *vupdated = fieldvecInit(&fvupdated, args.fieldCount);
     vec *vdeleted = fieldvecInit(&fvdeleted, args.fieldCount);
+    vec *vexpired = fieldvecInit(&fvexpired, args.fieldCount);
 
     for (int i = 0; i < args.fieldCount; i++) {
         int fieldPos = args.firstFieldPos + i;
         sds field = c->argv[fieldPos]->ptr;
-        SetExRes res = hashTypeSetEx(hashObj, field, args.expireTime, &exCtx);
+        unsigned char *vstr;
+        unsigned int vlen;
+        long long vll;
+        const int lazyFlags = HFE_LAZY_NO_NOTIFICATION |
+                              HFE_LAZY_NO_SIGNAL |
+                              HFE_LAZY_AVOID_HASH_DEL |
+                              HFE_LAZY_NO_UPDATE_KEYSIZES |
+                              HFE_LAZY_NO_UPDATE_ALLOCSIZES;
+        SetExRes res;
+        GetFieldRes getRes = hashTypeGetValue(c->db, hashObj, field, &vstr, &vlen,
+                                              &vll, lazyFlags, NULL);
+        if (getRes == GETF_EXPIRED) {
+            /* An already expired field is missing, don't let HEXPIRE revive it. */
+            vecPush(vexpired, c->argv[fieldPos]);
+            res = HSETEX_NO_FIELD;
+        } else {
+            res = hashTypeSetEx(hashObj, field, args.expireTime, &exCtx);
+        }
         if (res == HSETEX_OK) {
             vecPush(vupdated, c->argv[fieldPos]);
         } else if (res == HSETEX_DELETED) {
@@ -6660,9 +6678,11 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(keyArg->ptr), hashObj, oldsize, kvobjAllocSize(hashObj));
 
-    if (vecSize(vdeleted) + vecSize(vupdated) > 0) {
-        server.dirty += vecSize(vdeleted) + vecSize(vupdated);
+    if (vecSize(vexpired) + vecSize(vdeleted) + vecSize(vupdated) > 0) {
+        server.dirty += vecSize(vexpired) + vecSize(vdeleted) + vecSize(vupdated);
         keyModified(c, c->db, keyArg, hashObj, 1);
+        if (vecSize(vexpired)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hexpired",
+                                keyArg, c->db->id, (robj**)vecData(vexpired), vecSize(vexpired));
         if (vecSize(vdeleted)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hdel",
                                 keyArg, c->db->id, (robj**)vecData(vdeleted), vecSize(vdeleted));
         if (vecSize(vupdated)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hexpire",
@@ -6686,6 +6706,7 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
     if (vecSize(vupdated) == 0) {
         vecRelease(vupdated);
         vecRelease(vdeleted);
+        vecRelease(vexpired);
         preventCommandPropagation(c);
         zfree(fieldsToRemove);
         return;
@@ -6716,6 +6737,7 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
 
     vecRelease(vupdated);
     vecRelease(vdeleted);
+    vecRelease(vexpired);
 }
 
 /* HPEXPIRE key milliseconds [ NX | XX | GT | LT] FIELDS numfields <field [field ...]> */
