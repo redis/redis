@@ -229,7 +229,8 @@ unsigned char *hpToListpack(const unsigned char *hp);
  * every section and entry inside the blob, and the entry sizes adding up to
  * the data area. With 'deep', also the canonical forms the hpack writes
  * (integers in their smallest width and never as strings), every tag, and no
- * repeated field. Without 'deep' the entries are trusted, as a listpack's
+ * repeated field, in time linear in the pairs whatever tags the payload
+ * gives its fields. Without 'deep' the entries are trusted, as a listpack's
  * shallow check trusts its entries, and the caller computes the tags again
  * with hpComputeTags(): a wrong tag would hide its field from lookups, and
  * an HSET of that field would add it a second time. A repeated field in the

@@ -1437,7 +1437,7 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
  * listpack, see hpWriteListpack()): the bytes are exactly the ones lpAppend()
  * calls would build. Entries start at 'lp' + LP_WRITE_START; lpWriteFinish()
  * adds the header and terminator. */
-static_assert(LP_WRITE_START == LP_HDR_SIZE, "LP_WRITE_START is the header size");
+static_assert(LP_WRITE_START == LP_HDR_SIZE, "LP_WRITE_START must be the header size");
 
 /* Write the entry lpAppend() would add for the string 's' at 'p' and return
  * the position after it. A string that lpStringToInt64() accepts becomes an

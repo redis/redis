@@ -195,7 +195,14 @@ proc hpack_payload {count lens data {flags 0} {bytes ""} {tags ""}} {
     }
     if {$tags eq ""} {set tags [lrepeat $count 0]}
     set blob [binary format isccc*c*a* $bytes $count $flags 0 $tags $lens $data]
-    binary format cca*sw 38 [string length $blob] $blob 18 0
+    # The blob's RDB length: 6 bits in one byte, or 14 bits in two.
+    set len [string length $blob]
+    if {$len < 64} {
+        set rdblen [binary format c $len]
+    } else {
+        set rdblen [binary format S [expr {0x4000 | $len}]]
+    }
+    return [binary format c 38]$rdblen[binary format a*sw $blob 18 0]
 }
 
 # The tags of fields a and b, from the DUMP of a real hpack {a x b 12}: type
@@ -287,6 +294,49 @@ test {Hash hpack entries are checked by deep sanitization only} {
         assert_equal 2 [r hlen bad4]
         assert_equal x [r hget bad4 a]
         r del bad4
+        assert_equal PONG [r ping]
+        r debug set-skip-checksum-validation 0
+    }
+}
+
+test {Hash hpack: deep sanitization finds a repeated field in a large hash} {
+    # Above 128 pairs the deep check finds a repeat by a hash with a random
+    # seed, not by tag: a payload could give every field the same tag. At
+    # both sides of that size a valid payload loads, and one whose last field
+    # repeats the first doesn't. The tags come from a real hpack of the same
+    # fields, f000 -> x, f001 -> x, ...
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r debug set-skip-checksum-validation 1
+        r config set rdbcompression no
+        foreach n {128 129 300} {
+            set args {}
+            set data ""
+            for {set i 0} {$i < $n} {incr i} {
+                lappend args [format f%03d $i] x
+                append data [format f%03dx $i]
+            }
+            r del src
+            r hset src {*}$args
+            assert_encoding hpack src
+            # Type 38, the blob length (8 + 8n) as a 14-bit RDB length, then
+            # the blob, whose tags start at its byte 8.
+            set d [r dump src]
+            binary scan $d cuSu type len
+            assert_equal [list 38 [expr {0x4000 | (8 + 8 * $n)}]] [list $type $len]
+            binary scan $d x11cu$n tags
+            set lens [lrepeat $n 4 1]
+
+            r config set sanitize-dump-payload yes
+            r restore good$n 0 [hpack_payload $n $lens $data 0 "" $tags]
+            assert_encoding hpack good$n
+            assert_equal $n [r hlen good$n]
+            assert_equal {x x} [r hmget good$n f000 [format f%03d [expr {$n - 1}]]]
+
+            set dup [string replace $data end-4 end-1 f000]
+            set duptags [lreplace $tags end end [lindex $tags 0]]
+            assert_error {*Bad data format*} {r restore bad 0 [hpack_payload $n $lens $dup 0 "" $duptags]}
+            assert_equal 0 [r exists bad]
+        }
         assert_equal PONG [r ping]
         r debug set-skip-checksum-validation 0
     }

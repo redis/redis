@@ -125,7 +125,8 @@
  *
  *   head[t] = 9  -->  next[9] = 4  -->  next[4] = 0xffff (end of chain)
  *
- * The listpack conversion and the deep RDB check find repeats the same way.
+ * The listpack conversion finds repeats the same way, and so does the deep
+ * RDB check up to HP_TAG_CHAIN_PAIRS pairs (see RDB AND RESTORE).
  *
  * LISTPACK CONVERSION
  * -------------------
@@ -163,10 +164,13 @@
  * (hpValidateIntegrity()), because every access relies on it: the header,
  * the parts inside the blob, the integer widths and the entry sizes adding
  * up to the data area. Deep sanitization also checks the canonical forms,
- * the tags and that no field repeats. Without it the entries are trusted,
- * as a listpack's are, but the tags are computed again (hpComputeTags()): a
- * wrong saved tag would hide its field from lookups, and an HSET of that
- * field would then add it a second time.
+ * the tags and that no field repeats. A payload chooses its tags, so above
+ * HP_TAG_CHAIN_PAIRS pairs a repeat is looked for by a hash with a random
+ * seed instead, as a listpack's deep check does with a dict: about one
+ * compare per field, whatever the payload. Without deep sanitization the
+ * entries are trusted, as a listpack's are, but the tags are computed again
+ * (hpComputeTags()): a wrong saved tag would hide its field from lookups,
+ * and an HSET of that field would then add it a second time.
  */
 
 #include <stdlib.h>
@@ -177,6 +181,7 @@
 #include "listpack.h"
 #include "util.h"
 #include "redisassert.h"
+#include "dict.h" /* dictGenHashFunction(), for the deep RDB check. */
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
@@ -269,7 +274,7 @@ static inline int hpIsInt(const unsigned char *s, size_t len, long long *v) {
 
 /* A canonical int64 is at most LONG_STR_SIZE - 1 bytes, so a string fits an
  * hpack entry exactly when it is at most HP_MAX_LEN bytes. */
-static_assert(HP_MAX_LEN >= LONG_STR_SIZE - 1, "a canonical int64 fits HP_MAX_LEN");
+static_assert(HP_MAX_LEN >= LONG_STR_SIZE - 1, "a canonical int64 must fit HP_MAX_LEN");
 
 /* String (s, len) the way an hpack stores it: an integer sets e->sval to NULL
  * and e->lval, a string sets e->sval and e->slen. Returns the bytes it takes
@@ -826,7 +831,7 @@ done:
 #define HP_FAST_PAIRS 16
 #define HP_FAST_SLACK 16 /* A copy may write this many bytes past an entry. */
 static_assert(HP_HDR_SIZE + 3 * HP_FAST_PAIRS + 2 * HP_FAST_PAIRS * 63 + HP_FAST_SLACK <=
-              HP_CONV_STACK, "the fast writer can't write past the stack buffer");
+              HP_CONV_STACK, "the stack buffer must hold the fast writer's output");
 
 /* hpTagFor() with XXH3's short path inline: XXH3_64bits_withSeed() returns
  * the same hash for up to 16 bytes, through a call and a dispatch on the
@@ -1065,7 +1070,7 @@ unsigned char *hpFromListpackLoad(unsigned char *lp, size_t size, size_t max_pai
  * entry takes its bytes plus at most LP_WRITE_STRING_MAX(0), an integer
  * entry at most LP_WRITE_INTEGER_MAX, which is no more. */
 static_assert(LP_WRITE_INTEGER_MAX <= LP_WRITE_STRING_MAX(0),
-              "an integer entry fits the bound of an empty string entry");
+              "an integer entry must fit the bound of an empty string entry");
 
 static size_t hpListpackBound(const unsigned char *hp) {
     const size_t datalen = hpBytes(hp) - (size_t)(hpData(hp) - hp);
@@ -1129,6 +1134,12 @@ static inline int hpEntryCanonical(const unsigned char *p, unsigned char l) {
  * RDB loading
  * ---------------------------------------------------------------------- */
 
+/* Up to this many pairs, the deep check looks for a repeated field in the
+ * chain of its tag, and above it in a chain by a keyed hash (see
+ * hpValidateIntegrity()). One chain of all the fields takes n * (n - 1) / 2
+ * compares, 8128 here. */
+#define HP_TAG_CHAIN_PAIRS 128
+
 int hpValidateIntegrity(const unsigned char *hp, size_t size, int deep) {
     /* The header and the sections inside the blob: every access relies on
      * them. A shallow check stops here and trusts the entries, as a
@@ -1138,10 +1149,22 @@ int hpValidateIntegrity(const unsigned char *hp, size_t size, int deep) {
     const unsigned int n = hpCount(hp);
     const unsigned char *tags = hpTags(hp), *lens = hpLens(hp), *data = hpData(hp);
 
-    /* No repeated field. A repeat is looked for in its tag's chain, as the
-     * listpack conversion does. */
+    /* No repeated field. Up to HP_TAG_CHAIN_PAIRS pairs a repeat is looked
+     * for in its tag's chain, as the listpack conversion does. Above that
+     * the tags can't be relied on to spread the fields: they are 8 bits of a
+     * hash whose seed is part of the format, so a payload can give every
+     * field the same tag, and one chain of 65535 fields takes 2 billion
+     * compares. The fields are chained instead by the hash of dict.c, whose
+     * seed is random, into at least as many chains as pairs. */
     hpTagChains chains;
     hpTagChainsInit(&chains, n);
+    uint16_t *head = chains.head;
+    size_t mask = 0xff;
+    if (n > HP_TAG_CHAIN_PAIRS) {
+        while (mask + 1 < n) mask = mask << 1 | 1;
+        head = zmalloc(sizeof(*head) * (mask + 1));
+        memset(head, 0xff, sizeof(*head) * (mask + 1)); /* 0xffff is no field. */
+    }
     uint32_t stack_offs[HP_STACK_PAIRS];
     uint32_t *offs = n > HP_STACK_PAIRS ? zmalloc(sizeof(*offs) * n) : stack_offs;
     size_t off = 0;
@@ -1159,19 +1182,25 @@ int hpValidateIntegrity(const unsigned char *hp, size_t size, int deep) {
         const unsigned char *s = hpEntryString(hp, 2 * i, off, buf, &slen);
         if (tag != hpTagFor(s, slen)) goto done;
         /* With canonical forms and right tags, a repeat is the same entry,
-         * length byte and bytes, in the chain of the same tag: comparing the
-         * stored forms needs no integer formatting. */
-        for (uint16_t j = chains.head[tag]; j != 0xffff; j = chains.next[j]) {
+         * length byte and bytes, in the same chain: the stored forms are
+         * hashed and compared, with no integer formatting. */
+        const unsigned int fsize = lf & HP_LEN_MASK;
+        const size_t c = head == chains.head
+                             ? tag
+                             : (size_t)(dictGenHashFunction(data + off, fsize) ^ lf) & mask;
+        for (uint16_t j = head[c]; j != 0xffff; j = chains.next[j]) {
             if (lens[2 * (size_t)j] == lf &&
-                memcmp(data + offs[j], data + off, lf & HP_LEN_MASK) == 0) goto done;
+                memcmp(data + offs[j], data + off, fsize) == 0) goto done;
         }
-        hpTagChainsAdd(&chains, tag, i);
+        chains.next[i] = head[c];
+        head[c] = (uint16_t)i;
         offs[i] = (uint32_t)off;
-        off += (lf & HP_LEN_MASK) + (lv & HP_LEN_MASK);
+        off += fsize + (lv & HP_LEN_MASK);
     }
     valid = 1;
 
 done:
+    if (head != chains.head) zfree(head);
     hpTagChainsFree(&chains);
     if (offs != stack_offs) zfree(offs);
     return valid;

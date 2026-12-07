@@ -1284,6 +1284,27 @@ start_server {tags {"hash needs:debug"}} {
         }
     }
 
+    test {hpack: HINCRBY converts the hash when hash-max-listpack-entries is lowered below its pairs} {
+        hpk_restoring_configs {
+            # An overwrite converts it too, as any write, the same as a
+            # listpack's. At the limit it stays.
+            foreach {packed enc} {yes hpack no listpack} {
+                r config set hash-packed-encoding $packed
+                r config set hash-max-listpack-entries 512
+                r del h
+                r hset h a 1 b 2
+                assert_encoding $enc h
+                r config set hash-max-listpack-entries 2
+                assert_equal 2 [r hincrby h a 1]
+                assert_encoding $enc h
+                r config set hash-max-listpack-entries 1
+                assert_equal 3 [r hincrby h a 1]
+                assert_encoding hashtable h
+                assert_equal {3 2} [r hmget h a b]
+            }
+        }
+    }
+
     test {hpack: a full hpack takes an overwrite and stays an hpack} {
         hpk_restoring_configs {
             set pairs {}

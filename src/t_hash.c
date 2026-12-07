@@ -5306,10 +5306,13 @@ void hincrbyCommand(client *c) {
                 return;
             }
             value = cur + incr;
-            /* The field and the new value must fit the listpack limits, as
-             * for any write: when they don't, the generic path below converts
-             * the hash with hashTypeTryConversion(). */
-            if (sdslen(field) <= server.hash_max_listpack_value &&
+            /* The hash, the field and the new value must fit the listpack
+             * limits, as for any write, an overwrite included: when they
+             * don't, the generic path below converts the hash, for the pairs
+             * in hashTypeSet() (the limit can be lowered at runtime), for the
+             * lengths with hashTypeTryConversion(). */
+            if (hpCount(o->ptr) <= server.hash_max_listpack_entries &&
+                sdslen(field) <= server.hash_max_listpack_value &&
                 sdigits10(value) <= server.hash_max_listpack_value)
             {
                 if (server.memory_tracking_enabled)
