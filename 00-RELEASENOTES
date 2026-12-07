@@ -21,6 +21,17 @@ The release notes contain PRs from multiple repositories:
 
 
 ================================================================================
+Redis 8.4.10    Released Tue 8 Dec 2026 10:00:00 IST
+================================================================================
+
+Update urgency: `SECURITY`: There are security fixes in the release.
+
+### Security fixes
+
+- ACL: after a client's user was deleted or its authentication was revoked, commands it still ran (queued in `MULTI`/`EXEC`, or a blocked command woken before the client was freed) ran as the `default` user
+
+
+================================================================================
 Redis 8.4.9    Released Fri 4 Dec 2026 10:00:00 IST
 ================================================================================
 
