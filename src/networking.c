@@ -406,13 +406,30 @@ static int tryAddPayload(client *c, char *buf, size_t *used, size_t size, uint8_
     return 1;
 }
 
-static inline void countPushBytes(client *c, size_t *buf_push_bytes, size_t len) {
-    if (likely(!(c->flags & CLIENT_PUSHING)) || !c->conn) return;
-    *buf_push_bytes += len;
+static void trackPushBytes(client *c, list *reply_list, listNode *old_tail, size_t len) {
+    if (!c->conn || !len) return;
+    size_t left = len;
+    int new_blocks = 0;
+    listNode *ln = old_tail ? listNextNode(old_tail) : listFirst(reply_list);
+    for (; ln; ln = listNextNode(ln)) {
+        clientReplyBlock *o = listNodeValue(ln);
+        if (!o) continue;
+        debugServerAssert(o->used <= left);
+        o->push_bytes += o->used;
+        left -= o->used;
+        new_blocks = 1;
+    }
+    if (left) {
+        clientReplyBlock *o = old_tail ? listNodeValue(old_tail) : NULL;
+        debugServerAssert(o || reply_list == c->reply);
+        if (o) o->push_bytes += left;
+        else c->buf_push_bytes += left;
+    }
     c->push_pending += len;
+    if (new_blocks) closeClientOnOutputBufferLimitReached(c, 1);
 }
 
-static inline void releasePushBytes(client *c, size_t *buf_push_bytes) {
+static inline void untrackPushBytes(client *c, size_t *buf_push_bytes) {
     debugServerAssert(c->push_pending >= *buf_push_bytes);
     c->push_pending -= *buf_push_bytes;
     *buf_push_bytes = 0;
@@ -439,7 +456,6 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
                 /* For BULK_STR_REF payloads, tryAddPayload updates shared reply bytes
                  * which accounts for referenced strings. */
                 if (encoded) closeClientOnOutputBufferLimitReached(c, 1);
-                else countPushBytes(c, &tail->push_bytes, len);
                 return;
             }
         } else if (!encoded) {
@@ -449,7 +465,6 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
             if (copy > 0) {
                 memcpy(tail->buf + tail->used, payload, copy);
                 tail->used += copy;
-                countPushBytes(c, &tail->push_bytes, copy);
                 payload += copy;
                 len -= copy;
             }
@@ -474,7 +489,6 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         } else {
             tail->used = len;
             memcpy(tail->buf, payload, len);
-            countPushBytes(c, &tail->push_bytes, len);
         }
         listAddNodeTail(reply_list, tail);
         c->reply_bytes += tail->size;
@@ -510,7 +524,6 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
         memcpy(c->buf + c->bufpos, payload, reply_len);
         c->bufpos+=reply_len;
     }
-    if (payload_type != BULK_STR_REF) countPushBytes(c, &c->buf_push_bytes, reply_len);
 
     /* We update the buffer peak after appending the reply to the buffer */
     if (c->buf_peak < (size_t)c->bufpos) c->buf_peak = (size_t)c->bufpos;
@@ -576,7 +589,9 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
         return;
     }
 
-    for (int i = 0; i < nseg; i++) c->net_output_bytes_curr_cmd += seg[i].len;
+    size_t total_len = 0;
+    for (int i = 0; i < nseg; i++) total_len += seg[i].len;
+    c->net_output_bytes_curr_cmd += total_len;
     /* We call it here because this may affect the reply buffer offset (see the
      * reqres function comment); it is idempotent per request. */
     reqresSaveClientReplyOffset(c);
@@ -590,13 +605,17 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
     if ((c->flags & CLIENT_PUSHING) && c == server.current_client &&
         server.executing_client && !cmdHasPushAsReply(server.executing_client->cmd))
     {
+        listNode *old_tail = listLast(server.pending_push_messages);
         for (int i = 0; i < nseg; i++)
             if (seg[i].len)
                 _addReplyPayloadToList(c, server.pending_push_messages,
                                        seg[i].ptr, seg[i].len, PLAIN_REPLY);
+        trackPushBytes(c, server.pending_push_messages, old_tail, total_len);
         return;
     }
 
+    int pushing = unlikely(c->flags & CLIENT_PUSHING);
+    listNode *old_tail = pushing ? listLast(c->reply) : NULL;
     for (int i = 0; i < nseg; i++) {
         const char *s = seg[i].ptr;
         size_t len = seg[i].len;
@@ -605,6 +624,7 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
         if (len > reply_len)
             _addReplyPayloadToList(c, c->reply, s + reply_len, len - reply_len, PLAIN_REPLY);
     }
+    if (pushing) trackPushBytes(c, c->reply, old_tail, total_len);
 }
 
 /* Append a single contiguous reply segment (thin wrapper over the batched form). */
@@ -1035,6 +1055,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * we return NULL in addReplyDeferredLen() */
     if (node == NULL) return;
     serverAssert(!listNodeValue(ln));
+    debugServerAssert(!(c->flags & CLIENT_PUSHING));
 
     /* Normally we fill this dummy NULL node, added by addReplyDeferredLen(),
      * with a new buffer structure containing the protocol needed to specify
@@ -1056,7 +1077,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         memcpy(prev->buf + prev->used, s, len_to_copy);
         c->net_output_bytes_curr_cmd += len_to_copy;
         prev->used += len_to_copy;
-        countPushBytes(c, &prev->push_bytes, len_to_copy);
         length -= len_to_copy;
         if (length == 0) {
             listDelNode(c->reply, ln);
@@ -1074,7 +1094,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         memcpy(next->buf, s, length);
         c->net_output_bytes_curr_cmd += length;
         next->used += length;
-        countPushBytes(c, &next->push_bytes, length);
         listDelNode(c->reply,ln);
     } else {
         /* Create a new node */
@@ -1086,7 +1105,6 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         buf->push_bytes = 0;
         buf->buf_encoded = 0;
         memcpy(buf->buf, s, length);
-        countPushBytes(c, &buf->push_bytes, length);
         c->net_output_bytes_curr_cmd += length;
         listNodeValue(ln) = buf;
         c->reply_bytes += buf->size;
@@ -2817,7 +2835,7 @@ static int _writevToClient(client *c, ssize_t *nwritten) {
             if (remaining >= buf_len) {
                 c->bufpos = 0;
                 c->sentlen = 0;
-                releasePushBytes(c, &c->buf_push_bytes);
+                untrackPushBytes(c, &c->buf_push_bytes);
             }
             remaining -= buf_len;
         } else {
@@ -2828,7 +2846,7 @@ static int _writevToClient(client *c, ssize_t *nwritten) {
                 c->bufpos = 0;
                 c->buf_encoded = 0;
                 c->sentlen = 0;
-                releasePushBytes(c, &c->buf_push_bytes);
+                untrackPushBytes(c, &c->buf_push_bytes);
             }
         }
     }
@@ -2848,7 +2866,7 @@ static int _writevToClient(client *c, ssize_t *nwritten) {
             }
             remaining -= (ssize_t)(o->used - c->sentlen);
             c->reply_bytes -= o->size;
-            releasePushBytes(c, &o->push_bytes);
+            untrackPushBytes(c, &o->push_bytes);
             listDelNode(c->reply, next);
             c->sentlen = 0;
         } else {
@@ -2858,7 +2876,7 @@ static int _writevToClient(client *c, ssize_t *nwritten) {
             if (!c->last_header) { /* reach end */
                 /* Block fully consumed, remove it */
                 c->reply_bytes -= o->size;
-                releasePushBytes(c, &o->push_bytes);
+                untrackPushBytes(c, &o->push_bytes);
                 listDelNode(c->reply, next);
                 c->sentlen = 0;
             } else {
@@ -2904,7 +2922,7 @@ static inline int _writeToClientNonSlave(client *c, ssize_t *nwritten) {
         if (c->sentlen == c->bufpos) {
             c->bufpos = 0;
             c->sentlen = 0;
-            releasePushBytes(c, &c->buf_push_bytes);
+            untrackPushBytes(c, &c->buf_push_bytes);
         }
     }
     return C_OK;
