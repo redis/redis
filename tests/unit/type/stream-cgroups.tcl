@@ -1455,6 +1455,39 @@ start_server {
             set names [lmap c [r xinfo consumers mystream mygroup] {dict get $c name}]
             assert_equal {Alice Bob Charlie Dave Eve} [lsort $names]
         }
+
+        test {AOF rewrite keeps PEL entries whose stream entry was deleted} {
+            r DEL mystream
+            r XADD mystream 1-0 f v1
+            r XADD mystream 2-0 f v2
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup consumer1 COUNT 2 STREAMS mystream >
+            r XCLAIM mystream mygroup consumer1 0 1-0 RETRYCOUNT 7 JUSTID
+            r XNACK mystream mygroup FAIL IDS 1 2-0 RETRYCOUNT 9
+            r XDEL mystream 1-0 2-0
+            set pel [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pel]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            set pel [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pel]
+            assert_equal {1-0 2-0} [list [lindex $pel 0 0] [lindex $pel 1 0]]
+            assert_equal consumer1 [lindex $pel 0 1]
+            assert_equal {} [lindex $pel 1 1]
+            assert_equal 7 [lindex $pel 0 3]
+            assert_equal 9 [lindex $pel 1 3]
+
+            # Regular clients still cannot FORCE PEL entries for IDs that
+            # have no stream entry.
+            r XADD mystream 3-0 f v3
+            r XDEL mystream 3-0
+            assert_equal {} [r XCLAIM mystream mygroup consumer2 0 3-0 JUSTID FORCE]
+            assert_equal 0 [r XNACK mystream mygroup FAIL IDS 1 3-0 FORCE]
+            assert_equal 2 [llength [r XPENDING mystream mygroup - + 10]]
+        }
     }
 
     test {Consumer group read counter and lag in empty streams} {

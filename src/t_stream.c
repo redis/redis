@@ -4412,9 +4412,10 @@ cleanup:
  *   overriding the mode-based adjustment.
  *
  * FORCE: create new unowned PEL entries (consumer = NULL) for IDs that
- *   are not already in the group PEL. When FORCE creates an entry, the
- *   delivery counter is set to 0 (or to RETRYCOUNT if specified, or to
- *   LLONG_MAX if mode is FATAL). */
+ *   are not already in the group PEL. The stream entry must exist, except
+ *   during AOF/replication replay which may restore a deleted ID. When
+ *   FORCE creates an entry, the delivery counter is set to 0 (or to
+ *   RETRYCOUNT if specified, or to LLONG_MAX if mode is FATAL). */
 void xnackCommand(client *c) {
     streamCG *group = NULL;
     kvobj *kv = lookupKeyWrite(c->db,c->argv[1]);
@@ -4516,8 +4517,10 @@ void xnackCommand(client *c) {
             pelListInsertNacked(group, nack);
         } else if (force) {
             /* FORCE: create new unowned PEL entry only if the stream
-             * entry exists, otherwise skip silently (same as XCLAIM). */
-            if (!streamEntryExists(s, &ids[j]))
+             * entry exists, otherwise skip silently (same as XCLAIM).
+             * AOF/replication replay is exempt: the rewrite emits FORCE
+             * for PEL entries whose stream item was deleted. */
+            if (!streamEntryExists(s, &ids[j]) && !mustObeyClient(c))
                 continue;
             streamNACK *nack = streamCreateNACK(s, NULL, &ids[j]);
             
@@ -4920,8 +4923,8 @@ void xpendingCommand(client *c) {
  * 4. FORCE:
  *      Creates the pending message entry in the PEL even if certain
  *      specified IDs are not already in the PEL assigned to a different
- *      client. However the message must be exist in the stream, otherwise
- *      the IDs of non existing messages are ignored.
+ *      client. The message must exist in the stream, except AOF or
+ *      replication replay of FORCE JUSTID which may restore a deleted ID.
  *
  * 5. JUSTID:
  *      Return just an array of IDs of messages successfully claimed,
@@ -5064,8 +5067,13 @@ void xclaimCommand(client *c) {
         raxFind(group->pel,buf,sizeof(buf),&result);
         streamNACK *nack = result;
 
-        /* Item must exist for us to transfer it to another consumer. */
-        if (!streamEntryExists(s,&id)) {
+        int exists = streamEntryExists(s,&id);
+
+        /* Item must exist for us to transfer it to another consumer, except
+         * when an AOF or replication stream replays a FORCE JUSTID XCLAIM:
+         * the rewrite emits it for every PEL entry, including ones whose
+         * stream item was deleted, and it must recreate them. */
+        if (!exists) {
             /* Clear this entry from the PEL, it no longer exists */
             if (nack != NULL) {
                 /* Propagate this change (we are going to delete the NACK). */
@@ -5084,15 +5092,14 @@ void xclaimCommand(client *c) {
                 if (nack->consumer)
                     raxRemove(nack->consumer->pel,buf,sizeof(buf),NULL);
                 streamDestroyNACK(s, nack, buf);
+                continue;
             }
-            continue;
+            if (!(force && justid && mustObeyClient(c))) continue;
         }
 
-        /* If FORCE is passed, let's check if at least the entry
-         * exists in the Stream. In such case, we'll create a new
-         * entry in the PEL from scratch, so that XCLAIM can also
-         * be used to create entries in the PEL. Useful for AOF
-         * and replication of consumer groups. */
+        /* If FORCE is passed, create a new entry in the PEL from scratch,
+         * so that XCLAIM can also be used to create entries in the PEL.
+         * Useful for AOF and replication of consumer groups. */
         if (force && nack == NULL) {
             /* Create the NACK. */
             nack = streamCreateNACK(s, NULL, &id);
@@ -5140,6 +5147,7 @@ void xclaimCommand(client *c) {
             if (justid) {
                 addReplyStreamID(c,&id);
             } else {
+                serverAssert(exists);
                 streamReplyRangeArgs rawargs = {
                     .start = &id, .end = &id, .count = 1,
                     .min_idle_time = -1, .flags = STREAM_RWR_RAWENTRIES,
