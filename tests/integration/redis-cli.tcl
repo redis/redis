@@ -1339,6 +1339,17 @@ start_server {tags {"cli external:skip"}} {
         return [string trimright $result "\n"]
     }
 
+    test "keystats rejects invalid unsigned cursor and top options" {
+        foreach option {--cursor --top} {
+            foreach value {"" " -1" -1 18446744073709551616 1x} {
+                set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --keystats $option $value]]
+                assert_equal 1 [catch {exec {*}$cmd 2>@1} result]
+                assert_match "*$option conversion error*" $result
+            }
+        }
+        assert_equal "The database is empty." [keystats_output {--cursor 0 --top 0}]
+    }
+
     test "keystats exits before scanning an empty database" {
         assert_equal 0 [r dbsize]
         foreach options {{} {--pattern missing:*} {--cursor 1 --pattern missing:*}} {
