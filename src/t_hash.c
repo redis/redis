@@ -6647,8 +6647,10 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
                               HFE_LAZY_NO_UPDATE_KEYSIZES |
                               HFE_LAZY_NO_UPDATE_ALLOCSIZES;
         SetExRes res;
-        GetFieldRes getRes = hashTypeGetValue(c->db, hashObj, field, &vstr, &vlen,
-                                              &vll, lazyFlags, NULL);
+        GetFieldRes getRes = GETF_OK;
+        if (!mustObeyClient(c))
+            getRes = hashTypeGetValue(c->db, hashObj, field, &vstr, &vlen, &vll,
+                                      lazyFlags, NULL);
         if (getRes == GETF_EXPIRED) {
             /* An already expired field is missing, don't let HEXPIRE revive it. */
             vecPush(vexpired, c->argv[fieldPos]);
@@ -6679,7 +6681,7 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
         updateSlotAllocSize(c->db, getKeySlot(keyArg->ptr), hashObj, oldsize, kvobjAllocSize(hashObj));
 
     if (vecSize(vexpired) + vecSize(vdeleted) + vecSize(vupdated) > 0) {
-        server.dirty += vecSize(vexpired) + vecSize(vdeleted) + vecSize(vupdated);
+        server.dirty += vecSize(vdeleted) + vecSize(vupdated);
         keyModified(c, c->db, keyArg, hashObj, 1);
         if (vecSize(vexpired)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hexpired",
                                 keyArg, c->db->id, (robj**)vecData(vexpired), vecSize(vexpired));
