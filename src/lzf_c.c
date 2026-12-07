@@ -175,7 +175,13 @@ lzf_compress (const void *const in_data, size_t in_len,
           && ref < ip /* the next test will actually take care of this, but this is faster */
 #endif
           && (off = ip - ref - 1) < MAX_OFF
-          && ref > (u8 *)in_data
+          /* Performance fix: the original check was
+           *
+           *     && ref > (u8 *)in_data
+           *
+           * GCC 12 and 13 generate much slower code for it on x86, so the
+           * same check is written as a distance: (ip - ref) < (ip - in_data). */
+          && off + 1 < (size_t)(ip - (const u8 *)in_data)
           && ref[2] == ip[2]
 #if STRICT_ALIGN
           && ((ref[1] << 8) | ref[0]) == ((ip[1] << 8) | ip[0])
