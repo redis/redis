@@ -1240,6 +1240,19 @@ start_server {tags {"cli external:skip"}} {
         r config set lfu-log-factor 10
     }
 
+    test "key memory analysis fails when MEMORY USAGE is denied" {
+        r acl setuser memory-denied on >password ~* +@all -memory
+        r set key value
+        foreach mode {--memkeys --keystats} {
+            set cmd [rediscli [srv host] [srv port] \
+                [list -n $::dbnum --user memory-denied -a password --no-auth-warning $mode]]
+            assert_equal 1 [catch {exec {*}$cmd 2>@1} result]
+            assert_match "*MEMORY USAGE returned an error:*NOPERM*" $result
+        }
+        r del key
+        r acl deluser memory-denied
+    }
+
     test "key size analysis continues when CLIENT NO-TOUCH is unavailable" {
         r acl setuser keystats-user on >password ~* +@all -client
         r set key value
