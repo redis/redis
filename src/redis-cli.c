@@ -10324,10 +10324,37 @@ static void findHotKeys(void) {
                 printf("[%05.2f%%] Sampled %llu keys so far\n", pct, sampled);
             }
 
+            /* SCAN can return the same key more than once. Keep the largest
+             * observed frequency for each retained key. The escaped SDS
+             * representation is canonical and binary safe. */
+            if (freqs[i] <= counters[0]) continue;
+            sds candidate = sdscatrepr(sdsempty(), keys->element[i]->str, keys->element[i]->len);
+            int duplicate = 0;
+            for (int j = 0; j < HOTKEYS_SAMPLE; j++) {
+                if (!hotkeys[j] || sdscmp(hotkeys[j], candidate) != 0) continue;
+                if (freqs[i] <= counters[j]) {
+                    duplicate = 1;
+                    break;
+                }
+                sdsfree(hotkeys[j]);
+                memmove(counters+1,counters,sizeof(counters[0])*j);
+                memmove(hotkeys+1,hotkeys,sizeof(hotkeys[0])*j);
+                counters[0] = 0;
+                hotkeys[0] = NULL;
+                break;
+            }
+            if (duplicate) {
+                sdsfree(candidate);
+                continue;
+            }
+
             /* Use eviction pool here */
             k = 0;
             while (k < HOTKEYS_SAMPLE && freqs[i] > counters[k]) k++;
-            if (k == 0) continue;
+            if (k == 0) {
+                sdsfree(candidate);
+                continue;
+            }
             k--;
             if (k == 0 || counters[k] == 0) {
                 sdsfree(hotkeys[k]);
@@ -10337,7 +10364,7 @@ static void findHotKeys(void) {
                 memmove(hotkeys,hotkeys+1,sizeof(hotkeys[0])*k);
             }
             counters[k] = freqs[i];
-            hotkeys[k] = sdscatrepr(sdsempty(), keys->element[i]->str, keys->element[i]->len);
+            hotkeys[k] = candidate;
 
             /* Only show the original progress output when writing to a file */
             if (!IS_TTY_OR_FAKETTY()) {
@@ -11147,11 +11174,29 @@ static int updateTopSizes(char *key_name, size_t key_name_len, unsigned long lon
     listIter iter;
     key_info *new_node;
 
-    /* Check if we do not need to add to the list */
-    if (top_sizes_limit != 0 &&
-        topkeys->len == top_sizes_limit &&
-        key_size <= ((key_info*)topkeys->tail->value)->size){
+    /* A zero limit disables the ranking. A candidate no larger than the
+     * smallest retained size cannot change a full ranking. */
+    if (top_sizes_limit == 0 ||
+        (topkeys->len == top_sizes_limit &&
+         key_size <= ((key_info*)topkeys->tail->value)->size)) {
         return 0;
+    }
+
+    /* Retain the largest observed measurement of each distinct key, rather
+     * than using multiple ranking slots when SCAN repeats an element. */
+    new_node = createKeySizeInfo(key_name, key_name_len, type_name, key_size);
+    listRewind(topkeys, &iter);
+    while ((node = listNext(&iter)) != NULL) {
+        key_info *existing = listNodeValue(node);
+        if (sdscmp(existing->key_name, new_node->key_name) != 0) continue;
+        if (existing->size >= key_size) {
+            sdsfree(new_node->key_name);
+            zfree(new_node);
+            return 0;
+        }
+        sdsfree(existing->key_name);
+        listDelNode(topkeys, node);
+        break;
     }
 
     /* Find where to insert the new key size */
@@ -11160,7 +11205,6 @@ static int updateTopSizes(char *key_name, size_t key_name_len, unsigned long lon
         node = listNext(&iter);
     } while (node != NULL && key_size <= ((key_info*)node->value)->size);
 
-    new_node = createKeySizeInfo(key_name, key_name_len, type_name, key_size);
     if (node) {
         /* Insert before the node */
         listInsertNode(topkeys, node, new_node, 0);
@@ -11170,7 +11214,7 @@ static int updateTopSizes(char *key_name, size_t key_name_len, unsigned long lon
     }
 
     /* Trim to stay within the limit */
-    if (topkeys->len == top_sizes_limit + 1) {
+    if (topkeys->len > top_sizes_limit) {
         sdsfree(((key_info*)topkeys->tail->value)->key_name);
         listDelNode(topkeys, topkeys->tail); /* list->free is set */
     }
