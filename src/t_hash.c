@@ -4886,7 +4886,13 @@ void hsetexCommand(client *c) {
     vec *vdeleted = fieldvecInit(&fvdeleted, field_count);
     vec *vupdated = fieldvecInit(&fvupdated, field_count);
 
-    if (flags & (HFE_FXX | HFE_FNX)) {
+    /* Lazily expire fields before FXX/FNX checks or before KEEPTTL copies an
+     * already-expired TTL onto the newly written value. Skip the KEEPTTL-only
+     * scan for master/AOF replay: the primary already propagated HDEL for
+     * expired fields, while live fields must retain their existing TTL. */
+    if ((flags & (HFE_FXX | HFE_FNX)) ||
+        ((flags & HFE_KEEPTTL) && !mustObeyClient(c) &&
+         (o->encoding == OBJ_ENCODING_LISTPACK_EX || o->encoding == OBJ_ENCODING_HT))) {
         int found = 0;
         for (int i = 0; i < field_count; i++) {
             sds field = c->argv[first_field_pos + (i * 2)]->ptr;
