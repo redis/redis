@@ -11,7 +11,7 @@ on:
     inputs:
       skipjobs:
         description: 'jobs to skip (delete the ones you wanna keep, do not leave empty)'
-        default: 'valgrind,sanitizer,tls,freebsd,macos,alpine,32bit,iothreads,ubuntu,centos,malloc,specific,fortify,reply-schema,oldTC,defrag,vectorset,assert-keyspace,arm,compression'
+        default: 'valgrind,sanitizer,tls,freebsd,macos,alpine,32bit,iothreads,ubuntu,centos,malloc,specific,fortify,reply-schema,oldTC,defrag,vectorset,assert-keyspace,arm,compression,pgo'
       skiptests:
         description: 'tests to skip (delete the ones you wanna keep, do not leave empty)'
         default: 'redis,modules,sentinel,unittest'
@@ -1418,3 +1418,60 @@ jobs:
     - name: test
       if: true && !contains(github.event.inputs.skiptests, 'redis')
       run: ./runtest --accurate --verbose --dump-logs --single vectorset/vectorset ${{github.event.inputs.test_args}}
+
+  # 'make pgo' runs the training workload in utils/pgo-train.sh and builds with
+  # the collected profile. These jobs fail if the training fails, and they run
+  # the tests on the optimized binary. The ubuntu variant builds with the same
+  # options as the release images.
+  test-pgo:
+    name: test-pgo (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    if: |
+      (github.event_name == 'workflow_dispatch' || (github.event_name != 'workflow_dispatch' && github.repository == 'redis/redis')) &&
+      !contains(github.event.inputs.skipjobs, 'pgo')
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu
+            runner: ubuntu-latest
+            deps: sudo apt-get update && sudo apt-get install -y tcl8.6 tclx libssl-dev libzstd-dev
+            make_args: BUILD_TLS=yes BUILD_COMPRESSION=yes
+          - name: ubuntu-io-threads
+            runner: ubuntu-latest
+            deps: sudo apt-get update && sudo apt-get install -y tcl8.6 tclx
+            test_args: --config io-threads 4 --tags "network iothreads psync2 repl failover"
+          - name: ubuntu-arm
+            runner: ubuntu-24.04-arm
+            deps: sudo apt-get update && sudo apt-get install -y tcl8.6 tclx
+          - name: alpine
+            runner: ubuntu-latest
+            container: alpine:latest
+            deps: apk add build-base bash tcl procps tclx
+          - name: centos
+            runner: ubuntu-latest
+            container: quay.io/centos/centos:stream9
+            deps: dnf -y install which gcc make epel-release && dnf -y install tcl tcltls procps-ng /usr/bin/kill
+    steps:
+    - name: prep
+      if: github.event_name == 'workflow_dispatch'
+      run: |
+        echo "GITHUB_REPOSITORY=${{github.event.inputs.use_repo}}" >> $GITHUB_ENV
+        echo "GITHUB_HEAD_REF=${{github.event.inputs.use_git_ref}}" >> $GITHUB_ENV
+        echo "skipjobs: ${{github.event.inputs.skipjobs}}"
+        echo "skiptests: ${{github.event.inputs.skiptests}}"
+        echo "test_args: ${{github.event.inputs.test_args}}"
+        echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
+    - uses: actions/checkout@v6
+      with:
+        repository: ${{ env.GITHUB_REPOSITORY }}
+        ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: make pgo
+      run: |
+        ${{ matrix.deps }}
+        make pgo ${{ matrix.make_args }}
+    - name: test
+      if: true && !contains(github.event.inputs.skiptests, 'redis')
+      run: ./runtest --accurate --verbose --dump-logs ${{ matrix.test_args }} ${{github.event.inputs.test_args}}
