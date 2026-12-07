@@ -3291,6 +3291,8 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
 
     /* Split the input buffer up to the \r\n */
     querylen = newline-(c->querybuf+c->qb_pos);
+    /* sdssplitargs() treats NUL as the end of the string, so a NUL byte would
+     * silently truncate the command. Reject it instead. */
     if (memchr(c->querybuf+c->qb_pos,'\0',querylen) != NULL) {
         pcmd->read_error = CLIENT_READ_NUL_IN_INLINE_REQUEST;
         return C_ERR;
