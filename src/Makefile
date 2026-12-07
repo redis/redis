@@ -610,7 +610,8 @@ DEP = $(REDIS_SERVER_OBJ:%.o=%.d) $(REDIS_VEC_SETS_OBJ:%.o=%.d) $(REDIS_CLI_OBJ:
 
 # LZF compression is built without the profile: with it lzf_compress() gets
 # slower (measured on x86: RDB save takes up to 20% longer).
-lzf_c.o: private PGO_CFLAGS=
+lzf_c.o: lzf_c.c .make-prerequisites
+	$(QUIET_CC)$(CC) $(filter-out $(PGO_CFLAGS),$(FINAL_CFLAGS)) -MMD -o $@ -c $<
 
 # The following files are checked in and don't normally need to be rebuilt. They
 # are built only if python is available and their prereqs are modified.
