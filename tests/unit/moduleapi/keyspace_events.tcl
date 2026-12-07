@@ -957,14 +957,15 @@ tags "modules external:skip" {
                     assert_equal string [$replica type $key]
                     assert_equal [binary format H* $raw] [$replica get $key]
                 }
-                foreach key [list $list_setbit $list_bitfield] {
+                foreach key [list $list_setbit $list_bitfield $import_list] {
                     assert_equal list [$replica type $key]
                     assert_equal replacement [$replica lindex $key 0]
                 }
                 assert_equal bitmap [$replica type $bitop_dest]
                 assert_equal [binary format H* f0] \
                     [$replica debug bitmap-raw $bitop_dest]
-                assert_equal 0 [$replica exists $bitmap_setbit $bitmap_bitfield]
+                assert_equal [binary format H* 80] [$replica debug bitmap-raw $import_type_del]
+                assert_equal 0 [$replica exists $bitmap_setbit $bitmap_bitfield $import_bitmap_del]
             }
         }
     }
