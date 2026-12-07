@@ -78,16 +78,22 @@
         },
         "arguments": [
             {
-                "name": "count",
-                "type": "integer",
-                "optional": true
-            },
-            {
-                "token": "AFTER",
-                "name": "id",
-                "type": "integer",
+                "name": "range",
+                "type": "block",
                 "optional": true,
-                "summary": "Return retained entries with an ID greater than this cursor, oldest first. Use -1 to start."
+                "arguments": [
+                    {
+                        "name": "count",
+                        "type": "integer"
+                    },
+                    {
+                        "token": "AFTER",
+                        "name": "id",
+                        "type": "integer",
+                        "optional": true,
+                        "summary": "Return retained entries with an ID greater than this cursor, oldest first. Use -1 to start."
+                    }
+                ]
             }
         ]
     }
