@@ -570,9 +570,10 @@ void debugCommand(client *c) {
         const char *help[] = {
 "AOF-FLUSH-SLEEP <microsec>",
 "    Server will sleep before flushing the AOF, this is used for testing.",
-"AOF-FLUSH-FORCE <ERROR|STALL> <0|1>",
+"AOF-FLUSH-FORCE <ERROR|STALL|BIO-ERROR> <0|1>",
 "    ERROR: force the AOF flush to fail (set the AOF write error status).",
 "    STALL: skip the AOF flush so the durable offset stalls (no error).",
+"    BIO-ERROR: make the next background AOF fsync fail (one-shot, consumed by the bio thread).",
 "ASSERT",
 "    Crash by assertion failed.",
 "BITMAP-RAW <key>",
@@ -1185,6 +1186,8 @@ NULL
             server.aof_flush_force_error = atoi(c->argv[3]->ptr);
         } else if (!strcasecmp(c->argv[2]->ptr,"stall")) {
             server.aof_flush_force_stall = atoi(c->argv[3]->ptr);
+        } else if (!strcasecmp(c->argv[2]->ptr,"bio-error")) {
+            atomicSet(server.aof_bio_fsync_force_error, atoi(c->argv[3]->ptr));
         } else {
             addReplySubcommandSyntaxError(c);
             return;
