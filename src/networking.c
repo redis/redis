@@ -6019,13 +6019,9 @@ void evictClients(void) {
  * only some of the clients are running on IO threads),
  * otherwise allocates a new pending command structure. */
 static pendingCommand *acquirePendingCommand(client *c) {
-    serverAssert(server.io_threads_active == 0 ||
-                 server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL ||
-                 server.cmd_pool.size == 0);
+    serverAssert(pendingCommandPoolEnabled() || server.cmd_pool.size == 0);
 
-    int use_shared_pool = server.io_threads_active == 0 ||
-        (server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL &&
-         c->tid == IOTHREAD_MAIN_THREAD_ID);
+    int use_shared_pool = pendingCommandPoolEnabled() && c->tid == IOTHREAD_MAIN_THREAD_ID;
 
     pendingCommand *pcmd = NULL;
     if (use_shared_pool && server.cmd_pool.size > 0) {
@@ -6075,9 +6071,7 @@ static int tryExpandPendingCommandPool(void) {
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
     if (!c) goto free_command;
 
-    int use_shared_pool = server.io_threads_active == 0 ||
-        (server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL &&
-         c->tid == IOTHREAD_MAIN_THREAD_ID);
+    int use_shared_pool = pendingCommandPoolEnabled() && c->tid == IOTHREAD_MAIN_THREAD_ID;
 
     if (use_shared_pool) {
         /* Try to add to shared pool for reuse if argv isn't too large */
