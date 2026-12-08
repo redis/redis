@@ -10,6 +10,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.head_ref || github.ref }}
   cancel-in-progress: true
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
 jobs:
   analyze:
     name: Analyze
@@ -24,6 +28,15 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
 
     - name: Initialize CodeQL
       uses: github/codeql-action/init@v4
