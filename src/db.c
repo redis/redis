@@ -20,6 +20,7 @@
 #include "latency.h"
 #include "script.h"
 #include "functions.h"
+#include "hashpack.h"
 #include "cluster_asm.h"
 #include "redisassert.h"
 
@@ -28,7 +29,6 @@
 #include "bio.h"
 #include "keymeta.h"
 #include "zset_btree.h"
-#include "zpack.h"
 
 /*-----------------------------------------------------------------------------
  * C-level DB API
@@ -2095,12 +2095,12 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
         else
             serverAssert(cur_length == array_reply_len); /* fail on corrupt data */
         return;
-    } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_ZPACK) {
+    } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = o->ptr;
-        unsigned int n = zpCount(zp);
+        unsigned int n = hashpackCount(zp);
         unsigned long array_reply_len = 0, cur_length = 0;
         void *replylen = NULL;
-        zpPos pos = {0, 0};
+        hashpackPos pos = {0, 0};
         vecRelease(&keys);
 
         /* Reply like the listpack branch below, the whole set at once with
@@ -2114,16 +2114,16 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
             addReplyArrayLen(c, array_reply_len);
         }
         for (unsigned int i = 0; i < n; i++) {
-            unsigned char buf[ZP_MEMBER_BUF];
+            unsigned char buf[HASHPACK_ENTRY_BUF];
             size_t len;
-            const unsigned char *s = zpMemberString(zp, i, pos.off, buf, &len);
-            zpPosNext(zp, &pos);
+            const unsigned char *s = hashpackKeyString(HASHPACK_ZSET, zp, i, pos.off, buf, &len);
+            hashpackPosNext(HASHPACK_ZSET, zp, &pos);
             if (use_pattern && !stringmatchlen(pat, patlen, (char *)s, len, 0))
                 continue;
             addReplyBulkCBuffer(c, s, len);
-            char sbuf[ZP_SCORE_BUF];
+            char sbuf[HASHPACK_SCORE_BUF];
             size_t slen;
-            const char *t = zpScoreString(zp, i, sbuf, &slen);
+            const char *t = hashpackScoreString(zp, i, sbuf, &slen);
             addReplyBulkCBuffer(c, t, slen);
             cur_length += 2;
         }

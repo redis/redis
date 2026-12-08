@@ -166,10 +166,10 @@ start_server {tags {"aofrw external:skip debug_defrag:skip"} overrides {aof-use-
     }
 
     foreach d {string int} {
-        foreach e {zpack listpack btree} {
+        foreach e {hashpack listpack btree} {
             test "AOF rewrite of zset with $e encoding, $d data" {
                 r flushall
-                r config set zset-default-zpack [expr {$e eq "listpack" ? "no" : "yes"}]
+                r config set zset-hashpack-encoding [expr {$e eq "listpack" ? "no" : "yes"}]
                 if {$e ne {btree}} {set len 10} else {set len 1000}
                 for {set j 0} {$j < $len} {incr j} {
                     if {$d eq {string}} {

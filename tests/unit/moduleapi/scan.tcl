@@ -89,19 +89,19 @@ start_server {tags {"modules external:skip"}} {
         set res
     } {{fa hello} {fb 123} {fc world}}
 
-    test {Module scan zset zpack} {
+    test {Module scan zset hashpack} {
         r zadd zz 1 f1 2 f2 3.5 100
-        assert_encoding zpack zz
+        assert_encoding hashpack zz
         lsort [r scan.scan_key zz]
     } {{100 3.5} {f1 1} {f2 2}}
 
     test {Module scan zset listpack} {
-        r config set zset-default-zpack no
+        r config set zset-hashpack-encoding no
         r zadd zl 1 f1 2 f2 3.5 100
         assert_encoding listpack zl
         set res [lsort [r scan.scan_key zl]]
         # cleanup
-        r config set zset-default-zpack yes
+        r config set zset-hashpack-encoding yes
         set res
     } {{100 3.5} {f1 1} {f2 2}}
 

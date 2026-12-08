@@ -39,11 +39,11 @@ test {corrupt payload: zset reservation rejects oversized counts} {
 
 test {Zset listpack scores are validated before loading or conversion} {
     start_server {} {
-        # A listpack payload, as versions before the zpack encoding wrote.
-        r config set zset-default-zpack no
+        # A listpack payload, as versions before the hashpack encoding wrote.
+        r config set zset-hashpack-encoding no
         r zadd score-source 1.5 a 2.5 b
         assert_encoding listpack score-source
-        r config set zset-default-zpack yes
+        r config set zset-hashpack-encoding yes
         set payload [r dump score-source]
         # Mutate only the score text; bypass the now-stale DUMP checksum so
         # the test exercises semantic validation of a well-formed listpack.
@@ -81,10 +81,10 @@ test {Zset listpack scores are validated before loading or conversion} {
 test {ZRANGESTORE builds an ordered btree from an unordered listpack} {
     start_server {} {
         # Mix string and integer members to cover both emit callbacks.
-        r config set zset-default-zpack no
+        r config set zset-hashpack-encoding no
         r zadd order-source 1.5 a 2.5 2 3.5 c 4.5 4
         assert_encoding listpack order-source
-        r config set zset-default-zpack yes
+        r config set zset-hashpack-encoding yes
         # Deep sanitization checks scores and duplicates, not their order,
         # so a listpack holding 1.5 4.5 3.5 2.5 is accepted.
         set payload [string map {2.5 4.5 4.5 2.5} [r dump order-source]]
@@ -108,10 +108,10 @@ test {ZRANGESTORE builds an ordered btree from an unordered listpack} {
 
 test {ZMOVE builds an ordered btree from an unordered listpack} {
     start_server {} {
-        r config set zset-default-zpack no
+        r config set zset-hashpack-encoding no
         r zadd order-source 1.5 a 2.5 2 3.5 c 4.5 4
         assert_encoding listpack order-source
-        r config set zset-default-zpack yes
+        r config set zset-hashpack-encoding yes
         # As above, a listpack holding 1.5 4.5 3.5 2.5 is accepted.
         set payload [string map {2.5 4.5 4.5 2.5} [r dump order-source]]
         r debug set-skip-checksum-validation 1
@@ -146,10 +146,10 @@ test {ZRANGESTORE asserts on a listpack that repeats a member} {
             r config set sanitize-dump-payload no
 
             # Restore a listpack whose third member repeats the first.
-            r config set zset-default-zpack no
+            r config set zset-hashpack-encoding no
             r zadd dup-source 1 $m1 2 $m2 3 $m3 4 $m4
             assert_encoding listpack dup-source
-            r config set zset-default-zpack yes
+            r config set zset-hashpack-encoding yes
             set payload [string map [list $old $new] [r dump dup-source]]
             r restore dup 0 $payload
             assert_equal "$m1 1 $m2 2 $m1 3 $m4 4" [r zrange dup 0 -1 withscores]
@@ -165,10 +165,10 @@ test {ZRANGESTORE asserts on a listpack that repeats a member} {
 
 test {Zset listpack duplicate members are rejected by sanitization and assert on conversion} {
     start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
-        r config set zset-default-zpack no
+        r config set zset-hashpack-encoding no
         r zadd dup-source 1 alpha 2 bravo
         assert_encoding listpack dup-source
-        r config set zset-default-zpack yes
+        r config set zset-hashpack-encoding yes
         # Both pairs stay ordered by (score, member), so only a uniqueness
         # check can catch the duplicate.
         set payload [string map {bravo alpha} [r dump dup-source]]
@@ -195,15 +195,15 @@ test {Zset listpack duplicate members are rejected by sanitization and assert on
     }
 }
 
-test {Zset zpack payloads are checked for order, repeats and bounds on every load} {
+test {Zset hashpack payloads are checked for order, repeats and bounds on every load} {
     start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
         # Uncompressed, so the members and score texts can be edited in place.
         r config set rdbcompression no
         r zadd int-source 1 aa 2 bb
         r zadd text-source 1.5 aa 2.5 bb
         r zadd wide-source 1.25 aa 12345.5 bb
-        assert_encoding zpack int-source
-        assert_encoding zpack text-source
+        assert_encoding hashpack int-source
+        assert_encoding hashpack text-source
         set int_payload [r dump int-source]
         set text_payload [r dump text-source]
         set wide_payload [r dump wide-source]
@@ -230,18 +230,18 @@ test {Zset zpack payloads are checked for order, repeats and bounds on every loa
 
         # One member "a" with a score slot of 'width' 'byte' bytes, sized so
         # that only the tier itself or the integer can be wrong.
-        proc zpack_payload {tier width {byte "\x01"}} {
+        proc zset_hashpack_payload {tier width {byte "\x01"}} {
             set bytes [expr {8 + $width + 3}]
             set blob [binary format iscca*cca1 $bytes 1 $tier 0 [string repeat $byte $width] 0 1 a]
             binary format cca*sw 37 $bytes $blob 17 0
         }
-        r restore good 0 [zpack_payload 4 4]
+        r restore good 0 [zset_hashpack_payload 4 4]
         assert_equal 16843009 [r zscore good a]
         # Integer tiers 5 and 7, text tier 1 byte wide, a tier with bit 7 set,
         # 8-byte integers past +-2^62.
-        lappend invalid [zpack_payload 5 5] [zpack_payload 7 7] [zpack_payload 0x41 1] \
-            [zpack_payload 0x81 1] [zpack_payload 8 8 "\x7f"] [zpack_payload 8 8 "\x80"]
-        # A zpack trusts its order and its members everywhere, so they are
+        lappend invalid [zset_hashpack_payload 5 5] [zset_hashpack_payload 7 7] [zset_hashpack_payload 0x41 1] \
+            [zset_hashpack_payload 0x81 1] [zset_hashpack_payload 8 8 "\x7f"] [zset_hashpack_payload 8 8 "\x80"]
+        # A hashpack trusts its order and its members everywhere, so they are
         # checked with or without sanitization, whatever the set becomes.
         foreach {sanitize limit} {no 128 yes 128 no 1} {
             r config set sanitize-dump-payload $sanitize
@@ -257,7 +257,7 @@ test {Zset zpack payloads are checked for order, repeats and bounds on every loa
     }
 }
 
-test {Zset zpack canonical forms are checked by deep sanitization only} {
+test {Zset hashpack canonical forms are checked by deep sanitization only} {
     start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
         r config set rdbcompression no
         r zadd int-source 1 aa 2 bb
@@ -279,7 +279,7 @@ test {Zset zpack canonical forms are checked by deep sanitization only} {
         r config set sanitize-dump-payload no
         foreach payload $noncanonical {
             r restore bad 0 $payload replace
-            assert_encoding zpack bad
+            assert_encoding hashpack bad
             assert_equal 2 [r zcard bad]
         }
         assert_equal 2.5 [r zscore bad bb]

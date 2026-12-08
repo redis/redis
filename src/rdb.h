@@ -18,7 +18,7 @@
 
 /* The current RDB version. When the format changes in a way that is no longer
  * backward compatible this number gets incremented. */
-#define RDB_VERSION 17
+#define RDB_VERSION 18
 
 /* Defines related to the dump file format. To store 32 bits lengths for short
  * keys requires a lot of space, so we check the most significant 2 bits of
@@ -91,7 +91,7 @@
 #ifdef ENABLE_GCRA
 #define RDB_TYPE_GCRA 36                      /* GCRA object */
 #endif
-#define RDB_TYPE_ZSET_ZPACK 37                /* Zset zpack blob, see zpack.h */
+#define RDB_TYPE_ZSET_HASHPACK 37             /* Zset hashpack blob, see hashpack.h */
 /* NOTE: WHEN ADDING NEW RDB TYPE, UPDATE rdbIsObjectType(), and rdb_type_string[] */
 
 /* Test if a type is an object type. */

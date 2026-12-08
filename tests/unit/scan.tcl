@@ -308,11 +308,11 @@ proc test_scan {type} {
         }
     }
 
-    foreach enc {zpack listpack btree} {
+    foreach enc {hashpack listpack btree} {
         test "{$type} ZSCAN with encoding $enc" {
             # Create the Sorted Set
             r del zset
-            r config set zset-default-zpack [expr {$enc eq "listpack" ? "no" : "yes"}]
+            r config set zset-hashpack-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]
             if {$enc ne {btree}} {
                 set count 30
             } else {
@@ -728,10 +728,10 @@ proc test_scan {type} {
         assert {$first_score != 0}
     }
 
-    foreach enc {zpack listpack btree} {
+    foreach enc {hashpack listpack btree} {
         test "{$type} ZSCAN scores match ZSCORE with encoding $enc" {
             r del mykey
-            r config set zset-default-zpack [expr {$enc eq "listpack" ? "no" : "yes"}]
+            r config set zset-hashpack-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]
             # 9.8813129168249309e-323 is the denormal from the #2175 test above;
             # -1.2345678901234567e23 is one of d2string()'s longest outputs (25 chars);
             # 2^60 and 123456789.12345679 print in a different notation than

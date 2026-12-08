@@ -8421,6 +8421,7 @@ int __test_num = 0;
 typedef int redisTestProc(int argc, char **argv, int flags);
 int bitopsTest(int argc, char **argv, int flags);
 int zsetTest(int argc, char **argv, int flags);
+int hashpackTest(int argc, char **argv, int flags);
 int zsetBtreeTest(int argc, char **argv, int flags);
 int vectorTest(int argc, char **argv, int flags);
 int lzfTest(int argc, char **argv, int flags);
@@ -8444,6 +8445,7 @@ struct redisTest {
     {"mstr", mstrTest},
     {"dict", dictTest},
     {"listpack", listpackTest},
+    {"hashpack", hashpackTest},
     {"kvstore", kvstoreTest},
     {"fwtree", fwtreeTest},
     {"estore", estoreTest},

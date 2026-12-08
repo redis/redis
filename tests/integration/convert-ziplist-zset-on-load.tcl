@@ -15,8 +15,8 @@ start_server [list overrides [list "dir" $server_path "dbfilename" "zset-ziplist
 }
 
 exec cp -f tests/assets/zset-ziplist.rdb $server_path
-start_server [list overrides [list "dir" $server_path "dbfilename" "zset-ziplist.rdb" "zset-default-zpack" no]] {
-    test "RDB load ziplist zset: converts to listpack with zset-default-zpack off" {
+start_server [list overrides [list "dir" $server_path "dbfilename" "zset-ziplist.rdb" "zset-hashpack-encoding" no]] {
+    test "RDB load ziplist zset: converts to listpack with zset-hashpack-encoding off" {
         r select 0
 
         assert_encoding listpack zset

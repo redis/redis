@@ -17,7 +17,7 @@
 #include "intset.h"  /* Compact integer set structure */
 #include "cluster_asm.h"
 #include "zset_btree.h"
-#include "zpack.h"
+#include "hashpack.h"
 #include <math.h>
 #include <ctype.h>
 
@@ -526,10 +526,10 @@ robj *createZsetListpackObject(void) {
     return o;
 }
 
-/* Create an empty sorted set using the zpack encoding. */
-robj *createZsetZpackObject(void) {
-    robj *o = createObject(OBJ_ZSET, zpNew());
-    o->encoding = OBJ_ENCODING_ZPACK;
+/* Create an empty sorted set using the hashpack encoding. */
+robj *createZsetHashpackObject(void) {
+    robj *o = createObject(OBJ_ZSET, hashpackNew(HASHPACK_ZSET));
+    o->encoding = OBJ_ENCODING_HASHPACK;
     return o;
 }
 
@@ -606,7 +606,7 @@ void freeZsetObject(robj *o) {
         zbtreeFree(o->ptr);
         break;
     case OBJ_ENCODING_LISTPACK:
-    case OBJ_ENCODING_ZPACK:
+    case OBJ_ENCODING_HASHPACK:
         zfree(o->ptr);
         break;
     default:
@@ -799,8 +799,8 @@ void dismissZsetObject(robj *o, size_t size_hint) {
         zbtreeDismissMemory(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         dismissMemory(o->ptr, lpBytes((unsigned char*)o->ptr));
-    } else if (o->encoding == OBJ_ENCODING_ZPACK) {
-        dismissMemory(o->ptr, zpBytes((unsigned char*)o->ptr));
+    } else if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        dismissMemory(o->ptr, hashpackBytes((unsigned char*)o->ptr));
     } else {
         serverPanic("Unknown zset encoding type");
     }
@@ -1353,7 +1353,7 @@ char *strEncoding(int encoding) {
     case OBJ_ENCODING_TMPL_ARRAY: return "template-array";
     case OBJ_ENCODING_BITMAP_ROARING: return "bitmap-roaring";
     case OBJ_ENCODING_BTREE: return "btree";
-    case OBJ_ENCODING_ZPACK: return "zpack";
+    case OBJ_ENCODING_HASHPACK: return "hashpack";
     default: return "unknown";
     }
 }

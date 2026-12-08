@@ -31,7 +31,7 @@
 #include "geo.h"
 #include "geohash_helper.h"
 #include "zset_btree.h"
-#include "zpack.h"
+#include "hashpack.h"
 #include "debugmacro.h"
 #include "pqsort.h"
 
@@ -269,21 +269,21 @@ int geoGetPointsInRange(robj *zobj, double min, double max, GeoShape *shape, geo
     /* That's: min <= val < max */
     zrangespec range = { .min = min, .max = max, .minex = 0, .maxex = 1 };
     size_t origincount = ga->used;
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
-        unsigned int n = zpCount(zp);
+        unsigned int n = hashpackCount(zp);
         long first = zzpFirstInRange(zp, &range);
         if (first < 0) {
             /* Nothing exists starting at our min.  No results. */
             return 0;
         }
 
-        zpPos pos;
-        zpPosSeek(zp, first, &pos);
+        hashpackPos pos;
+        hashpackPosSeek(HASHPACK_ZSET, zp, first, &pos);
         while (pos.idx < n) {
             double xy[2];
             double distance = 0;
-            double score = zpScoreAt(zp, pos.idx);
+            double score = hashpackScoreAt(zp, pos.idx);
 
             /* If we fell out of range, break. */
             if (!zslValueLteMax(score, &range))
@@ -294,7 +294,7 @@ int geoGetPointsInRange(robj *zobj, double min, double max, GeoShape *shape, geo
                 geoArrayAppend(ga, xy, distance, score, member);
             }
             if (ga->used && limit && ga->used >= limit) break;
-            zpPosNext(zp, &pos);
+            hashpackPosNext(HASHPACK_ZSET, zp, &pos);
         }
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = zobj->ptr;

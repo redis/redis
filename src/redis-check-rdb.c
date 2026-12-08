@@ -101,7 +101,7 @@ char *rdb_type_string[] = {
 #else
     "unused",
 #endif
-    "zset-zpack",
+    "zset-hashpack",
 };
 
 /* Show a few stats collected into 'rdbstate' */

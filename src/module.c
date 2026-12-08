@@ -37,6 +37,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "server.h"
+#include "hashpack.h"
 #include "cluster.h"
 #include "cluster_asm.h"
 #include "slowlog.h"
@@ -47,7 +48,6 @@
 #include "hdr_histogram.h"
 #include "crc16_slottable.h"
 #include "zset_btree.h"
-#include "zpack.h"
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -5569,7 +5569,7 @@ int zsetInitScoreRange(RedisModuleKey *key, double min, double max, int minex, i
     zrs->minex = minex;
     zrs->maxex = maxex;
 
-    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_HASHPACK) {
         /* Like the B+ tree, 'current' holds the index plus one. */
         long i = first ? zzpFirstInRange(key->kv->ptr, zrs) :
                          zzpLastInRange(key->kv->ptr, zrs);
@@ -5651,7 +5651,7 @@ int zsetInitLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleStr
      * otherwise we don't want the zlexrangespec to be freed. */
     key->u.zset.type = REDISMODULE_ZSET_RANGE_LEX;
 
-    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_HASHPACK) {
         long i = first ? zzpFirstInLexRange(key->kv->ptr, zlrs) :
                          zzpLastInLexRange(key->kv->ptr, zlrs);
         if (i >= 0) key->u.zset.current = (void *)(uintptr_t)(i + 1);
@@ -5716,16 +5716,16 @@ RedisModuleString *RM_ZsetRangeCurrentElement(RedisModuleKey *key, double *score
 
     if (!key->kv || key->kv->type != OBJ_ZSET) return NULL;
     if (key->u.zset.current == NULL) return NULL;
-    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = key->kv->ptr;
         unsigned long i = (uintptr_t)key->u.zset.current - 1;
         /* The index outlives module code that may shrink the set. */
-        if (i >= zpCount(zp)) {
+        if (i >= hashpackCount(zp)) {
             key->u.zset.er = 1;
             return NULL;
         }
-        sds ele = zzpGetObject(zp, i, zpMemberOffset(zp, i));
-        if (score) *score = zpScoreAt(zp, i);
+        sds ele = zzpGetObject(zp, i, hashpackItemOffset(HASHPACK_ZSET, zp, i));
+        if (score) *score = hashpackScoreAt(zp, i);
         str = createObject(OBJ_STRING,ele);
     } else if (key->kv->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *eptr, *sptr;
@@ -5766,14 +5766,14 @@ int RM_ZsetRangeNext(RedisModuleKey *key) {
     if (!key->kv || key->kv->type != OBJ_ZSET) return 0;
     if (!key->u.zset.type || !key->u.zset.current) return 0; /* No active iterator. */
 
-    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = key->kv->ptr;
         unsigned long i = (uintptr_t)key->u.zset.current - 1;
-        if (++i >= zpCount(zp)) goto end;
+        if (++i >= hashpackCount(zp)) goto end;
         if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
-            if (!zslValueLteMax(zpScoreAt(zp, i), &key->u.zset.rs)) goto end;
+            if (!zslValueLteMax(hashpackScoreAt(zp, i), &key->u.zset.rs)) goto end;
         } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
-            if (!zzpLexValueLteMax(zp, i, zpMemberOffset(zp, i), &key->u.zset.lrs)) goto end;
+            if (!zzpLexValueLteMax(zp, i, hashpackItemOffset(HASHPACK_ZSET, zp, i), &key->u.zset.lrs)) goto end;
         }
         key->u.zset.current = (void *)(uintptr_t)(i + 1);
         return 1;
@@ -5860,15 +5860,15 @@ int RM_ZsetRangePrev(RedisModuleKey *key) {
     if (!key->kv || key->kv->type != OBJ_ZSET) return 0;
     if (!key->u.zset.type || !key->u.zset.current) return 0; /* No active iterator. */
 
-    if (key->kv->encoding == OBJ_ENCODING_ZPACK) {
+    if (key->kv->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = key->kv->ptr;
         unsigned long i = (uintptr_t)key->u.zset.current - 1;
-        if (i == 0 || i > zpCount(zp)) goto end;
+        if (i == 0 || i > hashpackCount(zp)) goto end;
         i--;
         if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
-            if (!zslValueGteMin(zpScoreAt(zp, i), &key->u.zset.rs)) goto end;
+            if (!zslValueGteMin(hashpackScoreAt(zp, i), &key->u.zset.rs)) goto end;
         } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
-            if (!zzpLexValueGteMin(zp, i, zpMemberOffset(zp, i), &key->u.zset.lrs)) goto end;
+            if (!zzpLexValueGteMin(zp, i, hashpackItemOffset(HASHPACK_ZSET, zp, i), &key->u.zset.lrs)) goto end;
         }
         key->u.zset.current = (void *)(uintptr_t)(i + 1);
         return 1;
@@ -12929,30 +12929,30 @@ int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleSc
             cursor->done = 1;
             ret = 0;
         }
-    } else if (kv->type == OBJ_ZSET && kv->encoding == OBJ_ENCODING_ZPACK) {
+    } else if (kv->type == OBJ_ZSET && kv->encoding == OBJ_ENCODING_HASHPACK) {
         /* Walk a copy: the callback may change the set. Scores are passed as
          * the text a listpack would hold, as the listpack branch below does:
          * the stored text, or the integer. */
-        unsigned char *zp = zpDup(kv->ptr);
-        unsigned int n = zpCount(zp);
-        zpPos pos = {0, 0};
+        unsigned char *zp = hashpackDup(kv->ptr);
+        unsigned int n = hashpackCount(zp);
+        hashpackPos pos = {0, 0};
         for (unsigned int i = 0; i < n; i++) {
             unsigned char *vstr;
             unsigned int vlen = 0;
             long long vlong = 0;
-            zpGetMember(zp, i, pos.off, &vstr, &vlen, &vlong);
-            zpPosNext(zp, &pos);
+            hashpackGetKey(HASHPACK_ZSET, zp, i, pos.off, &vstr, &vlen, &vlong);
+            hashpackPosNext(HASHPACK_ZSET, zp, &pos);
             robj *field = vstr ? createStringObject((char *)vstr, vlen) :
                                  createStringObjectFromLongLongWithSds(vlong);
-            char sbuf[ZP_SCORE_BUF];
+            char sbuf[HASHPACK_SCORE_BUF];
             size_t slen;
-            const char *t = zpScoreString(zp, i, sbuf, &slen);
+            const char *t = hashpackScoreString(zp, i, sbuf, &slen);
             robj *value = createStringObject(t, slen);
             fn(key, field, value, privdata);
             decrRefCount(field);
             decrRefCount(value);
         }
-        zpFree(zp);
+        hashpackFree(zp);
         cursor->cursor = 1;
         cursor->done = 1;
         ret = 0;

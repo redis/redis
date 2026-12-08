@@ -57,11 +57,11 @@ start_server {tags {"modules external:skip"}} {
         r config set zset-max-listpack-entries $old_max_entries
     }
 
-    foreach encoding {zpack listpack btree} {
+    foreach encoding {hashpack listpack btree} {
         test "Module zset lex range ends - $encoding" {
             set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
             r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
-            r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
+            r config set zset-hashpack-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
             r del k
             r zadd k 0 alpha 0 beta 0 delta 0 gamma
             assert_encoding $encoding k
@@ -72,16 +72,16 @@ start_server {tags {"modules external:skip"}} {
             assert_equal {} [r zset.range k lex first \[c \(d]
             assert_equal {} [r zset.range k lex last \[c \(d]
             r config set zset-max-listpack-entries $old_max_entries
-            r config set zset-default-zpack yes
+            r config set zset-hashpack-encoding yes
         }
     }
 
-    foreach encoding {zpack listpack btree} {
+    foreach encoding {hashpack listpack btree} {
         foreach count {3 1000} {
             test "Module zset NaN score bounds are empty - $encoding, $count members" {
                 set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
                 r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 2000}]
-                r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
+                r config set zset-hashpack-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
                 r del k
                 set elements {}
                 for {set j 1} {$j <= $count} {incr j} {
@@ -109,7 +109,7 @@ start_server {tags {"modules external:skip"}} {
     }
 
     # Not listpack: its iterator holds a pointer into the listpack.
-    foreach encoding {zpack btree} {
+    foreach encoding {hashpack btree} {
         test "Module zset range iteration ends after its saved rank is invalidated - $encoding" {
             set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
             r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]

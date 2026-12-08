@@ -2723,7 +2723,7 @@ struct redisServer {
     size_t set_max_listpack_value;
     size_t zset_max_listpack_entries;
     size_t zset_max_listpack_value;
-    int zset_default_zpack;  /* Small sorted sets use the zpack encoding. */
+    int zset_hashpack_encoding;  /* Small sorted sets use the hashpack encoding. */
     size_t hll_sparse_max_bytes;
     size_t stream_node_max_bytes;
     long long stream_node_max_entries;
@@ -3999,7 +3999,7 @@ int zslLexValueLteMax(sds value, zlexrangespec *spec);
 int zsetLexValueGteMin(const unsigned char *value, size_t len, zlexrangespec *spec);
 int zsetLexValueLteMax(const unsigned char *value, size_t len, zlexrangespec *spec);
 int zsetSmallEncoding(void);
-int zsetTryConvertToZpack(robj *zobj);
+int zsetTryConvertToHashpack(robj *zobj);
 long zzpFirstInRange(unsigned char *zp, zrangespec *range);
 long zzpLastInRange(unsigned char *zp, zrangespec *range);
 long zzpFirstInLexRange(unsigned char *zp, zlexrangespec *range);

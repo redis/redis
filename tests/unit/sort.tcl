@@ -184,9 +184,9 @@ foreach command {SORT SORT_RO} {
         } 1 zset
     } {{a c e b d} {d b e c a}}
 
-    foreach enc {zpack listpack btree} {
+    foreach enc {hashpack listpack btree} {
         set orig [config_get_set zset-max-listpack-entries [expr {$enc eq "btree" ? 0 : 128}]]
-        set orig_packed [config_get_set zset-default-zpack [expr {$enc eq "listpack" ? "no" : "yes"}]]
+        set orig_packed [config_get_set zset-hashpack-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]]
         test "SORT and SORT_RO sorted set preserve encoding ($enc)" {
             r del zset
             r zadd zset 1 a 5 b 2 c 10 d 3 e
@@ -213,7 +213,7 @@ foreach command {SORT SORT_RO} {
             }
         }
         r config set zset-max-listpack-entries $orig
-        r config set zset-default-zpack $orig_packed
+        r config set zset-hashpack-encoding $orig_packed
     }
 
     test "SORT sorted set: +inf and -inf handling" {

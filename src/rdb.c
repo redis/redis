@@ -21,11 +21,11 @@
 #include "stream.h"
 #include "functions.h"
 #include "intset.h"  /* Compact integer set structure */
+#include "hashpack.h"
 #include "bio.h"
 #include "cluster_asm.h"
 #include "keymeta.h"
 #include "zset_btree.h"
-#include "zpack.h"
 
 #include <math.h>
 #include <fcntl.h>
@@ -721,8 +721,8 @@ int rdbSaveObjectType(rio *rdb, robj *o) {
     case OBJ_ZSET:
         if (o->encoding == OBJ_ENCODING_LISTPACK)
             return rdbSaveType(rdb,RDB_TYPE_ZSET_LISTPACK);
-        else if (o->encoding == OBJ_ENCODING_ZPACK)
-            return rdbSaveType(rdb,RDB_TYPE_ZSET_ZPACK);
+        else if (o->encoding == OBJ_ENCODING_HASHPACK)
+            return rdbSaveType(rdb,RDB_TYPE_ZSET_HASHPACK);
         else if (o->encoding == OBJ_ENCODING_SKIPLIST ||
                  o->encoding == OBJ_ENCODING_BTREE)
             return rdbSaveType(rdb,RDB_TYPE_ZSET_2);
@@ -1323,11 +1323,11 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
         }
     } else if (o->type == OBJ_ZSET) {
         /* Save a sorted set value. SKIPLIST is only a temporary encoding,
-         * keyspace zsets are ZPACK, LISTPACK or BTREE. */
+         * keyspace zsets are HASHPACK, LISTPACK or BTREE. */
         debugServerAssert(o->encoding != OBJ_ENCODING_SKIPLIST);
-        if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_ZPACK) {
+        if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HASHPACK) {
             /* One blob, saved as it is. */
-            size_t l = o->encoding == OBJ_ENCODING_ZPACK ? zpBytes((unsigned char*)o->ptr)
+            size_t l = o->encoding == OBJ_ENCODING_HASHPACK ? hashpackBytes((unsigned char*)o->ptr)
                                                          : lpBytes((unsigned char*)o->ptr);
 
             if ((n = rdbSaveRawString(rdb,o->ptr,l)) == -1) return -1;
@@ -3804,7 +3804,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                rdbtype == RDB_TYPE_SET_LISTPACK_EX ||
                rdbtype == RDB_TYPE_ZSET_ZIPLIST ||
                rdbtype == RDB_TYPE_ZSET_LISTPACK ||
-               rdbtype == RDB_TYPE_ZSET_ZPACK ||
+               rdbtype == RDB_TYPE_ZSET_HASHPACK ||
                rdbtype == RDB_TYPE_HASH_ZIPLIST ||
                rdbtype == RDB_TYPE_HASH_LISTPACK ||
                rdbtype == RDB_TYPE_HASH_LISTPACK_EX_PRE_GA ||
@@ -4017,7 +4017,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
 
                     if (zsetLength(o) > server.zset_max_listpack_entries)
                         zsetConvert(o, OBJ_ENCODING_BTREE);
-                    else if (!zsetTryConvertToZpack(o))
+                    else if (!zsetTryConvertToHashpack(o))
                         o->ptr = lpShrinkToFit(o->ptr);
                     break;
                 }
@@ -4054,38 +4054,38 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     }
                     zsetConvert(o, OBJ_ENCODING_BTREE);
                 } else {
-                    /* Saved by a version before RDB_TYPE_ZSET_ZPACK, or
-                     * with the zpack encoding off: a small set becomes a
-                     * zpack once validated as above. One that a zpack can't
-                     * hold stays a listpack, see zsetTryConvertToZpack(). */
-                    zsetTryConvertToZpack(o);
+                    /* Saved by a version before RDB_TYPE_ZSET_HASHPACK, or
+                     * with the hashpack encoding off: a small set becomes a
+                     * hashpack once validated as above. One that a hashpack can't
+                     * hold stays a listpack, see zsetTryConvertToHashpack(). */
+                    zsetTryConvertToHashpack(o);
                 }
                 break;
-            case RDB_TYPE_ZSET_ZPACK:
+            case RDB_TYPE_ZSET_HASHPACK:
                 if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
-                if (!zpValidateIntegrityAndSetTags(encoded, encoded_len,
+                if (!hashpackValidateIntegrity(HASHPACK_ZSET, encoded, encoded_len,
                                                    deep_integrity_validation)) {
-                    rdbReportCorruptRDB("Zset zpack integrity check failed.");
+                    rdbReportCorruptRDB("Zset hashpack integrity check failed.");
                     zfree(encoded);
                     o->ptr = NULL;
                     decrRefCount(o);
                     return NULL;
                 }
                 o->type = OBJ_ZSET;
-                o->encoding = OBJ_ENCODING_ZPACK;
+                o->encoding = OBJ_ENCODING_HASHPACK;
                 if (zsetLength(o) == 0) {
                     decrRefCount(o);
                     goto emptykey;
                 }
                 /* This server writes the narrowest tier, but a payload may
                  * hold a wider one than its scores need. */
-                o->ptr = zpNarrow(o->ptr);
+                o->ptr = hashpackNarrow(o->ptr);
 
                 /* The order and the uniqueness checked above are what a
                  * conversion relies on, with or without deep sanitization. */
                 if (zsetLength(o) > server.zset_max_listpack_entries)
                     zsetConvert(o, OBJ_ENCODING_BTREE);
-                else if (zsetSmallEncoding() != OBJ_ENCODING_ZPACK)
+                else if (zsetSmallEncoding() != OBJ_ENCODING_HASHPACK)
                     zsetConvert(o, OBJ_ENCODING_LISTPACK);
                 break;
             case RDB_TYPE_HASH_ZIPLIST:

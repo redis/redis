@@ -43,7 +43,7 @@
 #include "fast_float_strtod.h"
 #include "server.h"
 #include "zset_btree.h"
-#include "zpack.h"
+#include "hashpack.h"
 #include "intset.h"  /* Compact integer set structure */
 #include <math.h>
 
@@ -1410,86 +1410,85 @@ static void zzlAddReply(client *c, unsigned char *eptr, unsigned char *sptr,
 }
 
 /*-----------------------------------------------------------------------------
- * Zpack-backed sorted set API, see zpack.h
+ * Hashpack-backed sorted set API, see hashpack.h
  *----------------------------------------------------------------------------*/
 
-/* Every write to a zpack is self-checked in debug builds. */
+/* Every write to a hashpack is self-checked in debug builds. */
 #ifdef DEBUG_ASSERTIONS
-#define zzpDebugVerify(zp) zpVerify(zp)
+#define zzpDebugVerify(zp) hashpackVerify(HASHPACK_ZSET, zp)
 #else
 #define zzpDebugVerify(zp) ((void)(zp))
 #endif
 
-/* The encoding for small sorted sets: zpack, unless it's disabled or the
- * listpack limits go past what a zpack holds. */
+/* The encoding for small sorted sets: hashpack, unless it's disabled or the
+ * listpack limits go past what a hashpack holds. */
 int zsetSmallEncoding(void) {
-    if (server.zset_default_zpack &&
-        server.zset_max_listpack_value <= ZP_MAX_MEMBER_LEN &&
-        server.zset_max_listpack_entries <= ZP_MAX_COUNT)
-        return OBJ_ENCODING_ZPACK;
+    if (server.zset_hashpack_encoding &&
+        server.zset_max_listpack_value <= HASHPACK_MAX_LEN &&
+        server.zset_max_listpack_entries <= HASHPACK_MAX_COUNT)
+        return OBJ_ENCODING_HASHPACK;
     return OBJ_ENCODING_LISTPACK;
 }
 
-/* Convert a listpack sorted set to a zpack when that is the small encoding.
- * This is how small sets saved by versions before RDB_TYPE_ZSET_ZPACK (as
- * RDB_TYPE_ZSET_LISTPACK or RDB_TYPE_ZSET_ZIPLIST) become zpacks on load:
- * zpFromListpack() validates every entry as it converts it.
- * A listpack that a zpack can't hold, because it is out of order, repeats a
- * member, has a NaN score or a member longer than ZP_MAX_MEMBER_LEN (it may
+/* Convert a listpack sorted set to a hashpack when that is the small encoding.
+ * This is how small sets saved by versions before RDB_TYPE_ZSET_HASHPACK (as
+ * RDB_TYPE_ZSET_LISTPACK or RDB_TYPE_ZSET_ZIPLIST) become hashpacks on load:
+ * hashpackFromListpack() validates every entry as it converts it.
+ * A listpack that a hashpack can't hold, because it is out of order, repeats a
+ * member, has a NaN score or a member longer than HASHPACK_MAX_LEN (it may
  * come from a corrupt or older payload), stays a listpack. Returns 1 if the
  * set was converted. */
-int zsetTryConvertToZpack(robj *zobj) {
+int zsetTryConvertToHashpack(robj *zobj) {
     if (zobj->encoding != OBJ_ENCODING_LISTPACK ||
-        zsetSmallEncoding() != OBJ_ENCODING_ZPACK ||
+        zsetSmallEncoding() != OBJ_ENCODING_HASHPACK ||
         zzlLength(zobj->ptr) > server.zset_max_listpack_entries)
         return 0;
-    unsigned char *zp = zpFromListpack(zobj->ptr);
+    unsigned char *zp = hashpackFromListpack(HASHPACK_ZSET, zobj->ptr);
     if (zp == NULL) return 0;
     zzpDebugVerify(zp);
-    zfree(zobj->ptr);
     zobj->ptr = zp;
-    zobj->encoding = OBJ_ENCODING_ZPACK;
+    zobj->encoding = OBJ_ENCODING_HASHPACK;
     return 1;
 }
 
 long zzpFirstInRange(unsigned char *zp, zrangespec *range) {
-    return zpFirstInRange(zp, range->min, range->minex, range->max, range->maxex);
+    return hashpackFirstInRange(zp, range->min, range->minex, range->max, range->maxex);
 }
 
 long zzpLastInRange(unsigned char *zp, zrangespec *range) {
-    return zpLastInRange(zp, range->min, range->minex, range->max, range->maxex);
+    return hashpackLastInRange(zp, range->min, range->minex, range->max, range->maxex);
 }
 
 /* Test member i, at member offset 'off', against a lex range bound. */
 int zzpLexValueGteMin(unsigned char *zp, unsigned int i, size_t off, zlexrangespec *spec) {
-    unsigned char buf[ZP_MEMBER_BUF];
+    unsigned char buf[HASHPACK_ENTRY_BUF];
     size_t len;
-    const unsigned char *s = zpMemberString(zp, i, off, buf, &len);
+    const unsigned char *s = hashpackKeyString(HASHPACK_ZSET, zp, i, off, buf, &len);
     return zsetLexValueGteMin(s, len, spec);
 }
 
 int zzpLexValueLteMax(unsigned char *zp, unsigned int i, size_t off, zlexrangespec *spec) {
-    unsigned char buf[ZP_MEMBER_BUF];
+    unsigned char buf[HASHPACK_ENTRY_BUF];
     size_t len;
-    const unsigned char *s = zpMemberString(zp, i, off, buf, &len);
+    const unsigned char *s = hashpackKeyString(HASHPACK_ZSET, zp, i, off, buf, &len);
     return zsetLexValueLteMax(s, len, spec);
 }
 
 /* The zzlIsInLexRange() checks: an empty range, then the two ends. */
 static int zzpIsInLexRange(unsigned char *zp, zlexrangespec *range) {
-    unsigned int n = zpCount(zp);
+    unsigned int n = hashpackCount(zp);
     int cmp = sdscmplex(range->min, range->max);
     if (cmp > 0 || (cmp == 0 && (range->minex || range->maxex))) return 0;
     if (n == 0) return 0;
-    if (!zzpLexValueGteMin(zp, n - 1, zpMemberOffset(zp, n - 1), range)) return 0;
+    if (!zzpLexValueGteMin(zp, n - 1, hashpackItemOffset(HASHPACK_ZSET, zp, n - 1), range)) return 0;
     if (!zzpLexValueLteMax(zp, 0, 0, range)) return 0;
     return 1;
 }
 
 /* With equal scores the members are sorted, so the walks below are searches. */
 static int zzpScoresAllEqual(unsigned char *zp) {
-    unsigned int n = zpCount(zp);
-    return n > 0 && zpScoreAt(zp, 0) == zpScoreAt(zp, n - 1);
+    unsigned int n = hashpackCount(zp);
+    return n > 0 && hashpackScoreAt(zp, 0) == hashpackScoreAt(zp, n - 1);
 }
 
 /* First and last index in a lexicographic range, or -1. They give the same
@@ -1497,24 +1496,24 @@ static int zzpScoresAllEqual(unsigned char *zp) {
  * whose scores differ, where they use the same linear walk. */
 long zzpFirstInLexRange(unsigned char *zp, zlexrangespec *range) {
     if (!zzpIsInLexRange(zp, range)) return -1;
-    unsigned int n = zpCount(zp), q;
+    unsigned int n = hashpackCount(zp), q;
     size_t off;
     if (zzpScoresAllEqual(zp)) {
         unsigned int a = 0, b = n;
         while (a < b) {
             unsigned int mid = a + (b - a) / 2;
-            if (zzpLexValueGteMin(zp, mid, zpMemberOffset(zp, mid), range)) b = mid;
+            if (zzpLexValueGteMin(zp, mid, hashpackItemOffset(HASHPACK_ZSET, zp, mid), range)) b = mid;
             else a = mid + 1;
         }
         q = a;
         if (q >= n) return -1;
-        off = zpMemberOffset(zp, q);
+        off = hashpackItemOffset(HASHPACK_ZSET, zp, q);
     } else {
         /* The first member past 'min' in score order. */
         off = 0;
         for (q = 0; q < n; q++) {
             if (zzpLexValueGteMin(zp, q, off, range)) break;
-            off += zpMemberSize(zp, q);
+            off += hashpackKeySize(HASHPACK_ZSET, zp, q);
         }
         if (q >= n) return -1;
     }
@@ -1523,24 +1522,24 @@ long zzpFirstInLexRange(unsigned char *zp, zlexrangespec *range) {
 
 long zzpLastInLexRange(unsigned char *zp, zlexrangespec *range) {
     if (!zzpIsInLexRange(zp, range)) return -1;
-    unsigned int n = zpCount(zp);
+    unsigned int n = hashpackCount(zp);
     long q;
     size_t off;
     if (zzpScoresAllEqual(zp)) {
         unsigned int a = 0, b = n;
         while (a < b) {
             unsigned int mid = a + (b - a) / 2;
-            if (zzpLexValueLteMax(zp, mid, zpMemberOffset(zp, mid), range)) a = mid + 1;
+            if (zzpLexValueLteMax(zp, mid, hashpackItemOffset(HASHPACK_ZSET, zp, mid), range)) a = mid + 1;
             else b = mid;
         }
         if (a == 0) return -1;
         q = a - 1;
-        off = zpMemberOffset(zp, q);
+        off = hashpackItemOffset(HASHPACK_ZSET, zp, q);
     } else {
         /* The last member before 'max' in score order. */
-        off = zpBytes(zp) - (zpMembers(zp) - zp);
+        off = hashpackBytes(zp) - (hashpackData(HASHPACK_ZSET, zp) - zp);
         for (q = n - 1; q >= 0; q--) {
-            off -= zpMemberSize(zp, q);
+            off -= hashpackKeySize(HASHPACK_ZSET, zp, q);
             if (zzpLexValueLteMax(zp, q, off, range)) break;
         }
         if (q < 0) return -1;
@@ -1549,10 +1548,10 @@ long zzpLastInLexRange(unsigned char *zp, zlexrangespec *range) {
 }
 
 /* Reply-side view of member i: the string or the integer. */
-static inline void zzpGetMember(unsigned char *zp, zpPos *pos, unsigned char **vstr,
+static inline void zzpGetMember(unsigned char *zp, hashpackPos *pos, unsigned char **vstr,
                                 unsigned int *vlen, long long *vlong)
 {
-    zpGetMember(zp, pos->idx, pos->off, vstr, vlen, vlong);
+    hashpackGetKey(HASHPACK_ZSET, zp, pos->idx, pos->off, vstr, vlen, vlong);
 }
 
 /* Member i, at member offset 'off', as a new sds. */
@@ -1560,52 +1559,52 @@ sds zzpGetObject(unsigned char *zp, unsigned int i, size_t off) {
     unsigned char *vstr;
     unsigned int vlen = 0;
     long long vlong = 0;
-    zpGetMember(zp, i, off, &vstr, &vlen, &vlong);
+    hashpackGetKey(HASHPACK_ZSET, zp, i, off, &vstr, &vlen, &vlong);
     return vstr ? sdsnewlen(vstr, vlen) : sdsfromlonglong(vlong);
 }
 
 /* Number of members with a score in 'range', and in *first the index of the
  * first of them: the scores are sorted, so they are one run. */
 static unsigned int zzpScoreRangeCount(unsigned char *zp, zrangespec *range, unsigned int *first) {
-    unsigned int lb = zpScoreLowerBound(zp, range->min, range->minex);
-    unsigned int ub = zpScoreUpperBound(zp, range->max, range->maxex);
+    unsigned int lb = hashpackScoreLowerBound(zp, range->min, range->minex);
+    unsigned int ub = hashpackScoreUpperBound(zp, range->max, range->maxex);
     *first = lb;
     return ub > lb ? ub - lb : 0;
 }
 
 /* Move 'pos' one member on, back to front when 'reverse'. Returns 0 without
- * moving at the end of the zpack. */
-static inline int zzpStep(unsigned char *zp, zpPos *pos, int reverse) {
+ * moving at the end of the hashpack. */
+static inline int zzpStep(unsigned char *zp, hashpackPos *pos, int reverse) {
     if (reverse) {
         if (pos->idx == 0) return 0;
-        zpPosPrev(zp, pos);
+        hashpackPosPrev(HASHPACK_ZSET, zp, pos);
     } else {
-        if (pos->idx + 1 >= zpCount(zp)) return 0;
-        zpPosNext(zp, pos);
+        if (pos->idx + 1 >= hashpackCount(zp)) return 0;
+        hashpackPosNext(HASHPACK_ZSET, zp, pos);
     }
     return 1;
 }
 
 /* The index 'offset' members after index 'i' in the direction of the walk,
- * or -1 if 'i' is -1 or that index is outside the zpack. */
+ * or -1 if 'i' is -1 or that index is outside the hashpack. */
 static inline long zzpSkip(unsigned char *zp, long i, long offset, int reverse) {
     if (i < 0) return -1;
     i = reverse ? i - offset : i + offset;
-    return (i < 0 || i >= (long)zpCount(zp)) ? -1 : i;
+    return (i < 0 || i >= (long)hashpackCount(zp)) ? -1 : i;
 }
 
 /* Reply with the score of member i. A set with text scores sends the stored
  * text: the bytes addReplyDouble() would format, without formatting. */
 static inline void zzpAddReplyScore(client *c, const unsigned char *zp, unsigned int i) {
     size_t len;
-    const unsigned char *t = zpScoreText(zp, i, &len);
+    const unsigned char *t = hashpackScoreText(zp, i, &len);
     if (t) addReplyDoubleText(c, (const char *)t, len);
-    else addReplyDouble(c, zpScoreAt(zp, i));
+    else addReplyDouble(c, hashpackScoreAt(zp, i));
 }
 
 /* Reply with member 'pos' and, with 'withscore', its score, the two in an
  * array of two when 'pair'. */
-static void zzpAddReplyMember(client *c, unsigned char *zp, zpPos *pos, int pair, int withscore) {
+static void zzpAddReplyMember(client *c, unsigned char *zp, hashpackPos *pos, int pair, int withscore) {
     unsigned char *vstr;
     unsigned int vlen = 0;
     long long vlong = 0;
@@ -1618,12 +1617,12 @@ static void zzpAddReplyMember(client *c, unsigned char *zp, zpPos *pos, int pair
 
 /* Number of members from 'first' on that are not past the lex 'max'. */
 static unsigned int zzpLexRunLength(unsigned char *zp, unsigned int first, zlexrangespec *range) {
-    unsigned int n = zpCount(zp), k = 0;
-    zpPos pos;
-    zpPosSeek(zp, first, &pos);
+    unsigned int n = hashpackCount(zp), k = 0;
+    hashpackPos pos;
+    hashpackPosSeek(HASHPACK_ZSET, zp, first, &pos);
     while (pos.idx < n && zzpLexValueLteMax(zp, pos.idx, pos.off, range)) {
         k++;
-        zpPosNext(zp, &pos);
+        hashpackPosNext(HASHPACK_ZSET, zp, &pos);
     }
     return k;
 }
@@ -1634,8 +1633,8 @@ static unsigned int zzpLexRunLength(unsigned char *zp, unsigned int first, zlexr
 
 unsigned long zsetLength(const robj *zobj) {
     unsigned long length = 0;
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
-        length = zpCount(zobj->ptr);
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
+        length = hashpackCount(zobj->ptr);
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         length = zzlLength(zobj->ptr);
     } else if (zobj->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -1651,8 +1650,8 @@ unsigned long zsetLength(const robj *zobj) {
 size_t zsetAllocSize(const robj *o) {
     serverAssertWithInfo(NULL,o,o->type == OBJ_ZSET);
     size_t size = 0;
-    if (o->encoding == OBJ_ENCODING_ZPACK) {
-        size = zpBytes(o->ptr);
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        size = hashpackBytes(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         size = lpBytes(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -1680,8 +1679,8 @@ robj *zsetTypeCreate(size_t size_hint, size_t val_len_hint) {
     if (size_hint <= server.zset_max_listpack_entries &&
         val_len_hint <= server.zset_max_listpack_value)
     {
-        return zsetSmallEncoding() == OBJ_ENCODING_ZPACK ?
-            createZsetZpackObject() : createZsetListpackObject();
+        return zsetSmallEncoding() == OBJ_ENCODING_HASHPACK ?
+            createZsetHashpackObject() : createZsetListpackObject();
     }
 
     return createZsetBtreeObject();
@@ -1696,7 +1695,7 @@ robj *zsetTypeCreate(size_t size_hint, size_t val_len_hint) {
  * added. */
 int zsetTypeMaybeConvert(robj *zobj, size_t size_hint) {
     if ((zobj->encoding == OBJ_ENCODING_LISTPACK ||
-         zobj->encoding == OBJ_ENCODING_ZPACK) &&
+         zobj->encoding == OBJ_ENCODING_HASHPACK) &&
         size_hint > server.zset_max_listpack_entries)
     {
         zsetConvertAndExpand(zobj, OBJ_ENCODING_BTREE, size_hint);
@@ -1739,15 +1738,15 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
     double score;
 
     if (zobj->encoding == encoding) return;
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
-        unsigned int n = zpCount(zp);
-        zpPos pos = {0, 0};
+        unsigned int n = hashpackCount(zp);
+        hashpackPos pos = {0, 0};
 
         if (encoding == OBJ_ENCODING_LISTPACK) {
-            zobj->ptr = zpToListpack(zp);
+            zobj->ptr = hashpackToListpack(HASHPACK_ZSET, zp);
             zobj->encoding = OBJ_ENCODING_LISTPACK;
-            zpFree(zp);
+            hashpackFree(zp);
             return;
         }
 
@@ -1755,28 +1754,28 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             zbtreeSet *bt = zbtreeCreate();
             if (cap < n) cap = n;
             zbtreeReserve(bt, cap);
-            /* A zpack is sorted and repeats no member by construction. The
-             * two ways in from outside check it: zpFromListpack() refuses a
-             * listpack that isn't, and zpValidateIntegrityAndSetTags() a
-             * loaded or restored zpack, with or without deep sanitization.
+            /* A hashpack is sorted and repeats no member by construction. The
+             * two ways in from outside check it: hashpackFromListpack() refuses a
+             * listpack that isn't, and hashpackValidateIntegrity() a
+             * loaded or restored hashpack, with or without deep sanitization.
              * So it can take the descent-free append path, like a skiplist
              * below. */
             zbtreeAppendBatch *batch = zbtreeAppendBatchCreate(bt);
             for (unsigned int i = 0; i < n; i++) {
-                unsigned char buf[ZP_MEMBER_BUF];
+                unsigned char buf[HASHPACK_ENTRY_BUF];
                 size_t len;
-                const unsigned char *s = zpMemberString(zp, i, pos.off, buf, &len);
-                zbtreeAppendBatchAdd(batch, zpScoreAt(zp, i), s, len);
-                zpPosNext(zp, &pos);
+                const unsigned char *s = hashpackKeyString(HASHPACK_ZSET, zp, i, pos.off, buf, &len);
+                zbtreeAppendBatchAdd(batch, hashpackScoreAt(zp, i), s, len);
+                hashpackPosNext(HASHPACK_ZSET, zp, &pos);
             }
             zbtreeAppendBatchFinish(batch);
-            zpFree(zp);
+            hashpackFree(zp);
             zobj->ptr = bt;
             zobj->encoding = OBJ_ENCODING_BTREE;
             return;
         }
 
-        /* Nothing converts a zpack to a skiplist, a set operation's
+        /* Nothing converts a hashpack to a skiplist, a set operation's
          * temporary encoding. */
         serverPanic("Unknown target encoding");
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
@@ -1898,22 +1897,22 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             zobj->encoding = OBJ_ENCODING_BTREE;
             return;
         }
-        if (encoding == OBJ_ENCODING_ZPACK) {
-            /* The skiplist is sorted, so the zpack is written in one pass.
+        if (encoding == OBJ_ENCODING_HASHPACK) {
+            /* The skiplist is sorted, so the hashpack is written in one pass.
              * Its members are read before the skiplist is freed. */
             zs = zobj->ptr;
-            zpBuilder *b = zpBuildStart(zs->zsl->length);
+            hashpackBuilder *b = hashpackBuildStart(HASHPACK_ZSET, zs->zsl->length);
             for (node = zs->zsl->header->level[0].forward; node; node = node->level[0].forward) {
                 sds e = zslGetNodeElement(node);
-                zpBuildAdd(b, node->score, (unsigned char *)e, sdslen(e));
+                hashpackBuildAddScore(b, node->score, (unsigned char *)e, sdslen(e));
             }
-            unsigned char *zp = zpBuildFinish(b);
+            unsigned char *zp = hashpackBuildFinish(b);
             zzpDebugVerify(zp);
             dictRelease(zs->dict);
             zslFree(zs->zsl);
             zfree(zs);
             zobj->ptr = zp;
-            zobj->encoding = OBJ_ENCODING_ZPACK;
+            zobj->encoding = OBJ_ENCODING_HASHPACK;
             return;
         }
         if (encoding != OBJ_ENCODING_LISTPACK)
@@ -1961,20 +1960,20 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             return;
         }
 
-        if (encoding == OBJ_ENCODING_ZPACK) {
+        if (encoding == OBJ_ENCODING_HASHPACK) {
             /* In order, so written in one pass, before the B+ tree goes. */
-            zpBuilder *b = zpBuildStart(zbtreeLength(zobj->ptr));
+            hashpackBuilder *b = hashpackBuildStart(HASHPACK_ZSET, zbtreeLength(zobj->ptr));
             zbtreeIterator iter;
             const unsigned char *raw;
             size_t len;
             zbtreeIteratorStart(zobj->ptr, 0, &iter);
             while (zbtreeIteratorNext(&iter, 0, &raw, &len, &score))
-                zpBuildAdd(b, score, raw, len);
-            unsigned char *zp = zpBuildFinish(b);
+                hashpackBuildAddScore(b, score, raw, len);
+            unsigned char *zp = hashpackBuildFinish(b);
             zzpDebugVerify(zp);
             zbtreeFree(zobj->ptr);
             zobj->ptr = zp;
-            zobj->encoding = OBJ_ENCODING_ZPACK;
+            zobj->encoding = OBJ_ENCODING_HASHPACK;
             return;
         }
 
@@ -2004,7 +2003,7 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
  * become B+ trees. */
 void zsetConvertAfterBulkInsert(robj *zobj, size_t maxelelen, size_t totelelen) {
     if (zobj->encoding == OBJ_ENCODING_LISTPACK ||
-        zobj->encoding == OBJ_ENCODING_ZPACK) return;
+        zobj->encoding == OBJ_ENCODING_HASHPACK) return;
     unsigned long length = zsetLength(zobj);
     if (length <= server.zset_max_listpack_entries &&
         maxelelen <= server.zset_max_listpack_value &&
@@ -2023,8 +2022,8 @@ void zsetConvertAfterBulkInsert(robj *zobj, size_t maxelelen, size_t totelelen) 
 int zsetScore(robj *zobj, sds member, double *score) {
     if (!zobj || !member) return C_ERR;
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
-        if (zpFind(zobj->ptr, (unsigned char *)member, sdslen(member), score) < 0) return C_ERR;
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
+        if (hashpackFindScore(zobj->ptr, (unsigned char *)member, sdslen(member), score) < 0) return C_ERR;
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         if (zzlFind(zobj->ptr, member, score) == NULL) return C_ERR;
     } else if (zobj->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -2103,14 +2102,14 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
     }
 
     /* Update the sorted set according to its encoding. */
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
         /* Hashed once for the lookup and the insert. A member too long for a
-         * zpack isn't there and converts the set below, so it isn't hashed. */
+         * hashpack isn't there and converts the set below, so it isn't hashed. */
         const size_t elelen = sdslen(ele);
-        const unsigned char tag = elelen <= ZP_MAX_MEMBER_LEN ?
-                                  zpMemberTag((unsigned char *)ele, elelen) : 0;
-        long i = zpFindTag(zp, (unsigned char *)ele, elelen, tag, &curscore);
+        const unsigned char tag = elelen <= HASHPACK_MAX_LEN ?
+                                  hashpackKeyTag(HASHPACK_ZSET, (unsigned char *)ele, elelen) : 0;
+        long i = hashpackFindScoreTag(zp, (unsigned char *)ele, elelen, tag, &curscore);
 
         if (i >= 0) {
             if (nx) {
@@ -2129,26 +2128,26 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
                 return 1;
             }
             if (newscore) *newscore = score;
-            /* Update in place, or move the member within the zpack. */
+            /* Update in place, or move the member within the hashpack. */
             if (score != curscore) {
-                zobj->ptr = zpUpdateScore(zp, i, score, NULL);
+                zobj->ptr = hashpackUpdateScore(zp, i, score, NULL);
                 zzpDebugVerify(zobj->ptr);
                 *out_flags |= ZADD_OUT_UPDATED;
             }
             return 1;
         } else if (!xx) {
             /* Check the limits *before* inserting, like the listpack does. */
-            if (zpCount(zp) + 1 > server.zset_max_listpack_entries ||
+            if (hashpackCount(zp) + 1 > server.zset_max_listpack_entries ||
                 sdslen(ele) > server.zset_max_listpack_value)
             {
                 zsetConvertAndExpand(zobj, OBJ_ENCODING_BTREE, zsetLength(zobj) + 1);
-            } else if (zpCount(zp) + 1 > ZP_MAX_COUNT || sdslen(ele) > ZP_MAX_MEMBER_LEN) {
+            } else if (hashpackCount(zp) + 1 > HASHPACK_MAX_COUNT || sdslen(ele) > HASHPACK_MAX_LEN) {
                 /* Within the listpack limits, which were raised past what a
-                 * zpack holds after this set was created: carry on as a
+                 * hashpack holds after this set was created: carry on as a
                  * listpack. */
                 zsetConvert(zobj, OBJ_ENCODING_LISTPACK);
             } else {
-                zobj->ptr = zpInsertTag(zp, score, (unsigned char *)ele, elelen, tag);
+                zobj->ptr = hashpackInsertSorted(zp, score, (unsigned char *)ele, elelen, tag);
                 zzpDebugVerify(zobj->ptr);
                 if (newscore) *newscore = score;
                 *out_flags |= ZADD_OUT_ADDED;
@@ -2160,7 +2159,7 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
         }
     }
 
-    /* The zpack block either returned or converted the key. */
+    /* The hashpack block either returned or converted the key. */
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *eptr;
 
@@ -2353,10 +2352,10 @@ static int zsetRemoveFromSkiplist(zset *zs, sds ele) {
 /* Delete the element 'ele' from the sorted set, returning 1 if the element
  * existed and was deleted, 0 otherwise (the element was not there). */
 int zsetDel(robj *zobj, sds ele) {
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
-        long i = zpFind(zobj->ptr, (unsigned char *)ele, sdslen(ele), NULL);
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
+        long i = hashpackFind(HASHPACK_ZSET, zobj->ptr, (unsigned char *)ele, sdslen(ele), NULL);
         if (i >= 0) {
-            zobj->ptr = zpDeleteAt(zobj->ptr, i);
+            zobj->ptr = hashpackDeleteRange(HASHPACK_ZSET, zobj->ptr, i, 1);
             zzpDebugVerify(zobj->ptr);
             return 1;
         }
@@ -2397,8 +2396,8 @@ long zsetRank(robj *zobj, sds ele, int reverse, double *output_score) {
 
     llen = zsetLength(zobj);
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
-        long i = zpFind(zobj->ptr, (unsigned char *)ele, sdslen(ele), output_score);
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
+        long i = hashpackFindScore(zobj->ptr, (unsigned char *)ele, sdslen(ele), output_score);
         if (i < 0) return -1;
         return reverse ? (long)(llen - 1 - i) : i;
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
@@ -2470,9 +2469,9 @@ robj *zsetDup(robj *o) {
     serverAssert(o->type == OBJ_ZSET);
 
     /* Create a new sorted set object that have the same encoding as the original object's encoding */
-    if (o->encoding == OBJ_ENCODING_ZPACK) {
-        zobj = createObject(OBJ_ZSET, zpDup(o->ptr));
-        zobj->encoding = OBJ_ENCODING_ZPACK;
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        zobj = createObject(OBJ_ZSET, hashpackDup(o->ptr));
+        zobj->encoding = OBJ_ENCODING_HASHPACK;
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = o->ptr;
         size_t sz = lpBytes(zl);
@@ -2541,13 +2540,13 @@ void zsetTypeRandomElement(robj *zsetobj, unsigned long zsetsize, listpackEntry 
         if (score) {
             *score = znode->score;
         }
-    } else if (zsetobj->encoding == OBJ_ENCODING_ZPACK) {
+    } else if (zsetobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zsetobj->ptr;
         unsigned int i = randomULong() % zsetsize;
         unsigned int slen = 0;
-        zpGetMember(zp, i, zpMemberOffset(zp, i), &key->sval, &slen, &key->lval);
+        hashpackGetKey(HASHPACK_ZSET, zp, i, hashpackItemOffset(HASHPACK_ZSET, zp, i), &key->sval, &slen, &key->lval);
         key->slen = slen;
-        if (score) *score = zpScoreAt(zp, i);
+        if (score) *score = hashpackScoreAt(zp, i);
     } else if (zsetobj->encoding == OBJ_ENCODING_LISTPACK) {
         listpackEntry val;
         lpRandomPair(zsetobj->ptr, zsetsize, key, &val, 2);
@@ -2847,7 +2846,7 @@ void zremrangeGenericCommand(client *c, zrange_type rangetype) {
     /* Step 3: Perform the range deletion operation. */
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(zobj);
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
         long first = -1;
         switch(rangetype) {
@@ -2868,10 +2867,10 @@ void zremrangeGenericCommand(client *c, zrange_type rangetype) {
             break;
         }
         if (deleted) {
-            zobj->ptr = zpDeleteRange(zp, first, deleted);
+            zobj->ptr = hashpackDeleteRange(HASHPACK_ZSET, zp, first, deleted);
             zzpDebugVerify(zobj->ptr);
         }
-        if (zpCount(zobj->ptr) == 0) {
+        if (hashpackCount(zobj->ptr) == 0) {
             if (server.memory_tracking_enabled)
                 updateSlotAllocSize(c->db, getKeySlot(key->ptr), zobj, oldsize, kvobjAllocSize(zobj));
             dbDeleteSkipKeysizesUpdate(c->db, key);
@@ -3024,7 +3023,7 @@ typedef struct {
             } zl;
             struct {
                 unsigned char *zp;
-                zpPos pos;
+                hashpackPos pos;
                 int valid;
             } zp;
             struct {
@@ -3096,12 +3095,12 @@ void zuiInitIterator(zsetopsrc *op) {
          * the insertion of the elements in a new list as in
          * ZDIFF/ZINTER/ZUNION */
         iterzset *it = &op->iter.zset;
-        if (op->encoding == OBJ_ENCODING_ZPACK) {
+        if (op->encoding == OBJ_ENCODING_HASHPACK) {
             unsigned char *zp = op->subject->ptr;
-            unsigned int n = zpCount(zp);
+            unsigned int n = hashpackCount(zp);
             it->zp.zp = zp;
             it->zp.valid = n > 0;
-            if (n > 0) zpPosSeek(zp, n - 1, &it->zp.pos);
+            if (n > 0) hashpackPosSeek(HASHPACK_ZSET, zp, n - 1, &it->zp.pos);
         } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
             it->zl.zl = op->subject->ptr;
             it->zl.eptr = lpSeek(it->zl.zl,-2);
@@ -3141,7 +3140,7 @@ void zuiClearIterator(zsetopsrc *op) {
     } else if (op->type == OBJ_ZSET) {
         iterzset *it = &op->iter.zset;
         if (op->encoding == OBJ_ENCODING_LISTPACK ||
-            op->encoding == OBJ_ENCODING_ZPACK) {
+            op->encoding == OBJ_ENCODING_HASHPACK) {
             UNUSED(it); /* skip */
         } else if (op->encoding == OBJ_ENCODING_SKIPLIST) {
             UNUSED(it); /* skip */
@@ -3170,8 +3169,8 @@ unsigned long zuiLength(zsetopsrc *op) {
     if (op->type == OBJ_SET) {
         return setTypeSize(op->subject);
     } else if (op->type == OBJ_ZSET) {
-        if (op->encoding == OBJ_ENCODING_ZPACK) {
-            return zpCount(op->subject->ptr);
+        if (op->encoding == OBJ_ENCODING_HASHPACK) {
+            return hashpackCount(op->subject->ptr);
         } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
             return zzlLength(op->subject->ptr);
         } else if (op->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -3243,18 +3242,18 @@ int zuiNext(zsetopsrc *op, zsetopval *val) {
         }
     } else if (op->type == OBJ_ZSET) {
         iterzset *it = &op->iter.zset;
-        if (op->encoding == OBJ_ENCODING_ZPACK) {
+        if (op->encoding == OBJ_ENCODING_HASHPACK) {
             if (!it->zp.valid) return 0;
             unsigned int len = 0;
             zzpGetMember(it->zp.zp, &it->zp.pos, &val->estr, &len, &val->ell);
             val->elen = len;
-            if (!op->noscore) val->score = zpScoreAt(it->zp.zp, it->zp.pos.idx);
+            if (!op->noscore) val->score = hashpackScoreAt(it->zp.zp, it->zp.pos.idx);
 
             /* Move to next element (going backwards, see zuiInitIterator). */
             if (it->zp.pos.idx == 0)
                 it->zp.valid = 0;
             else
-                zpPosPrev(it->zp.zp, &it->zp.pos);
+                hashpackPosPrev(HASHPACK_ZSET, it->zp.zp, &it->zp.pos);
         } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
             /* No need to check both, but better be explicit. */
             if (it->zl.eptr == NULL || it->zl.sptr == NULL)
@@ -3391,10 +3390,10 @@ int zuiFind(zsetopsrc *op, zsetopval *val, double *score, int reuse_hash) {
                                   score);
         }
 
-        if (op->encoding == OBJ_ENCODING_ZPACK) {
-            /* A zpack compares raw bytes, so there is no sds to build. */
+        if (op->encoding == OBJ_ENCODING_HASHPACK) {
+            /* A hashpack compares raw bytes, so there is no sds to build. */
             zuiBufferFromValue(val);
-            return zpFind(op->subject->ptr, val->estr, val->elen, score) >= 0;
+            return hashpackFindScore(op->subject->ptr, val->estr, val->elen, score) >= 0;
         }
 
         zuiSdsFromValue(val);
@@ -4266,7 +4265,7 @@ struct zrange_result_handler {
     int                                  source_encoding;
     int                                  should_emit_array_length;
     zbtreeAppendBatch                   *append_batch;
-    const unsigned char                 *score_text;     /* zpack text of the next score, or NULL */
+    const unsigned char                 *score_text;     /* hashpack text of the next score, or NULL */
     size_t                               score_text_len;
     zrangeResultBeginFunction            beginResultEmission;
     zrangeResultFinalizeFunction         finalizeResultEmission;
@@ -4375,9 +4374,9 @@ static void zrangeResultEmitCBufferForStore(zrange_result_handler *handler,
      * destination may start as LISTPACK and convert mid-stream) and flushed
      * once in zrangeResultFinalizeStore().
      *
-     * Only a btree or zpack source is sorted by construction (a listpack
-     * becomes a zpack only through zpFromListpack(), and a loaded zpack is
-     * checked by zpValidateIntegrityAndSetTags(), both refusing unsorted
+     * Only a btree or hashpack source is sorted by construction (a listpack
+     * becomes a hashpack only through hashpackFromListpack(), and a loaded hashpack is
+     * checked by hashpackValidateIntegrity(), both refusing unsorted
      * members and repeats). A listpack source may be
      * a restored payload that validation accepted unsorted or, without deep
      * sanitization, with a repeated member. It takes the checked path, which
@@ -4385,7 +4384,7 @@ static void zrangeResultEmitCBufferForStore(zrange_result_handler *handler,
      * new. That costs nothing in practice: a listpack source feeds a btree
      * destination only when the limits were lowered after it was built. */
     if (!handler->reverse && (handler->source_encoding == OBJ_ENCODING_BTREE ||
-                              handler->source_encoding == OBJ_ENCODING_ZPACK) &&
+                              handler->source_encoding == OBJ_ENCODING_HASHPACK) &&
         handler->dstobj->encoding == OBJ_ENCODING_BTREE)
     {
         if (!handler->append_batch)
@@ -4409,7 +4408,7 @@ static void zrangeResultEmitLongLongForStore(zrange_result_handler *handler,
      * zbtreeAppendBatchAdd() copies the bytes out synchronously, so the
      * stack buffer doesn't need to outlive this call. */
     if (!handler->reverse && (handler->source_encoding == OBJ_ENCODING_BTREE ||
-                              handler->source_encoding == OBJ_ENCODING_ZPACK) &&
+                              handler->source_encoding == OBJ_ENCODING_HASHPACK) &&
         handler->dstobj->encoding == OBJ_ENCODING_BTREE)
     {
         char buf[LONG_STR_SIZE];
@@ -4474,24 +4473,24 @@ static void zrangeResultHandlerInit(zrange_result_handler *handler,
     }
 }
 
-/* The score of zpack member i for the next emit. A client reply of a set with
+/* The score of hashpack member i for the next emit. A client reply of a set with
  * text scores takes the stored text and needs no parse; a store needs the
  * double. */
-static inline double zrangeZpackScore(zrange_result_handler *handler, unsigned char *zp, unsigned int i) {
+static inline double zrangeHashpackScore(zrange_result_handler *handler, unsigned char *zp, unsigned int i) {
     handler->score_text = NULL;
     if (!handler->withscores) return 0;
     if (handler->emitResultFromCBuffer == zrangeResultEmitCBufferToClient &&
-        (handler->score_text = zpScoreText(zp, i, &handler->score_text_len)) != NULL)
+        (handler->score_text = hashpackScoreText(zp, i, &handler->score_text_len)) != NULL)
         return 0;
-    return zpScoreAt(zp, i);
+    return hashpackScoreAt(zp, i);
 }
 
-/* Emit zpack member 'pos' and its score to the result handler. */
-static inline void zzpEmit(zrange_result_handler *handler, unsigned char *zp, zpPos *pos) {
+/* Emit hashpack member 'pos' and its score to the result handler. */
+static inline void zzpEmit(zrange_result_handler *handler, unsigned char *zp, hashpackPos *pos) {
     unsigned char *vstr;
     unsigned int vlen = 0;
     long long vlong = 0;
-    double score = zrangeZpackScore(handler, zp, pos->idx);
+    double score = zrangeHashpackScore(handler, zp, pos->idx);
     zzpGetMember(zp, pos, &vstr, &vlen, &vlong);
     if (vstr == NULL)
         handler->emitResultFromLongLong(handler, vlong, score);
@@ -4561,11 +4560,11 @@ void genericZrangebyrankCommand(zrange_result_handler *handler,
     }
 
     handler->beginResultEmission(handler, rangelen);
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
-        zpPos pos;
+        hashpackPos pos;
 
-        zpPosSeek(zp, reverse ? llen - 1 - start : start, &pos);
+        hashpackPosSeek(HASHPACK_ZSET, zp, reverse ? llen - 1 - start : start, &pos);
         while (rangelen--) {
             zzpEmit(handler, zp, &pos);
             if (rangelen) zzpStep(zp, &pos, reverse);
@@ -4682,7 +4681,7 @@ void genericZrangebyscoreCommand(zrange_result_handler *handler,
         return;
     }
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
         long i = reverse ? zzpLastInRange(zp, range) : zzpFirstInRange(zp, range);
 
@@ -4691,10 +4690,10 @@ void genericZrangebyscoreCommand(zrange_result_handler *handler,
         if (i >= 0) {
             /* The far end of the range, found once by binary search: with
              * text scores, checking each member would parse every score. */
-            long end = reverse ? (long)zpScoreLowerBound(zp, range->min, range->minex)
-                               : (long)zpScoreUpperBound(zp, range->max, range->maxex) - 1;
-            zpPos pos;
-            zpPosSeek(zp, i, &pos);
+            long end = reverse ? (long)hashpackScoreLowerBound(zp, range->min, range->minex)
+                               : (long)hashpackScoreUpperBound(zp, range->max, range->maxex) - 1;
+            hashpackPos pos;
+            hashpackPosSeek(HASHPACK_ZSET, zp, i, &pos);
             while (limit--) {
                 if (reverse ? (long)pos.idx < end : (long)pos.idx > end) break;
                 zzpEmit(handler, zp, &pos);
@@ -4855,7 +4854,7 @@ void zcountCommand(client *c) {
     if ((zobj = lookupKeyReadOrReply(c, key, shared.czero)) == NULL ||
         checkType(c, zobj, OBJ_ZSET)) return;
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned int first;
         count = zzpScoreRangeCount(zobj->ptr, &range, &first);
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
@@ -4939,7 +4938,7 @@ void zlexcountCommand(client *c) {
         return;
     }
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         long first = zzpFirstInLexRange(zobj->ptr, &range);
         if (first >= 0) count = zzpLexRunLength(zobj->ptr, first, &range);
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
@@ -5025,14 +5024,14 @@ void genericZrangebylexCommand(zrange_result_handler *handler,
         return;
     }
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
         long i = reverse ? zzpLastInLexRange(zp, range) : zzpFirstInLexRange(zp, range);
 
         i = zzpSkip(zp, i, offset, reverse);
         if (i >= 0) {
-            zpPos pos;
-            zpPosSeek(zp, i, &pos);
+            hashpackPos pos;
+            hashpackPosSeek(HASHPACK_ZSET, zp, i, &pos);
             while (limit--) {
                 /* Abort when the node is no longer in range. */
                 if (reverse) {
@@ -5370,9 +5369,9 @@ void zscoreCommand(client *c) {
 
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(zobj);
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         sds ele = c->argv[2]->ptr;
-        long i = zpFind(zobj->ptr, (unsigned char *)ele, sdslen(ele), NULL);
+        long i = hashpackFind(HASHPACK_ZSET, zobj->ptr, (unsigned char *)ele, sdslen(ele), NULL);
         if (i < 0) addReplyNull(c);
         else zzpAddReplyScore(c, zobj->ptr, (unsigned int)i);
     } else if (zsetScore(zobj,c->argv[2]->ptr,&score) == C_ERR) {
@@ -5408,10 +5407,10 @@ void zmscoreCommand(client *c) {
             }
             j += count;
         }
-    } else if (zobj && zobj->encoding == OBJ_ENCODING_ZPACK) {
+    } else if (zobj && zobj->encoding == OBJ_ENCODING_HASHPACK) {
         for (int j = 2; j < c->argc; j++) {
             sds ele = c->argv[j]->ptr;
-            long i = zpFind(zobj->ptr, (unsigned char *)ele, sdslen(ele), NULL);
+            long i = hashpackFind(HASHPACK_ZSET, zobj->ptr, (unsigned char *)ele, sdslen(ele), NULL);
             if (i < 0) addReplyNull(c);
             else zzpAddReplyScore(c, zobj->ptr, (unsigned int)i);
         }
@@ -5464,7 +5463,7 @@ void zrankGenericCommand(client *c, int reverse) {
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(zobj);
     serverAssertWithInfo(c, ele, sdsEncodedObject(ele));
-    int zpk = zobj->encoding == OBJ_ENCODING_ZPACK;
+    int zpk = zobj->encoding == OBJ_ENCODING_HASHPACK;
     rank = zsetRank(zobj, ele->ptr, reverse, (opt_withscore && !zpk) ? &score : NULL);
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(key->ptr), zobj, oldsize, kvobjAllocSize(zobj));
@@ -5476,7 +5475,7 @@ void zrankGenericCommand(client *c, int reverse) {
         if (opt_withscore) {
             if (zpk)
                 zzpAddReplyScore(c, zobj->ptr,
-                                 reverse ? zpCount(zobj->ptr) - 1 - (unsigned int)rank : (unsigned int)rank);
+                                 reverse ? hashpackCount(zobj->ptr) - 1 - (unsigned int)rank : (unsigned int)rank);
             else
                 addReplyDouble(c, score);
         }
@@ -5516,12 +5515,12 @@ void zscanCommand(client *c) {
  * members and their scores, in pop order, without removing them. Each reply
  * is a copy, so the members can be deleted afterwards. */
 static void zsetReplyEdge(client *c, robj *zobj, int where, long count, int use_nested_array) {
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = zobj->ptr;
-        unsigned int n = zpCount(zp);
+        unsigned int n = hashpackCount(zp);
         serverAssertWithInfo(c,zobj,n > 0);
-        zpPos pos;
-        zpPosSeek(zp, where == ZSET_MAX ? n - 1 : 0, &pos);
+        hashpackPos pos;
+        hashpackPosSeek(HASHPACK_ZSET, zp, where == ZSET_MAX ? n - 1 : 0, &pos);
         for (long i = 0; i < count; i++) {
             zzpAddReplyMember(c, zp, &pos, use_nested_array, 1);
             if (i + 1 < count) zzpStep(zp, &pos, where == ZSET_MAX);
@@ -5558,16 +5557,16 @@ static void zsetReplyEdge(client *c, robj *zobj, int where, long count, int use_
 }
 
 /* Delete the 'count' lowest (ZSET_MIN) or highest (ZSET_MAX) ranked members,
- * editing the zpack, the listpack, or each B+tree leaf, once for the whole
+ * editing the hashpack, the listpack, or each B+tree leaf, once for the whole
  * range. */
 static void zsetDeleteEdge(robj *zobj, int where, long count) {
     unsigned long len = zsetLength(zobj);
     serverAssert(count > 0 && (unsigned long)count <= len);
 
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
-        /* Zpack indexes are 0-based. */
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
+        /* Hashpack indexes are 0-based. */
         unsigned int first = where == ZSET_MAX ? len - count : 0;
-        zobj->ptr = zpDeleteRange(zobj->ptr, first, count);
+        zobj->ptr = hashpackDeleteRange(HASHPACK_ZSET, zobj->ptr, first, count);
         zzpDebugVerify(zobj->ptr);
     } else if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         /* Listpack ranks are 1-based. */
@@ -5672,7 +5671,7 @@ void genericZpopCommand(client *c, robj **keyv, int keyc, int where, int emitkey
     /* Reply with all the popped members first, then delete them. The first
      * one is deleted on its own, so the keyspace event fires after one member
      * is gone, as it always has, and the rest as one rank range. Keyspace
-     * zsets are only ZPACK, LISTPACK or BTREE, SKIPLIST is a temporary
+     * zsets are only HASHPACK, LISTPACK or BTREE, SKIPLIST is a temporary
      * encoding. */
     zsetReplyEdge(c,zobj,where,rangelen,use_nested_array);
     zsetDeleteEdge(zobj,where,1);
@@ -5911,11 +5910,11 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
                 if (c->flags & CLIENT_CLOSE_ASAP)
                     break;
             }
-        } else if (zsetobj->encoding == OBJ_ENCODING_ZPACK) {
+        } else if (zsetobj->encoding == OBJ_ENCODING_HASHPACK) {
             unsigned char *zp = zsetobj->ptr;
             while (count--) {
-                zpPos pos;
-                zpPosSeek(zp, zrandmemberRandBelow(size), &pos);
+                hashpackPos pos;
+                hashpackPosSeek(HASHPACK_ZSET, zp, zrandmemberRandBelow(size), &pos);
                 zzpAddReplyMember(c, zp, &pos, withscores && c->resp > 2, withscores);
                 if (c->flags & CLIENT_CLOSE_ASAP)
                     break;
@@ -5994,20 +5993,20 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
      *
      * And it is inefficient to repeatedly pick one random element from a
      * listpack in CASE 4. So we use this instead. */
-    if (zsetobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zsetobj->encoding == OBJ_ENCODING_HASHPACK) {
         /* Selection sampling over the indexes: one forward walk that emits
          * each member with probability needed/remaining, a uniform sample
          * of distinct members in set order, like the listpack's. */
         unsigned char *zp = zsetobj->ptr;
         unsigned long needed = count, remaining = size;
-        zpPos pos = {0, 0};
+        hashpackPos pos = {0, 0};
         while (needed) {
             if (zrandmemberRandBelow(remaining) < needed) {
                 zzpAddReplyMember(c, zp, &pos, withscores && c->resp > 2, withscores);
                 needed--;
             }
             remaining--;
-            if (needed) zpPosNext(zp, &pos);
+            if (needed) hashpackPosNext(HASHPACK_ZSET, zp, &pos);
         }
         zuiClearIterator(&src);
         goto out;
@@ -6398,7 +6397,7 @@ static unsigned long zsetScoreRangeToRank(robj *zobj, zrangespec *range, unsigne
     unsigned long n = 0;
 
     *start = 0;
-    if (zobj->encoding == OBJ_ENCODING_ZPACK) {
+    if (zobj->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned int first;
         n = zzpScoreRangeCount(zobj->ptr, range, &first);
         *start = first;
@@ -6440,23 +6439,23 @@ static void zmoveRankRange(zmoveCtx *ctx, unsigned long start, unsigned long n, 
 
     ctx->hint = n;
     ctx->exact = 1;
-    /* Only a B+tree or zpack source is sorted and free of repeats by construction; a
+    /* Only a B+tree or hashpack source is sorted and free of repeats by construction; a
      * restored listpack may be neither, so its members take the checked add. */
     ctx->append = !reverse && ctx->dst == NULL &&
-                  (src->encoding == OBJ_ENCODING_BTREE || src->encoding == OBJ_ENCODING_ZPACK);
-    if (src->encoding == OBJ_ENCODING_ZPACK) {
+                  (src->encoding == OBJ_ENCODING_BTREE || src->encoding == OBJ_ENCODING_HASHPACK);
+    if (src->encoding == OBJ_ENCODING_HASHPACK) {
         unsigned char *zp = src->ptr;
-        zpPos pos;
-        zpPosSeek(zp, start, &pos);
+        hashpackPos pos;
+        hashpackPosSeek(HASHPACK_ZSET, zp, start, &pos);
         for (unsigned long i = 0; i < n; i++) {
-            unsigned char buf[ZP_MEMBER_BUF];
+            unsigned char buf[HASHPACK_ENTRY_BUF];
             size_t len;
-            const unsigned char *raw = zpMemberString(zp, pos.idx, pos.off, buf, &len);
+            const unsigned char *raw = hashpackKeyString(HASHPACK_ZSET, zp, pos.idx, pos.off, buf, &len);
             ele = sdscpylen(ele, (const char *)raw, len);
-            zmoveAdd(ctx, ele, zpScoreAt(zp, pos.idx), ZADD_IN_NONE);
+            zmoveAdd(ctx, ele, hashpackScoreAt(zp, pos.idx), ZADD_IN_NONE);
             if (i + 1 < n) zzpStep(zp, &pos, reverse);
         }
-        src->ptr = zpDeleteRange(zp, first, n);
+        src->ptr = hashpackDeleteRange(HASHPACK_ZSET, zp, first, n);
         zzpDebugVerify(src->ptr);
     } else if (src->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = src->ptr, *eptr, *sptr;
@@ -6935,7 +6934,7 @@ int zsetTest(int argc, char **argv, int flags) {
         zbtreeFree(unsortedobj.ptr);
     }
 
-    printf("Testing ZPACK conversions\n");
+    printf("Testing HASHPACK conversions\n");
     {
         /* Same shape as above: members ordered against their scores, plus
          * integer members and a tie on score 7 ordered by member. */
@@ -6950,30 +6949,30 @@ int zsetTest(int argc, char **argv, int flags) {
             zl = zzlInsert(zl, ele, i == 8 ? 7.0 : i + 0.25 * (i % 3));
             sdsfree(ele);
         }
-        unsigned char *zp = zpFromListpack(zl);
-        test_cond("A sorted listpack converts to a zpack", zp != NULL && zpCount(zp) == 50);
-        zpVerify(zp);
+        unsigned char *zp = hashpackFromListpack(HASHPACK_ZSET, lpDup(zl));
+        test_cond("A sorted listpack converts to a hashpack", zp != NULL && hashpackCount(zp) == 50);
+        hashpackVerify(HASHPACK_ZSET, zp);
 
         /* The self-check says what is wrong: a tag, a tier wider than the
          * scores need, or what deep sanitization rejects. */
         const char *err = NULL;
-        unsigned char *corrupt = zpDup(zp);
-        zpTags(corrupt)[3] ^= 1;
-        test_cond("zpValidate() catches a wrong tag",
-            !zpValidate(corrupt, &err) && !strcmp(err, "tag mismatch"));
-        zpFree(corrupt);
-        corrupt = zpWiden(zpDup(zp), ZP_TIER_TEXT | (ZP_TEXT_MAX + 1));
-        test_cond("zpValidate() catches a tier wider than the scores need",
-            !zpValidate(corrupt, &err) && !strcmp(err, "tier wider than the scores need"));
-        zpFree(corrupt);
-        corrupt = zpDup(zp);
-        zpLens(corrupt)[0] ^= 0x7f;
-        test_cond("zpValidate() catches a broken layout",
-            !zpValidate(corrupt, &err) && !strcmp(err, "fails deep sanitization"));
-        zpFree(corrupt);
+        unsigned char *corrupt = hashpackDup(zp);
+        hashpackTags(HASHPACK_ZSET, corrupt)[3] ^= 1;
+        test_cond("hashpackValidate() catches a wrong tag",
+            !hashpackValidate(HASHPACK_ZSET, corrupt, &err) && !strcmp(err, "tag mismatch"));
+        hashpackFree(corrupt);
+        corrupt = hashpackWiden(hashpackDup(zp), HASHPACK_TIER_TEXT | (HASHPACK_TEXT_MAX + 1));
+        test_cond("hashpackValidate() catches a tier wider than the scores need",
+            !hashpackValidate(HASHPACK_ZSET, corrupt, &err) && !strcmp(err, "tier wider than the scores need"));
+        hashpackFree(corrupt);
+        corrupt = hashpackDup(zp);
+        hashpackLens(HASHPACK_ZSET, corrupt)[0] ^= 0x7f;
+        test_cond("hashpackValidate() catches a broken layout",
+            !hashpackValidate(HASHPACK_ZSET, corrupt, &err) && !strcmp(err, "fails deep sanitization"));
+        hashpackFree(corrupt);
 
-        unsigned char *back = zpToListpack(zp);
-        test_cond("zpToListpack() gives back the same listpack bytes",
+        unsigned char *back = hashpackToListpack(HASHPACK_ZSET, zp);
+        test_cond("hashpackToListpack() gives back the same listpack bytes",
             lpBytes(back) == lpBytes(zl) && memcmp(back, zl, lpBytes(zl)) == 0);
         lpFree(back);
 
@@ -6982,30 +6981,30 @@ int zsetTest(int argc, char **argv, int flags) {
         sds a = sdsnew("a"), b = sdsnew("b");
         bad = zzlInsertAt(bad, NULL, b, 1);
         bad = zzlInsertAt(bad, NULL, a, 1);
-        test_cond("An unordered listpack stays a listpack", zpFromListpack(bad) == NULL);
+        test_cond("An unordered listpack stays a listpack", hashpackFromListpack(HASHPACK_ZSET, bad) == NULL);
         lpFree(bad);
         bad = lpNew(0);
         bad = zzlInsertAt(bad, NULL, a, 1);
         bad = zzlInsertAt(bad, NULL, b, 2);
         bad = zzlInsertAt(bad, NULL, a, 3);
-        test_cond("A listpack repeating a member stays a listpack", zpFromListpack(bad) == NULL);
+        test_cond("A listpack repeating a member stays a listpack", hashpackFromListpack(HASHPACK_ZSET, bad) == NULL);
         lpFree(bad);
         sdsfree(a);
         sdsfree(b);
 
-        /* zpack -> btree -> zpack keeps the order and every member. */
-        robj obj = {.encoding = OBJ_ENCODING_ZPACK, .ptr = zp, .type = OBJ_ZSET};
+        /* hashpack -> btree -> hashpack keeps the order and every member. */
+        robj obj = {.encoding = OBJ_ENCODING_HASHPACK, .ptr = zp, .type = OBJ_ZSET};
         zsetConvertAndExpand(&obj, OBJ_ENCODING_BTREE, 50);
-        test_cond("A zpack converts to a complete B+tree",
+        test_cond("A hashpack converts to a complete B+tree",
             obj.encoding == OBJ_ENCODING_BTREE && zbtreeLength(obj.ptr) == 50);
-        zsetConvertAndExpand(&obj, OBJ_ENCODING_ZPACK, 50);
-        zpVerify(obj.ptr);
-        back = zpToListpack(obj.ptr);
-        test_cond("And the B+tree converts back to the same zpack contents",
-            obj.encoding == OBJ_ENCODING_ZPACK &&
+        zsetConvertAndExpand(&obj, OBJ_ENCODING_HASHPACK, 50);
+        hashpackVerify(HASHPACK_ZSET, obj.ptr);
+        back = hashpackToListpack(HASHPACK_ZSET, obj.ptr);
+        test_cond("And the B+tree converts back to the same hashpack contents",
+            obj.encoding == OBJ_ENCODING_HASHPACK &&
             lpBytes(back) == lpBytes(zl) && memcmp(back, zl, lpBytes(zl)) == 0);
         lpFree(back);
-        zpFree(obj.ptr);
+        hashpackFree(obj.ptr);
         lpFree(zl);
     }
 

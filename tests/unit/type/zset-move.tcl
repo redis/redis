@@ -1,11 +1,11 @@
 # Sorted-set moves: single members, blocking moves and score-range batches.
 # Memory tracking must be enabled at startup. External-server runs still cover
 # command behavior, while local servers also assert allocation accounting.
-# Small sets are zpacks, or listpacks with zset-default-zpack off. 'btree'
+# Small sets are hashpacks, or listpacks with zset-hashpack-encoding off. 'btree'
 # turns the small encodings off.
 proc zmove_set_encoding {enc} {
     r config set zset-max-listpack-entries [expr {$enc eq "btree" ? 0 : 128}]
-    r config set zset-default-zpack [expr {$enc eq "listpack" ? "no" : "yes"}]
+    r config set zset-hashpack-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]
 }
 
 set move_memory_overrides {}
@@ -32,10 +32,10 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
     }
 
     if {!$::external} {r debug allocsize-slots-assert 1}
-    foreach encoding {zpack listpack btree} {
+    foreach encoding {hashpack listpack btree} {
         zmove_set_encoding $encoding
         r config set zset-max-listpack-value [expr {$encoding ne "btree" ? 64 : 0}]
-        r config set zset-default-zpack [expr {$encoding eq "listpack" ? "no" : "yes"}]
+        r config set zset-hashpack-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
         foreach position {min max} {
             test "ZMOVE $position - $encoding" {
                 r del target{t}
@@ -129,10 +129,10 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
     }
     r config set zset-max-listpack-entries 128
     r config set zset-max-listpack-value 64
-    r config set zset-default-zpack yes
+    r config set zset-hashpack-encoding yes
 
-    foreach src_encoding {zpack listpack btree} {
-        foreach dst_encoding {zpack listpack btree} {
+    foreach src_encoding {hashpack listpack btree} {
+        foreach dst_encoding {hashpack listpack btree} {
             foreach flag {{} NX XX} {
                 test "ZMOVEMEMBER conditional moves preserve ineligible members - $src_encoding/$dst_encoding/$flag" {
                     r del src{t} dst{t}
@@ -243,7 +243,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
         assert_equal 0 [r exists dst{t}]
     }
 
-    foreach encoding {zpack listpack btree} {
+    foreach encoding {hashpack listpack btree} {
         foreach command {zmove bzmove} {
             foreach position {min max} {
                 test "$command $position COUNT batches retain then delete the source - $encoding" {
@@ -271,7 +271,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
         }
     }
     r config set zset-max-listpack-entries 128
-    r config set zset-default-zpack yes
+    r config set zset-hashpack-encoding yes
 
     test {ZMOVE and BZMOVE validate COUNT before moving members} {
         r del src{t} dst{t}
@@ -512,8 +512,8 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
 
 start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
     if {!$::external} {r debug allocsize-slots-assert 1}
-    foreach src_encoding {zpack listpack btree} {
-        foreach dst_encoding {zpack listpack btree} {
+    foreach src_encoding {hashpack listpack btree} {
+        foreach dst_encoding {hashpack listpack btree} {
             test "ZMOVE BYSCORE bounds, ties, COUNT and destination merge - $src_encoding/$dst_encoding" {
                 r del src{t} dst{t}
                 zmove_set_encoding $src_encoding
@@ -544,13 +544,13 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
         }
     }
 
-    foreach src_encoding {zpack listpack btree} {
+    foreach src_encoding {hashpack listpack btree} {
         foreach selection {{MIN COUNT 5} {BYSCORE -inf +inf}} {
             test "ZMOVE $selection converts a new destination to btree mid-move - $src_encoding" {
                 r del src{t} dst{t}
                 r config set zset-max-listpack-entries 128
                 r config set zset-max-listpack-value [expr {$src_encoding ne "btree" ? 64 : 0}]
-                r config set zset-default-zpack [expr {$src_encoding eq "listpack" ? "no" : "yes"}]
+                r config set zset-hashpack-encoding [expr {$src_encoding eq "listpack" ? "no" : "yes"}]
                 set long [string repeat x 40]
                 r zadd src{t} 1 a 2 b 3 $long 4 d 5 e
                 assert_encoding $src_encoding src{t}
@@ -596,7 +596,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
         }
     }
 
-    foreach dst_encoding {zpack listpack btree} {
+    foreach dst_encoding {hashpack listpack btree} {
         test "ZMOVE BYSCORE preserves signed integer listpack members - $dst_encoding destination" {
             r del src{t} dst{t}
             r config set zset-max-listpack-entries 128
@@ -620,7 +620,7 @@ start_server [list tags {zset needs:debug} overrides $move_memory_overrides] {
         }
     }
 
-    foreach encoding {zpack listpack btree} {
+    foreach encoding {hashpack listpack btree} {
         test "ZMOVE BYSCORE checks destination type for existing sources - $encoding" {
             zmove_set_encoding $encoding
             r del src{t} dst{t}

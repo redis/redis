@@ -1332,7 +1332,7 @@ void defragKey(defragKeysCtx *ctx, dictEntry *de, dictEntryLink link) {
         }
     } else if (ob->type == OBJ_ZSET) {
         if (ob->encoding == OBJ_ENCODING_LISTPACK ||
-            ob->encoding == OBJ_ENCODING_ZPACK) {
+            ob->encoding == OBJ_ENCODING_HASHPACK) {
             /* Both are a single allocation. */
             if ((newzl = activeDefragAlloc(ob->ptr)))
                 ob->ptr = newzl;

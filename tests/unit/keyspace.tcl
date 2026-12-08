@@ -294,9 +294,9 @@ foreach {type large} [array get largevalue] {
         }
     }
 
-    foreach type {zpack listpack} {
+    foreach type {hashpack listpack} {
         test "COPY basic usage for $type sorted set" {
-            r config set zset-default-zpack [expr {$type eq "listpack" ? "no" : "yes"}]
+            r config set zset-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
             r del zset1{t} newzset1{t}
             r zadd zset1{t} 123 foobar
             assert_encoding $type zset1{t}
@@ -308,7 +308,7 @@ foreach {type large} [array get largevalue] {
             assert_refcount 1 newzset1{t}
             r del zset1{t}
             assert_equal $digest [debug_digest_value newzset1{t}]
-            r config set zset-default-zpack yes
+            r config set zset-hashpack-encoding yes
         }
     }
 
