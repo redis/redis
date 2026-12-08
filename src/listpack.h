@@ -25,6 +25,11 @@
 #define LP_AFTER 1
 #define LP_REPLACE 2
 
+/* Writing a listpack in one pass into a caller buffer, see lpWriteFinish(): */
+#define LP_WRITE_START 6 /* Entries start after the header. */
+#define LP_WRITE_STRING_MAX(len) ((len) + 10) /* Bytes a string entry may take. */
+#define LP_WRITE_INTEGER_MAX 10 /* Bytes an integer entry may take. */
+
 /* Each entry in the listpack is either a string or an integer. */
 typedef struct {
     /* When string is used, it is provided with the length (slen). */
@@ -55,10 +60,6 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
 unsigned char *lpBatchInsert(unsigned char *lp, unsigned char *p, int where,
                              listpackEntry *entries, unsigned int len, unsigned char **newp);
 unsigned char *lpBatchDelete(unsigned char *lp, unsigned char **ps, unsigned long count);
-/* Writing a listpack in one pass into a caller buffer; see listpack.c. */
-#define LP_WRITE_START 6                       /* Entries start after the header. */
-#define LP_WRITE_STRING_MAX(len) ((len) + 10)  /* Bytes an entry may take. */
-#define LP_WRITE_INTEGER_MAX 10
 unsigned char *lpWriteStringEntry(unsigned char *p, const unsigned char *s, uint32_t len);
 unsigned char *lpWriteIntegerEntry(unsigned char *p, int64_t v);
 size_t lpWriteFinish(unsigned char *lp, unsigned char *end, unsigned long count);

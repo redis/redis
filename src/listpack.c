@@ -1433,14 +1433,11 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
 }
 
 /* Writing a listpack in one pass into a caller buffer, for code that turns
- * another encoding into listpack bytes (a zpack sorted set converted back to
- * a listpack): the bytes are exactly the ones lpAppend() calls would build.
- * Entries start at 'lp' + LP_WRITE_START; lpWriteFinish() adds the header
- * and terminator. */
-#ifndef static_assert
-#define static_assert(expr, lit) extern char __static_assert_failure[(expr) ? 1 : -1]
-#endif
-static_assert(LP_WRITE_START == LP_HDR_SIZE, "LP_WRITE_START is the header size");
+ * another encoding into listpack bytes (a hashpack encoding, see hashpack.h,
+ * converted to a listpack): the bytes are exactly the ones lpAppend() calls
+ * would build. Entries start at 'lp' + LP_WRITE_START; lpWriteFinish() adds
+ * the header and terminator. */
+static_assert(LP_WRITE_START == LP_HDR_SIZE, "LP_WRITE_START must be the header size");
 
 /* Write the entry lpAppend() would add for the string 's' at 'p' and return
  * the position after it. A string that lpStringToInt64() accepts becomes an
@@ -1850,9 +1847,13 @@ int lpValidateNextValue(unsigned char *lp, unsigned char **pp, size_t lpbytes,
     if (!lpValidateNext(lp, pp, lpbytes)) return 0;
     if (*pp == NULL) return 1; /* The terminator. */
 
-    /* The entry is inside the listpack, so its value can be read. */
+    /* The entry is inside the listpack, so its value can be read. Use lpGet(),
+     * not lpGetWithSize(): a second caller of the static inline
+     * lpGetWithSize() makes GCC's LTO stop inlining lpFind() into its hot
+     * callers (hashTypeSetEx(), zzlFind(), the listpack set lookups), which
+     * costs ~3% of user cycles on HEXPIRE of 50 fields. */
     int64_t v;
-    unsigned char *s = lpGetWithSize(p, &v, NULL, NULL);
+    unsigned char *s = lpGet(p, &v, NULL);
     if (s) {
         *sval = s;
         *slen = (unsigned int)v;
