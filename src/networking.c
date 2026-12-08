@@ -6064,13 +6064,8 @@ static int tryExpandPendingCommandPool(void) {
 }
 
 /* Reclaim a pending command by adding it to the shared pool for reuse or freeing it.
- * The shared pool is only used when IO threads are inactive to avoid race conditions
- * between multiple clients. In case IO threads are active but only used for subset
- * of the client types (see server.io_threads_client_types) the shared pool is only
- * used by the clients processed in main thread. */
+ * The shared pool is only used for main thread clients. */
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
-    if (!c) goto free_command;
-
     int use_shared_pool = pendingCommandPoolEnabled() && c->tid == IOTHREAD_MAIN_THREAD_ID;
 
     if (use_shared_pool) {
