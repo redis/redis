@@ -3411,7 +3411,7 @@ void rewriteConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *con
 
 static int applyMaxmemoryEvalScripts(const char **err) {
     UNUSED(err);
-    evalScriptsEnforceMemoryLimit(NULL, 0);
+    luaScriptsLRUEvict(NULL, 0);
     return 1;
 }
 

@@ -566,7 +566,7 @@ listNode *luaScriptsLRUAdd(client *c, sds sha, robj *body, int script_load) {
         server.stat_evictedscripts++;
     }
     size_t mem = evalScriptBytes(sha, body);
-    evalScriptsEnforceMemoryLimit(c, mem + EVAL_LRU_SCRIPT_OVERHEAD);
+    luaScriptsLRUEvict(c, mem + EVAL_LRU_SCRIPT_OVERHEAD);
 
     /* Add current. */
     listAddNodeTail(lctx.lua_scripts_lru_list, sha);
@@ -574,7 +574,7 @@ listNode *luaScriptsLRUAdd(client *c, sds sha, robj *body, int script_load) {
     return listLast(lctx.lua_scripts_lru_list);
 }
 
-void evalScriptsEnforceMemoryLimit(client *c, size_t incoming) {
+void luaScriptsLRUEvict(client *c, size_t incoming) {
     if (!server.maxmemory_eval_scripts) return;
     while (listLength(lctx.lua_scripts_lru_list) &&
            evalLRUScriptsMemory() + incoming > server.maxmemory_eval_scripts)
