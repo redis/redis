@@ -3605,6 +3605,12 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 return NULL;
             }
 
+            if (ttl > EB_EXPIRE_TIME_MAX) {
+                rdbReportCorruptRDB("invalid TTL value: %llu", (unsigned long long) ttl);
+                decrRefCount(o);
+                if (dupSearchDict != NULL) dictRelease(dupSearchDict);
+                return NULL;
+            }
 
             if (rdbtype == RDB_TYPE_HASH_METADATA) {
                 /* Loaded TTL value:
@@ -3617,8 +3623,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             }
 
             if (expireAt > EB_EXPIRE_TIME_MAX) {
-                rdbReportCorruptRDB("invalid expireAt time: %llu",
-                                    (unsigned long long) expireAt);
+                rdbReportCorruptRDB("invalid expireAt time: %llu, minExpire: %llu, ttl: %llu",
+                                    (unsigned long long) expireAt, (unsigned long long)minExpire, (unsigned long long)ttl);
                 decrRefCount(o);
                 if (dupSearchDict != NULL) dictRelease(dupSearchDict);
                 return NULL;
