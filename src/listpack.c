@@ -1433,10 +1433,10 @@ unsigned char *lpBatchAppend(unsigned char *lp, listpackEntry *entries, unsigned
 }
 
 /* Writing a listpack in one pass into a caller buffer, for code that turns
- * another encoding into listpack bytes (an hpack hash converted to a
- * listpack, see hpWriteListpack()): the bytes are exactly the ones lpAppend()
- * calls would build. Entries start at 'lp' + LP_WRITE_START; lpWriteFinish()
- * adds the header and terminator. */
+ * another encoding into listpack bytes (a hashpack encoding, see hashpack.h,
+ * converted to a listpack): the bytes are exactly the ones lpAppend() calls
+ * would build. Entries start at 'lp' + LP_WRITE_START; lpWriteFinish() adds
+ * the header and terminator. */
 static_assert(LP_WRITE_START == LP_HDR_SIZE, "LP_WRITE_START must be the header size");
 
 /* Write the entry lpAppend() would add for the string 's' at 'p' and return

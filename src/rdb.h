@@ -91,8 +91,8 @@
 #ifdef ENABLE_GCRA
 #define RDB_TYPE_GCRA 36                      /* GCRA object */
 #endif
-/* 37 is taken by the zset zpack branch (RDB_TYPE_ZSET_ZPACK). */
-#define RDB_TYPE_HASH_HPACK 38                /* Hash hpack blob, see hpack.h */
+/* 37 is RDB_TYPE_ZSET_HASHPACK, the sorted set hashpack. */
+#define RDB_TYPE_HASH_HASHPACK 38             /* Hash hashpack blob, see hashpack.h */
 /* NOTE: WHEN ADDING NEW RDB TYPE, UPDATE rdbIsObjectType(), and rdb_type_string[] */
 
 /* Test if a type is an object type. */

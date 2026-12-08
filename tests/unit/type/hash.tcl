@@ -37,12 +37,12 @@ start_server {tags {"hash"}} {
         return $res
     }
 
-    foreach {type contents} "hpack {{a 1} {b 2} {c 3}} listpack {{a 1} {b 2} {c 3}} hashtable {{a 1} {b 2} {[randstring 70 90 alpha] 3}}" {
+    foreach {type contents} "hashpack {{a 1} {b 2} {c 3}} listpack {{a 1} {b 2} {c 3}} hashtable {{a 1} {b 2} {[randstring 70 90 alpha] 3}}" {
         set original_max_value [lindex [r config get hash-max-ziplist-value] 1]
         r config set hash-max-ziplist-value 10
-        r config set hash-packed-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
+        r config set hash-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
         create_hash myhash $contents
-        r config set hash-packed-encoding yes
+        r config set hash-hashpack-encoding yes
         assert_encoding $type myhash
 
         # coverage for kvobjComputeSize
@@ -102,14 +102,14 @@ start_server {tags {"hash"}} {
 
     foreach {type contents} "
         hashtable {{a 1} {b 2} {c 3} {d 4} {e 5} {6 f} {7 g} {8 h} {9 i} {[randstring 70 90 alpha] 10}}
-        hpack {{a 1} {b 2} {c 3} {d 4} {e 5} {6 f} {7 g} {8 h} {9 i} {10 j}}
+        hashpack {{a 1} {b 2} {c 3} {d 4} {e 5} {6 f} {7 g} {8 h} {9 i} {10 j}}
         listpack {{a 1} {b 2} {c 3} {d 4} {e 5} {6 f} {7 g} {8 h} {9 i} {10 j}} " {
         test "HRANDFIELD with <count> - $type" {
             set original_max_value [lindex [r config get hash-max-ziplist-value] 1]
             r config set hash-max-ziplist-value 10
-            r config set hash-packed-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
+            r config set hash-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
             create_hash myhash $contents
-            r config set hash-packed-encoding yes
+            r config set hash-hashpack-encoding yes
             assert_encoding $type myhash
 
             # create a dict for easy lookup
@@ -845,12 +845,12 @@ start_server {tags {"hash"}} {
         assert_error "*Number of fields must be a positive integer*" {r hgetdel key1 FIELDS 9223372036854775808 a}
     }
 
-    foreach type {hpack listpack ht} {
+    foreach type {hashpack listpack ht} {
         set orig_config [lindex [r config get hash-max-listpack-entries] 1]
         r del key1
-        r config set hash-packed-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
+        r config set hash-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
 
-        if {$type == "hpack" || $type == "listpack"} {
+        if {$type == "hashpack" || $type == "listpack"} {
             r config set hash-max-listpack-entries $orig_config
             r hset key1 f1 1 f2 2 f3 3 strfield strval
             assert_encoding $type key1
@@ -889,7 +889,7 @@ start_server {tags {"hash"}} {
         }
 
         r config set hash-max-listpack-entries $orig_config
-        r config set hash-packed-encoding yes
+        r config set hash-hashpack-encoding yes
     }
 
     test {HGETDEL propagated as HDEL command to replica} {
@@ -1091,12 +1091,12 @@ start_server {tags {"hash needs:debug"}} {
     proc hpk_create {key enc} {
         r del $key
         switch $enc {
-            hpack     { r config set hash-packed-encoding yes }
-            listpack  { r config set hash-packed-encoding no }
+            hashpack     { r config set hash-hashpack-encoding yes }
+            listpack  { r config set hash-hashpack-encoding no }
             hashtable { r config set hash-max-listpack-entries 0 }
         }
         r hset $key __sentinel__ s
-        r config set hash-packed-encoding yes
+        r config set hash-hashpack-encoding yes
         r config set hash-max-listpack-entries 512
         assert_encoding $enc $key
     }
@@ -1112,7 +1112,7 @@ start_server {tags {"hash needs:debug"}} {
         return $replies
     }
 
-    test {hpack, listpack and hashtable give the same replies to random commands} {
+    test {hashpack, listpack and hashtable give the same replies to random commands} {
         set fields {0 1 -1 7 007 +1 -0 " 1" "1 " 00 127 128 -128 -129 32767 32768
                     65536 2147483647 2147483648 -2147483649 9223372036854775807
                     -9223372036854775808 9223372036854775808 -9223372036854775809
@@ -1122,7 +1122,7 @@ start_server {tags {"hash needs:debug"}} {
                     9223372036854775807 -9223372036854775808 "" "x\x00y" 1.5 abc
                     [string repeat V 64]}
         set keys {hk:hp hk:lp hk:ht}
-        set encs {hpack listpack hashtable}
+        set encs {hashpack listpack hashtable}
         foreach k $keys e $encs { hpk_create $k $e }
         set rnd_field {lindex $fields [expr {int(rand()*[llength $fields])}]}
         set rnd_value {expr {rand() < 0.3 ? [randstring 0 64 binary] : [lindex $values [expr {int(rand()*[llength $values])}]]}}
@@ -1171,10 +1171,10 @@ start_server {tags {"hash needs:debug"}} {
         }
     }
 
-    test {hpack: integer fields and values keep their exact form} {
+    test {hashpack: integer fields and values keep their exact form} {
         r del h
         r hset h 7 a 007 b +7 c -0 d 0 e 9223372036854775807 f -9223372036854775808 g 9223372036854775808 h
-        assert_encoding hpack h
+        assert_encoding hashpack h
         assert_equal {a b c d e f g h} [r hmget h 7 007 +7 -0 0 9223372036854775807 -9223372036854775808 9223372036854775808]
         assert_equal {} [r hget h 07]
         r hset h n 127 m -129 p 007 q 1.0
@@ -1187,10 +1187,10 @@ start_server {tags {"hash needs:debug"}} {
         r hset h e ""
         assert_equal {} [r hget h e]
         assert_equal 0 [r hstrlen h e]
-        assert_encoding hpack h
+        assert_encoding hashpack h
     }
 
-    test {hpack: conversions on the limits, field expiration and templates} {
+    test {hashpack: conversions on the limits, field expiration and templates} {
         foreach k {h1 h2 h3 h4} { r del $k }
         r hset h1 a 1
         r hset h1 big [string repeat x 65]
@@ -1198,7 +1198,7 @@ start_server {tags {"hash needs:debug"}} {
 
         r config set hash-max-listpack-entries 4
         r hset h2 a 1 b 2 c 3 d 4
-        assert_encoding hpack h2
+        assert_encoding hashpack h2
         r hset h2 e 5
         assert_encoding hashtable h2
         r config set hash-max-listpack-entries 512
@@ -1213,7 +1213,7 @@ start_server {tags {"hash needs:debug"}} {
         assert_encoding listpackex h3
         assert_equal {1 2 3} [r hmget h3 a b c]
 
-        # The limits raised past what an hpack holds: existing hpacks go on
+        # The limits raised past what a hashpack holds: existing hashpacks go on
         # as listpacks, new small hashes are listpacks.
         r hset h4 a 1
         r config set hash-max-listpack-value 200
@@ -1230,7 +1230,7 @@ start_server {tags {"hash needs:debug"}} {
         r config set hash-min-template-entries 2
         r del t1
         r hset t1 a 1
-        assert_encoding hpack t1
+        assert_encoding hashpack t1
         r hset t1 b 2
         assert_encoding template-listpack t1
         assert_equal {1 2} [r hmget t1 a b]
@@ -1245,17 +1245,17 @@ start_server {tags {"hash needs:debug"}} {
     # doesn't spill into the tests after it.
     proc hpk_restoring_configs {body} {
         set code [catch {uplevel 1 $body} msg opts]
-        r config set hash-packed-encoding yes
+        r config set hash-hashpack-encoding yes
         r config set hash-max-listpack-value 64
         r config set hash-max-listpack-entries 512
         return -options $opts $msg
     }
 
-    test {hpack: HINCRBY converts the hash when the result outgrows hash-max-listpack-value} {
+    test {hashpack: HINCRBY converts the hash when the result outgrows hash-max-listpack-value} {
         hpk_restoring_configs {
             # Same encodings as a listpack gets, through the generic path.
-            foreach {packed enc} {yes hpack no listpack} {
-                r config set hash-packed-encoding $packed
+            foreach {packed enc} {yes hashpack no listpack} {
+                r config set hash-hashpack-encoding $packed
                 r del h
                 r config set hash-max-listpack-value 3
                 r hset h f 998
@@ -1284,12 +1284,12 @@ start_server {tags {"hash needs:debug"}} {
         }
     }
 
-    test {hpack: HINCRBY converts the hash when hash-max-listpack-entries is lowered below its pairs} {
+    test {hashpack: HINCRBY converts the hash when hash-max-listpack-entries is lowered below its pairs} {
         hpk_restoring_configs {
             # An overwrite converts it too, as any write, the same as a
             # listpack's. At the limit it stays.
-            foreach {packed enc} {yes hpack no listpack} {
-                r config set hash-packed-encoding $packed
+            foreach {packed enc} {yes hashpack no listpack} {
+                r config set hash-hashpack-encoding $packed
                 r config set hash-max-listpack-entries 512
                 r del h
                 r hset h a 1 b 2
@@ -1305,32 +1305,32 @@ start_server {tags {"hash needs:debug"}} {
         }
     }
 
-    test {hpack: a full hpack takes an overwrite and stays an hpack} {
+    test {hashpack: a full hashpack takes an overwrite and stays a hashpack} {
         hpk_restoring_configs {
             set pairs {}
             for {set i 0} {$i < 65535} {incr i} { lappend pairs f$i $i }
             r config set hash-max-listpack-entries 65535
             r del h
             r hset h {*}$pairs
-            assert_encoding hpack h
+            assert_encoding hashpack h
             assert_equal 0 [r hset h f0 changed f65534 also]
-            assert_encoding hpack h
+            assert_encoding hashpack h
             assert_equal 2 [r hincrby h f1 1]
-            assert_encoding hpack h
+            assert_encoding hashpack h
             assert_equal {changed 2 also} [r hmget h f0 f1 f65534]
             # A new field goes past hash-max-listpack-entries.
             assert_equal 1 [r hset h new 1]
             assert_encoding hashtable h
             assert_equal 65536 [r hlen h]
 
-            # With the limit raised past what an hpack holds, a new field makes
-            # the full hpack a listpack, and an overwrite still leaves it alone.
+            # With the limit raised past what a hashpack holds, a new field makes
+            # the full hashpack a listpack, and an overwrite still leaves it alone.
             r del h
             r hset h {*}$pairs
-            assert_encoding hpack h
+            assert_encoding hashpack h
             r config set hash-max-listpack-entries 70000
             assert_equal 0 [r hset h f2 changed]
-            assert_encoding hpack h
+            assert_encoding hashpack h
             assert_equal 1 [r hset h new 1]
             assert_encoding listpack h
             assert_equal {changed 1} [r hmget h f2 new]
@@ -1339,7 +1339,7 @@ start_server {tags {"hash needs:debug"}} {
         }
     }
 
-    test {hpack: a DUMP payload carries RDB version 18 or later, the first with type 38} {
+    test {hashpack: a DUMP payload carries RDB version 18 or later, the first with type 38} {
         r del h
         r hset h a 1
         set payload [r dump h]
@@ -1350,56 +1350,56 @@ start_server {tags {"hash needs:debug"}} {
         assert {$ver >= 18}
     }
 
-    test {hpack: DEBUG RELOAD, DUMP/RESTORE and COPY keep the encoding and the contents} {
+    test {hashpack: DEBUG RELOAD, DUMP/RESTORE and COPY keep the encoding and the contents} {
         r flushall
         r hset h{t} a 1 b hello 3 -4 "" empty
         set before [r hgetall h{t}]
         set digest [r debug digest-value h{t}]
         r debug reload
-        assert_encoding hpack h{t}
+        assert_encoding hashpack h{t}
         assert_equal $before [r hgetall h{t}]
         set payload [r dump h{t}]
         binary scan $payload c type
         assert_equal 38 $type
         r restore h2 0 $payload
-        assert_encoding hpack h2
+        assert_encoding hashpack h2
         assert_equal $before [r hgetall h2]
         r copy h{t} h3{t}
-        assert_encoding hpack h3{t}
+        assert_encoding hashpack h3{t}
         r hset h3{t} a changed
         assert_equal 1 [r hget h{t} a]
         assert_equal $digest [r debug digest-value h{t}]
     }
 
-    test {hpack: a listpack payload restores as an hpack, and back with the config off} {
+    test {hashpack: a listpack payload restores as a hashpack, and back with the config off} {
         r flushall
-        r config set hash-packed-encoding no
+        r config set hash-hashpack-encoding no
         r hset lp a 1 b 2 c three
         assert_encoding listpack lp
         set lppayload [r dump lp]
         binary scan $lppayload c type
         assert_equal 16 $type
-        r config set hash-packed-encoding yes
+        r config set hash-hashpack-encoding yes
         r restore hp 0 $lppayload
-        assert_encoding hpack hp
+        assert_encoding hashpack hp
         assert_equal [r hgetall lp] [r hgetall hp]
         set hppayload [r dump hp]
-        r config set hash-packed-encoding no
+        r config set hash-hashpack-encoding no
         r restore lp2 0 $hppayload
         assert_encoding listpack lp2
         assert_equal [r hgetall lp] [r hgetall lp2]
-        # Existing hpacks keep working with the config off.
+        # Existing hashpacks keep working with the config off.
         r hset hp d 4
-        assert_encoding hpack hp
+        assert_encoding hashpack hp
         assert_equal 4 [r hget hp d]
         r debug reload
         assert_encoding listpack hp
         assert_equal {1 2 three 4} [r hmget hp a b c d]
-        r config set hash-packed-encoding yes
+        r config set hash-hashpack-encoding yes
     }
 
-    test {hpack and templates: random commands keep the contents} {
-        # Keys move between hpack, template-listpack, template-array (a long
+    test {hashpack and templates: random commands keep the contents} {
+        # Keys move between hashpack, template-listpack, template-array (a long
         # value), listpackex (a field TTL) and hashtable; the contents must
         # follow a reference through every move.
         r flushall
@@ -1457,12 +1457,12 @@ start_server {tags {"hash needs:debug"}} {
         }
         r config set hash-min-template-entries 0
         # Every encoding was visited.
-        foreach enc {hpack template-listpack template-array listpackex hashtable} {
+        foreach enc {hashpack template-listpack template-array listpackex hashtable} {
             assert {[lsearch $seen $enc] >= 0}
         }
     }
 
-    test {hpack: a DUMP payload keeps its fields reachable on another server} {
+    test {hashpack: a DUMP payload keeps its fields reachable on another server} {
         r flushall
         set fields {}
         for {set i 0} {$i < 300} {incr i} { lappend fields "fld$i" "val$i" }

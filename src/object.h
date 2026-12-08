@@ -90,8 +90,7 @@ struct RedisModuleType;
 #define OBJ_ENCODING_TMPL_LP 14 /* Hash with shared template, values in listpack */
 #define OBJ_ENCODING_TMPL_ARRAY 15 /* Hash with shared template, values in sds array */
 #define OBJ_ENCODING_BITMAP_ROARING 16 /* Bitmap encoded as a Roaring bitmap. */
-/* 17 is taken by the hash listpack index branch, 18 by the zset zpack branch. */
-#define OBJ_ENCODING_HPACK 19 /* Small hash as an hpack */
+#define OBJ_ENCODING_HASHPACK 17 /* Small hash or sorted set as a hashpack */
 
 #define LRU_BITS 24
 #define LRU_CLOCK_MAX ((1<<LRU_BITS)-1) /* Max value of obj->lru */
@@ -181,7 +180,7 @@ robj *createSetObject(void);
 robj *createIntsetObject(void);
 robj *createSetListpackObject(void);
 robj *createHashObject(void);
-robj *createHashHpackObject(void);
+robj *createHashHashpackObject(void);
 robj *createZsetObject(void);
 robj *createZsetBtreeObject(void);
 robj *createZsetListpackObject(void);

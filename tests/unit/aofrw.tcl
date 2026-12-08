@@ -140,10 +140,10 @@ start_server {tags {"aofrw external:skip debug_defrag:skip"} overrides {aof-use-
     }
 
     foreach d {string int} {
-        foreach e {hpack listpack hashtable} {
+        foreach e {hashpack listpack hashtable} {
             test "AOF rewrite of hash with $e encoding, $d data" {
                 r flushall
-                r config set hash-packed-encoding [expr {$e eq "listpack" ? "no" : "yes"}]
+                r config set hash-hashpack-encoding [expr {$e eq "listpack" ? "no" : "yes"}]
                 if {$e ne {hashtable}} {set len 10} else {set len 1000}
                 for {set j 0} {$j < $len} {incr j} {
                     if {$d eq {string}} {
@@ -155,7 +155,7 @@ start_server {tags {"aofrw external:skip debug_defrag:skip"} overrides {aof-use-
                 }
                 # The key keeps its encoding, so the config goes back before
                 # anything below can fail and leave it off for later tests.
-                r config set hash-packed-encoding yes
+                r config set hash-hashpack-encoding yes
                 assert_equal [r object encoding key] $e
                 set d1 [debug_digest]
                 r bgrewriteaof

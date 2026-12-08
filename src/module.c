@@ -37,7 +37,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "server.h"
-#include "hpack.h"
+#include "hashpack.h"
 #include "cluster.h"
 #include "cluster_asm.h"
 #include "slowlog.h"
@@ -12833,25 +12833,25 @@ int RM_ScanKey(RedisModuleKey *key, RedisModuleScanCursor *cursor, RedisModuleSc
         cursor->cursor = 1;
         cursor->done = 1;
         ret = 0;
-    } else if (kv->type == OBJ_HASH && kv->encoding == OBJ_ENCODING_HPACK) {
+    } else if (kv->type == OBJ_HASH && kv->encoding == OBJ_ENCODING_HASHPACK) {
         /* The callback may change the hash, so walk a copy of it. */
-        unsigned char *hp = hpDup(kv->ptr);
-        hpPos pos = {0, 0};
-        for (unsigned int i = 0, n = hpCount(hp); i < n; i++, hpPosNext(hp, &pos)) {
+        unsigned char *hp = hashpackDup(kv->ptr);
+        hashpackPos pos = {0, 0};
+        for (unsigned int i = 0, n = hashpackCount(hp); i < n; i++, hashpackPosNext(HASHPACK_HASH, hp, &pos)) {
             unsigned char *s;
             unsigned int len = 0;
             long long ll = 0;
-            hpGetField(hp, i, pos.off, &s, &len, &ll);
+            hashpackGetKey(HASHPACK_HASH, hp, i, pos.off, &s, &len, &ll);
             robj *field = s ? createStringObject((char*)s, len) :
                               createStringObjectFromLongLongWithSds(ll);
-            hpGetValue(hp, i, pos.off, &s, &len, &ll);
+            hashpackGetValue(hp, i, pos.off, &s, &len, &ll);
             robj *value = s ? createStringObject((char*)s, len) :
                               createStringObjectFromLongLongWithSds(ll);
             fn(key, field, value, privdata);
             decrRefCount(field);
             decrRefCount(value);
         }
-        hpFree(hp);
+        hashpackFree(hp);
         cursor->cursor = 1;
         cursor->done = 1;
         ret = 0;

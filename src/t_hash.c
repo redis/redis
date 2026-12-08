@@ -15,7 +15,7 @@
 #include "redisassert.h"
 #include "ebuckets.h"
 #include "hash_entry.h"
-#include "hpack.h"
+#include "hashpack.h"
 #include "vector.h"
 #include <math.h>
 
@@ -1480,9 +1480,9 @@ static void hashTypeTmplDropFields(robj *o, hashTemplate *tmpl,
             serverAssert(o->encoding == OBJ_ENCODING_TMPL_ARRAY);
             hashTemplateArrayFree(o->ptr);
         }
-        if (hashSmallEncoding() == OBJ_ENCODING_HPACK) {
-            o->ptr = hpNew();
-            o->encoding = OBJ_ENCODING_HPACK;
+        if (hashSmallEncoding() == OBJ_ENCODING_HASHPACK) {
+            o->ptr = hashpackNew(HASHPACK_HASH);
+            o->encoding = OBJ_ENCODING_HASHPACK;
         } else {
             o->ptr = lpNew(0);
             o->encoding = OBJ_ENCODING_LISTPACK;
@@ -1969,20 +1969,20 @@ unsigned char *hashTypeListpackGetLp(robj *o) {
  * Hash type API
  *----------------------------------------------------------------------------*/
 
-/* The encoding of a new small hash: an hpack, unless the config says no or
- * the listpack limits are set past what an hpack holds. */
+/* The encoding of a new small hash: a hashpack, unless the config says no or
+ * the listpack limits are set past what a hashpack holds. */
 int hashSmallEncoding(void) {
-    if (server.hash_packed_encoding &&
-        server.hash_max_listpack_value <= HP_MAX_LEN &&
-        server.hash_max_listpack_entries <= HP_MAX_COUNT)
-        return OBJ_ENCODING_HPACK;
+    if (server.hash_hashpack_encoding &&
+        server.hash_max_listpack_value <= HASHPACK_MAX_LEN &&
+        server.hash_max_listpack_entries <= HASHPACK_MAX_COUNT)
+        return OBJ_ENCODING_HASHPACK;
     return OBJ_ENCODING_LISTPACK;
 }
 
-/* Self-check of an hpack after every write, in debug builds. */
+/* Self-check of a hashpack after every write, in debug builds. */
 static inline void hpDebugVerify(const unsigned char *hp) {
 #ifdef DEBUG_ASSERTIONS
-    hpVerify(hp);
+    hashpackVerify(HASHPACK_HASH, hp);
 #else
     UNUSED(hp);
 #endif
@@ -1990,22 +1990,22 @@ static inline void hpDebugVerify(const unsigned char *hp) {
 
 /* A new empty hash in the small encoding. */
 robj *hashTypeCreateSmall(void) {
-    return hashSmallEncoding() == OBJ_ENCODING_HPACK ? createHashHpackObject()
+    return hashSmallEncoding() == OBJ_ENCODING_HASHPACK ? createHashHashpackObject()
                                                      : createHashObject();
 }
 
-/* Convert a listpack hash to an hpack, when small hashes are hpacks and the
- * listpack can be one: no field or value over HP_MAX_LEN bytes, no repeated
+/* Convert a listpack hash to a hashpack, when small hashes are hashpacks and the
+ * listpack can be one: no field or value over HASHPACK_MAX_LEN bytes, no repeated
  * field, and not corrupt (a listpack loaded without deep sanitization is
  * checked entry by entry here, and stays a listpack if it is). Returns 1 if
  * it converted. */
-int hashTypeTryConvertToHpack(robj *o) {
-    if (o->encoding != OBJ_ENCODING_LISTPACK || hashSmallEncoding() != OBJ_ENCODING_HPACK)
+int hashTypeTryConvertToHashpack(robj *o) {
+    if (o->encoding != OBJ_ENCODING_LISTPACK || hashSmallEncoding() != OBJ_ENCODING_HASHPACK)
         return 0;
-    unsigned char *hp = hpFromListpackTake(o->ptr);
+    unsigned char *hp = hashpackFromListpack(HASHPACK_HASH, o->ptr);
     if (!hp) return 0;
     o->ptr = hp;
-    o->encoding = OBJ_ENCODING_HPACK;
+    o->encoding = OBJ_ENCODING_HASHPACK;
     return 1;
 }
 
@@ -2013,7 +2013,7 @@ int hashTypeTryConvertToHpack(robj *o) {
  * listpack to a real hash. Note that we only check string encoded objects
  * as their string length can be queried in constant time. */
 void hashTypeTryConversion(redisDb *db, kvobj *o, robj **argv, int start, int end) {
-    if (o->encoding == OBJ_ENCODING_HPACK) {
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
         size_t new_fields = (end - start + 1) / 2;
         if (new_fields > server.hash_max_listpack_entries) {
             hashTypeConvert(db, o, OBJ_ENCODING_HT);
@@ -2028,17 +2028,17 @@ void hashTypeTryConversion(redisDb *db, kvobj *o, robj **argv, int start, int en
                 hashTypeConvert(db, o, OBJ_ENCODING_HT);
                 return;
             }
-            /* An hpack holds no field or value over HP_MAX_LEN bytes (other
+            /* A hashpack holds no field or value over HASHPACK_MAX_LEN bytes (other
              * than a canonical integer, which is shorter), so with the limits
              * raised past that the hash goes on as a listpack. */
-            if (len > HP_MAX_LEN) {
+            if (len > HASHPACK_MAX_LEN) {
                 hashTypeConvert(db, o, OBJ_ENCODING_LISTPACK);
                 break;
             }
         }
-        /* An hpack is far below any size limit: at most 65535 pairs of
+        /* A hashpack is far below any size limit: at most 65535 pairs of
          * 127-byte entries. */
-        if (o->encoding == OBJ_ENCODING_HPACK) return;
+        if (o->encoding == OBJ_ENCODING_HASHPACK) return;
     }
 
     int tmpl_lp = (o->encoding == OBJ_ENCODING_TMPL_LP);
@@ -2180,14 +2180,14 @@ GetFieldRes hashTypeGetValue(redisDb *db, kvobj *o, sds field, unsigned char **v
     uint64_t dummy;
     size_t oldsize = 0;
     if (expiredAt == NULL) expiredAt = &dummy;
-    if (o->encoding == OBJ_ENCODING_HPACK) {
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
         /* No field expiration: found or not, nothing else to check. */
         const unsigned char *hp = o->ptr;
         size_t off;
-        long i = hpFind(hp, (unsigned char*)field, sdslen(field), &off);
+        long i = hashpackFind(HASHPACK_HASH, hp, (unsigned char*)field, sdslen(field), &off);
         *expiredAt = EB_EXPIRE_TIME_INVALID;
         if (i < 0) return GETF_NOT_FOUND;
-        hpGetValue(hp, i, off, vstr, vlen, vll);
+        hashpackGetValue(hp, i, off, vstr, vlen, vll);
         return GETF_OK;
     } else if (o->encoding == OBJ_ENCODING_LISTPACK ||
         o->encoding == OBJ_ENCODING_LISTPACK_EX) {
@@ -2390,33 +2390,33 @@ static_assert(HASH_SET_TAKE_VALUE == ENTRY_TAKE_VALUE, "ENTRY_TAKE_VALUE must ma
 int hashTypeSet(redisDb *db, kvobj *o, sds field, sds value, int flags) {
     int update = 0;
 
-    /* An hpack holds at most HP_MAX_COUNT pairs and no field or value over
-     * HP_MAX_LEN bytes. The limits allow more only when they were raised at
-     * runtime, and the hash goes on as a listpack then. A full hpack still
+    /* A hashpack holds at most HASHPACK_MAX_COUNT pairs and no field or value over
+     * HASHPACK_MAX_LEN bytes. The limits allow more only when they were raised at
+     * runtime, and the hash goes on as a listpack then. A full hashpack still
      * takes an overwrite: only a new field needs a pair more, so the field
      * is looked up then, which costs a second lookup in that case only. */
-    if (o->encoding == OBJ_ENCODING_HPACK &&
-        (sdslen(field) > HP_MAX_LEN || sdslen(value) > HP_MAX_LEN ||
-         (hpCount(o->ptr) >= HP_MAX_COUNT &&
-          hpFind(o->ptr, (unsigned char*)field, sdslen(field), NULL) < 0)))
+    if (o->encoding == OBJ_ENCODING_HASHPACK &&
+        (sdslen(field) > HASHPACK_MAX_LEN || sdslen(value) > HASHPACK_MAX_LEN ||
+         (hashpackCount(o->ptr) >= HASHPACK_MAX_COUNT &&
+          hashpackFind(HASHPACK_HASH, o->ptr, (unsigned char*)field, sdslen(field), NULL) < 0)))
         hashTypeConvert(db, o, OBJ_ENCODING_LISTPACK);
 
-    if (o->encoding == OBJ_ENCODING_HPACK) {
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
         const size_t flen = sdslen(field), vlen = sdslen(value);
         unsigned char *hp = o->ptr;
         /* Hashed once, for the lookup and the append. */
         unsigned char tag;
         size_t off;
-        long i = hpFindForSet(hp, (unsigned char*)field, flen, &off, &tag);
+        long i = hashpackFindForInsert(HASHPACK_HASH, hp, (unsigned char*)field, flen, &off, &tag);
         if (i >= 0) {
-            o->ptr = hpReplaceValue(hp, i, off, (unsigned char*)value, vlen);
+            o->ptr = hashpackReplaceValue(hp, i, off, (unsigned char*)value, vlen);
             update = 1;
         } else {
-            o->ptr = hpAppend(hp, (unsigned char*)field, flen, (unsigned char*)value, vlen, tag);
+            o->ptr = hashpackAppend(hp, (unsigned char*)field, flen, (unsigned char*)value, vlen, tag);
         }
         hpDebugVerify(o->ptr);
 
-        /* Check if the hpack needs to be converted to a hash table */
+        /* Check if the hashpack needs to be converted to a hash table */
         if (hashTypeLength(o, 0) > server.hash_max_listpack_entries)
             hashTypeConvert(db, o, OBJ_ENCODING_HT);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
@@ -2743,7 +2743,7 @@ int hashTypeSetExInit(robj *key, kvobj *o, client *c, redisDb *db,
     ex->minExpireFields = EB_EXPIRE_TIME_INVALID;
 
     /* Take care that HASH support expiration */
-    if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HPACK) {
+    if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HASHPACK) {
         hashTypeConvert(c->db, o, OBJ_ENCODING_LISTPACK_EX);
     } else if (o->encoding == OBJ_ENCODING_TMPL_LP ||
                o->encoding == OBJ_ENCODING_TMPL_ARRAY)
@@ -2822,11 +2822,11 @@ int hashTypeDelete(robj *o, void *field) {
     int deleted = 0;
     int fieldLen = sdslen((sds)field);
 
-    if (o->encoding == OBJ_ENCODING_HPACK) {
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
         size_t off;
-        long i = hpFind(o->ptr, (unsigned char*)field, fieldLen, &off);
+        long i = hashpackFind(HASHPACK_HASH, o->ptr, (unsigned char*)field, fieldLen, &off);
         if (i >= 0) {
-            o->ptr = hpDeleteAt(o->ptr, i, off);
+            o->ptr = hashpackDeleteAt(HASHPACK_HASH, o->ptr, i, off);
             hpDebugVerify(o->ptr);
             deleted = 1;
         }
@@ -2890,8 +2890,8 @@ unsigned long hashTypeLength(const robj *o, int subtractExpiredFields) {
     if (subtractExpiredFields && server.allow_access_expired)
         subtractExpiredFields = 0;
 
-    if (o->encoding == OBJ_ENCODING_HPACK) {
-        length = hpCount(o->ptr);
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        length = hashpackCount(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         length = lpLength(o->ptr) / 2;
     } else if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
@@ -2929,8 +2929,8 @@ unsigned long hashTypeLength(const robj *o, int subtractExpiredFields) {
 size_t hashTypeAllocSize(const robj *o) {
     serverAssertWithInfo(NULL,o,o->type == OBJ_HASH);
     size_t size = 0;
-    if (o->encoding == OBJ_ENCODING_HPACK) {
-        size = hpBytes(o->ptr);
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        size = hashpackBytes(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         size = lpBytes(o->ptr);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
@@ -2977,7 +2977,7 @@ void hashTypeInitIterator(hashTypeIterator *hi, robj *subject) {
         hi->expire_time = EB_EXPIRE_TIME_INVALID;
     } else if (hi->encoding == OBJ_ENCODING_HT) {
         dictInitIterator(&hi->di, subject->ptr);
-    } else if (hi->encoding == OBJ_ENCODING_HPACK) {
+    } else if (hi->encoding == OBJ_ENCODING_HASHPACK) {
         hi->field_index = -1;  /* Not started yet. */
         hi->hp_off = 0;
         hi->expire_time = EB_EXPIRE_TIME_INVALID;
@@ -3032,12 +3032,12 @@ int hashTypeNext(hashTypeIterator *hi, int skipExpiredFields) {
         /* fptr, vptr now point to the first or next pair */
         hi->fptr = fptr;
         hi->vptr = vptr;
-    } else if (hi->encoding == OBJ_ENCODING_HPACK) {
+    } else if (hi->encoding == OBJ_ENCODING_HASHPACK) {
         const unsigned char *hp = hi->subject->ptr;
         if (hi->field_index >= 0)
-            hi->hp_off += hpPairSize(hp, hi->field_index);
+            hi->hp_off += hashpackItemSize(HASHPACK_HASH, hp, hi->field_index);
         hi->field_index++;
-        if ((unsigned long long)hi->field_index >= hpCount(hp)) return C_ERR;
+        if ((unsigned long long)hi->field_index >= hashpackCount(hp)) return C_ERR;
     } else if (hi->encoding == OBJ_ENCODING_LISTPACK_EX) {
         long long expire_time;
         unsigned char *zl = hashTypeListpackGetLp(hi->subject);
@@ -3137,18 +3137,18 @@ void hashTypeCurrentFromListpack(hashTypeIterator *hi, int what,
 }
 
 /* Get the field or value at iterator cursor, for an iterator on a hash value
- * encoded as an hpack. Like hashTypeCurrentFromListpack(): a string sets
+ * encoded as a hashpack. Like hashTypeCurrentFromListpack(): a string sets
  * *vstr and *vlen, an integer sets *vstr to NULL and *vll. */
-static void hashTypeCurrentFromHpack(hashTypeIterator *hi, int what, unsigned char **vstr,
+static void hashTypeCurrentFromHashpack(hashTypeIterator *hi, int what, unsigned char **vstr,
                                      size_t *vlen, long long *vll)
 {
-    serverAssert(hi->encoding == OBJ_ENCODING_HPACK);
+    serverAssert(hi->encoding == OBJ_ENCODING_HASHPACK);
     const unsigned char *hp = hi->subject->ptr;
     unsigned int len = 0;
     if (what & OBJ_HASH_KEY)
-        hpGetField(hp, hi->field_index, hi->hp_off, vstr, &len, vll);
+        hashpackGetKey(HASHPACK_HASH, hp, hi->field_index, hi->hp_off, vstr, &len, vll);
     else
-        hpGetValue(hp, hi->field_index, hi->hp_off, vstr, &len, vll);
+        hashpackGetValue(hp, hi->field_index, hi->hp_off, vstr, &len, vll);
     *vlen = len;
 }
 
@@ -3244,8 +3244,8 @@ void hashTypeCurrentObject(hashTypeIterator *hi,
     {
         *vstr = NULL;
         hashTypeCurrentFromListpack(hi, what, vstr, vlen, vll, expireTime);
-    } else if (hi->encoding == OBJ_ENCODING_HPACK) {
-        hashTypeCurrentFromHpack(hi, what, vstr, vlen, vll);
+    } else if (hi->encoding == OBJ_ENCODING_HASHPACK) {
+        hashTypeCurrentFromHashpack(hi, what, vstr, vlen, vll);
         if (expireTime) *expireTime = EB_EXPIRE_TIME_INVALID;
     } else if (hi->encoding == OBJ_ENCODING_HT) {
         char *ele;
@@ -3422,8 +3422,8 @@ static void hashTypeConvertTmplToListpackOrHT(robj *o, int lp_enc, int with_hfe)
     o->ptr = new_ptr;
     o->encoding = target_enc;
 
-    /* A plain small hash is an hpack when it can be. */
-    if (target_enc == OBJ_ENCODING_LISTPACK) hashTypeTryConvertToHpack(o);
+    /* A plain small hash is a hashpack when it can be. */
+    if (target_enc == OBJ_ENCODING_LISTPACK) hashTypeTryConvertToHashpack(o);
 }
 
 /* TMPL_LP -> TMPL_ARRAY */
@@ -3457,13 +3457,13 @@ static void hashTypeConvertTmplLpToArray(robj *o) {
     o->ptr = hta;
 }
 
-/* Convert a listpack or hpack hash to a hashtable. */
+/* Convert a listpack or hashpack hash to a hashtable. */
 static void hashTypeConvertSmallToHT(robj *o) {
     hashTypeIterator hi;
     dict *dict;
     int ret;
 
-    serverAssert(o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HPACK);
+    serverAssert(o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HASHPACK);
     hashTypeInitIterator(&hi, o);
     dict = dictCreate(&entryHashDictType);
 
@@ -3481,15 +3481,15 @@ static void hashTypeConvertSmallToHT(robj *o) {
                 serverLogHexDump(LL_WARNING,"listpack with dup elements dump",
                     o->ptr,lpBytes(o->ptr));
             else
-                serverLogHexDump(LL_WARNING,"hpack with dup elements dump",
-                    o->ptr,hpBytes(o->ptr));
+                serverLogHexDump(LL_WARNING,"hashpack with dup elements dump",
+                    o->ptr,hashpackBytes(o->ptr));
             serverPanic("Listpack corruption detected");
         }
         *alloc_size += usable;
     }
     hashTypeResetIterator(&hi);
-    if (o->encoding == OBJ_ENCODING_HPACK)
-        hpFree(o->ptr);
+    if (o->encoding == OBJ_ENCODING_HASHPACK)
+        hashpackFree(o->ptr);
     else
         zfree(o->ptr);
     o->encoding = OBJ_ENCODING_HT;
@@ -3526,18 +3526,18 @@ void hashTypeConvertListpack(robj *o, int enc) {
     }
 }
 
-/* Convert an hpack hash. To a listpack, the pairs keep their order and bytes;
+/* Convert a hashpack hash. To a listpack, the pairs keep their order and bytes;
  * to a listpackEx, through that listpack. */
-static void hashTypeConvertHpack(robj *o, int enc) {
-    serverAssert(o->encoding == OBJ_ENCODING_HPACK);
+static void hashTypeConvertHashpack(robj *o, int enc) {
+    serverAssert(o->encoding == OBJ_ENCODING_HASHPACK);
 
-    if (enc == OBJ_ENCODING_HPACK) {
+    if (enc == OBJ_ENCODING_HASHPACK) {
         /* Nothing to do... */
     } else if (enc == OBJ_ENCODING_HT) {
         hashTypeConvertSmallToHT(o);
     } else if (enc == OBJ_ENCODING_LISTPACK || enc == OBJ_ENCODING_LISTPACK_EX) {
-        unsigned char *lp = hpToListpack(o->ptr);
-        hpFree(o->ptr);
+        unsigned char *lp = hashpackToListpack(HASHPACK_HASH, o->ptr);
+        hashpackFree(o->ptr);
         o->ptr = lp;
         o->encoding = OBJ_ENCODING_LISTPACK;
         hashTypeConvertListpack(o, enc);
@@ -3643,8 +3643,8 @@ void hashTypeConvertTmplArray(robj *o, int enc) {
 void hashTypeConvert(redisDb *db, robj *o, int enc) {
     if (o->encoding == OBJ_ENCODING_LISTPACK) {
         hashTypeConvertListpack(o, enc);
-    } else if (o->encoding == OBJ_ENCODING_HPACK) {
-        hashTypeConvertHpack(o, enc);
+    } else if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        hashTypeConvertHashpack(o, enc);
     } else if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
         hashTypeConvertListpackEx(db, o, enc);
     } else if (o->encoding == OBJ_ENCODING_TMPL_LP) {
@@ -3937,12 +3937,12 @@ int hashTypeTryConvertToTemplate(robj *o,
         }
     }
 
-    if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HPACK) {
-        /* LP or HPACK → TMPL_LP. The values point into the source, which is
+    if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HASHPACK) {
+        /* LP or HASHPACK → TMPL_LP. The values point into the source, which is
          * freed only once they are copied. */
         unsigned char *new_lp = hashTemplateLpCreateFromPairs(tmpl, pairs, num_fields);
-        if (o->encoding == OBJ_ENCODING_HPACK)
-            hpFree(o->ptr);
+        if (o->encoding == OBJ_ENCODING_HASHPACK)
+            hashpackFree(o->ptr);
         else
             zfree(o->ptr);
         o->ptr = new_lp;
@@ -3989,9 +3989,9 @@ robj *hashTypeDup(kvobj *o, uint64_t *minHashExpire) {
         memcpy(new_zl, zl, sz);
         hobj = createObject(OBJ_HASH, new_zl);
         hobj->encoding = OBJ_ENCODING_LISTPACK;
-    } else if (o->encoding == OBJ_ENCODING_HPACK) {
-        hobj = createObject(OBJ_HASH, hpDup(o->ptr));
-        hobj->encoding = OBJ_ENCODING_HPACK;
+    } else if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        hobj = createObject(OBJ_HASH, hashpackDup(o->ptr));
+        hobj->encoding = OBJ_ENCODING_HASHPACK;
     } else if(o->encoding == OBJ_ENCODING_LISTPACK_EX) {
         listpackEx *lpt = o->ptr;
 
@@ -4101,18 +4101,18 @@ void hashReplyFromListpackEntry(client *c, listpackEntry *e) {
         addReplyBulkLongLong(c, e->lval);
 }
 
-/* Field i and, if 'val' is not NULL, value i of an hpack, as listpack
+/* Field i and, if 'val' is not NULL, value i of a hashpack, as listpack
  * entries. 'off' is the pair's data offset. */
-static void hashTypeGetPairFromHpack(const unsigned char *hp, unsigned int i, size_t off,
+static void hashTypeGetPairFromHashpack(const unsigned char *hp, unsigned int i, size_t off,
                                      listpackEntry *key, listpackEntry *val)
 {
     key->slen = 0;
     key->lval = 0;
-    hpGetField(hp, i, off, &key->sval, &key->slen, &key->lval);
+    hashpackGetKey(HASHPACK_HASH, hp, i, off, &key->sval, &key->slen, &key->lval);
     if (val) {
         val->slen = 0;
         val->lval = 0;
-        hpGetValue(hp, i, off, &val->sval, &val->slen, &val->lval);
+        hashpackGetValue(hp, i, off, &val->sval, &val->slen, &val->lval);
     }
 }
 
@@ -4121,11 +4121,11 @@ static void hashTypeGetPairFromHpack(const unsigned char *hp, unsigned int i, si
  * The memory in them is not to be freed or modified by the caller.
  * 'val' can be NULL in which case it's not extracted. */
 void hashTypeRandomElement(robj *hashobj, unsigned long hashsize, CommonEntry *key, CommonEntry *val) {
-    if (hashobj->encoding == OBJ_ENCODING_HPACK) {
+    if (hashobj->encoding == OBJ_ENCODING_HASHPACK) {
         const unsigned char *hp = hashobj->ptr;
-        unsigned int i = randomULong() % hpCount(hp);
+        unsigned int i = randomULong() % hashpackCount(hp);
         UNUSED(hashsize);
-        hashTypeGetPairFromHpack(hp, i, hpPairOffset(hp, i), key, val);
+        hashTypeGetPairFromHashpack(hp, i, hashpackItemOffset(HASHPACK_HASH, hp, i), key, val);
     } else if (hashobj->encoding == OBJ_ENCODING_HT) {
         dictEntry *de = dictGetFairRandomKey(hashobj->ptr);
         HashEntry *hEntry = dictGetKey(de);
@@ -4312,10 +4312,10 @@ static int hashTypeExpireIfNeeded(redisDb *db, kvobj *o) {
 uint64_t hashTypeGetMinExpire(robj *o, int accurate) {
     ExpireMeta *expireMeta = NULL;
 
-    /* TMPL_* and HPACK encodings don't support hash field expiration. */
+    /* TMPL_* and HASHPACK encodings don't support hash field expiration. */
     if (o->encoding == OBJ_ENCODING_TMPL_LP ||
         o->encoding == OBJ_ENCODING_TMPL_ARRAY ||
-        o->encoding == OBJ_ENCODING_HPACK) {
+        o->encoding == OBJ_ENCODING_HASHPACK) {
         return EB_EXPIRE_TIME_INVALID;
     }
 
@@ -4366,7 +4366,7 @@ int hashTypeIsFieldsWithExpire(robj *o) {
     if (o->encoding == OBJ_ENCODING_TMPL_LP ||
         o->encoding == OBJ_ENCODING_TMPL_ARRAY ||
         o->encoding == OBJ_ENCODING_LISTPACK ||
-        o->encoding == OBJ_ENCODING_HPACK) {
+        o->encoding == OBJ_ENCODING_HASHPACK) {
         return 0;
     } else if (o->encoding == OBJ_ENCODING_LISTPACK_EX) {
         return EB_EXPIRE_TIME_INVALID != listpackExGetMinExpire(o);
@@ -4398,8 +4398,8 @@ void hashTypeFree(robj *o) {
         case OBJ_ENCODING_LISTPACK:
             lpFree(o->ptr);
             break;
-        case OBJ_ENCODING_HPACK:
-            hpFree(o->ptr);
+        case OBJ_ENCODING_HASHPACK:
+            hashpackFree(o->ptr);
             break;
         case OBJ_ENCODING_LISTPACK_EX:
             /* Verify hash is not registered in global HFE ds */
@@ -4516,21 +4516,21 @@ static int hashTypeBuildFreshListpack(kvobj *o, robj **argv, int numfields) {
     return n;
 }
 
-/* The hpack version of hashTypeBuildFreshListpack(): one pass over argv with
- * the hpack builder, which hashes each field once (for its tag and to find
- * repeats, last value wins, first position kept) and writes the hpack in one
- * allocation. Same caller guarantees: o is an empty hpack and
+/* The hashpack version of hashTypeBuildFreshListpack(): one pass over argv with
+ * the hashpack builder, which hashes each field once (for its tag and to find
+ * repeats, last value wins, first position kept) and writes the hashpack in one
+ * allocation. Same caller guarantees: o is an empty hashpack and
  * hashTypeTryConversion() has run, so every pair fits. */
-static int hashTypeBuildFreshHpack(kvobj *o, robj **argv, int numfields) {
-    serverAssert(o->encoding == OBJ_ENCODING_HPACK && hpCount(o->ptr) == 0);
-    hpBuilder *b = hpBuildStart(numfields);
+static int hashTypeBuildFreshHashpack(kvobj *o, robj **argv, int numfields) {
+    serverAssert(o->encoding == OBJ_ENCODING_HASHPACK && hashpackCount(o->ptr) == 0);
+    hashpackBuilder *b = hashpackBuildStart(HASHPACK_HASH, numfields);
     for (int j = 0; j < numfields; j++) {
         sds field = argv[j*2]->ptr, value = argv[j*2+1]->ptr;
-        hpBuildAdd(b, (unsigned char*)field, sdslen(field), (unsigned char*)value, sdslen(value));
+        hashpackBuildAdd(b, (unsigned char*)field, sdslen(field), (unsigned char*)value, sdslen(value));
     }
-    int n = hpBuildCount(b);
-    hpFree(o->ptr);
-    o->ptr = hpBuildFinish(b);
+    int n = hashpackBuildCount(b);
+    hashpackFree(o->ptr);
+    o->ptr = hashpackBuildFinish(b);
     hpDebugVerify(o->ptr);
     return n;
 }
@@ -4558,9 +4558,9 @@ void hsetCommand(client *c) {
     if (kv->encoding == OBJ_ENCODING_LISTPACK && numfields >= 5 && lpLength(kv->ptr) == 0) {
         /* Fresh wide build: single dict pass (last-wins) + one batch append. */
         created = hashTypeBuildFreshListpack(kv, c->argv + 2, numfields);
-    } else if (kv->encoding == OBJ_ENCODING_HPACK && numfields >= 2 && hpCount(kv->ptr) == 0) {
+    } else if (kv->encoding == OBJ_ENCODING_HASHPACK && numfields >= 2 && hashpackCount(kv->ptr) == 0) {
         /* Fresh build: no dict, each field hashed once. */
-        created = hashTypeBuildFreshHpack(kv, c->argv + 2, numfields);
+        created = hashTypeBuildFreshHashpack(kv, c->argv + 2, numfields);
     } else if (hashTypeIsTemplate(kv)) {
         /* Template hash: existing fields are overwritten in place and the
          * missing ones are added in a single template switch. */
@@ -5285,17 +5285,17 @@ void hincrbyCommand(client *c) {
     if (getLongLongFromObjectOrReply(c,c->argv[3],&incr,NULL) != C_OK) return;
     if ((o = hashTypeLookupWriteOrCreate(c,c->argv[1])) == NULL) return;
 
-    /* An existing field of an hpack: one lookup, and the integer written in
+    /* An existing field of a hashpack: one lookup, and the integer written in
      * place. Not with templates on, as hashTypeSet() may convert then. */
-    if (o->encoding == OBJ_ENCODING_HPACK && server.hash_min_template_entries == 0) {
+    if (o->encoding == OBJ_ENCODING_HASHPACK && server.hash_min_template_entries == 0) {
         sds field = c->argv[2]->ptr;
         size_t off;
-        long i = hpFind(o->ptr, (unsigned char*)field, sdslen(field), &off);
+        long i = hashpackFind(HASHPACK_HASH, o->ptr, (unsigned char*)field, sdslen(field), &off);
         if (i >= 0) {
             unsigned char *s;
             unsigned int l = 0;
             long long cur = 0;
-            hpGetValue(o->ptr, i, off, &s, &l, &cur);
+            hashpackGetValue(o->ptr, i, off, &s, &l, &cur);
             if (s && string2ll((char*)s, l, &cur) == 0) {
                 addReplyError(c,"hash value is not an integer");
                 return;
@@ -5311,13 +5311,13 @@ void hincrbyCommand(client *c) {
              * don't, the generic path below converts the hash, for the pairs
              * in hashTypeSet() (the limit can be lowered at runtime), for the
              * lengths with hashTypeTryConversion(). */
-            if (hpCount(o->ptr) <= server.hash_max_listpack_entries &&
+            if (hashpackCount(o->ptr) <= server.hash_max_listpack_entries &&
                 sdslen(field) <= server.hash_max_listpack_value &&
                 sdigits10(value) <= server.hash_max_listpack_value)
             {
                 if (server.memory_tracking_enabled)
                     oldsize = kvobjAllocSize(o);
-                o->ptr = hpReplaceValueInt(o->ptr, i, off, value);
+                o->ptr = hashpackReplaceValueInt(o->ptr, i, off, value);
                 hpDebugVerify(o->ptr);
                 if (server.memory_tracking_enabled)
                     updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
@@ -6216,19 +6216,19 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
             }
             zfree(keys);
             zfree(vals);
-        } else if (hash->encoding == OBJ_ENCODING_HPACK) {
+        } else if (hash->encoding == OBJ_ENCODING_HASHPACK) {
             /* Sample with replacement by random index, with the pair offsets
              * collected once so each draw is O(1). */
             const unsigned char *hp = hash->ptr;
-            const unsigned int n = hpCount(hp);
+            const unsigned int n = hashpackCount(hp);
             uint32_t stack_offs[HASH_TMPL_STACK_ENTRIES];
             uint32_t *offs = n <= HASH_TMPL_STACK_ENTRIES ? stack_offs : zmalloc(sizeof(*offs) * n);
-            hpPos pos = {0, 0};
-            for (unsigned int i = 0; i < n; i++, hpPosNext(hp, &pos)) offs[i] = (uint32_t)pos.off;
+            hashpackPos pos = {0, 0};
+            for (unsigned int i = 0; i < n; i++, hashpackPosNext(HASHPACK_HASH, hp, &pos)) offs[i] = (uint32_t)pos.off;
             while (count--) {
                 unsigned int i = randomULong() % n;
                 listpackEntry key, val;
-                hashTypeGetPairFromHpack(hp, i, offs[i], &key, withvalues ? &val : NULL);
+                hashTypeGetPairFromHashpack(hp, i, offs[i], &key, withvalues ? &val : NULL);
                 hrandfieldReplyWithListpack(c, 1, &key, withvalues ? &val : NULL);
                 if (c->flags & CLIENT_CLOSE_ASAP)
                     break;
@@ -6347,18 +6347,18 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
         goto out;
     }
 
-    /* CASE 2.5c hpack. Selection sampling: one pass in order, each pair taken
+    /* CASE 2.5c hashpack. Selection sampling: one pass in order, each pair taken
      * with probability (still needed) / (still left), so exactly 'count'
      * unique pairs, in non-random order like the listpack case. */
-    if (hash->encoding == OBJ_ENCODING_HPACK) {
+    if (hash->encoding == OBJ_ENCODING_HASHPACK) {
         const unsigned char *hp = hash->ptr;
-        const unsigned int n = hpCount(hp);
+        const unsigned int n = hashpackCount(hp);
         unsigned long picked = 0;
-        hpPos pos = {0, 0};
-        for (unsigned int i = 0; i < n && picked < count; i++, hpPosNext(hp, &pos)) {
+        hashpackPos pos = {0, 0};
+        for (unsigned int i = 0; i < n && picked < count; i++, hashpackPosNext(HASHPACK_HASH, hp, &pos)) {
             if (randomULong() % (n - i) >= count - picked) continue;
             listpackEntry key, val;
-            hashTypeGetPairFromHpack(hp, i, pos.off, &key, withvalues ? &val : NULL);
+            hashTypeGetPairFromHashpack(hp, i, pos.off, &key, withvalues ? &val : NULL);
             hrandfieldReplyWithListpack(c, 1, &key, withvalues ? &val : NULL);
             picked++;
         }
@@ -6798,11 +6798,11 @@ static void httlGenericCommand(client *c, const char *cmd, long long basetime, i
         return;
     }
 
-    if (hashObj->encoding == OBJ_ENCODING_HPACK) {
+    if (hashObj->encoding == OBJ_ENCODING_HASHPACK) {
         addReplyArrayLen(c, numFields);
         for (int i = 0 ; i < numFields ; i++) {
             sds field = c->argv[numFieldsAt+1+i]->ptr;
-            if (hpFind(hashObj->ptr, (unsigned char *) field, sdslen(field), NULL) < 0)
+            if (hashpackFind(HASHPACK_HASH, hashObj->ptr, (unsigned char *) field, sdslen(field), NULL) < 0)
                 addReplyLongLong(c, HFE_GET_NO_FIELD);
             else
                 addReplyLongLong(c, HFE_GET_NO_TTL);
@@ -7151,11 +7151,11 @@ void hpersistCommand(client *c) {
         return;
     }
 
-    if (hashObj->encoding == OBJ_ENCODING_HPACK) {
+    if (hashObj->encoding == OBJ_ENCODING_HASHPACK) {
         addReplyArrayLen(c, numFields);
         for (int i = 0 ; i < numFields ; i++) {
             sds field = c->argv[numFieldsAt + 1 + i]->ptr;
-            if (hpFind(hashObj->ptr, (unsigned char *) field, sdslen(field), NULL) < 0)
+            if (hashpackFind(HASHPACK_HASH, hashObj->ptr, (unsigned char *) field, sdslen(field), NULL) < 0)
                 addReplyLongLong(c, HFE_PERSIST_NO_FIELD);
             else
                 addReplyLongLong(c, HFE_PERSIST_NO_TTL);

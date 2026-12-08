@@ -20,7 +20,7 @@
 #include "latency.h"
 #include "script.h"
 #include "functions.h"
-#include "hpack.h"
+#include "hashpack.h"
 #include "cluster_asm.h"
 #include "redisassert.h"
 
@@ -2115,10 +2115,10 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
                                       data.buffered[i].len, data.buffered[i].score);
         }
         return;
-    } else if (o->type == OBJ_HASH && o->encoding == OBJ_ENCODING_HPACK) {
+    } else if (o->type == OBJ_HASH && o->encoding == OBJ_ENCODING_HASHPACK) {
         /* Like a listpack: the whole hash in one reply, cursor 0. */
         const unsigned char *hp = o->ptr;
-        const unsigned int n = hpCount(hp);
+        const unsigned int n = hashpackCount(hp);
         unsigned long array_reply_len = 0;
         void *replylen = NULL;
         vecRelease(&keys);
@@ -2132,17 +2132,17 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
             addReplyArrayLen(c, array_reply_len);
         }
         unsigned long cur_length = 0;
-        hpPos pos = {0, 0};
-        for (unsigned int i = 0; i < n; i++, hpPosNext(hp, &pos)) {
-            unsigned char buf[HP_ENTRY_BUF];
+        hashpackPos pos = {0, 0};
+        for (unsigned int i = 0; i < n; i++, hashpackPosNext(HASHPACK_HASH, hp, &pos)) {
+            unsigned char buf[HASHPACK_ENTRY_BUF];
             size_t len;
-            const unsigned char *str = hpFieldString(hp, i, pos.off, buf, &len);
+            const unsigned char *str = hashpackKeyString(HASHPACK_HASH, hp, i, pos.off, buf, &len);
             if (use_pattern && !stringmatchlen(pat, patlen, (char *)str, len, 0))
                 continue;
             addReplyBulkCBuffer(c, str, len);
             cur_length++;
             if (!no_values) {
-                str = hpValueString(hp, i, pos.off, buf, &len);
+                str = hashpackValueString(hp, i, pos.off, buf, &len);
                 addReplyBulkCBuffer(c, str, len);
                 cur_length++;
             }

@@ -238,7 +238,7 @@ proc test_scan {type} {
         }
     }
 
-    foreach enc {hpack listpack hashtable} {
+    foreach enc {hashpack listpack hashtable} {
         test "{$type} HSCAN with encoding $enc" {
             # Create the Hash
             r del hash
@@ -251,9 +251,9 @@ proc test_scan {type} {
             for {set j 0} {$j < $count} {incr j} {
                 lappend elements key:$j $j
             }
-            r config set hash-packed-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]
+            r config set hash-hashpack-encoding [expr {$enc eq "listpack" ? "no" : "yes"}]
             r hmset hash {*}$elements
-            r config set hash-packed-encoding yes
+            r config set hash-hashpack-encoding yes
 
             # Verify that the encoding matches.
             assert_encoding $enc hash

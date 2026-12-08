@@ -2686,7 +2686,7 @@ struct redisServer {
     /* Zip structure config, see redis.conf for more information  */
     size_t hash_max_listpack_entries;
     size_t hash_max_listpack_value;
-    int hash_packed_encoding;  /* Small hashes use the hpack encoding. */
+    int hash_hashpack_encoding;  /* Small hashes use the hashpack encoding. */
     /* Hash template config */
     size_t hash_min_template_entries; /* Field-count threshold at which regular
                                        * hashes are auto-converted to template
@@ -3330,9 +3330,9 @@ typedef struct {
     dictIterator di;
     dictEntry *de;
 
-    /* For TMPL_LP and TMPL_ARRAY encodings, and the pair index of HPACK. */
+    /* For TMPL_LP and TMPL_ARRAY encodings, and the pair index of HASHPACK. */
     long long field_index;  /* Current field index in template (-1 = not started). */
-    size_t hp_off;          /* HPACK: data offset of pair field_index. */
+    size_t hp_off;          /* HASHPACK: data offset of pair field_index. */
     struct hashTemplate *tmpl;  /* Cached template pointer. */
 } hashTypeIterator;
 
@@ -4322,7 +4322,7 @@ void rdbLoadTemplateCtxFree(rdbLoadTemplateCtx *ctx);
 void hashTypeConvert(redisDb *db, robj *o, int enc);
 int hashSmallEncoding(void);
 robj *hashTypeCreateSmall(void);
-int hashTypeTryConvertToHpack(robj *o);
+int hashTypeTryConvertToHashpack(robj *o);
 int hashTypeTryConvertToTemplate(robj *o, size_t min_fields, size_t max_fields,
                                  rdbLoadTemplateCtx *ctx);
 void hashTypeTryConversion(redisDb *db, kvobj *kv, robj **argv, int start, int end);

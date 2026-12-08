@@ -21,7 +21,7 @@
 #include "stream.h"
 #include "functions.h"
 #include "intset.h"  /* Compact integer set structure */
-#include "hpack.h"
+#include "hashpack.h"
 #include "bio.h"
 #include "cluster_asm.h"
 #include "keymeta.h"
@@ -727,8 +727,8 @@ int rdbSaveObjectType(rio *rdb, robj *o) {
         else
             serverPanic("Unknown sorted set encoding");
     case OBJ_HASH:
-        if (o->encoding == OBJ_ENCODING_HPACK)
-            return rdbSaveType(rdb,RDB_TYPE_HASH_HPACK);
+        if (o->encoding == OBJ_ENCODING_HASHPACK)
+            return rdbSaveType(rdb,RDB_TYPE_HASH_HASHPACK);
         else if (o->encoding == OBJ_ENCODING_LISTPACK)
             return rdbSaveType(rdb,RDB_TYPE_HASH_LISTPACK);
         else if (o->encoding == OBJ_ENCODING_LISTPACK_EX)
@@ -1465,11 +1465,11 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
                     }
                 }
             }
-        } else if (o->encoding == OBJ_ENCODING_HPACK) {
+        } else if (o->encoding == OBJ_ENCODING_HASHPACK) {
             /* The blob as it is, tags included. The tags use a fixed seed and
-             * are part of the format (see hpack.c). A load checks them when
+             * are part of the format (see hashpack.c). A load checks them when
              * it sanitizes deeply and computes them again otherwise. */
-            if ((n = rdbSaveRawString(rdb,o->ptr,hpBytes(o->ptr))) == -1) return -1;
+            if ((n = rdbSaveRawString(rdb,o->ptr,hashpackBytes(o->ptr))) == -1) return -1;
             nwritten += n;
         } else if ((o->encoding == OBJ_ENCODING_LISTPACK) ||
             (o->encoding == OBJ_ENCODING_LISTPACK_EX))
@@ -3812,7 +3812,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                rdbtype == RDB_TYPE_HASH_LISTPACK ||
                rdbtype == RDB_TYPE_HASH_LISTPACK_EX_PRE_GA ||
                rdbtype == RDB_TYPE_HASH_LISTPACK_EX ||
-               rdbtype == RDB_TYPE_HASH_HPACK)
+               rdbtype == RDB_TYPE_HASH_HASHPACK)
     {
         size_t encoded_len;
 
@@ -4089,19 +4089,19 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             case RDB_TYPE_HASH_LISTPACK:
             case RDB_TYPE_HASH_LISTPACK_EX_PRE_GA:
             case RDB_TYPE_HASH_LISTPACK_EX:
-                /* A plain hash, when small hashes are hpacks (the RESTORE of
+                /* A plain hash, when small hashes are hashpacks (the RESTORE of
                  * a payload of an older version, the load of its RDB): the
                  * conversion checks every entry, so without deep sanitization
                  * it is done first, and the listpack is checked as below only
                  * if it stays one. */
                 if (rdbtype == RDB_TYPE_HASH_LISTPACK && !deep_integrity_validation &&
-                    rdb_load_tmpl_ctx == NULL && hashSmallEncoding() == OBJ_ENCODING_HPACK)
+                    rdb_load_tmpl_ctx == NULL && hashSmallEncoding() == OBJ_ENCODING_HASHPACK)
                 {
-                    unsigned char *hp = hpFromListpackLoad(encoded, encoded_len,
+                    unsigned char *hp = hashpackFromListpackLoad(HASHPACK_HASH, encoded, encoded_len,
                                                            server.hash_max_listpack_entries);
                     if (hp) {
                         o->type = OBJ_HASH;
-                        o->encoding = OBJ_ENCODING_HPACK;
+                        o->encoding = OBJ_ENCODING_HASHPACK;
                         o->ptr = hp;
                         break;
                     }
@@ -4147,36 +4147,36 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                  * header already carried templates). */
                 rdbLoadTemplateCtxTryConvert(rdb_load_tmpl_ctx, o);
                 break;
-            case RDB_TYPE_HASH_HPACK:
+            case RDB_TYPE_HASH_HASHPACK:
                 o->type = OBJ_HASH;
-                o->encoding = OBJ_ENCODING_HPACK;
+                o->encoding = OBJ_ENCODING_HASHPACK;
                 /* The layout is always validated: every access relies on it.
                  * The entries (canonical forms, tags, no repeated field) are
                  * checked by deep sanitization only, as for a listpack. The
                  * tags are never trusted, see below. */
                 if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
-                if (!hpValidateIntegrity(encoded, encoded_len, deep_integrity_validation)) {
-                    rdbReportCorruptRDB("Hash hpack integrity check failed.");
+                if (!hashpackValidateIntegrity(HASHPACK_HASH, encoded, encoded_len, deep_integrity_validation)) {
+                    rdbReportCorruptRDB("Hash hashpack integrity check failed.");
                     decrRefCount(o);
                     return NULL;
                 }
 
-                if (hpCount(encoded) == 0) {
+                if (hashpackCount(encoded) == 0) {
                     decrRefCount(o);
                     goto emptykey;
                 }
 
                 /* The conversions read the pairs in order, not by tag. A hash
-                 * kept as an hpack gets its tags computed again unless deep
+                 * kept as a hashpack gets its tags computed again unless deep
                  * sanitization checked them: a wrong saved tag would hide its
                  * field from lookups, and an HSET of that field would add it
                  * a second time. */
-                if (hpCount(encoded) > server.hash_max_listpack_entries)
+                if (hashpackCount(encoded) > server.hash_max_listpack_entries)
                     hashTypeConvert(NULL /*db*/, o, OBJ_ENCODING_HT);
-                else if (hashSmallEncoding() != OBJ_ENCODING_HPACK)
+                else if (hashSmallEncoding() != OBJ_ENCODING_HASHPACK)
                     hashTypeConvert(NULL /*db*/, o, OBJ_ENCODING_LISTPACK);
                 else if (!deep_integrity_validation)
-                    hpComputeTags(o->ptr);
+                    hashpackComputeTags(HASHPACK_HASH, o->ptr);
 
                 rdbLoadTemplateCtxTryConvert(rdb_load_tmpl_ctx, o);
                 break;
@@ -4847,11 +4847,11 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
     }
 
     /* A small hash loaded as a listpack (any RDB hash type of an older
-     * version, or one a template left) becomes an hpack when small hashes
-     * are. hpFromListpackTake() checks every entry, so a corrupt listpack
+     * version, or one a template left) becomes a hashpack when small hashes
+     * are. hashpackFromListpack() checks every entry, so a corrupt listpack
      * loaded without deep sanitization stays a listpack. */
     if (o->type == OBJ_HASH && o->encoding == OBJ_ENCODING_LISTPACK)
-        hashTypeTryConvertToHpack(o);
+        hashTypeTryConvertToHashpack(o);
 
     if (error) *error = 0;
     return o;
