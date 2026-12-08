@@ -160,7 +160,8 @@ const char *const streamDistribMetricNames[STREAM_DISTRIB_MAX] = {
     [STREAM_DISTRIB_STREAMS_CGROUPS] = "stream_distrib_streams_cgroups",
     [STREAM_DISTRIB_CGROUPS_PEL] = "stream_distrib_cgroups_pel",
     [STREAM_DISTRIB_CGROUPS_CONSUMERS] = "stream_distrib_cgroups_consumers",
-    [STREAM_DISTRIB_STREAMS_MAX_LAG] = "stream_distrib_streams_max_lag",
+    [STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND] =
+        "stream_distrib_streams_max_entries_behind",
 };
 static_assert(STREAM_DISTRIB_MAX <= 8, "distrib_counted holds one bit per metric");
 /* The bit of 'metric' in a stamp's 'counted' byte. */
@@ -308,15 +309,15 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
 /* ----------------------------------------------------------------------------
  * INFO Streams: the max-lag row
  *
- * stream_distrib_streams_max_lag bins, per stream, the lag of the group that
- * has read the least: min(entries_added - entries_read, length) for the group
- * with the smallest entries_read. The groups are kept in a per-stream iheap
- * keyed by entries_read (UINT64_MAX while unknown, so it sorts last), whose
- * state lives in the metadata of the groups rax; a group's member index in the
- * iheap, which the heap's API calls its slot, lives in the three spare bytes
- * of its stamp. XADD never touches a group: it compares entries_added with a
- * cached threshold, the value at which the worst lag next changes bin, and
- * recomputes only when it is reached.
+ * stream_distrib_streams_max_entries_behind bins, per stream, the lag of the
+ * group that has read the least: min(entries_added - entries_read, length)
+ * for the group with the smallest entries_read. The groups are kept in a
+ * per-stream iheap keyed by entries_read (UINT64_MAX while unknown, so it
+ * sorts last), whose state lives in the metadata of the groups rax; a group's
+ * member index in the iheap, which the heap's API calls its slot, lives in
+ * the three spare bytes of its stamp. XADD never touches a group: it compares
+ * entries_added with a cached threshold, the value at which the worst lag
+ * next changes bin, and recomputes only when it is reached.
  *
  * Membership is lazy like the other rows: a group joins on its first group
  * command after an enable. The heap belongs to the generation stamped on the
@@ -408,7 +409,8 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
  * keeps the usual meaning, "the row holds this stream's sample"; see
  * streamLagAssert(). The other bits have no names: streamUpdateStat() and
  * streamTallySample() address them as STREAM_DISTRIB_BIT(metric). */
-#define STREAM_CG_IN_LAG_HEAP STREAM_DISTRIB_BIT(STREAM_DISTRIB_STREAMS_MAX_LAG)
+#define STREAM_CG_IN_LAG_HEAP \
+    STREAM_DISTRIB_BIT(STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND)
 #define STREAM_LAG_MAX_MEMBERS (1u << 24) /* the stamp's slot has 24 bits */
 
 /* The number of groups above which a stream has no sample. It is the range
@@ -556,7 +558,7 @@ static inline void streamLagNewGeneration(redisDb *db, stream *s) {
  * ends here, and only while stats are on: the off path never gets this far. */
 static void streamLagSampleChanged(redisDb *db, stream *s, int64_t old) {
     debugServerAssert(server.stream_stats);
-    streamUpdateStreamStat(db, s, STREAM_DISTRIB_STREAMS_MAX_LAG, old);
+    streamUpdateStreamStat(db, s, STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND, old);
     streamLagStateOf(s)->xadd_threshold = streamLagThreshold(s);
 }
 
@@ -746,7 +748,7 @@ static void streamLagAssert(redisDb *db, stream *s) {
         serverPanic("streamLagAssert: heap holds %u entries, %u groups are members", count, members);
     int64_t sample = streamLagSample(s);
     int in_row = s->distrib_epoch == epoch &&
-                 (s->distrib_counted & STREAM_DISTRIB_BIT(STREAM_DISTRIB_STREAMS_MAX_LAG));
+                 (s->distrib_counted & STREAM_DISTRIB_BIT(STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND));
     if (in_row != (sample >= 0))
         serverPanic("streamLagAssert: sample %lld but the row %s it", (long long) sample, in_row ? "holds" : "lacks");
     if (ls->xadd_threshold != streamLagThreshold(s))
@@ -812,7 +814,7 @@ static void streamUpdateStreamSamples(redisDb *db, stream *s, int adding) {
         }
         streamLagSampleChanged(db, s, -1);
     } else {
-        streamRemoveStreamStat(db, s, STREAM_DISTRIB_STREAMS_MAX_LAG);
+        streamRemoveStreamStat(db, s, STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND);
     }
 }
 
@@ -2512,7 +2514,7 @@ static int64_t streamCGroupSample(streamCG *cg, streamDistribMetric metric) {
     case STREAM_DISTRIB_CGROUPS_PEL: return (int64_t) raxSize(cg->pel);
     case STREAM_DISTRIB_CGROUPS_CONSUMERS: return (int64_t) raxSize(cg->consumers);
     case STREAM_DISTRIB_STREAMS_CGROUPS: /* per-stream: streamStreamSample() */
-    case STREAM_DISTRIB_STREAMS_MAX_LAG:
+    case STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND:
     case STREAM_DISTRIB_MAX: break;
     }
     serverAssert(0 && "not a per-group metric");
@@ -2523,7 +2525,7 @@ static int64_t streamCGroupSample(streamCG *cg, streamDistribMetric metric) {
 static int64_t streamStreamSample(stream *s, streamDistribMetric metric) {
     switch (metric) {
     case STREAM_DISTRIB_STREAMS_CGROUPS: return s->cgroups ? (int64_t) raxSize(s->cgroups) : 0;
-    case STREAM_DISTRIB_STREAMS_MAX_LAG: return streamLagSample(s);
+    case STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND: return streamLagSample(s);
     case STREAM_DISTRIB_CGROUPS_PEL:
     case STREAM_DISTRIB_CGROUPS_CONSUMERS: /* per-group: streamCGroupSample() */
     case STREAM_DISTRIB_MAX: break;
@@ -2552,8 +2554,8 @@ void streamTallyStreamSamples(stream *s, streamStatsHist tally, uint32_t only_ep
     if (all || s->distrib_epoch == only_epoch) {
         streamTallySample(tally, all, s->distrib_counted, STREAM_DISTRIB_STREAMS_CGROUPS,
                           streamStreamSample(s, STREAM_DISTRIB_STREAMS_CGROUPS));
-        streamTallySample(tally, all, s->distrib_counted, STREAM_DISTRIB_STREAMS_MAX_LAG,
-                          streamStreamSample(s, STREAM_DISTRIB_STREAMS_MAX_LAG));
+        streamTallySample(tally, all, s->distrib_counted, STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND,
+                          streamStreamSample(s, STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND));
     }
     if (!s->cgroups || !raxSize(s->cgroups)) return;
     raxIterator ri;

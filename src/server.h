@@ -1314,7 +1314,8 @@ typedef enum {
     STREAM_DISTRIB_STREAMS_CGROUPS = 0, /* stream_distrib_streams_cgroups */
     STREAM_DISTRIB_CGROUPS_PEL,         /* stream_distrib_cgroups_pel */
     STREAM_DISTRIB_CGROUPS_CONSUMERS,   /* stream_distrib_cgroups_consumers */
-    STREAM_DISTRIB_STREAMS_MAX_LAG,     /* stream_distrib_streams_max_lag */
+    /* stream_distrib_streams_max_entries_behind */
+    STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND,
     STREAM_DISTRIB_MAX
 } streamDistribMetric;
 /* Same bins as keysizesHist, and plain storage like it: zeroing resets it. */

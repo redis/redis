@@ -204,7 +204,7 @@ start_server {tags {"modules external:skip"}} {
     test {Module stream API keeps the INFO streams max-lag row in sync} {
         # The row of whichever db the test client is on, e.g. "4=1".
         proc module_stream_lag_row {} {
-            regexp {db\d+_stream_distrib_streams_max_lag:(\S+)} [r info streams] -> row
+            regexp {db\d+_stream_distrib_streams_max_entries_behind:(\S+)} [r info streams] -> row
             return $row
         }
         r del mystream

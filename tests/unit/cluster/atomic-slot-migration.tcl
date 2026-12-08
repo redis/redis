@@ -230,7 +230,7 @@ proc stream_cgroups_hist {node_id metric {dbnum 0}} {
 }
 proc stream_pel_hist {node_id {dbnum 0}} { return [stream_cgroups_hist $node_id stream_distrib_cgroups_pel $dbnum] }
 # The per-stream max-lag row, read the same way.
-proc stream_lag_hist {node_id {dbnum 0}} { return [stream_cgroups_hist $node_id stream_distrib_streams_max_lag $dbnum] }
+proc stream_lag_hist {node_id {dbnum 0}} { return [stream_cgroups_hist $node_id stream_distrib_streams_max_entries_behind $dbnum] }
 # Start a new generation of the INFO streams histograms on a node that owns
 # slot 101. An enable does that only if a stream changed while stats were
 # off, so one is created and deleted there.
@@ -1891,7 +1891,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 0 debug stream-stats-generation $base
         stream_stats_new_generation 0
         assert_equal $epoch_a [R 0 debug stream-stats-epoch]
-        foreach row {streams_cgroups streams_max_lag cgroups_pel cgroups_consumers} {
+        foreach row {streams_cgroups streams_max_entries_behind cgroups_pel cgroups_consumers} {
             assert_equal "" [stream_cgroups_hist 0 stream_distrib_$row]
         }
 

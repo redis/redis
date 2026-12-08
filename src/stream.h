@@ -52,9 +52,10 @@ typedef struct {
                          see "the max-lag row" in t_stream.c. */
     uint8_t counted;  /* Bit per metric with a sample in its row. A group has
                          no sample in the per-stream rows, so the bit of
-                         STREAM_DISTRIB_STREAMS_MAX_LAG says instead whether the
-                         group is in its stream's max-lag heap (defined as
-                         STREAM_CG_IN_LAG_HEAP in t_stream.c). */
+                         STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND says
+                         instead whether the group is in its stream's max-lag
+                         heap (defined as STREAM_CG_IN_LAG_HEAP in
+                         t_stream.c). */
     uint32_t slot:24; /* The group's index in its stream's max-lag heap
                          (streamLagState.heap); meaningful only while the
                          in-heap bit above is set. 24 bits, so that it can

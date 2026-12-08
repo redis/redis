@@ -8,12 +8,12 @@
 #     count. A stream is a sample from birth: with no groups it counts in bin 0.
 #   - stream_distrib_cgroups_pel: the group's pending-entry-list (PEL) size.
 #   - stream_distrib_cgroups_consumers: the group's consumer count.
-#   - stream_distrib_streams_max_lag: one sample per STREAM that has a group
-#     whose position is known: the worst group lag, entries_added minus the
-#     group's entries_read, capped at the stream length. A group created
-#     without ENTRIESREAD, at 0, $ or an explicit id, has an unknown position
-#     and no lag until a read pins its counter down (reading the first entry
-#     of a tombstone-free stream, or reaching its last entry).
+#   - stream_distrib_streams_max_entries_behind: one sample per STREAM that
+#     has a group whose position is known: the worst group lag, entries_added
+#     minus the group's entries_read, capped at the stream length. A group
+#     created without ENTRIESREAD, at 0, $ or an explicit id, has an unknown
+#     position and no lag until a read pins its counter down (reading the
+#     first entry of a tombstone-free stream, or reaching its last entry).
 # Collection is gated on the stream-stats directive and reconstructed exactly
 # from RDB / replication.
 ################################################################################
@@ -131,7 +131,7 @@ proc expected_lag_row {server dbid key touched} {
         unset gi
     }
     if {$worst < 0} { return "" }
-    return "db${dbid}_stream_distrib_streams_max_lag:[hist_label $worst]=1"
+    return "db${dbid}_stream_distrib_streams_max_entries_behind:[hist_label $worst]=1"
 }
 
 # Checks at full membership: the row equals the keyspace reconstruction and
@@ -139,8 +139,8 @@ proc expected_lag_row {server dbid key touched} {
 # off otherwise: it requires full membership, and CONFIG SET stream-stats yes
 # rebuilds eagerly while it is armed. Leaves the client on db 0.
 proc check_lag_full {server dbid} {
-    assert_equal [eval_stream_histogram $server $dbid stream_distrib_streams_max_lag max_lag] \
-                 [get_info_stream_field $server stream_distrib_streams_max_lag]
+    assert_equal [eval_stream_histogram $server $dbid stream_distrib_streams_max_entries_behind max_lag] \
+                 [get_info_stream_field $server stream_distrib_streams_max_entries_behind]
     $server debug stream-stats-assert 1
     $server dbsize ;# runs the validator on 'dbid', still selected
     $server debug stream-stats-assert 0
@@ -214,12 +214,13 @@ proc verify_streams_cgroups {cmd exp {waitCond 0}} {
     uplevel 1 [list verify_stream_metric $cmd $exp stream_distrib_streams_cgroups SC groups $waitCond]
 }
 
-# stream_distrib_streams_max_lag: placeholder "LAG"; one sample per stream, the
-# worst lag over its groups of known position. Cross-checked against a
-# reconstruction from XINFO STREAM entries-added / length and XINFO GROUPS
-# entries-read (see eval_stream_histogram), never against XINFO's lag field.
-proc verify_streams_max_lag {cmd exp {waitCond 0}} {
-    uplevel 1 [list verify_stream_metric $cmd $exp stream_distrib_streams_max_lag LAG max_lag $waitCond]
+# stream_distrib_streams_max_entries_behind: placeholder "LAG"; one sample per
+# stream, the worst lag over its groups of known position. Cross-checked
+# against a reconstruction from XINFO STREAM entries-added / length and XINFO
+# GROUPS entries-read (see eval_stream_histogram), never against XINFO's lag
+# field.
+proc verify_streams_max_entries_behind {cmd exp {waitCond 0}} {
+    uplevel 1 [list verify_stream_metric $cmd $exp stream_distrib_streams_max_entries_behind LAG max_lag $waitCond]
 }
 
 # Sum of all bin counts on one INFO histogram line ("" -> 0).
@@ -518,118 +519,118 @@ proc test_all_stream_stats { {replMode 0} } {
         $server select 0
     }
 
-    test "STREAM-STATS - streams_max_lag: XADD grows the worst lag across bins 1,2,4,8 $suffix" {
-        verify_streams_max_lag {$server FLUSHALL} {}
+    test "STREAM-STATS - streams_max_entries_behind: XADD grows the worst lag across bins 1,2,4,8 $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 1
         # A group created at 0 has an unknown position: no sample yet...
-        verify_streams_max_lag {$server xgroup create st g 0} {}
+        verify_streams_max_entries_behind {$server xgroup create st g 0} {}
         # ...its first read pins the position (entries_read 1), lag 0.
-        verify_streams_max_lag {$server xreadgroup group g c count 1 streams st >} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 1 streams st >} {db0_LAG:0=1}
         # Every XADD now adds one to the lag; the sample moves at 1, 2, 4, 8.
         for {set i 2} {$i <= 9} {incr i} {
-            verify_streams_max_lag {$server xadd st $i-1 f v} "db0_LAG:[hist_label [expr {$i - 1}]]=1"
+            verify_streams_max_entries_behind {$server xadd st $i-1 f v} "db0_LAG:[hist_label [expr {$i - 1}]]=1"
         }
     }
 
-    test "STREAM-STATS - streams_max_lag: the laggiest group sets the sample, reads lower it $suffix" {
-        verify_streams_max_lag {$server FLUSHALL} {}
+    test "STREAM-STATS - streams_max_entries_behind: the laggiest group sets the sample, reads lower it $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 8
         $server xgroup create st g1 0
         $server xgroup create st g2 0
         # g1 catches up: lag 0. g2 is still unknown, so it does not count.
-        verify_streams_max_lag {$server xreadgroup group g1 c count 8 streams st >} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g1 c count 8 streams st >} {db0_LAG:0=1}
         # g2 reads 2 of 8: its lag of 6 is now the stream's worst.
-        verify_streams_max_lag {$server xreadgroup group g2 c count 2 streams st >} {db0_LAG:4=1}
-        verify_streams_max_lag {$server xreadgroup group g2 c count 4 streams st >} {db0_LAG:2=1}
-        verify_streams_max_lag {$server xreadgroup group g2 c count 2 streams st >} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g2 c count 2 streams st >} {db0_LAG:4=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g2 c count 4 streams st >} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g2 c count 2 streams st >} {db0_LAG:0=1}
     }
 
-    test "STREAM-STATS - streams_max_lag: XGROUP DESTROY of the laggiest group re-elects $suffix" {
-        verify_streams_max_lag {$server FLUSHALL} {}
+    test "STREAM-STATS - streams_max_entries_behind: XGROUP DESTROY of the laggiest group re-elects $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 8
         $server xgroup create st g1 0
         $server xgroup create st g2 0
         $server xgroup create st g3 0
         $server xreadgroup group g1 c count 8 streams st >   ;# lag 0
         $server xreadgroup group g2 c count 1 streams st >   ;# lag 7
-        verify_streams_max_lag {$server xreadgroup group g3 c count 6 streams st >} {db0_LAG:4=1}   ;# lag 2
-        verify_streams_max_lag {$server xgroup destroy st g2} {db0_LAG:2=1}
-        verify_streams_max_lag {$server xgroup destroy st g3} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g3 c count 6 streams st >} {db0_LAG:4=1}   ;# lag 2
+        verify_streams_max_entries_behind {$server xgroup destroy st g2} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xgroup destroy st g3} {db0_LAG:0=1}
         # Without groups a stream has no lag to report: no sample, not bin 0.
-        verify_streams_max_lag {$server xgroup destroy st g1} {}
+        verify_streams_max_entries_behind {$server xgroup destroy st g1} {}
     }
 
-    test "STREAM-STATS - streams_max_lag: trims and deletes cap the lag at the length $suffix" {
-        verify_streams_max_lag {$server FLUSHALL} {}
+    test "STREAM-STATS - streams_max_entries_behind: trims and deletes cap the lag at the length $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 8
         $server xgroup create st g 0
-        verify_streams_max_lag {$server xreadgroup group g c count 1 streams st >} {db0_LAG:4=1}   ;# lag 7
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 1 streams st >} {db0_LAG:4=1}   ;# lag 7
         # The group is 7 behind, but only 2 entries are left to deliver.
-        verify_streams_max_lag {$server xtrim st maxlen 2} {db0_LAG:2=1}
-        verify_streams_max_lag {$server xdel st 7-1 8-1} {db0_LAG:0=1}
-        verify_streams_max_lag {$server xadd st 9-1 f v} {db0_LAG:1=1}
+        verify_streams_max_entries_behind {$server xtrim st maxlen 2} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xdel st 7-1 8-1} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xadd st 9-1 f v} {db0_LAG:1=1}
     }
 
-    test "STREAM-STATS - streams_max_lag: an unknown position is not a lag $suffix" {
-        verify_streams_max_lag {$server FLUSHALL} {}
+    test "STREAM-STATS - streams_max_entries_behind: an unknown position is not a lag $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 8
         # Created at an explicit id without ENTRIESREAD: unknown, no sample.
-        verify_streams_max_lag {$server xgroup create st g 4-1} {}
+        verify_streams_max_entries_behind {$server xgroup create st g 4-1} {}
         # A read that stops short of the last entry cannot pin the counter...
-        verify_streams_max_lag {$server xreadgroup group g c count 1 streams st >} {}
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 1 streams st >} {}
         # ...reaching the last entry does: entries_read 8, lag 0.
-        verify_streams_max_lag {$server xreadgroup group g c count 3 streams st >} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 3 streams st >} {db0_LAG:0=1}
         # A group created at $ is unknown too, so it does not count...
-        verify_streams_max_lag {$server xgroup create st g2 $} {db0_LAG:0=1}
-        verify_streams_max_lag {$server xadd st 9-1 f v} {db0_LAG:1=1}
+        verify_streams_max_entries_behind {$server xgroup create st g2 $} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xadd st 9-1 f v} {db0_LAG:1=1}
         # ...until it reads to the tip; then g, one behind, is the worst.
-        verify_streams_max_lag {$server xreadgroup group g2 c count 1 streams st >} {db0_LAG:1=1}
-        verify_streams_max_lag {$server xreadgroup group g c count 1 streams st >} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g2 c count 1 streams st >} {db0_LAG:1=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 1 streams st >} {db0_LAG:0=1}
     }
 
-    test "STREAM-STATS - streams_max_lag: XSETID ENTRIESADDED moves the sample and clamps the groups $suffix" {
-        verify_streams_max_lag {$server FLUSHALL} {}
+    test "STREAM-STATS - streams_max_entries_behind: XSETID ENTRIESADDED moves the sample and clamps the groups $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 8
         $server xgroup create st g1 0
         $server xgroup create st g2 0
-        verify_streams_max_lag {$server xreadgroup group g1 c count 8 streams st >} {db0_LAG:0=1}
-        verify_streams_max_lag {$server xreadgroup group g2 c count 4 streams st >} {db0_LAG:4=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g1 c count 8 streams st >} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xreadgroup group g2 c count 4 streams st >} {db0_LAG:4=1}
         # Two entries left: the cap by length brings g2's lag of 4 down to 2.
-        verify_streams_max_lag {$server xtrim st maxlen 2} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xtrim st maxlen 2} {db0_LAG:2=1}
         # Lowering entries_added to 3, below both read counts (8 and 4), clamps
         # them to 3: lag 0 for both, with no group command involved.
-        verify_streams_max_lag {$server xsetid st 8-1 entriesadded 3} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 3} {db0_LAG:0=1}
         # Raising it moves the sample up again, capped by the two entries.
-        verify_streams_max_lag {$server xsetid st 8-1 entriesadded 10} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 10} {db0_LAG:2=1}
         # g1 moves ahead to lag 1; g2 has read 3 of 10, lag 7 capped to the two
         # entries, and stays the laggiest: the row holds.
-        verify_streams_max_lag {$server xgroup setid st g1 8-1 entriesread 9} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xgroup setid st g1 8-1 entriesread 9} {db0_LAG:2=1}
         # A partial clamp: only g1 has read more than 4 and is clamped to it
         # (lag 0); g2 is untouched, its lag shrinks to 1 with entries_added.
-        verify_streams_max_lag {$server xsetid st 8-1 entriesadded 4} {db0_LAG:1=1}
+        verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 4} {db0_LAG:1=1}
         # Both lags back at the cap of 2.
-        verify_streams_max_lag {$server xsetid st 8-1 entriesadded 10} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 10} {db0_LAG:2=1}
         # Destroying g1, which is not the laggiest, leaves the sample in place.
-        verify_streams_max_lag {$server xgroup destroy st g1} {db0_LAG:2=1}
+        verify_streams_max_entries_behind {$server xgroup destroy st g1} {db0_LAG:2=1}
         # Lowering without a clamp: g2 has read 3, below 4; only its lag moves.
-        verify_streams_max_lag {$server xsetid st 8-1 entriesadded 4} {db0_LAG:1=1}
+        verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 4} {db0_LAG:1=1}
     }
 
     # XADD stops incrementing entries_added at 2^63-1, a value only XSETID
     # sets. The stream still grows there, and so does the lag of a group that
     # is capped at the length, while entries_added stands still. The second
     # start value is one below, so that an XADD is what reaches the stop.
-    test "STREAM-STATS - streams_max_lag: XADD moves the sample when entries_added has stopped counting $suffix" {
+    test "STREAM-STATS - streams_max_entries_behind: XADD moves the sample when entries_added has stopped counting $suffix" {
         foreach added {9223372036854775807 9223372036854775806} {
-            verify_streams_max_lag {$server FLUSHALL} {}
+            verify_streams_max_entries_behind {$server FLUSHALL} {}
             seed_stream $server st 2
             $server xsetid st 2-1 entriesadded $added
             # The group has read 0 entries, so its lag is the length: 2.
-            verify_streams_max_lag {$server xgroup create st g 0 entriesread 0} {db0_LAG:2=1}
+            verify_streams_max_entries_behind {$server xgroup create st g 0 entriesread 0} {db0_LAG:2=1}
             # Every XADD adds one to the length and to the lag: the sample
             # moves to bin 4 at 4 entries and to bin 8 at 8.
             for {set i 3} {$i <= 9} {incr i} {
-                verify_streams_max_lag {$server xadd st $i-1 f v} "db0_LAG:[hist_label $i]=1"
+                verify_streams_max_entries_behind {$server xadd st $i-1 f v} "db0_LAG:[hist_label $i]=1"
             }
             assert_equal 9223372036854775807 [dict get [$server xinfo stream st] entries-added]
         }
@@ -655,10 +656,10 @@ proc test_all_stream_stats { {replMode 0} } {
         verify_pel {} {__EVAL__ 0}
         verify_consumers {} {__EVAL__ 0}
         verify_streams_cgroups {} {__EVAL__ 0}
-        verify_streams_max_lag {} {__EVAL__ 0}
+        verify_streams_max_entries_behind {} {__EVAL__ 0}
     }
 
-    test "STREAM-STATS - streams_max_lag: 520 groups under random operations $suffix" {
+    test "STREAM-STATS - streams_max_entries_behind: 520 groups under random operations $suffix" {
         # One stream with about 520 groups: a heap of ten levels whose count
         # drifts across 512, so sifts, removals and inserts meet both a full
         # tree and a partial bottom level. The stream is short, so positions
@@ -666,7 +667,7 @@ proc test_all_stream_stats { {replMode 0} } {
         # the heap against every group's stamp after each command; the
         # cross-check at the end compares the row with the keyspace. Set
         # STREAM_LAG_SEED to replay a run.
-        verify_streams_max_lag {$server FLUSHALL} {}
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
         set seed [expr {[clock microseconds] % 2147483647}]
         if {[info exists ::env(STREAM_LAG_SEED)]} { set seed $::env(STREAM_LAG_SEED) }
         expr {srand($seed)}
@@ -722,7 +723,7 @@ proc test_all_stream_stats { {replMode 0} } {
             verify_pel {} {__EVAL__ 0}
             verify_consumers {} {__EVAL__ 0}
             verify_streams_cgroups {} {__EVAL__ 0}
-            verify_streams_max_lag {} {__EVAL__ 0}
+            verify_streams_max_entries_behind {} {__EVAL__ 0}
         } err]} { error "seed $seed: $err" }
     }
 
@@ -752,7 +753,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         verify_pel {} {__EVAL__ 0}
         verify_consumers {} {__EVAL__ 0}
         verify_streams_cgroups {} {__EVAL__ 0}
-        verify_streams_max_lag {} {__EVAL__ 0}
+        verify_streams_max_entries_behind {} {__EVAL__ 0}
         # Every stream is exactly one sample of the groups-per-stream row.
         assert_equal [count_stream_keys r] [hist_total [get_info_stream_field r stream_distrib_streams_cgroups]]
 
@@ -760,19 +761,19 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         set before_pel [get_info_stream_field r stream_distrib_cgroups_pel]
         set before_cons [get_info_stream_field r stream_distrib_cgroups_consumers]
         set before_sc [get_info_stream_field r stream_distrib_streams_cgroups]
-        set before_lag [get_info_stream_field r stream_distrib_streams_max_lag]
+        set before_lag [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r DEBUG RELOAD
         assert_equal $before_pel [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal $before_cons [get_info_stream_field r stream_distrib_cgroups_consumers]
         assert_equal $before_sc [get_info_stream_field r stream_distrib_streams_cgroups]
-        assert_equal $before_lag [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal $before_lag [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         verify_pel {r FLUSHALL} {}
         createComplexDataset r 1000 {useexpire}
         verify_pel {} {__EVAL__ 0}
         verify_consumers {} {__EVAL__ 0}
         verify_streams_cgroups {} {__EVAL__ 0}
-        verify_streams_max_lag {} {__EVAL__ 0}
+        verify_streams_max_entries_behind {} {__EVAL__ 0}
     } {} {cluster:skip}
 
     test "STREAM-STATS - DEBUG RELOAD reconstructs the histogram from RDB" {
@@ -792,39 +793,39 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
             [get_info_stream_field r stream_distrib_cgroups_consumers]
         assert_equal [eval_stream_histogram r 0 stream_distrib_streams_cgroups groups] \
             [get_info_stream_field r stream_distrib_streams_cgroups]
-        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] \
-            [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_entries_behind max_lag] \
+            [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
-    test "STREAM-STATS - streams_max_lag: a stream that appears whole enrols every group at once" {
+    test "STREAM-STATS - streams_max_entries_behind: a stream that appears whole enrols every group at once" {
         r FLUSHALL
         seed_stream r st 8
         r xgroup create st g1 0
         r xgroup create st g2 0
         r xreadgroup group g1 c count 8 streams st >
         r xreadgroup group g2 c count 2 streams st >
-        assert_equal "db0_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # COPY and RESTORE build the new stream's heap from all its groups in
         # one go; RENAME is a removal and an appearance under another name.
         r copy st st2
-        assert_equal "db0_stream_distrib_streams_max_lag:4=2" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=2" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r restore st3 0 [r dump st]
-        assert_equal "db0_stream_distrib_streams_max_lag:4=3" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=3" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r rename st3 st4
-        assert_equal "db0_stream_distrib_streams_max_lag:4=3" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=3" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # MOVE takes the sample along. INFO lists db 0 then db 1, and the
         # helper concatenates the two lines.
         r move st2 1
-        assert_equal "db0_stream_distrib_streams_max_lag:4=2db1_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=2db1_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # The rebuilt heap is live: a read by the moved copy's laggard lowers it.
         r select 1
         r xreadgroup group g2 c count 4 streams st2 >
-        assert_equal "db0_stream_distrib_streams_max_lag:4=2db1_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=2db1_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r flushdb
         r select 0
         r del st4
-        assert_equal "db0_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
-        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
+        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_entries_behind max_lag] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     } {} {cluster:skip}
 
     test "STREAM-STATS - section is empty after the streams are removed" {
@@ -900,13 +901,13 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_pel:0=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         # The read pinned gB's position at the first entry: lag 3, bin "2".
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # gA's first change used to decrement bin 0 -- gB's tally -- because gA
         # was never in it. Now it registers gA instead: 0=1 (gB) and 1=1 (gA).
         r xreadgroup group gA c count 1 streams A >
         assert_equal "db0_stream_distrib_cgroups_pel:0=1,1=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=2" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=2" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=2" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: removing a never-counted stream steals nothing" {
@@ -924,7 +925,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         r del A
         assert_equal "db0_stream_distrib_cgroups_pel:0=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: a two-metric command on a stale group is exact" {
@@ -945,16 +946,16 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         r xclaim A gA zed 0 1-1
         assert_equal "db0_stream_distrib_cgroups_pel:4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:2=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # DELCONSUMER on stale gB: PEL stays 2, consumers 2 -> 1.
         r xgroup delconsumer B gB carol
         assert_equal "db0_stream_distrib_cgroups_pel:2=1,4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1,2=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1,2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1,2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # Both groups are now counted, and the rows match the keyspace exactly.
         assert_equal [eval_stream_histogram r 0 stream_distrib_cgroups_pel pending] [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal [eval_stream_histogram r 0 stream_distrib_cgroups_consumers consumers] [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_entries_behind max_lag] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: a change within the same bin registers a stale group" {
@@ -968,7 +969,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         # return and the group stayed invisible; now the change enters its sample.
         r xack A g 1-1
         assert_equal "db0_stream_distrib_cgroups_pel:4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: a read by an existing consumer registers every row" {
@@ -988,8 +989,8 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         assert_equal [eval_stream_histogram r 0 stream_distrib_streams_cgroups groups] [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal [eval_stream_histogram r 0 stream_distrib_cgroups_consumers consumers] [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
-        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
+        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_entries_behind max_lag] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: an ack registers every row of the group and its stream" {
@@ -1003,7 +1004,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:1=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: a read that delivers nothing registers every row" {
@@ -1021,7 +1022,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:2=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         # The group has read everything: it enrols with lag 0.
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: XGROUP CREATECONSUMER registers every row, backlog included" {
@@ -1038,7 +1039,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:2=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:1=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:1=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: XGROUP DELCONSUMER registers every row" {
@@ -1054,7 +1055,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:1=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:1=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: XGROUP SETID registers every row" {
@@ -1071,10 +1072,10 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         # SETID without ENTRIESREAD makes the position unknown: the group
         # enrols, but an unknown position is not a lag, so no sample...
-        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # ...and with ENTRIESREAD 0 the lag is the whole stream, capped at 4.
         r xgroup setid s g 0 entriesread 0
-        assert_equal "db0_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: XNACK registers every row" {
@@ -1089,7 +1090,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: the lag row sees a group only once it is touched" {
@@ -1107,11 +1108,11 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "" [get_info_stream_stripped r]
         # g1 is touched first: it alone is a member, and it has read everything.
         r xack s g1 1-1
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # Touching g2 enrols it, and the stream's sample becomes its lag of 6.
         r xgroup createconsumer s g2 c2
-        assert_equal "db0_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
-        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
+        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_entries_behind max_lag] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - lazy enable: a stream moved to another db while off is counted there" {
@@ -1137,14 +1138,14 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db1_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         # The moved group's old heap belongs to db 0's generation and is gone;
         # SETID left its position unknown, so the lag row has no sample.
-        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         seed_stream r t 1
         r xgroup create t g 0
         r xreadgroup group g c count 1 streams t >
         r xack s g 1-1
         assert_equal "db1_stream_distrib_cgroups_pel:0=1,1=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         # t's group read its one entry: lag 0. s's is still unknown.
-        assert_equal "db1_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db1_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r select 0
     }
 
@@ -1163,7 +1164,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # ...and db 0's objects are still counted, so a change is an exact move.
         r xack A g 1-1 2-1
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
@@ -1186,7 +1187,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # The generation survived too: the group is still counted, so PEL 4 -> 3
         # is an exact move into bin "2". A lost generation would re-enter the
         # sample instead and leave bin "4" behind (2=1,4=1).
@@ -1239,8 +1240,8 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_pel:4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal [eval_stream_histogram r 0 stream_distrib_cgroups_pel pending] [get_info_stream_field r stream_distrib_cgroups_pel]
         # The heap survived the cycle with the rows: the group is still a member.
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
-        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
+        assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_entries_behind max_lag] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # A stream change while off does: enabling starts a new generation and
         # the group is counted again only once touched.
         r config set stream-stats no
@@ -1249,7 +1250,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "" [get_info_stream_stripped r]
         r xack st g 2-1
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - a write that changes the stream while off starts a new generation" {
@@ -1296,7 +1297,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_pel:4=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # Disabling hides the section; the rows are kept for an exact re-enable
         # if nothing changes meanwhile.
@@ -1311,9 +1312,9 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         r xgroup create st g1 0
         r xgroup create st g2 0
         r xreadgroup group g1 c count 8 streams st >
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r xreadgroup group g2 c count 4 streams st >
-        assert_equal "db0_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # Disabling keeps the rows and the heap. A DESTROY while off sets
         # stream_stats_needs_reset, which condemns this generation, so it frees
@@ -1330,23 +1331,23 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         # XADD stamps the stream into the new generation and finds no heap to
         # free; the group is still uncounted.
         r xadd st 9-1 f v
-        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # The read refreshes g1's stamp, clearing the stale bit, and enrols it
         # in a fresh heap. It has read everything: lag 0.
         r xreadgroup group g1 c count 1 streams st >
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         r xadd st 10-1 f v
-        assert_equal "db0_stream_distrib_streams_max_lag:1=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:1=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # A second member with a known, smaller lag: g3 reads all ten entries.
         # The row still shows g1, the worst.
         r xgroup create st g3 0
         r xreadgroup group g3 c count 10 streams st >
-        assert_equal "db0_stream_distrib_streams_max_lag:1=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:1=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # With stats on, DESTROY takes g1 out of the live heap. g3 becomes the
         # sample with no further group command, so the heap was not wiped.
         assert_equal 1 [r xgroup destroy st g1]
-        assert_equal "db0_stream_distrib_streams_max_lag:0=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:0=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
     test "STREAM-STATS - XGROUP DESTROY of a member in a new generation, before its stream is touched" {
@@ -1356,7 +1357,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         seed_stream r st 10
         r xgroup create st g1 0 entriesread 0
         r xgroup create st g2 0 entriesread 5
-        assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # A new generation. The heap of the old one is still attached to the
         # stream and holds both groups.
@@ -1368,12 +1369,12 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         # stream's stamp, which frees that heap. No group is a member now.
         assert_equal 1 [r xgroup destroy st g1]
         assert_equal "db0_stream_distrib_streams_cgroups:1=1" [get_info_stream_field r stream_distrib_streams_cgroups]
-        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # g2 joins a new heap on its next command. Its lag is 5, in the bucket
         # for 4 to 7.
         r xack st g2 0-1
-        assert_equal "db0_stream_distrib_streams_max_lag:4=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:4=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         check_lag_full r 0
     }
 
@@ -1389,7 +1390,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
             r xgroup create $s g1 0 entriesread 20
             r xgroup create $s g2 0 entriesread 12
         }
-        assert_equal "db0_stream_distrib_streams_max_lag:8=2" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=2" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # While off nothing keeps a heap up to date. A command that changes
         # no group position leaves it alone: XDEL of a missing entry frees
@@ -1413,11 +1414,11 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         r config set stream-stats yes
         assert_equal "" [get_info_stream_stripped r]
         foreach s {sg sx} { foreach g {g1 g2} { r xack $s $g 0-1 } }
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1,8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1,8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         check_lag_full r 0
     }
 
-    test "STREAM-STATS - streams_max_lag: generation churn with hundreds of groups" {
+    test "STREAM-STATS - streams_max_entries_behind: generation churn with hundreds of groups" {
         # Every path that starts a generation or rebuilds the heap whole, with
         # 520 groups. After a lazy enable the row must reflect exactly the
         # groups touched so far; a whole-stream path must bring all of them
@@ -1451,7 +1452,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
                 r xreadgroup group [lindex $live [expr {int(rand()*[llength $live])}]] c count 3 streams st >
             }
             r config set stream-stats yes
-            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
             # Touch the groups in random order, half by a read, half by a
             # no-op ack. Every 50 touches the row must show the worst lag of
@@ -1463,7 +1464,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
                 if {$i % 2} { r xack st $g 0-1 } else { r xreadgroup group $g c count 1 streams st > }
                 dict set touched $g 1
                 if {[incr i] % 50 == 0} {
-                    assert_equal [expected_lag_row r 0 st $touched] [get_info_stream_field r stream_distrib_streams_max_lag]
+                    assert_equal [expected_lag_row r 0 st $touched] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
                 }
             }
             check_lag_full r 0
@@ -1499,16 +1500,16 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
             r config set stream-stats no
             r xadd st 101-1 f v
             r config set stream-stats yes
-            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             r xadd st 102-1 f v
-            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             set touched [dict create]
             set i 0
             foreach g [lshuffle $live] {
                 r xreadgroup group $g c count 1 streams st >
                 dict set touched $g 1
                 if {[incr i] % 50 == 0} {
-                    assert_equal [expected_lag_row r 0 st $touched] [get_info_stream_field r stream_distrib_streams_max_lag]
+                    assert_equal [expected_lag_row r 0 st $touched] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
                 }
             }
             check_lag_full r 0
@@ -1522,14 +1523,14 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
                 set live [lsearch -all -inline -not -exact $live $g]
             }
             r config set stream-stats yes
-            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             set touched [dict create]
             set i 0
             foreach g [lshuffle $live] {
                 if {$i % 2} { r xack st $g 0-1 } else { r xreadgroup group $g c count 1 streams st > }
                 dict set touched $g 1
                 if {[incr i] % 50 == 0} {
-                    assert_equal [expected_lag_row r 0 st $touched] [get_info_stream_field r stream_distrib_streams_max_lag]
+                    assert_equal [expected_lag_row r 0 st $touched] [get_info_stream_field r stream_distrib_streams_max_entries_behind]
                 }
             }
             check_lag_full r 0
@@ -1542,7 +1543,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
 start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}} {
     r select 0
 
-    test "STREAM-STATS - streams_max_lag: an old stamp passes as current after the counter wraps" {
+    test "STREAM-STATS - streams_max_entries_behind: an old stamp passes as current after the counter wraps" {
         r FLUSHALL
         set dbs [lindex [r config get databases] 1]
         # The counter never holds the never-counted sentinel, 2^32-1.
@@ -1573,7 +1574,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         }
         check_lag_full r 0
         # gd has the worst lag, 10, which falls in the bucket for 8 to 15.
-        assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # Generation B: only k1, k2, k3 are touched and take slots 0-2 of a
         # new heap. The other four keep the stamp of generation A, with its
@@ -1583,7 +1584,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         assert_not_equal $db0_epoch_a [r debug stream-stats-epoch]
         foreach g {k1 k2 k3} { r xack st $g 0-1 }
         # k1 is the worst of the three: it has read 18 of 20, lag 2.
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # The wrap. The next number would be the never-counted sentinel, so
         # the counter restarts at 1 and the server records the wrap.
@@ -1606,12 +1607,12 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         # gx1's slot 2 holds k3 and gx2's slot 6 is past the end. So neither
         # is a member and the heap is left alone. The refresh then frees it.
         r xsetid st 10-1 entriesadded 15
-        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # ga's stamp now names a slot and there is no heap. ga joins a new
         # one. It has read 12 of 15: lag 3, in the bucket for 2 to 3.
         r xack st ga 0-1
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # After a reset, a group's first command normally adds the group to
         # the pending and consumers rows. ga's old stamp passed as current and
         # says both already count ga, so nothing was added and both are empty.
@@ -1624,7 +1625,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         # removes a group from the heap by its slot, so it must see that the
         # slot holds another group and leave ga in. The row keeps ga's lag.
         assert_equal 1 [r xgroup destroy st gd]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # ga gets its first consumer. Its stamp says the consumers row holds
         # ga in bin 0, which is empty: nothing leaves it, and ga enters bin 1.
@@ -1637,7 +1638,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         r xack st k1 0-1
         assert_equal "db0_stream_distrib_cgroups_pel:0=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:0=1,1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # A clean generation with a number no stamp carries. Once every group
         # is touched the rows are exact again and the validator accepts them.
@@ -1650,10 +1651,10 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         assert_equal "db0_stream_distrib_streams_cgroups:4=1" [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal "db0_stream_distrib_cgroups_pel:0=6" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:0=5,1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
-    test "STREAM-STATS - streams_max_lag: a heap does not outlive a group stamp that XDELEX DELREF refreshed" {
+    test "STREAM-STATS - streams_max_entries_behind: a heap does not outlive a group stamp that XDELEX DELREF refreshed" {
         r FLUSHALL
         # Generation A, on a number the test can come back to.
         set base [expr {[r debug stream-stats-generation] + 1000}]
@@ -1670,7 +1671,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         r xgroup create st g2 0 entriesread 8
         r xreadgroup group gp c count 1 streams st >
         assert_equal 1 [r xdel st 1-1]
-        assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # Generation B. XDELEX DELREF removes the PEL reference and updates
         # gp's PEL sample. That moves gp's stamp to B and clears its in-heap
@@ -1694,14 +1695,14 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         # alone. It has read 8 of 10: lag 2. A heap kept from generation A
         # would still hold gp, and the sample would be gp's lag of 9.
         r xack st g2 0-1
-        assert_equal "db0_stream_distrib_streams_max_lag:2=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # gp is destroyed, then g2's read count drops to 0. In a heap kept
         # from generation A, gp's entry would have outlived gp, and g2 would
         # now sort above it: the swap would read the freed group.
         assert_equal 1 [r xgroup destroy st gp]
         r xgroup setid st g2 0 entriesread 0
-        assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # A clean generation with a number no stamp carries. Once g2 is
         # touched the rows are exact and the validator accepts them.
@@ -1709,11 +1710,11 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         new_stream_stats_generation r
         r xack st g2 0-1
         # The exact row is the one the wrap left: g2's lag of 9.
-        assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         check_lag_full r 0
     }
 
-    test "STREAM-STATS - streams_max_lag: a heap does not outlive a group position changed while stats are off" {
+    test "STREAM-STATS - streams_max_entries_behind: a heap does not outlive a group position changed while stats are off" {
         r FLUSHALL
         # Generation A, on a number the test can come back to.
         set base [expr {[r debug stream-stats-generation] + 1000}]
@@ -1734,7 +1735,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         r xsetid sx 10-1 entriesadded 20
         r xgroup create sx ga 0 entriesread 20
         r xgroup create sx gb 0 entriesread 12
-        assert_equal "db0_stream_distrib_streams_max_lag:8=3" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=3" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # The number the next generation, B, will get.
         r debug stream-stats-generation [expr {$base + 100}]
@@ -1765,10 +1766,10 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         # new one in each stream: its lag is 2. A heap kept from generation A
         # would be taken for a current one, with ga at its old position.
         foreach s {sr ss sx} { r xack $s gb 0-1 }
-        assert_equal "db0_stream_distrib_streams_max_lag:2=3" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=3" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # ga joins at its real position: lag 0. gb stays the worst.
         foreach s {sr ss sx} { r xack $s ga 0-1 }
-        assert_equal "db0_stream_distrib_streams_max_lag:2=3" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=3" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
 
         # A clean generation with a number no stamp carries. Once every group
         # is touched the rows are exact and the validator accepts them.
@@ -1776,7 +1777,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         new_stream_stats_generation r
         foreach s {sr ss sx} { foreach g {ga gb} { r xack $s $g 0-1 } }
         # The exact row is the one the wrap left: gb's lag of 2 in each stream.
-        assert_equal "db0_stream_distrib_streams_max_lag:2=3" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:2=3" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         check_lag_full r 0
     }
 }
@@ -1799,85 +1800,85 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         seed_stream r st 10
         r xgroup create st g1 0 entriesread 0
         r xgroup create st g2 0 entriesread 10
-        verify_streams_max_lag {} {db0_LAG:8=1}
+        verify_streams_max_entries_behind {} {db0_LAG:8=1}
         # A new limit rebuilds the rows. The stream has no sample under a
         # limit of one group, and has it again under a limit of two.
-        verify_streams_max_lag {r debug stream-stats-lag-groups-limit 1} {}
-        verify_streams_max_lag {r debug stream-stats-lag-groups-limit 2} {db0_LAG:8=1}
+        verify_streams_max_entries_behind {r debug stream-stats-lag-groups-limit 1} {}
+        verify_streams_max_entries_behind {r debug stream-stats-lag-groups-limit 2} {db0_LAG:8=1}
         assert_equal 2 [r debug stream-stats-lag-groups-limit]
     }
 
-    test "STREAM-STATS - streams_max_lag: the sample leaves when the stream goes over the group limit" {
+    test "STREAM-STATS - streams_max_entries_behind: the sample leaves when the stream goes over the group limit" {
         r FLUSHALL
         r debug stream-stats-lag-groups-limit 4
         # Ten entries. g1 has read none of them: lag 10, in the bucket for 8
         # to 15. The other three groups have read them all.
         seed_stream r st 10
-        verify_streams_max_lag {r xgroup create st g1 0 entriesread 0} {db0_LAG:8=1}
+        verify_streams_max_entries_behind {r xgroup create st g1 0 entriesread 0} {db0_LAG:8=1}
         foreach g {g2 g3 g4} {
-            verify_streams_max_lag {r xgroup create st $g 0 entriesread 10} {db0_LAG:8=1}
+            verify_streams_max_entries_behind {r xgroup create st $g 0 entriesread 10} {db0_LAG:8=1}
         }
         # The fifth group takes the stream over the limit, and the sample
         # leaves the row. It returns when a group is destroyed. Doing this
         # again must not leave a sample behind, nor enter one twice.
         for {set i 0} {$i < 3} {incr i} {
-            verify_streams_max_lag {r xgroup create st g5 0 entriesread 10} {}
-            verify_streams_max_lag {r xgroup destroy st g5} {db0_LAG:8=1}
+            verify_streams_max_entries_behind {r xgroup create st g5 0 entriesread 10} {}
+            verify_streams_max_entries_behind {r xgroup destroy st g5} {db0_LAG:8=1}
         }
         # Deleting the stream while it is over the limit leaves nothing.
-        verify_streams_max_lag {r xgroup create st g5 0 entriesread 10} {}
+        verify_streams_max_entries_behind {r xgroup create st g5 0 entriesread 10} {}
         r del st
         assert_equal "" [get_info_stream_stripped r]
     }
 
-    test "STREAM-STATS - streams_max_lag: the sample returns from over the group limit with its current value" {
+    test "STREAM-STATS - streams_max_entries_behind: the sample returns from over the group limit with its current value" {
         r FLUSHALL
         seed_stream r st 10
         r xgroup create st g1 0 entriesread 0
         foreach g {g2 g3 g4} { r xgroup create st $g 0 entriesread 10 }
-        verify_streams_max_lag {r xgroup create st g5 0 entriesread 10} {}
+        verify_streams_max_entries_behind {r xgroup create st g5 0 entriesread 10} {}
         # Over the limit no command enters a sample. Six more entries take
         # g1's lag from 10 to 16, across a bin boundary the row does not see.
         for {set i 11} {$i <= 16} {incr i} {
-            verify_streams_max_lag {r xadd st $i-1 f v} {}
+            verify_streams_max_entries_behind {r xadd st $i-1 f v} {}
         }
-        verify_streams_max_lag {r xdel st 16-1} {}
-        verify_streams_max_lag {r xack st g1 1-1} {}
-        verify_streams_max_lag {r xgroup setid st g2 0 entriesread 3} {}
+        verify_streams_max_entries_behind {r xdel st 16-1} {}
+        verify_streams_max_entries_behind {r xack st g1 1-1} {}
+        verify_streams_max_entries_behind {r xgroup setid st g2 0 entriesread 3} {}
         # Back at the limit the sample is the current one. 16 entries were
         # added and one was deleted, so g1's lag is capped at the length, 15.
-        verify_streams_max_lag {r xgroup destroy st g5} {db0_LAG:8=1}
+        verify_streams_max_entries_behind {r xgroup destroy st g5} {db0_LAG:8=1}
         # XADD moves it from here on: one more entry makes the lag 16.
-        verify_streams_max_lag {r xadd st 17-1 f v} {db0_LAG:16=1}
+        verify_streams_max_entries_behind {r xadd st 17-1 f v} {db0_LAG:16=1}
     }
 
-    test "STREAM-STATS - streams_max_lag: a group created over the group limit joins on its next command" {
+    test "STREAM-STATS - streams_max_entries_behind: a group created over the group limit joins on its next command" {
         r FLUSHALL
         seed_stream r st 10
         r xgroup create st g1 0 entriesread 0
         foreach g {g2 g3 g4} { r xgroup create st $g 0 entriesread 10 }
         # g5 has read 5 of 10. It is created over the limit, so it is not in
         # the heap.
-        verify_streams_max_lag {r xgroup create st g5 0 entriesread 5} {}
+        verify_streams_max_entries_behind {r xgroup create st g5 0 entriesread 5} {}
         # Destroying g1 brings the stream back to the limit. The row holds
         # the worst lag among the members, g2 to g4, which is 0.
-        verify_streams_max_lag {r xgroup destroy st g1} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {r xgroup destroy st g1} {db0_LAG:0=1}
         # g5's next command enrols it. Its lag is 5, in the bucket for 4 to 7.
-        verify_streams_max_lag {r xack st g5 1-1} {db0_LAG:4=1}
+        verify_streams_max_entries_behind {r xack st g5 1-1} {db0_LAG:4=1}
     }
 
-    test "STREAM-STATS - streams_max_lag: a stream loaded over the group limit has no sample" {
+    test "STREAM-STATS - streams_max_entries_behind: a stream loaded over the group limit has no sample" {
         r FLUSHALL
         seed_stream r st 10
         r xgroup create st g1 0 entriesread 0
         foreach g {g2 g3 g4 g5} { r xgroup create st $g 0 entriesread 10 }
-        verify_streams_max_lag {} {}
-        verify_streams_max_lag {r debug reload} {}
+        verify_streams_max_entries_behind {} {}
+        verify_streams_max_entries_behind {r debug reload} {}
         # The load built no heap. Back at the limit the groups join one by
         # one, each on its next command: g2 with lag 0, then g1 with lag 10.
-        verify_streams_max_lag {r xgroup destroy st g5} {}
-        verify_streams_max_lag {r xack st g2 1-1} {db0_LAG:0=1}
-        verify_streams_max_lag {r xack st g1 1-1} {db0_LAG:8=1}
+        verify_streams_max_entries_behind {r xgroup destroy st g5} {}
+        verify_streams_max_entries_behind {r xack st g2 1-1} {db0_LAG:0=1}
+        verify_streams_max_entries_behind {r xack st g1 1-1} {db0_LAG:8=1}
     }
 
     test "STREAM-STATS - a group limit set while stats are off starts a new generation at the next enable" {
@@ -1964,12 +1965,12 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes k
             r xgroup create st g2 0 entriesread 5
             r xreadgroup group g1 c count 1 streams st >
             assert_equal 1 [r xdel st 1-1]
-            assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             set size_with_heap [r memory usage st]
             new_stream_stats_generation r
             # The old heap is still there: the stream has no sample in the
             # new rows yet, and its size has not changed.
-            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             assert_equal $size_with_heap [r memory usage st]
             eval $first
             assert_equal PONG [r ping]
@@ -2007,7 +2008,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes k
         r config set stream-stats yes
         foreach g {g1 g2} { r xack st $g 0-1 }
         assert {[r memory usage st] > $without_heap}
-        assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+        assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         check_lag_full r 0
     }
 
@@ -2025,13 +2026,13 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes k
             seed_stream r st 10
             r xgroup create st g1 0 entriesread 0
             r xgroup create st g2 0 entriesread 5
-            assert_equal "db0_stream_distrib_streams_max_lag:8=1" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "db0_stream_distrib_streams_max_entries_behind:8=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             set size [r memory usage st]
             # A new generation. The stream is not touched in it, so it still
             # has the heap of the old one: the stream has no sample in the
             # new rows yet, and its size has not changed.
             new_stream_stats_generation r
-            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_lag]
+            assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
             assert_equal $size [r memory usage st]
             # Removing the key drops its samples, which frees that heap. The
             # key's size is taken out of its slot only after that.
