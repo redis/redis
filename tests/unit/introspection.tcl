@@ -1160,6 +1160,32 @@ test {CONFIG REWRITE handles rename-command properly} {
     }
 } {} {external:skip}
 
+set basics_testmodule [file normalize tests/modules/basics.so]
+
+test {CONFIG REWRITE quotes a module path containing spaces} {
+    set moddir [file normalize [tmpdir "module path with spaces"]]
+    set module_path [file join $moddir "basics module.so"]
+    file copy -force $basics_testmodule $module_path
+    assert_equal 1 [file exists $module_path]
+
+    start_server {tags {introspection}} {
+        assert_equal OK [r module load $module_path]
+
+        assert_equal OK [r config rewrite]
+        set contents [read_file [srv 0 config_file]]
+
+        # The path is a single MODULE LOAD argument, so it must be written back
+        # quoted. Otherwise reading the file splits it again and the module
+        # fails to load on restart.
+        assert_equal 1 [regexp -line {^loadmodule ".*basics module\.so"$} $contents]
+
+        restart_server 0 true false
+
+        # The module must survive the restart of the rewritten configuration.
+        assert_equal 1 [expr {[lsearch -glob [r module list] *basics*] >= 0}]
+    }
+} {} {external:skip}
+
 test {CONFIG REWRITE handles alias config properly} {
     start_server {tags {"introspection"} overrides {hash-max-listpack-entries 20 hash-max-ziplist-entries 21}} {
         assert_equal [r config get hash-max-listpack-entries] {hash-max-listpack-entries 21}

@@ -1855,11 +1855,17 @@ void rewriteConfigLoadmoduleOption(struct rewriteConfigState *state) {
             continue;
         }
 
+        /* Quote the path and the arguments: MODULE LOAD receives them already
+         * unquoted, so a path or an argument containing spaces (or quotes)
+         * would otherwise be split again when the rewritten configuration is
+         * read back on restart. sdscatrepr() matches what the other string
+         * options write and is parsed back by sdssplitargs(). */
         line = sdsnew("loadmodule ");
-        line = sdscatsds(line, module->loadmod->path);
+        line = sdscatrepr(line, module->loadmod->path, sdslen(module->loadmod->path));
         for (int i = 0; i < module->loadmod->argc; i++) {
             line = sdscatlen(line, " ", 1);
-            line = sdscatsds(line, module->loadmod->argv[i]->ptr);
+            line = sdscatrepr(line, module->loadmod->argv[i]->ptr,
+                              sdslen(module->loadmod->argv[i]->ptr));
         }
         rewriteConfigRewriteLine(state,"loadmodule",line,1);
     }
