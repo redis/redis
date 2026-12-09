@@ -897,13 +897,14 @@ asmTask *asmCreateImportTask(const char *task_id, slotRangeArray *slots, sds *er
             /* We can create a new import task only if the current one is failed,
              * cancel the failed task to create a new one. */
             asmTaskCancel(current, "new import requested");
-        } else {
+        }
+        /* The cluster implementation may have started a new import from
+         * the ASM_EVENT_IMPORT_CANCELED callback of the failed task. */
+        if (listLength(asmManager->tasks) != 0) {
             *err = sdsnew("another ASM task is already in progress");
             goto err;
         }
     }
-    /* There should be no task in progress. */
-    serverAssert(listLength(asmManager->tasks) == 0);
 
     /* Create a slot migration task */
     asmTask *task = asmTaskCreate(task_id);
@@ -1206,8 +1207,8 @@ static void asmNotifyClusterImpl(asmTask *task, int event) {
     }
 }
 
-/* Notify the state change to the module and the cluster implementation. */
-void asmNotifyStateChange(asmTask *task, int event) {
+/* Fire the module event for a task state change. */
+static void asmFireModuleEvent(asmTask *task, int event) {
     RedisModuleClusterSlotMigrationInfo info = {
             .version = REDISMODULE_CLUSTER_SLOT_MIGRATION_INFO_VERSION,
             .task_id = task->id,
@@ -1220,8 +1221,6 @@ void asmNotifyStateChange(asmTask *task, int event) {
     if (event == ASM_EVENT_IMPORT_STARTED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_STARTED;
     else if (event == ASM_EVENT_IMPORT_COMPLETED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED;
     else if (event == ASM_EVENT_IMPORT_FAILED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED;
-    /* Modules see a cancelled import as failed. */
-    else if (event == ASM_EVENT_IMPORT_CANCELED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED;
     else if (event == ASM_EVENT_MIGRATE_STARTED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_STARTED;
     else if (event == ASM_EVENT_MIGRATE_COMPLETED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_COMPLETED;
     else if (event == ASM_EVENT_MIGRATE_FAILED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_FAILED;
@@ -1230,24 +1229,24 @@ void asmNotifyStateChange(asmTask *task, int event) {
     moduleFireServerEvent(REDISMODULE_EVENT_CLUSTER_SLOT_MIGRATION, module_event, &info);
     serverLog(LL_DEBUG, "Fire cluster asm module event, task %s: state=%s",
                         task->id, asmTaskStateToString(task->state));
+}
 
+/* Notify the state change to the module and the cluster implementation. */
+void asmNotifyStateChange(asmTask *task, int event) {
+    asmFireModuleEvent(task, event);
     if (clusterNodeIsMaster(getMyClusterNode())) {
         asmNotifyClusterImpl(task, event);
         asmNotifyReplicasStateChange(task); /* Propagate state change to replicas */
     }
 }
 
-/* Fail the import task. If 'cancel' is set, the task will not be retried and
- * the cluster implementation gets ASM_EVENT_IMPORT_CANCELED instead of
- * ASM_EVENT_IMPORT_FAILED. */
+/* Fail the import task. If 'cancel' is set, the task will not be retried:
+ * modules and replicas see it fail, and asmTaskCancelGeneric() sends
+ * ASM_EVENT_IMPORT_CANCELED to the cluster implementation once the task is
+ * archived. */
 static void asmImportSetFailed(asmTask *task, int cancel) {
     serverAssert(task->operation == ASM_IMPORT);
-    if (task->state == ASM_FAILED) {
-        /* The failed attempt was already reported. Tell the cluster
-         * implementation that the retry it waits for will not happen. */
-        if (cancel) asmNotifyClusterImpl(task, ASM_EVENT_IMPORT_CANCELED);
-        return;
-    }
+    if (task->state == ASM_FAILED) return;
 
     /* Retain progress before failed/canceled import data is trimmed. */
     if (task->state == ASM_ACCUMULATE_BUF)
@@ -1289,7 +1288,13 @@ static void asmImportSetFailed(asmTask *task, int cancel) {
 
     /* Mark the task as failed and notify the cluster */
     task->state = ASM_FAILED;
-    asmNotifyStateChange(task, cancel ? ASM_EVENT_IMPORT_CANCELED : ASM_EVENT_IMPORT_FAILED);
+    if (cancel) {
+        asmFireModuleEvent(task, ASM_EVENT_IMPORT_FAILED);
+        if (clusterNodeIsMaster(getMyClusterNode()))
+            asmNotifyReplicasStateChange(task);
+    } else {
+        asmNotifyStateChange(task, ASM_EVENT_IMPORT_FAILED);
+    }
     /* This node may become replica, only master can setup new slot trimming jobs. */
     if (clusterNodeIsMaster(getMyClusterNode()))
         asmTrimJobSchedule(task->slots);
@@ -1422,6 +1427,12 @@ static int asmTaskCancelGeneric(asmTask *task, const char *reason, int force) {
     asmTaskSetCancelled(task, "Cancelled due to %s", reason);
     task->state = ASM_CANCELED;
     asmTaskFinalize(task);
+
+    /* Notify after the task left the active list, so the cluster
+     * implementation can start a new import for the same slots from the
+     * callback. */
+    if (task->operation == ASM_IMPORT)
+        asmNotifyClusterImpl(task, ASM_EVENT_IMPORT_CANCELED);
     return 1;
 }
 

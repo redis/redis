@@ -367,8 +367,13 @@ int clusterAsmProcess(const char *task_id, int event, void *arg, char **err);
  *  means Redis dropped the task and will not retry it, e.g. on
  *  ASM_EVENT_CANCEL, FLUSHALL, CLIENT PAUSE or when the slots no longer have
  *  an owner. The cluster implementation must start a new import if the slots
- *  should still move. A cancelled task gets ASM_EVENT_IMPORT_CANCELED even if
- *  an earlier attempt already sent ASM_EVENT_IMPORT_FAILED.
+ *  should still move; it may do so from the callback, as Redis has already
+ *  removed the cancelled task. A cancelled task gets ASM_EVENT_IMPORT_CANCELED
+ *  even if an earlier attempt already sent ASM_EVENT_IMPORT_FAILED.
+ *
+ *  Redis sends the import state events (STARTED, FAILED, COMPLETED, CANCELED)
+ *  only while this node is a master. When the node becomes a replica, Redis
+ *  cancels its imports without sending ASM_EVENT_IMPORT_CANCELED.
  **/
 int clusterAsmOnEvent(const char *task_id, int event, void *arg);
 
