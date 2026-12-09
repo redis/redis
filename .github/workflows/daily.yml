@@ -1426,7 +1426,9 @@ jobs:
   test-pgo:
     name: test-pgo (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
+    container:
+      image: ${{ matrix.container }}
+      options: ${{ matrix.container_options }}
     if: |
       (github.event_name == 'workflow_dispatch' || (github.event_name != 'workflow_dispatch' && github.repository == 'redis/redis')) &&
       !contains(github.event.inputs.skipjobs, 'pgo')
@@ -1449,6 +1451,11 @@ jobs:
           - name: alpine
             runner: ubuntu-latest
             container: alpine:latest
+            # On Alpine every "timeout" call of the training leaves a zombie
+            # process, because nothing in the container cleans them up. With
+            # thousands of them, a test that looks up a process gets too slow
+            # and fails. --init adds a process that cleans them up.
+            container_options: --init
             deps: apk add build-base bash tcl procps tclx
           - name: centos
             runner: ubuntu-latest

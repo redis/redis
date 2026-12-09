@@ -120,7 +120,8 @@ fail() {
     exit 1
 }
 
-TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 120"
+# Time limit for each client command, so that a hang cannot block the build.
+TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 600"
 # Ports. Every run takes its own block of 20 ports, so that two builds on one
 # machine do not collide, and skips a block if something listens in it. The
 # ports and the cluster bus ports (+10000) are below the ephemeral port range,
