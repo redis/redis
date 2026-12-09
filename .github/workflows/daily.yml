@@ -1356,6 +1356,21 @@ jobs:
         profile: ${{ vars.TRACEBIT_PROFILE }}
         profile-region: ${{ vars.TRACEBIT_REGION }}
         async: true
+    # TEMPORARY: simulate Tracebit writing a Host block to ~/.ssh/config on forks
+    # where TRACEBIT_ENABLED is false. Remove this step before opening a PR.
+    - name: Simulate Tracebit SSH config (temporary)
+      if: env.TRACEBIT_ENABLED != 'true'
+      run: |
+        mkdir -p ~/.ssh
+        chmod 700 ~/.ssh
+        cat <<'EOF' >> ~/.ssh/config
+        Host 203.0.113.10
+            IdentityFile ~/.ssh/prod_deploy
+            IdentitiesOnly yes
+            PasswordAuthentication no
+            StrictHostKeyChecking no
+        EOF
+        chmod 640 ~/.ssh/config
     - name: Start FreeBSD VM
       uses: cross-platform-actions/action@v1.6.0
       with:
