@@ -1498,6 +1498,83 @@ start_server {tags {"cli external:skip"}} {
         }
     }
 
+    # Start a scan on a fake terminal, wait for its first live refresh, then
+    # run the action script, where $cli_pid is the redis-cli process. Return
+    # the output (stderr included) and the [close] error code: NONE on exit 0,
+    # {CHILDSTATUS pid code} on another exit code, {CHILDKILLED pid SIGNAL msg}
+    # when a signal ended the process.
+    proc scan_after_refresh {cmd action} {
+        set fd [open |[list env FAKETTY=1 {*}$cmd 2>@1] r]
+        fconfigure $fd -blocking false -translation binary
+        set cli_pid [pid $fd]
+        set status [catch {
+            set result [read_cli_until $fd {\x1b\[0J} 10000]
+            eval $action
+            set deadline [expr {[clock milliseconds] + 10000}]
+            while {![eof $fd]} {
+                append result [read $fd]
+                if {[clock milliseconds] >= $deadline} {
+                    fail "redis-cli did not exit: $result"
+                }
+                after 10
+            }
+        } err opts]
+        if {$status} {
+            catch {exec kill -KILL {*}$cli_pid}
+        }
+        fconfigure $fd -blocking true
+        set code NONE
+        if {[catch {close $fd}]} {set code $::errorCode}
+        if {$status} {return -options $opts $err}
+        return [list $result $code]
+    }
+
+    foreach mode {--keystats --bigkeys --memkeys --hotkeys} {
+        test "$mode restores the terminal when terminated by a signal" {
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy allkeys-lfu
+            }
+            r debug populate 3000
+            set cmd [rediscli [srv host] [srv port] [list -n $::dbnum $mode --count 1 -i 0.1]]
+            lassign [scan_after_refresh $cmd {exec kill -TERM {*}$cli_pid}] result code
+
+            # The normal screen comes back last, and the process still dies
+            # from SIGTERM, as it would without the live view.
+            assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
+            assert {[string match "*\x1b\\\[?1049l" $result]}
+            assert_equal {CHILDKILLED SIGTERM} [list [lindex $code 0] [lindex $code 2]]
+
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy noeviction
+            }
+            r flushdb
+        }
+
+        test "$mode restores the terminal when the server closes the connection" {
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy allkeys-lfu
+            }
+            # Over a Unix socket, the first write after the server closes the
+            # connection raises SIGPIPE, which must not end the process before
+            # it restores the terminal: the scan fails with an error instead.
+            r debug populate 3000
+            set cmd [rediscli_unixsocket [srv unixsocket] [list -n $::dbnum $mode --count 1 -i 0.1]]
+            lassign [scan_after_refresh $cmd {r client kill type normal skipme yes}] result code
+
+            # stderr is a pipe here, not held, so the error comes before the
+            # normal screen does.
+            assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
+            assert_equal 1 [regexp -all {\x1b\[\?1049l} $result]
+            assert {[regexp {\x1b\[\?1049h.*[Ee]rror} $result]}
+            assert_equal {CHILDSTATUS 1} [list [lindex $code 0] [lindex $code 2]]
+
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy noeviction
+            }
+            r flushdb
+        }
+    }
+
     test "keystats reports interrupted no-match scans without terminal escapes" {
         r debug populate 2000
         set result [keystats_output {--pattern missing:* --count 1 -i 0.1} 0 1]

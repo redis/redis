@@ -448,6 +448,11 @@ static void clearCurrentLine(void) {
     }
 }
 
+/* Signals that end the process without running atexit() hooks. While the live
+ * view is up, their handler restores the terminal first. */
+static const int live_view_signals[] = {SIGTERM, SIGHUP, SIGQUIT};
+#define LIVE_VIEW_SIGNALS_COUNT (sizeof(live_view_signals) / sizeof(live_view_signals[0]))
+
 /* State of the live view. */
 static struct {
     const char *header;     /* Usage notes of the scan, shown above its report. */
@@ -455,6 +460,8 @@ static struct {
     int active;             /* The alternate screen is in use. */
     int cols;               /* Columns a line may use in this refresh. */
     int rows_left;          /* Rows still free in this refresh. */
+    struct sigaction saved_actions[LIVE_VIEW_SIGNALS_COUNT]; /* Replaced while active. */
+    struct sigaction saved_sigpipe; /* Replaced while active. */
 } live_view;
 
 /* An error message printed on the alternate screen would vanish with it.
@@ -463,7 +470,8 @@ static struct {
 static struct {
     int saved_fd; /* The terminal's stderr while it is held, or -1. */
     FILE *log;    /* What was written to stderr while it is held. */
-} stderr_hold = {-1, NULL};
+    int log_fd;   /* The descriptor of log, for the signal handler, or -1. */
+} stderr_hold = {-1, NULL, -1};
 
 static void stderrHoldBegin(void) {
     /* stderr needs to be held while the alternate screen is in use, when
@@ -476,6 +484,7 @@ static void stderrHoldBegin(void) {
     if (saved != -1 && dup2(fileno(log), STDERR_FILENO) != -1) {
         stderr_hold.saved_fd = saved;
         stderr_hold.log = log;
+        stderr_hold.log_fd = fileno(log);
     } else {
         if (saved != -1) close(saved);
         if (log) fclose(log);
@@ -497,27 +506,103 @@ static void stderrHoldEnd(void) {
     }
     fclose(stderr_hold.log);
     stderr_hold.log = NULL;
+    stderr_hold.log_fd = -1;
     stderr_hold.saved_fd = -1;
+}
+
+/* Put stderr back and copy what it received while it was held, with
+ * async-signal-safe calls only. */
+static void stderrHoldEndOnSignal(void) {
+    char buf[4096];
+    ssize_t n;
+
+    if (stderr_hold.log_fd == -1) return;
+    if (dup2(stderr_hold.saved_fd, STDERR_FILENO) == -1) return;
+    if (lseek(stderr_hold.log_fd, 0, SEEK_SET) == -1) return;
+    while ((n = read(stderr_hold.log_fd, buf, sizeof(buf))) > 0) {
+        if (write(STDERR_FILENO, buf, n) != n) break;
+    }
+}
+
+/* Block the signals of live_view_signals, saving the previous mask in old.
+ * While the live view is being entered or left, their handler would find it
+ * half set up. A signal that arrives during that time waits until it is done. */
+static void liveViewBlockSignals(sigset_t *old) {
+    sigset_t set;
+
+    sigemptyset(&set);
+    for (size_t i = 0; i < LIVE_VIEW_SIGNALS_COUNT; i++) sigaddset(&set, live_view_signals[i]);
+    sigprocmask(SIG_BLOCK, &set, old);
+}
+
+/* Handler of live_view_signals while the live view is up: restore the
+ * terminal, then end the process with the same signal, as it would have
+ * without the live view. Only async-signal-safe calls can be used here, so
+ * the alternate screen is left with write(), and whatever stdout still holds
+ * in its buffer is dropped. */
+static void liveViewSignalHandler(int sig) {
+    if (write(STDOUT_FILENO, TERM_ALT_SCREEN_OFF, sizeof(TERM_ALT_SCREEN_OFF) - 1) == -1) {
+        /* Nothing more can be done for the terminal. */
+    }
+    stderrHoldEndOnSignal();
+
+    /* The signal is blocked while its handler runs: once it returns, the
+     * signal raised here is delivered with its default action. */
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 /* Leave the alternate screen, then print what stderr received while it was
  * in use. Also runs at exit, so the terminal is restored when an error stops
  * the scan. */
 static void liveViewLeave(void) {
+    sigset_t old;
+
     if (!live_view.active) return;
+    liveViewBlockSignals(&old);
     printf(TERM_ALT_SCREEN_OFF);
     fflush(stdout);
     live_view.active = 0;
     stderrHoldEnd();
+
+    for (size_t i = 0; i < LIVE_VIEW_SIGNALS_COUNT; i++) {
+        sigaction(live_view_signals[i], &live_view.saved_actions[i], NULL);
+    }
+    sigaction(SIGPIPE, &live_view.saved_sigpipe, NULL);
+    sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
-/* Switch to the alternate screen, once per scan. */
+/* Switch to the alternate screen, once per scan. The terminal is restored
+ * at exit, and also from a signal that would otherwise end the process on
+ * the alternate screen. */
 static void liveViewEnter(void) {
+    struct sigaction sa;
+    sigset_t old;
+
     if (live_view.active) return;
-    atexit(liveViewLeave); /* Restore the terminal however the process exits. */
+    atexit(liveViewLeave);
+    liveViewBlockSignals(&old);
+
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = liveViewSignalHandler;
+    for (size_t i = 0; i < LIVE_VIEW_SIGNALS_COUNT; i++) {
+        sigaction(live_view_signals[i], &sa, &live_view.saved_actions[i]);
+    }
+
+    /* When the server closes the connection, the next write raises SIGPIPE,
+     * which would end the process here. Ignored, the write fails instead,
+     * and the scan exits through its error path, which runs liveViewLeave().
+     * stdout is the terminal here, so no reader of a pipe relies on SIGPIPE
+     * to stop the scan. */
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, &live_view.saved_sigpipe);
+
     stderrHoldBegin();
     printf(TERM_ALT_SCREEN_ON);
+    fflush(stdout);
     live_view.active = 1;
+    sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
 /* Length of the escape sequence at the start of s, 0 if there is none. A
