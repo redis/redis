@@ -13,12 +13,18 @@
 #include "xxhash.h"
 #include <string.h>
 
-/* Every stream item inside the listpack, has a flags field that is used to
- * mark the entry as deleted, or having the same field as the "master"
- * entry at the start of the listpack> */
+/* Every stream item has a flags field that is used to mark the entry as
+ * deleted, or having the same fields as the "master" entry of its node.
+ * The values are the same in a spack node and in the listpack nodes of
+ * older RDB files. */
 #define STREAM_ITEM_FLAG_NONE 0             /* No special flags. */
 #define STREAM_ITEM_FLAG_DELETED (1<<0)     /* Entry is deleted. Skip it. */
 #define STREAM_ITEM_FLAG_SAMEFIELDS (1<<1)  /* Same fields as master entry. */
+static_assert(STREAM_ITEM_FLAG_DELETED == SPACK_FLAG_DELETED, "flags must match");
+static_assert(STREAM_ITEM_FLAG_SAMEFIELDS == SPACK_FLAG_SAMEFIELDS, "flags must match");
+
+/* Values prepared on the stack by streamAppendItem() before it allocates. */
+#define STREAM_APPEND_STATIC_VALS 32
 
 /* For stream commands that require multiple IDs
  * when the number of IDs is less than 'STREAMID_STATIC_VECTOR_LEN',
@@ -68,7 +74,7 @@ static int64_t streamCGroupSample(streamCG *cg, streamDistribMetric metric);
 static int64_t streamStreamSample(stream *s, streamDistribMetric metric);
 
 /* -----------------------------------------------------------------------
- * Low level stream encoding: a radix tree of listpacks.
+ * Low level stream encoding: a radix tree of spack nodes (see spack.h).
  * ----------------------------------------------------------------------- */
 
 /* Create a new stream data structure. */
@@ -100,10 +106,10 @@ stream *streamNew(void) {
     return s;
 }
 
-static void streamLpFreeGeneric(void *lp, void *strm) {
+static void streamNodeFreeGeneric(void *sp, void *strm) {
     stream *s = strm;
-    s->alloc_size -= lpBytes(lp);
-    lpFree(lp);
+    s->alloc_size -= spContentBytes(sp);
+    zfree(sp);
 }
 
 void streamFreeIdmpProducerGeneric(void *producer, void *strm) {
@@ -111,9 +117,9 @@ void streamFreeIdmpProducerGeneric(void *producer, void *strm) {
     idmpProducerFree((idmpProducer *)producer, &s->alloc_size);
 }
 
-/* Free a stream, including the listpacks stored inside the radix tree. */
+/* Free a stream, including the nodes stored inside the radix tree. */
 void freeStream(stream *s) {
-    raxFreeWithCbAndContext(s->rax, streamLpFreeGeneric, s);
+    raxFreeWithCbAndContext(s->rax, streamNodeFreeGeneric, s);
     if (s->cgroups)
         raxFreeWithCbAndContext(s->cgroups, streamFreeCGGeneric, s);
     if (s->cgroups_ref)
@@ -386,18 +392,16 @@ robj *streamDup(robj *o) {
     raxIterator ri;
     raxStart(&ri, s->rax);
     raxSeek(&ri, "^", NULL, 0);
-    size_t lp_bytes = 0;      /* Total bytes in the listpack. */
-    unsigned char *lp = NULL; /* listpack pointer. */
-    /* Get a reference to the listpack node. */
+    /* Copy every node as it is, reserved slots of the tail included. */
     while (raxNext(&ri)) {
         serverAssert(ri.key_len == sizeof(streamID));
-        lp = ri.data;
-        lp_bytes = lpBytes(lp);
-        unsigned char *new_lp = zmalloc(lp_bytes);
-        new_s->alloc_size += lp_bytes;
-        memcpy(new_lp, lp, lp_bytes);
+        unsigned char *sp = ri.data;
+        size_t sp_bytes = spBytes(sp);
+        unsigned char *new_sp = zmalloc_usable(sp_bytes, NULL);
+        new_s->alloc_size += spContentBytes(sp);
+        memcpy(new_sp, sp, sp_bytes);
         raxInsert(new_s->rax, ri.key, ri.key_len,
-                  new_lp, NULL);
+                  new_sp, NULL);
     }
     new_s->length = s->length;
     new_s->first_id = s->first_id;
@@ -545,75 +549,140 @@ static inline int64_t lpGetIntegerIfValid(unsigned char *ele, int *valid) {
 
 #define lpGetInteger(ele) lpGetIntegerIfValid(ele, NULL)
 
-/* Get an edge streamID of a given listpack.
+/* Get the first or last ID of a node, tombstones included.
  * 'master_id' is an input param, used to build the 'edge_id' output param */
-int lpGetEdgeStreamID(unsigned char *lp, int first, streamID *master_id, streamID *edge_id)
-{
-   if (lp == NULL)
-       return 0;
-
-   unsigned char *lp_ele;
-
-   /* We need to seek either the first or the last entry depending
-    * on the direction of the iteration. */
-   if (first) {
-       /* Get the master fields count. */
-       lp_ele = lpFirst(lp);        /* Seek items count */
-       lp_ele = lpNext(lp, lp_ele); /* Seek deleted count. */
-       lp_ele = lpNext(lp, lp_ele); /* Seek num fields. */
-       int64_t master_fields_count = lpGetInteger(lp_ele);
-       lp_ele = lpNext(lp, lp_ele); /* Seek first field. */
-
-       /* If we are iterating in normal order, skip the master fields
-        * to seek the first actual entry. */
-       for (int64_t i = 0; i < master_fields_count; i++)
-           lp_ele = lpNext(lp, lp_ele);
-
-       /* If we are going forward, skip the previous entry's
-        * lp-count field (or in case of the master entry, the zero
-        * term field) */
-       lp_ele = lpNext(lp, lp_ele);
-       if (lp_ele == NULL)
-           return 0;
-   } else {
-       /* If we are iterating in reverse direction, just seek the
-        * last part of the last entry in the listpack (that is, the
-        * fields count). */
-       lp_ele = lpLast(lp);
-
-       /* If we are going backward, read the number of elements this
-        * entry is composed of, and jump backward N times to seek
-        * its start. */
-       int64_t lp_count = lpGetInteger(lp_ele);
-       if (lp_count == 0) /* We reached the master entry. */
-           return 0;
-
-       while (lp_count--)
-           lp_ele = lpPrev(lp, lp_ele);
-   }
-
-   lp_ele = lpNext(lp, lp_ele); /* Seek ID (lp_ele currently points to 'flags'). */
-
-   /* Get the ID: it is encoded as difference between the master
-    * ID and this entry ID. */
-   streamID id = *master_id;
-   id.ms += lpGetInteger(lp_ele);
-   lp_ele = lpNext(lp, lp_ele);
-   id.seq += lpGetInteger(lp_ele);
-   *edge_id = id;
-   return 1;
+int streamGetNodeEdgeID(unsigned char *sp, int first, streamID *master_id, streamID *edge_id) {
+    if (sp == NULL) return 0;
+    spackCols c;
+    spColsGet(sp, &c);
+    if (c.n == 0) return 0;
+    spEntryID(&c, master_id->ms, master_id->seq, first ? 0 : c.n - 1,
+              &edge_id->ms, &edge_id->seq);
+    return 1;
 }
 
-/* Debugging function to log the full content of a listpack. Useful
- * for development and debugging. */
-void streamLogListpackContent(unsigned char *lp) {
+/* Prepare a listpack element for spAppend()/spNew(). Returns its size. */
+static size_t streamValFromListpack(spVal *v, unsigned char *p) {
+    unsigned int slen;
+    long long lval;
+    unsigned char *s = lpGetValue(p, &slen, &lval);
+    return s ? spValFromString(v, s, slen) : spValFromInt(v, lval);
+}
+
+/* Make sure 'vals' holds at least 'n' values, starting from a buffer of
+ * '*cap' values on the stack ('static_vals'). */
+static spVal *streamValsReserve(spVal *vals, spVal *static_vals, size_t *cap, uint64_t n) {
+    if (n <= *cap) return vals;
+    if (vals == static_vals) {
+        vals = zmalloc(sizeof(spVal) * n);
+    } else {
+        vals = zrealloc(vals, sizeof(spVal) * n);
+    }
+    *cap = n;
+    return vals;
+}
+
+/* Convert a stream node listpack from an older RDB file into a spack node.
+ * The listpack must have passed streamValidateListpackIntegrity() in deep
+ * mode. Deleted entries are kept. Returns NULL if the entries do not start
+ * at the master ID or are not in ID order, which spack requires (and every
+ * listpack Redis wrote satisfies). */
+unsigned char *streamNodeFromListpack(unsigned char *lp, streamID *master_id) {
+    spVal static_vals[STREAM_APPEND_STATIC_VALS], *vals = static_vals;
+    size_t vals_cap = STREAM_APPEND_STATIC_VALS;
+    unsigned char *sp = NULL;
+
     unsigned char *p = lpFirst(lp);
-    while(p) {
-        unsigned char buf[LP_INTBUF_SIZE];
-        int64_t v;
-        unsigned char *ele = lpGet(p,&v,buf);
-        serverLog(LL_WARNING,"- [%d] '%.*s'", (int)v, (int)v, ele);
-        p = lpNext(lp,p);
+    int64_t live = lpGetInteger(p);
+    p = lpNext(lp, p);
+    int64_t deleted = lpGetInteger(p);
+    p = lpNext(lp, p);
+    int64_t master_fields = lpGetInteger(p);
+    if (live < 0 || deleted < 0 || master_fields < 0 ||
+        (uint64_t)live + (uint64_t)deleted > UINT32_MAX) goto err;
+    uint64_t entries = live + deleted;
+    p = lpNext(lp, p);
+    vals = streamValsReserve(vals, static_vals, &vals_cap, master_fields);
+    for (int64_t j = 0; j < master_fields; j++) {
+        streamValFromListpack(&vals[j], p);
+        p = lpNext(lp, p);
+    }
+    sp = spNew(master_fields, vals, lpBytes(lp) + entries * 4, entries ? entries : 1);
+    p = lpNext(lp, p); /* Skip the master entry terminator. */
+
+    streamID prev = {0, 0};
+    uint64_t ndeleted = 0;
+    for (uint64_t e = 0; e < entries; e++) {
+        int64_t flags = lpGetInteger(p);
+        p = lpNext(lp, p);
+        streamID id = *master_id;
+        id.ms += lpGetInteger(p);
+        p = lpNext(lp, p);
+        id.seq += lpGetInteger(p);
+        p = lpNext(lp, p);
+        if (streamCompareID(&id, e ? &prev : master_id) != (e ? 1 : 0)) goto err;
+        prev = id;
+
+        int same = (flags & STREAM_ITEM_FLAG_SAMEFIELDS) != 0;
+        int64_t numfields = master_fields;
+        if (!same) {
+            numfields = lpGetInteger(p);
+            p = lpNext(lp, p);
+            if (numfields < 0) goto err;
+        }
+        uint64_t nvals = same ? (uint64_t)numfields : (uint64_t)numfields * 2;
+        vals = streamValsReserve(vals, static_vals, &vals_cap, nvals);
+        size_t reclen = same ? 0 : spVarSize(numfields);
+        for (uint64_t j = 0; j < nvals; j++) {
+            reclen += streamValFromListpack(&vals[j], p);
+            p = lpNext(lp, p);
+        }
+        p = lpNext(lp, p); /* Skip the lp-count field. */
+        sp = spAppend(sp, master_id->ms, master_id->seq, id.ms, id.seq,
+                      same, numfields, vals, reclen);
+        if (flags & STREAM_ITEM_FLAG_DELETED) {
+            spackCols c;
+            spColsGet(sp, &c);
+            c.flags[c.n - 1] |= STREAM_ITEM_FLAG_DELETED;
+            ndeleted++;
+        }
+    }
+    if (ndeleted != (uint64_t)deleted) goto err;
+    spSetCounts(sp, live, deleted);
+    if (vals != static_vals) zfree(vals);
+    return spCompact(sp);
+
+err:
+    if (vals != static_vals) zfree(vals);
+    zfree(sp);
+    return NULL;
+}
+
+/* Debugging function to log the full content of a node. Useful for
+ * development and debugging. */
+void streamLogNodeContent(unsigned char *sp, streamID *master_id) {
+    spackCols c;
+    spColsGet(sp, &c);
+    uint64_t mfields;
+    unsigned char *mf = spMasterFields(&c, &mfields);
+    serverLog(LL_WARNING, "- node %llu-%llu: %u live, %u deleted, %llu master fields",
+              (unsigned long long)master_id->ms, (unsigned long long)master_id->seq,
+              spLive(sp), spDeleted(sp), (unsigned long long)mfields);
+    for (uint32_t i = 0; i < c.n; i++) {
+        uint64_t ms, seq, nf = mfields;
+        spEntryID(&c, master_id->ms, master_id->seq, i, &ms, &seq);
+        unsigned char *r = spRecord(&c, i), *f = mf, *s, buf[SPACK_INTBUF_SIZE];
+        int64_t len;
+        if (!(c.flags[i] & STREAM_ITEM_FLAG_SAMEFIELDS)) r = spReadVar(r, &nf);
+        serverLog(LL_WARNING, "  %llu-%llu flags %d", (unsigned long long)ms,
+                  (unsigned long long)seq, c.flags[i]);
+        for (uint64_t j = 0; j < nf; j++) {
+            if (c.flags[i] & STREAM_ITEM_FLAG_SAMEFIELDS) f = spGetValue(f, &s, &len, buf);
+            else r = spGetValue(r, &s, &len, buf);
+            serverLog(LL_WARNING, "    '%.*s'", (int)len, s);
+            r = spGetValue(r, &s, &len, buf);
+            serverLog(LL_WARNING, "    = '%.*s'", (int)len, s);
+        }
     }
 }
 
@@ -662,6 +731,30 @@ void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_i
         *edge_id = first ? max_id : min_id;
     }
     streamIteratorStop(&si);
+}
+
+/* Slots reserved in a new tail node. */
+static uint32_t streamNodeInitialCap(void) {
+    long long max = server.stream_node_max_entries;
+    if (max > 0 && max <= 128) return max;
+    return 128;
+}
+
+/* Return 1 if the fields in 'argv' are the master fields of node 'sp'. */
+static int streamNodeHasSameFields(unsigned char *sp, robj **argv, int64_t numfields) {
+    spackCols c;
+    spColsGet(sp, &c);
+    uint64_t master_fields;
+    unsigned char *f = spMasterFields(&c, &master_fields);
+    if (master_fields != (uint64_t)numfields) return 0;
+    for (int64_t i = 0; i < numfields; i++) {
+        unsigned char buf[SPACK_INTBUF_SIZE], *e;
+        int64_t e_len;
+        sds field = argv[i*2]->ptr;
+        f = spGetValue(f, &e, &e_len, buf);
+        if (sdslen(field) != (size_t)e_len || memcmp(e, field, e_len) != 0) return 0;
+    }
+    return 1;
 }
 
 /* Adds a new item into the stream 's' having the specified number of
@@ -737,198 +830,103 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
     raxStart(&ri,s->rax);
     raxSeek(&ri,"$",NULL,0);
 
-    size_t lp_bytes = 0;        /* Total bytes in the tail listpack. */
-    unsigned char *lp = NULL;   /* Tail listpack pointer. */
-
-    if (!raxEOF(&ri)) {
-        /* Get a reference to the tail node listpack. */
-        lp = ri.data;
-        lp_bytes = lpBytes(lp);
-    }
+    unsigned char *sp = NULL;   /* Tail node pointer. */
+    if (!raxEOF(&ri)) sp = ri.data;
     raxStop(&ri);
 
     /* We have to add the key into the radix tree in lexicographic order,
      * to do so we consider the ID as a single 128 bit number written in
      * big endian, so that the most significant bytes are the first ones. */
-    uint64_t rax_key[2];    /* Key in the radix tree containing the listpack.*/
-    streamID master_id;     /* ID of the master entry in the listpack. */
+    uint64_t rax_key[2];    /* Key in the radix tree containing the node. */
+    streamID master_id;     /* ID of the master entry of the node. */
 
-    /* Create a new listpack and radix tree node if needed. Note that when
-     * a new listpack is created, we populate it with a "master entry". This
-     * is just a set of fields that is taken as references in order to compress
-     * the stream entries that we'll add inside the listpack.
+    /* Create a new node if needed. A node starts with a "master entry": the
+     * field names of its first entry, kept as a reference so that entries
+     * with the same fields store only their values. The master ID is the ID
+     * of the first entry, and is the key of the node in the radix tree.
+     * Every entry stores its ID as the difference from the master ID, see
+     * spack.h for the layout.
      *
-     * Note that while we use the first added entry fields to create
-     * the master entry, the first added entry is NOT represented in the master
-     * entry, which is a stand alone object. But of course, the first entry
-     * will compress well because it's used as reference.
-     *
-     * The master entry is composed like in the following example:
-     *
-     * +-------+---------+------------+---------+--/--+---------+---------+-+
-     * | count | deleted | num-fields | field_1 | field_2 | ... | field_N |0|
-     * +-------+---------+------------+---------+--/--+---------+---------+-+
-     *
-     * count and deleted just represent respectively the total number of
-     * entries inside the listpack that are valid, and marked as deleted
-     * (deleted flag in the entry flags set). So the total number of items
-     * actually inside the listpack (both deleted and not) is count+deleted.
-     *
-     * The real entries will be encoded with an ID that is just the
-     * millisecond and sequence difference compared to the key stored at
-     * the radix tree node containing the listpack (delta encoding), and
-     * if the fields of the entry are the same as the master entry fields, the
-     * entry flags will specify this fact and the entry fields and number
-     * of fields will be omitted (see later in the code of this function).
-     *
-     * The "0" entry at the end is the same as the 'lp-count' entry in the
-     * regular stream entries (see below), and marks the fact that there are
-     * no more entries, when we scan the stream from right to left. */
-
-    /* First of all, check if we can append to the current macro node or
-     * if we need to switch to the next one. 'lp' will be set to NULL if
-     * the current node is full. */
-    if (lp != NULL) {
+     * First of all, check if we can append to the current node or if we
+     * need to switch to the next one. 'sp' will be set to NULL if the
+     * current node is full. */
+    if (sp != NULL) {
         int new_node = 0;
         size_t node_max_bytes = server.stream_node_max_bytes;
         if (node_max_bytes == 0 || node_max_bytes > STREAM_LISTPACK_MAX_SIZE)
             node_max_bytes = STREAM_LISTPACK_MAX_SIZE;
-        if (lp_bytes + totelelen >= node_max_bytes) {
+        if (spContentBytes(sp) + totelelen >= node_max_bytes) {
             new_node = 1;
-        } else if (server.stream_node_max_entries) {
-            unsigned char *lp_ele = lpFirst(lp);
-            /* Count both live entries and deleted ones. */
-            int64_t count = lpGetInteger(lp_ele) + lpGetInteger(lpNext(lp,lp_ele));
-            if (count >= server.stream_node_max_entries) new_node = 1;
+        } else if (server.stream_node_max_entries &&
+                   (long long)spEntries(sp) >= server.stream_node_max_entries)
+        {
+            new_node = 1;
         }
 
         if (new_node) {
-            /* Shrink extra pre-allocated memory */
-            lp = lpShrinkToFit(lp);
-            s->alloc_size -= lp_bytes;
-            s->alloc_size += lpBytes(lp);
-            if (ri.data != lp)
-                raxIteratorSetData(&ri, lp);
-            lp = NULL;
+            /* Seal the node: drop the reserved slots and the slack. */
+            size_t oldsize = spContentBytes(sp);
+            unsigned char *sealed = spCompact(sp);
+            s->alloc_size -= oldsize;
+            s->alloc_size += spContentBytes(sealed);
+            if (ri.data != sealed)
+                raxIteratorSetData(&ri, sealed);
+            sp = NULL;
         }
     }
 
-    int flags = STREAM_ITEM_FLAG_NONE;
-    if (lp == NULL) {
+    spVal static_vals[STREAM_APPEND_STATIC_VALS], *vals = static_vals;
+    size_t vals_cap = STREAM_APPEND_STATIC_VALS;
+    vals = streamValsReserve(vals, static_vals, &vals_cap, (uint64_t)numfields * 2);
+    int samefields;
+    if (sp == NULL) {
         master_id = id;
         streamEncodeID(rax_key,&id);
-        /* Create the listpack having the master entry ID and fields.
-         * Pre-allocate some bytes when creating listpack to avoid realloc on
-         * every XADD. Since listpack.c uses malloc_size, it'll grow in steps,
-         * and won't realloc on every XADD.
-         * When listpack reaches max number of entries, we'll shrink the
-         * allocation to fit the data. */
+        /* Pre-allocate some bytes when creating the node to avoid a realloc
+         * on every XADD, and reserve the slots of the expected entries so
+         * that appends do not move the data. The node is compacted when
+         * it is sealed. */
         size_t prealloc = STREAM_LISTPACK_MAX_PRE_ALLOCATE;
-        if (server.stream_node_max_bytes > 0 && server.stream_node_max_bytes < prealloc) {
+        if (server.stream_node_max_bytes > 0 && server.stream_node_max_bytes < prealloc)
             prealloc = server.stream_node_max_bytes;
-        }
-        lp = lpNew(prealloc);
-        lp = lpAppendInteger(lp,1); /* One item, the one we are adding. */
-        lp = lpAppendInteger(lp,0); /* Zero deleted so far. */
-        lp = lpAppendInteger(lp,numfields);
         for (int64_t i = 0; i < numfields; i++) {
             sds field = argv[i*2]->ptr;
-            lp = lpAppend(lp,(unsigned char*)field,sdslen(field));
+            spValFromString(&vals[i],(unsigned char*)field,sdslen(field));
         }
-        lp = lpAppendInteger(lp,0); /* Master entry zero terminator. */
-        s->alloc_size += lpBytes(lp);
-        raxInsert(s->rax,(unsigned char*)&rax_key,sizeof(rax_key),lp,NULL);
-        /* The first entry we insert, has obviously the same fields of the
-         * master entry. */
-        flags |= STREAM_ITEM_FLAG_SAMEFIELDS;
+        sp = spNew(numfields,vals,prealloc,streamNodeInitialCap());
+        s->alloc_size += spContentBytes(sp);
+        /* The first entry has obviously the same fields of the master. */
+        samefields = 1;
     } else {
         serverAssert(ri.key_len == sizeof(rax_key));
         memcpy(rax_key,ri.key,sizeof(rax_key));
-
         /* Read the master ID from the radix tree key. */
         streamDecodeID(rax_key,&master_id);
-        unsigned char *lp_ele = lpFirst(lp);
-
-        /* Update count and skip the deleted fields. */
-        int64_t count = lpGetInteger(lp_ele);
-        size_t oldsize = lpBytes(lp);
-        lp = lpReplaceInteger(lp,&lp_ele,count+1);
-        s->alloc_size -= oldsize;
-        s->alloc_size += lpBytes(lp);
-        lp_ele = lpNext(lp,lp_ele); /* seek deleted. */
-        lp_ele = lpNext(lp,lp_ele); /* seek master entry num fields. */
-
-        /* Check if the entry we are adding, have the same fields
-         * as the master entry. */
-        int64_t master_fields_count = lpGetInteger(lp_ele);
-        lp_ele = lpNext(lp,lp_ele);
-        if (numfields == master_fields_count) {
-            int64_t i;
-            for (i = 0; i < master_fields_count; i++) {
-                sds field = argv[i*2]->ptr;
-                int64_t e_len;
-                unsigned char buf[LP_INTBUF_SIZE];
-                unsigned char *e = lpGet(lp_ele,&e_len,buf);
-                /* Stop if there is a mismatch. */
-                if (sdslen(field) != (size_t)e_len ||
-                    memcmp(e,field,e_len) != 0) break;
-                lp_ele = lpNext(lp,lp_ele);
-            }
-            /* All fields are the same! We can compress the field names
-             * setting a single bit in the flags. */
-            if (i == master_fields_count) flags |= STREAM_ITEM_FLAG_SAMEFIELDS;
-        }
+        samefields = streamNodeHasSameFields(sp,argv,numfields);
     }
 
-    /* Populate the listpack with the new entry. We use the following
-     * encoding:
-     *
-     * +-----+--------+----------+-------+-------+-/-+-------+-------+--------+
-     * |flags|entry-id|num-fields|field-1|value-1|...|field-N|value-N|lp-count|
-     * +-----+--------+----------+-------+-------+-/-+-------+-------+--------+
-     *
-     * However if the SAMEFIELD flag is set, we have just to populate
-     * the entry with the values, so it becomes:
-     *
-     * +-----+--------+-------+-/-+-------+--------+
-     * |flags|entry-id|value-1|...|value-N|lp-count|
-     * +-----+--------+-------+-/-+-------+--------+
-     *
-     * The entry-id field is actually two separated fields: the ms
-     * and seq difference compared to the master entry.
-     *
-     * The lp-count field is a number that states the number of listpack pieces
-     * that compose the entry, so that it's possible to travel the entry
-     * in reverse order: we can just start from the end of the listpack, read
-     * the entry, and jump back N times to seek the "flags" field to read
-     * the stream full entry. */
-    size_t oldsize = lpBytes(lp);
-    lp = lpAppendInteger(lp,flags);
-    lp = lpAppendInteger(lp,id.ms - master_id.ms);
-    lp = lpAppendInteger(lp,id.seq - master_id.seq);
-    if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS))
-        lp = lpAppendInteger(lp,numfields);
+    /* Append the entry: only its values when it has the master fields,
+     * otherwise the fields and the values. */
+    size_t reclen = samefields ? 0 : spVarSize(numfields);
     for (int64_t i = 0; i < numfields; i++) {
         sds field = argv[i*2]->ptr, value = argv[i*2+1]->ptr;
-        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS))
-            lp = lpAppend(lp,(unsigned char*)field,sdslen(field));
-        lp = lpAppend(lp,(unsigned char*)value,sdslen(value));
+        if (samefields) {
+            reclen += spValFromString(&vals[i],(unsigned char*)value,sdslen(value));
+        } else {
+            reclen += spValFromString(&vals[i*2],(unsigned char*)field,sdslen(field));
+            reclen += spValFromString(&vals[i*2+1],(unsigned char*)value,sdslen(value));
+        }
     }
-    /* Compute and store the lp-count field. */
-    int64_t lp_count = numfields;
-    lp_count += 3; /* Add the 3 fixed fields flags + ms-diff + seq-diff. */
-    if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
-        /* If the item is not compressed, it also has the fields other than
-         * the values, and an additional num-fields field. */
-        lp_count += numfields+1;
-    }
-    lp = lpAppendInteger(lp,lp_count);
+    size_t oldsize = spContentBytes(sp);
+    unsigned char *newsp = spAppend(sp,master_id.ms,master_id.seq,id.ms,id.seq,
+                                    samefields,numfields,vals,reclen);
     s->alloc_size -= oldsize;
-    s->alloc_size += lpBytes(lp);
+    s->alloc_size += spContentBytes(newsp);
+    if (vals != static_vals) zfree(vals);
 
-    /* Insert back into the tree in order to update the listpack pointer. */
-    if (ri.data != lp)
-        raxInsert(s->rax,(unsigned char*)&rax_key,sizeof(rax_key),lp,NULL);
+    /* Insert the new node, or update the pointer of the tail node. */
+    if (ri.data != newsp || ri.data == NULL)
+        raxInsert(s->rax,(unsigned char*)&rax_key,sizeof(rax_key),newsp,NULL);
     s->length++;
     if (s->entries_added < (uint64_t)LLONG_MAX)
         s->entries_added++;
@@ -1057,8 +1055,8 @@ int64_t streamTrim(redisDb *db, stream *s, streamAddTrimArgs *args, streamID *ma
         if (trim_strategy == TRIM_STRATEGY_MAXLEN && s->length <= maxlen)
             break;
 
-        unsigned char *lp = ri.data, *p = lpFirst(lp);
-        int64_t entries = lpGetInteger(p);
+        unsigned char *sp = ri.data;
+        int64_t entries = spLive(sp);
 
         /* Check if we exceeded the amount of work we could do */
         if (limit && (deleted + entries) > limit)
@@ -1075,7 +1073,7 @@ int64_t streamTrim(redisDb *db, stream *s, streamAddTrimArgs *args, streamID *ma
             node_eligible_for_remove = s->length - entries >= maxlen;
         } else {
             /* Read last ID. */
-            lpGetEdgeStreamID(lp, 0, &master_id, &last_id);
+            streamGetNodeEdgeID(sp, 0, &master_id, &last_id);
 
             /* We can remove the entire node id its last ID < 'id' */
             node_eligible_for_remove = streamCompareID(&last_id, id) < 0;
@@ -1090,11 +1088,11 @@ int64_t streamTrim(redisDb *db, stream *s, streamAddTrimArgs *args, streamID *ma
         if (remove_node) {
             if (max_deleted_id) {
                 if (trim_strategy == TRIM_STRATEGY_MAXLEN)
-                    lpGetEdgeStreamID(lp, 0, &master_id, &last_id);
+                    streamGetNodeEdgeID(sp, 0, &master_id, &last_id);
                 *max_deleted_id = last_id;
             }
-            s->alloc_size -= lpBytes(lp);
-            lpFree(lp);
+            s->alloc_size -= spContentBytes(sp);
+            zfree(sp);
             raxRemove(s->rax,ri.key,ri.key_len,NULL);
             raxSeek(&ri,">=",ri.key,ri.key_len);
             s->length -= entries;
@@ -1109,119 +1107,68 @@ int64_t streamTrim(redisDb *db, stream *s, streamAddTrimArgs *args, streamID *ma
          * entries within this node. */
         if (approx && delete_strategy == DELETE_STRATEGY_KEEPREF) break;
 
-        /* Now we have to trim entries from within 'lp' */
-        size_t oldsize = lpBytes(lp);
-        int64_t deleted_from_lp = 0;
-
-        p = lpNext(lp, p); /* Skip deleted field. */
-        p = lpNext(lp, p); /* Skip num-of-fields in the master entry. */
-
-        /* Skip all the master fields. */
-        int64_t master_fields_count = lpGetInteger(p);
-        p = lpNext(lp,p); /* Skip the first field. */
-        for (int64_t j = 0; j < master_fields_count; j++)
-            p = lpNext(lp,p); /* Skip all master fields. */
-        p = lpNext(lp,p); /* Skip the zero master entry terminator. */
-
-        /* 'p' is now pointing to the first entry inside the listpack.
-         * We have to run entry after entry, marking entries as deleted
-         * if they are already not deleted. */
+        /* Now we have to trim entries from within the node, flagging them
+         * as deleted in place. */
+        spackCols c;
+        spColsGet(sp, &c);
+        int64_t deleted_from_node = 0;
         int stop = 0;
-        while (p) {
-            /* We keep a copy of p (which point to flags part) in order to
-             * update it after (and if) we actually remove the entry */
-            unsigned char *pcopy = p;
-
-            int64_t flags = lpGetInteger(p);
-            p = lpNext(lp, p); /* Skip flags. */
-            int64_t to_skip;
-
-            int64_t ms_delta = lpGetInteger(p);
-            p = lpNext(lp, p); /* Skip ID ms delta */
-            int64_t seq_delta = lpGetInteger(p);
-            p = lpNext(lp, p); /* Skip ID seq delta */
-
-            streamID currid = {0};
-            currid.ms = master_id.ms + ms_delta;
-            currid.seq = master_id.seq + seq_delta;
-
+        for (uint32_t i = 0; i < c.n; i++) {
+            int flags = c.flags[i];
+            streamID currid;
             if (trim_strategy == TRIM_STRATEGY_MAXLEN) {
                 stop = s->length <= maxlen;
+                if (stop) break;
+                /* Entries already deleted don't count: skip them without
+                 * decoding their ID. */
+                if (flags & STREAM_ITEM_FLAG_DELETED) continue;
+                spEntryID(&c, master_id.ms, master_id.seq, i, &currid.ms, &currid.seq);
             } else {
+                spEntryID(&c, master_id.ms, master_id.seq, i, &currid.ms, &currid.seq);
                 /* Following IDs will definitely be greater because the rax
                  * tree is sorted, no point of continuing. */
                 stop = streamCompareID(&currid, id) >= 0;
+                if (stop) break;
+                if (flags & STREAM_ITEM_FLAG_DELETED) continue;
             }
-            if (stop)
-                break;
-
-            if (flags & STREAM_ITEM_FLAG_SAMEFIELDS) {
-                to_skip = master_fields_count;
-            } else {
-                to_skip = lpGetInteger(p); /* Get num-fields. */
-                p = lpNext(lp,p); /* Skip num-fields. */
-                to_skip *= 2; /* Fields and values. */
-            }
-
-            while(to_skip--) p = lpNext(lp,p); /* Skip the whole entry. */
-            p = lpNext(lp,p); /* Skip the final lp-count field. */
 
             /* Mark the entry as deleted if allowed. */
-            if (!(flags & STREAM_ITEM_FLAG_DELETED)) {
-                int can_delete = 1;
-                if (delete_strategy == DELETE_STRATEGY_ACKED) {
-                    /* Only delete entry that has been acknowledged by all consumer groups. */
-                    can_delete = (streamEntryIsReferenced(s, &currid) == 0);
-                } else if (delete_strategy == DELETE_STRATEGY_DELREF) {
-                    /* Remove all consumer group references for this entry */
-                    streamCleanupEntryCGroupRefs(db, s, &currid);
-                }
+            int can_delete = 1;
+            if (delete_strategy == DELETE_STRATEGY_ACKED) {
+                /* Only delete entry that has been acknowledged by all consumer groups. */
+                can_delete = (streamEntryIsReferenced(s, &currid) == 0);
+            } else if (delete_strategy == DELETE_STRATEGY_DELREF) {
+                /* Remove all consumer group references for this entry */
+                streamCleanupEntryCGroupRefs(db, s, &currid);
+            }
 
-                if (can_delete) {
-                    /* lpReplaceInteger() may re-encode the flags element with
-                     * a different size and realloc the listpack, so we save
-                     * the distance of 'p' from the element following the flags
-                     * and restore it after the replacement. */
-                    intptr_t delta = p ? (p - lpNext(lp, pcopy)) : 0; /* p may be NULL if this was the last entry */
-                    flags |= STREAM_ITEM_FLAG_DELETED;
-                    lp = lpReplaceInteger(lp, &pcopy, flags);
-                    if (max_deleted_id) *max_deleted_id = currid;
-                    deleted_from_lp++;
-                    s->length--;
-                    if (p) p = lpNext(lp, pcopy) + delta;
-                }
+            if (can_delete) {
+                c.flags[i] = flags | STREAM_ITEM_FLAG_DELETED;
+                if (max_deleted_id) *max_deleted_id = currid;
+                deleted_from_node++;
+                s->length--;
             }
         }
-        deleted += deleted_from_lp;
+        deleted += deleted_from_node;
         /* Drop the node if no live entries remain (RDB rejects live == 0). */
-        if (deleted_from_lp == entries) {
-            s->alloc_size -= oldsize;
-            lpFree(lp);
+        if (deleted_from_node == entries) {
+            s->alloc_size -= spContentBytes(sp);
+            zfree(sp);
             raxRemove(s->rax,ri.key,ri.key_len,NULL);
             raxSeek(&ri,">=",ri.key,ri.key_len);
             continue; /* Node gone; keep scanning later nodes. */
         }
 
         /* Now we update the entries/deleted counters. */
-        p = lpFirst(lp);
-        lp = lpReplaceInteger(lp,&p,entries-deleted_from_lp);
-        p = lpNext(lp,p); /* Skip deleted field. */
-        int64_t marked_deleted = lpGetInteger(p);
-        lp = lpReplaceInteger(lp,&p,marked_deleted+deleted_from_lp);
-        p = lpNext(lp,p); /* Skip num-of-fields in the master entry. */
-        s->alloc_size -= oldsize;
-        s->alloc_size += lpBytes(lp);
+        int64_t marked_deleted = spDeleted(sp) + deleted_from_node;
+        entries -= deleted_from_node;
+        spSetCounts(sp, entries, marked_deleted);
 
         /* Here we should perform garbage collection in case at this point
-         * there are too many entries deleted inside the listpack. */
-        entries -= deleted_from_lp;
-        marked_deleted += deleted_from_lp;
+         * there are too many entries deleted inside the node. */
         if (entries + marked_deleted > 10 && marked_deleted > entries/2) {
             /* TODO: perform a garbage collection. */
         }
-
-        /* Update the node with the new pointer. */
-        raxIteratorSetData(&ri,lp);
 
         /* If we didn't reach the trim limit within this node (it was eligible for removal,
          * or some entries were skipped because they are still referenced), continue to the
@@ -1583,161 +1530,70 @@ void streamIteratorStart(streamIterator *si, stream *s, streamID *start, streamI
         }
     }
     si->stream = s;
-    si->lp = NULL;     /* There is no current listpack right now. */
-    si->lp_last_ele = NULL;
-    si->lp_ele = NULL; /* Current listpack cursor. */
-    si->rev = rev;     /* Direction, if non-zero reversed, from end to start. */
+    si->sp = NULL;      /* There is no current node right now. */
+    si->rev = rev;      /* Direction, if non-zero reversed, from end to start. */
     si->skip_tombstones = 1;    /* By default tombstones aren't emitted. */
 }
 
 /* Return 1 and store the current item ID at 'id' if there are still
  * elements within the iteration range, otherwise return 0 in order to
- * signal the iteration terminated. */
+ * signal the iteration terminated. Unlike with a listpack, the fields of the
+ * previous entry don't need to be consumed first. */
 int streamIteratorGetID(streamIterator *si, streamID *id, int64_t *numfields) {
     while(1) { /* Will stop when element > stop_key or end of radix tree. */
-        /* Record the previous lp_ele position to detect data corruption
-         * that might cause the iterator to move backwards unexpectedly. */
-        if (si->lp_ele && si->lp_last_ele)
-            serverAssert(si->rev ? si->lp_ele < si->lp_last_ele : si->lp_ele > si->lp_last_ele);
-        si->lp_last_ele = si->lp_ele;
-
-        /* If the current listpack is set to NULL, this is the start of the
-         * iteration or the previous listpack was completely iterated.
-         * Go to the next node. */
-        if (si->lp == NULL || si->lp_ele == NULL) {
+        /* If there is no current node, this is the start of the iteration
+         * or the previous node was completely iterated. Go to the next node,
+         * and binary search the first entry within the range. */
+        if (si->sp == NULL) {
             if (!si->rev && !raxNext(&si->ri)) return 0;
             else if (si->rev && !raxPrev(&si->ri)) return 0;
             serverAssert(si->ri.key_len == sizeof(streamID));
-            /* Get the master ID. */
             streamDecodeID(si->ri.key,&si->master_id);
-            /* Get the master fields count. */
-            si->lp = si->ri.data;
-            si->lp_ele = lpFirst(si->lp);           /* Seek items count */
-            si->lp_ele = lpNext(si->lp,si->lp_ele); /* Seek deleted count. */
-            si->lp_ele = lpNext(si->lp,si->lp_ele); /* Seek num fields. */
-            si->master_fields_count = lpGetInteger(si->lp_ele);
-            si->lp_ele = lpNext(si->lp,si->lp_ele); /* Seek first field. */
-            si->master_fields_start = si->lp_ele;
-            /* We are now pointing to the first field of the master entry.
-             * We need to seek either the first or the last entry depending
-             * on the direction of the iteration. */
+            si->sp = si->ri.data;
+            spColsGet(si->sp,&si->cols);
+            si->master_fields_start = spMasterFields(&si->cols,&si->master_fields_count);
             if (!si->rev) {
-                /* If we are iterating in normal order, skip the master fields
-                 * to seek the first actual entry. */
-                for (uint64_t i = 0; i < si->master_fields_count; i++)
-                    si->lp_ele = lpNext(si->lp,si->lp_ele);
+                si->next = spSeekGE(&si->cols,si->master_id.ms,si->master_id.seq,
+                                    si->start_ms,si->start_seq);
             } else {
-                /* If we are iterating in reverse direction, just seek the
-                 * last part of the last entry in the listpack (that is, the
-                 * fields count). */
-                si->lp_ele = lpLast(si->lp);
+                si->next = spSeekLE(&si->cols,si->master_id.ms,si->master_id.seq,
+                                    si->end_ms,si->end_seq);
             }
-        } else if (si->rev) {
-            /* If we are iterating in the reverse order, and this is not
-             * the first entry emitted for this listpack, then we already
-             * emitted the current entry, and have to go back to the previous
-             * one. */
-            int64_t lp_count = lpGetInteger(si->lp_ele);
-            while(lp_count--) si->lp_ele = lpPrev(si->lp,si->lp_ele);
-            /* Seek lp-count of prev entry. */
-            si->lp_ele = lpPrev(si->lp,si->lp_ele);
         }
 
-        /* For every radix tree node, iterate the corresponding listpack,
-         * returning elements when they are within range. */
-        while(1) {
+        /* Emit the next entry of the node that is not a skipped tombstone,
+         * unless it is past the end of the range. */
+        while (si->next >= 0 && si->next < (long)si->cols.n) {
+            long i = si->rev ? si->next-- : si->next++;
+            int flags = si->cols.flags[i];
+            if (si->skip_tombstones && (flags & STREAM_ITEM_FLAG_DELETED)) continue;
+            spEntryID(&si->cols,si->master_id.ms,si->master_id.seq,i,&id->ms,&id->seq);
             if (!si->rev) {
-                /* If we are going forward, skip the previous entry
-                 * lp-count field (or in case of the master entry, the zero
-                 * term field) */
-                si->lp_ele = lpNext(si->lp,si->lp_ele);
-                if (si->lp_ele == NULL) break;
+                if (id->ms > si->end_ms ||
+                    (id->ms == si->end_ms && id->seq > si->end_seq))
+                    return 0; /* We are already out of range. */
             } else {
-                /* If we are going backward, read the number of elements this
-                 * entry is composed of, and jump backward N times to seek
-                 * its start. */
-                int64_t lp_count = lpGetInteger(si->lp_ele);
-                if (lp_count == 0) { /* We reached the master entry. */
-                    si->lp = NULL;
-                    si->lp_ele = NULL;
-                    break;
-                }
-                while(lp_count--) si->lp_ele = lpPrev(si->lp,si->lp_ele);
+                if (id->ms < si->start_ms ||
+                    (id->ms == si->start_ms && id->seq < si->start_seq))
+                    return 0; /* We are already out of range. */
             }
-
-            /* Get the flags entry. */
-            si->lp_flags = si->lp_ele;
-            int64_t flags = lpGetInteger(si->lp_ele);
-            si->lp_ele = lpNext(si->lp,si->lp_ele); /* Seek ID. */
-
-            /* Get the ID: it is encoded as difference between the master
-             * ID and this entry ID. */
-            *id = si->master_id;
-            id->ms += lpGetInteger(si->lp_ele);
-            si->lp_ele = lpNext(si->lp,si->lp_ele);
-            id->seq += lpGetInteger(si->lp_ele);
-            si->lp_ele = lpNext(si->lp,si->lp_ele);
-
-            /* The number of entries is here or not depending on the
-             * flags. */
+            si->cur = i;
+            si->entry_flags = flags;
+            si->rec = spRecord(&si->cols,i);
             if (flags & STREAM_ITEM_FLAG_SAMEFIELDS) {
                 *numfields = si->master_fields_count;
+                si->master_fields_ptr = si->master_fields_start;
             } else {
-                *numfields = lpGetInteger(si->lp_ele);
-                si->lp_ele = lpNext(si->lp,si->lp_ele);
+                uint64_t nf;
+                si->rec = spReadVar(si->rec,&nf);
+                *numfields = nf;
             }
             serverAssert(*numfields>=0);
-
-            /* If current >= start, and the entry is not marked as
-             * deleted or tombstones are included, emit it. */
-            if (!si->rev) {
-                if ((id->ms > si->start_ms ||
-                    (id->ms == si->start_ms && id->seq >= si->start_seq)) &&
-                    (!si->skip_tombstones || !(flags & STREAM_ITEM_FLAG_DELETED)))
-                {
-                    if (id->ms > si->end_ms ||
-                        (id->ms == si->end_ms && id->seq > si->end_seq))
-                        return 0; /* We are already out of range. */
-                    si->entry_flags = flags;
-                    if (flags & STREAM_ITEM_FLAG_SAMEFIELDS)
-                        si->master_fields_ptr = si->master_fields_start;
-                    return 1; /* Valid item returned. */
-                }
-            } else {
-                if ((id->ms < si->end_ms ||
-                    (id->ms == si->end_ms && id->seq <= si->end_seq)) &&
-                    (!si->skip_tombstones || !(flags & STREAM_ITEM_FLAG_DELETED)))
-                {
-                    if (id->ms < si->start_ms ||
-                        (id->ms == si->start_ms && id->seq < si->start_seq))
-                        return 0; /* We are already out of range. */
-                    si->entry_flags = flags;
-                    if (flags & STREAM_ITEM_FLAG_SAMEFIELDS)
-                        si->master_fields_ptr = si->master_fields_start;
-                    return 1; /* Valid item returned. */
-                }
-            }
-
-            /* If we do not emit, we have to discard if we are going
-             * forward, or seek the previous entry if we are going
-             * backward. */
-            if (!si->rev) {
-                int64_t to_discard = (flags & STREAM_ITEM_FLAG_SAMEFIELDS) ?
-                                      *numfields : *numfields*2;
-                for (int64_t i = 0; i < to_discard; i++)
-                    si->lp_ele = lpNext(si->lp,si->lp_ele);
-            } else {
-                int64_t prev_times = 4; /* flag + id ms + id seq + one more to
-                                           go back to the previous entry "count"
-                                           field. */
-                /* If the entry was not flagged SAMEFIELD we also read the
-                 * number of fields, so go back one more. */
-                if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) prev_times++;
-                while(prev_times--) si->lp_ele = lpPrev(si->lp,si->lp_ele);
-            }
+            return 1; /* Valid item returned. */
         }
 
-        /* End of listpack reached. Try the next/prev radix tree node. */
+        /* End of node reached. Try the next/prev radix tree node. */
+        si->sp = NULL;
     }
 }
 
@@ -1749,14 +1605,11 @@ int streamIteratorGetID(streamIterator *si, streamID *id, int64_t *numfields) {
  * no one touches the stream meanwhile. */
 void streamIteratorGetField(streamIterator *si, unsigned char **fieldptr, unsigned char **valueptr, int64_t *fieldlen, int64_t *valuelen) {
     if (si->entry_flags & STREAM_ITEM_FLAG_SAMEFIELDS) {
-        *fieldptr = lpGet(si->master_fields_ptr,fieldlen,si->field_buf);
-        si->master_fields_ptr = lpNext(si->lp,si->master_fields_ptr);
+        si->master_fields_ptr = spGetValue(si->master_fields_ptr,fieldptr,fieldlen,si->field_buf);
     } else {
-        *fieldptr = lpGet(si->lp_ele,fieldlen,si->field_buf);
-        si->lp_ele = lpNext(si->lp,si->lp_ele);
+        si->rec = spGetValue(si->rec,fieldptr,fieldlen,si->field_buf);
     }
-    *valueptr = lpGet(si->lp_ele,valuelen,si->value_buf);
-    si->lp_ele = lpNext(si->lp,si->lp_ele);
+    si->rec = spGetValue(si->rec,valueptr,valuelen,si->value_buf);
 }
 
 /* Remove the current entry from the stream: can be called after the
@@ -1766,62 +1619,47 @@ void streamIteratorGetField(streamIterator *si, unsigned char **fieldptr, unsign
  * returned by GetID().
  *
  * Note that after calling this function, next calls to GetField() can't
- * be performed: the entry is now deleted. Instead the iterator will
- * automatically re-seek to the next entry, so the caller should continue
- * with GetID(). */
+ * be performed: the entry is now deleted. The caller should continue with
+ * GetID(), which returns the entry after the deleted one. */
 void streamIteratorRemoveEntry(streamIterator *si, streamID *current) {
     stream *s = si->stream;
-    unsigned char *lp = si->lp;
-    size_t oldsize = lpBytes(lp);
-    int64_t aux;
+    unsigned char *sp = si->sp;
 
     /* We do not really delete the entry here. Instead we mark it as
-     * deleted by flagging it, and also incrementing the count of the
-     * deleted entries in the listpack header.
-     *
-     * We start flagging: */
-    int64_t flags = lpGetInteger(si->lp_flags);
-    flags |= STREAM_ITEM_FLAG_DELETED;
-    lp = lpReplaceInteger(lp,&si->lp_flags,flags);
+     * deleted by flagging it, and update the live/deleted counters of the
+     * node, in place. */
+    si->cols.flags[si->cur] |= STREAM_ITEM_FLAG_DELETED;
+    uint32_t live = spLive(sp);
 
-    /* Change the valid/deleted entries count in the master entry. */
-    unsigned char *p = lpFirst(lp);
-    aux = lpGetInteger(p);
-
-    if (aux == 1) {
-        /* If this is the last element in the listpack, we can remove the whole
+    if (live == 1) {
+        /* If this is the last element in the node, we can remove the whole
          * node. */
-        s->alloc_size -= oldsize;
-        lpFree(lp);
+        s->alloc_size -= spContentBytes(sp);
+        zfree(sp);
         raxRemove(s->rax,si->ri.key,si->ri.key_len,NULL);
+        si->sp = NULL;
     } else {
-        /* In the base case we alter the counters of valid/deleted entries. */
-        lp = lpReplaceInteger(lp,&p,aux-1);
-        p = lpNext(lp,p); /* Seek deleted field. */
-        aux = lpGetInteger(p);
-        lp = lpReplaceInteger(lp,&p,aux+1);
-        s->alloc_size -= oldsize;
-        s->alloc_size += lpBytes(lp);
-
-        /* Update the listpack with the new pointer. */
-        if (si->lp != lp)
-            raxInsert(s->rax,si->ri.key,si->ri.key_len,lp,NULL);
+        spSetCounts(sp,live-1,spDeleted(sp)+1);
     }
 
     /* Update the number of entries counter. */
     s->length--;
 
-    /* Re-seek the iterator to fix the now messed up state. */
-    streamID start, end;
-    if (si->rev) {
-        streamDecodeID(si->start_key,&start);
-        end = *current;
-    } else {
-        start = *current;
-        streamDecodeID(si->end_key,&end);
+    /* Removing the node changed the radix tree: re-seek the iterator.
+     * Otherwise the node was changed in place and the iterator is still
+     * valid. */
+    if (si->sp == NULL) {
+        streamID start, end;
+        if (si->rev) {
+            streamDecodeID(si->start_key,&start);
+            end = *current;
+        } else {
+            start = *current;
+            streamDecodeID(si->end_key,&end);
+        }
+        streamIteratorStop(si);
+        streamIteratorStart(si,s,&start,&end,si->rev);
     }
-    streamIteratorStop(si);
-    streamIteratorStart(si,s,&start,&end,si->rev);
 
     /* TODO: perform a garbage collection here if the ratio between
      * deleted and valid goes over a certain limit. */
@@ -5187,8 +5025,8 @@ cleanup:
  * current entry and its fields have not been consumed. Otherwise, the next
  * call to streamIteratorGetID() returns the following entry.
  *
- * If 'target' is past the current listpack, seek directly to it instead of
- * scanning the intervening entries. The last ID of the current listpack is
+ * If 'target' is past the current node, seek directly to it instead of
+ * scanning the intervening entries. The last ID of the current node is
  * cached in 'last_id', 'last_master', and 'have_last' across calls.
  *
  * Return 1 if 'target' exists, leaving its fields unconsumed. Otherwise return
@@ -5200,9 +5038,9 @@ static int xautoclaimAdvance(streamIterator *si, stream *s, streamID *target,
 {
     streamID maxid = {UINT64_MAX, UINT64_MAX};
     while (1) {
-        /* Cache this listpack's last ID once per node (persists across calls). */
-        if (si->lp && (!*have_last || streamCompareID(&si->master_id,last_master) != 0)) {
-            *have_last = lpGetEdgeStreamID(si->lp,0,&si->master_id,last_id);
+        /* Cache this node's last ID once per node (persists across calls). */
+        if (si->sp && (!*have_last || streamCompareID(&si->master_id,last_master) != 0)) {
+            *have_last = streamGetNodeEdgeID(si->sp,0,&si->master_id,last_id);
             *last_master = si->master_id;
         }
         int past_node = *have_last && streamCompareID(target,last_id) > 0;
@@ -5211,14 +5049,8 @@ static int xautoclaimAdvance(streamIterator *si, stream *s, streamID *target,
             int cmp = streamCompareID(entry_id,target);
             if (cmp == 0) return 1;  /* Found target. */
             if (cmp > 0) return 0;   /* Past target: not found, leave entry for reuse. */
-            /* entry_id < target. Skip fields only if we stay in this node;
-             * a seek below abandons the listpack cursor entirely. */
-            if (!past_node) {
-                int64_t to_skip = (si->entry_flags & STREAM_ITEM_FLAG_SAMEFIELDS) ?
-                                  *entry_numfields : *entry_numfields*2;
-                while (to_skip-- > 0)
-                    si->lp_ele = lpNext(si->lp,si->lp_ele);
-            }
+            /* entry_id < target: move on. The iterator doesn't need the
+             * fields of the entry to be consumed. */
             *have_entry = 0;
         }
 
