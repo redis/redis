@@ -1431,11 +1431,32 @@ typedef struct pendingCommandList {
 /* Pending command pool management structure */
 #define PENDING_COMMAND_POOL_SIZE 16
 #define PENDING_COMMAND_POOL_MAX_SIZE 1024
+/* Max recycled argv objects (EMBSTRs of at most 64 bytes, so 1MB at most) held
+ * by all pooled pending commands together: an average of 16 per command when
+ * the pool is at its maximum size. The pool is a stack, so once this is reached
+ * the commands cycling at its top stop keeping theirs: it must cover a busy
+ * pipelined workload (e.g. 50 clients sending 63-argument commands keep about
+ * 60 commands, 3800 objects, in circulation). trimIdlePendingCommandPool()
+ * frees the objects of the commands that stay idle at the bottom. */
+#define PENDING_COMMAND_POOL_MAX_KEPT (PENDING_COMMAND_POOL_MAX_SIZE * 16)
+/* A pooled command keeps its argv array. Commands with an array of more than
+ * PENDING_COMMAND_POOL_MAX_ARGV slots are not pooled, and the arrays of all
+ * pooled commands together hold PENDING_COMMAND_POOL_MAX_SLOTS slots (512KB),
+ * an average of 64 per command when the pool is at its maximum size. */
+#define PENDING_COMMAND_POOL_MAX_ARGV 1024
+#define PENDING_COMMAND_POOL_MAX_SLOTS (PENDING_COMMAND_POOL_MAX_SIZE * 64)
+/* An argv array of at least this many slots is cut down to what the command
+ * needs while it waits for the rest of its arguments, and freed once its pooled
+ * command stays idle (trimIdlePendingCommandPool()). Smaller ones are kept: a
+ * pooled command with a small array is cheap. */
+#define PENDING_COMMAND_ARGV_TRIM_MIN 64
 typedef struct pendingCommandPool {
     pendingCommand **pool;  /* Pool array for reusing pendingCommand objects */
     int size;               /* Current number of objects in pool */
     int capacity;           /* Current capacity of the pool array */
     int min_size;           /* Minimum size since last check (indicates peak usage) */
+    int kept;               /* Sum of 'kept' over the pooled commands */
+    int slots;              /* Sum of 'argv_len' over the pooled commands */
 } pendingCommandPool;
 
 typedef enum {
@@ -2942,7 +2963,10 @@ enum {
     PENDING_CMD_KEYS_PREFETCHED = 1 << 3,     /* Command's keys were prefetched by the cross-command batch */
 };
 
-/* Parser state and parse result of a command from a client's input buffer. */
+/* Parser state and parse result of a command from a client's input buffer.
+ *
+ * Note: reclaimPendingCommand() resets a pooled command field by field, so a
+ * new field must be reset there as well. */
 struct pendingCommand {
     int argc;                 /* Num of arguments of current command. */
     int argv_len;             /* Size of argv array (may be more than argc) */
@@ -2956,6 +2980,9 @@ struct pendingCommand {
     int slot;         /* The slot the command is executing against. Set to INVALID_CLUSTER_SLOT
                        * if no slot is being used or if the command has a cross slot error */
     uint8_t read_error;
+    int kept;         /* argv[0..kept) may hold recycled EMBSTR objects to be overwritten
+                       * in place by the next parse into this (pooled) pcmd. Always 0
+                       * once the command is fully parsed. */
 
     struct pendingCommand *next;
     struct pendingCommand *prev;
@@ -3454,6 +3481,7 @@ void addPendingCommand(pendingCommandList *queue, pendingCommand *cmd);
 pendingCommand *popPendingCommandFromHead(pendingCommandList *queue);
 pendingCommand *popPendingCommandFromTail(pendingCommandList *queue);
 void shrinkPendingCommandPool(void);
+void trimIdlePendingCommandPool(void);
 
 /* Utils */
 long long ustime(void);
