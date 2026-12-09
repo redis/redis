@@ -1164,6 +1164,9 @@ void asmLogTaskEvent(asmTask *task, int event) {
         case ASM_EVENT_IMPORT_FAILED:
             serverLog(LL_NOTICE, "Import task %s failed for slots: %s", task->id, str);
             break;
+        case ASM_EVENT_IMPORT_CANCELED:
+            serverLog(LL_NOTICE, "Import task %s cancelled for slots: %s", task->id, str);
+            break;
         case ASM_EVENT_TAKEOVER:
             serverLog(LL_NOTICE, "Import task %s is ready to takeover slots: %s", task->id, str);
             break;
@@ -1192,6 +1195,17 @@ void asmLogTaskEvent(asmTask *task, int event) {
     sdsfree(str);
 }
 
+/* Notify the cluster implementation of a task event on this master. */
+static void asmNotifyClusterImpl(asmTask *task, int event) {
+    if (!clusterNodeIsMaster(getMyClusterNode())) return;
+
+    /* Notify the cluster impl only if it is a real active import task. */
+    if (task != asmManager->master_task) {
+        asmLogTaskEvent(task, event);
+        clusterAsmOnEvent(task->id, event, task->slots);
+    }
+}
+
 /* Notify the state change to the module and the cluster implementation. */
 void asmNotifyStateChange(asmTask *task, int event) {
     RedisModuleClusterSlotMigrationInfo info = {
@@ -1206,6 +1220,8 @@ void asmNotifyStateChange(asmTask *task, int event) {
     if (event == ASM_EVENT_IMPORT_STARTED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_STARTED;
     else if (event == ASM_EVENT_IMPORT_COMPLETED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_COMPLETED;
     else if (event == ASM_EVENT_IMPORT_FAILED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED;
+    /* Modules see a cancelled import as failed. */
+    else if (event == ASM_EVENT_IMPORT_CANCELED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_IMPORT_FAILED;
     else if (event == ASM_EVENT_MIGRATE_STARTED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_STARTED;
     else if (event == ASM_EVENT_MIGRATE_COMPLETED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_COMPLETED;
     else if (event == ASM_EVENT_MIGRATE_FAILED) module_event = REDISMODULE_SUBEVENT_CLUSTER_SLOT_MIGRATION_MIGRATE_FAILED;
@@ -1216,18 +1232,22 @@ void asmNotifyStateChange(asmTask *task, int event) {
                         task->id, asmTaskStateToString(task->state));
 
     if (clusterNodeIsMaster(getMyClusterNode())) {
-        /* Notify the cluster impl only if it is a real active import task. */
-        if (task != asmManager->master_task) {
-            asmLogTaskEvent(task, event);
-            clusterAsmOnEvent(task->id, event, task->slots);
-        }
+        asmNotifyClusterImpl(task, event);
         asmNotifyReplicasStateChange(task); /* Propagate state change to replicas */
     }
 }
 
-void asmImportSetFailed(asmTask *task) {
+/* Fail the import task. If 'cancel' is set, the task will not be retried and
+ * the cluster implementation gets ASM_EVENT_IMPORT_CANCELED instead of
+ * ASM_EVENT_IMPORT_FAILED. */
+static void asmImportSetFailed(asmTask *task, int cancel) {
     serverAssert(task->operation == ASM_IMPORT);
-    if (task->state == ASM_FAILED) return;
+    if (task->state == ASM_FAILED) {
+        /* The failed attempt was already reported. Tell the cluster
+         * implementation that the retry it waits for will not happen. */
+        if (cancel) asmNotifyClusterImpl(task, ASM_EVENT_IMPORT_CANCELED);
+        return;
+    }
 
     /* Retain progress before failed/canceled import data is trimmed. */
     if (task->state == ASM_ACCUMULATE_BUF)
@@ -1269,7 +1289,7 @@ void asmImportSetFailed(asmTask *task) {
 
     /* Mark the task as failed and notify the cluster */
     task->state = ASM_FAILED;
-    asmNotifyStateChange(task, ASM_EVENT_IMPORT_FAILED);
+    asmNotifyStateChange(task, cancel ? ASM_EVENT_IMPORT_CANCELED : ASM_EVENT_IMPORT_FAILED);
     /* This node may become replica, only master can setup new slot trimming jobs. */
     if (clusterNodeIsMaster(getMyClusterNode()))
         asmTrimJobSchedule(task->slots);
@@ -1303,14 +1323,8 @@ void asmMigrateSetFailed(asmTask *task) {
     asmNotifyStateChange(task, ASM_EVENT_MIGRATE_FAILED);
 }
 
-void asmTaskSetFailed(asmTask *task, const char *fmt, ...) {
-    va_list ap;
-    sds error = sdsempty();
-
-    /* Set the error message */
-    va_start(ap, fmt);
-    error = sdscatvprintf(error, fmt, ap);
-    va_end(ap);
+static void asmTaskSetFailedV(asmTask *task, int cancel, const char *fmt, va_list ap) {
+    sds error = sdscatvprintf(sdsempty(), fmt, ap);
     error = sdscatprintf(error, " (state: %s, rdb_channel_state: %s)",
                          asmTaskStateToString(task->state),
                          asmTaskStateToString(task->rdb_channel_state));
@@ -1325,9 +1339,23 @@ void asmTaskSetFailed(asmTask *task, const char *fmt, ...) {
     sdsfree(slots_str);
 
     if (task->operation == ASM_IMPORT)
-        asmImportSetFailed(task);
+        asmImportSetFailed(task, cancel);
     else
         asmMigrateSetFailed(task);
+}
+
+void asmTaskSetFailed(asmTask *task, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    asmTaskSetFailedV(task, 0, fmt, ap);
+    va_end(ap);
+}
+
+static void asmTaskSetCancelled(asmTask *task, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    asmTaskSetFailedV(task, 1, fmt, ap);
+    va_end(ap);
 }
 
 /* The task is completed or canceled. Update stats and move it to
@@ -1391,7 +1419,7 @@ static int asmTaskCancelGeneric(asmTask *task, const char *reason, int force) {
     if (task->state == ASM_CANCELED) return 0;
     if (!force && !asmCanFailTask(task)) return 0;
 
-    asmTaskSetFailed(task, "Cancelled due to %s", reason);
+    asmTaskSetCancelled(task, "Cancelled due to %s", reason);
     task->state = ASM_CANCELED;
     asmTaskFinalize(task);
     return 1;
@@ -3091,8 +3119,25 @@ int clusterAsmCancelBySlot(int slot, const char *reason) {
     return asmTaskCancel(task, reason);
 }
 
+/* Returns 1 if all slots of the import task now belong to one node other
+ * than this node, so the next attempt can import them from that node. */
+static int asmImportHasNewSource(asmTask *task) {
+    if (task->operation != ASM_IMPORT) return 0;
+
+    sds err = NULL;
+    clusterNode *source = validateImportSlotRanges(task->slots, &err, task);
+    sdsfree(err);
+    return source && source != getMyClusterNode();
+}
+
 /* Cancel all tasks if this node is no longer a primary, and cancel tasks
- * whose source or destination no longer exists in the current topology. */
+ * whose source or destination no longer exists in the current topology.
+ *
+ * An import whose source left the topology is not cancelled while another
+ * node owns its slots, e.g. after a failover of the source when this node
+ * forgets the old primary, or when the cluster implementation gives the source
+ * shard a new node ID. The current attempt fails instead, and the next attempt
+ * imports the slots from the new owner. */
 int clusterAsmCancelInvalidTasks(void) {
     if (!asmManager || listLength(asmManager->tasks) == 0) return 0;
 
@@ -3107,9 +3152,21 @@ int clusterAsmCancelInvalidTasks(void) {
         asmTask *task = listNodeValue(ln);
         clusterNode *source = clusterLookupNode(task->source, CLUSTER_NAMELEN);
         clusterNode *dest = clusterLookupNode(task->dest, CLUSTER_NAMELEN);
+        if (source && dest) continue;
 
-        if (!source || !dest)
-            num_cancelled += asmTaskCancel(task, "node deleted");
+        if (!source && dest && asmImportHasNewSource(task)) {
+            /* A task that has not started or waits for a retry picks the new
+             * source when it starts. A task in handoff is left to the
+             * cluster implementation. */
+            if (task->state != ASM_NONE && task->state != ASM_FAILED &&
+                asmCanFailTask(task))
+            {
+                asmTaskSetFailed(task, "Source node %.40s left the cluster",
+                                 task->source);
+            }
+            continue;
+        }
+        num_cancelled += asmTaskCancel(task, "node deleted");
     }
     return num_cancelled;
 }
