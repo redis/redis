@@ -466,9 +466,8 @@ static struct {
 } stderr_hold = {-1, NULL};
 
 static void stderrHoldBegin(void) {
-    /* Only when stdout and stderr are both the terminal. Otherwise the
-     * message does not land on the alternate screen: stderr is redirected,
-     * or stdout is not a terminal and FAKETTY is set. */
+    /* stderr needs to be held while the alternate screen is in use, when
+     * stdout and stderr are both printed in the terminal. */
     if (!isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO)) return;
 
     FILE *log = tmpfile();
@@ -532,11 +531,13 @@ static int csiSequenceLen(const char *s, int len) {
     return i < len ? i + 1 : len;
 }
 
-/* Print one line of a report in the live view: cut to the window width, and
- * dropped once the window is full. Escape sequences (colors) take no column
- * and are always kept, so a color is reset even after a cut. Any other byte
- * takes one column, as report lines are ASCII (key names are printed
- * escaped), except a tab, which moves to the next multiple of 8 columns. */
+/* Print one line of a report in the live view: cut to the window width,
+ * and dropped once the window is full. When counting columns:
+ * - escape sequences (colors) take none, and are kept past the cut so a
+ *   color is always reset;
+ * - a tab moves to the next multiple of 8;
+ * - any other byte takes one, as report lines are ASCII (key names are
+ *   printed escaped). */
 static void liveViewPrintLine(const char *line, int len) {
     int col = 0, i = 0;
 
