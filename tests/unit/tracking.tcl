@@ -470,6 +470,22 @@ start_server {tags {"tracking network logreqres:skip"}} {
         r CLIENT TRACKING OFF
     }
 
+    test {BCAST prefix collisions with the implicit empty prefix} {
+        r CLIENT TRACKING OFF
+        # BCAST without PREFIX registers the empty prefix, which is allowed
+        # even if the client already has other prefixes.
+        r CLIENT TRACKING ON BCAST PREFIX a
+        r CLIENT TRACKING ON BCAST
+        assert_equal {{} a} [dict get [r CLIENT TRACKINGINFO] prefixes]
+        # The empty prefix matches every key, so no other prefix can be added.
+        catch {r CLIENT TRACKING ON BCAST PREFIX b} output
+        assert_match {ERR Prefix 'b' overlaps with an existing prefix ''*} $output
+        catch {r CLIENT TRACKING ON BCAST PREFIX a PREFIX c} output
+        assert_match {ERR Prefix 'a' overlaps with an existing prefix ''*} $output
+        assert_equal {{} a} [dict get [r CLIENT TRACKINGINFO] prefixes]
+        r CLIENT TRACKING OFF
+    }
+
     test {BCAST with many prefixes is handled efficiently} {
         r CLIENT TRACKING OFF
         set args {}
@@ -481,7 +497,9 @@ start_server {tags {"tracking network logreqres:skip"}} {
         set elapsed [expr {[clock milliseconds] - $start}]
         assert_equal 30000 [llength [dict get [r CLIENT TRACKINGINFO] prefixes]]
         # Used to take seconds due to quadratic collision checking.
-        assert_lessthan $elapsed 500
+        if {!$::no_latency} {
+            assert_lessthan $elapsed 500
+        }
 
         # A collision at the very end is still found.
         r CLIENT TRACKING OFF
