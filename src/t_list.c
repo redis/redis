@@ -396,15 +396,13 @@ int listTypeReplaceAtIndex(robj *o, long index, robj *value) {
 /* Same as calling listTypeNext() until an entry is equal to 'o' of length
  * 'object_len', comparing at most 'max' entries (0 means no limit), but
  * comparing the entries in place in one pass. Entries are compared the way
- * quicklistCompare() compares them, with 'cached_longval' and 'cached_valid'
- * caching the integer value of 'o'. Returns 1 with 'entry' set to the equal
+ * quicklistCompare() compares them. Returns 1 with 'entry' set to the equal
  * entry the way listTypeNext() sets it, or 0 if no entry is equal.
  * '*compared' is set to the number of entries compared, and the iterator is
  * left after the last one, so iteration can continue with listTypeNext(). */
 static int listTypeNextEqual(listTypeIterator *li, listTypeEntry *entry, robj *o,
                              size_t object_len, unsigned long max,
-                             unsigned long *compared, long long *cached_longval,
-                             int *cached_valid) {
+                             unsigned long *compared) {
     /* Protect from converting when iterating */
     serverAssert(li->subject->encoding == li->encoding);
     serverAssertWithInfo(NULL,o,sdsEncodedObject(o));
@@ -412,7 +410,7 @@ static int listTypeNextEqual(listTypeIterator *li, listTypeEntry *entry, robj *o
     entry->li = li;
     if (li->encoding == OBJ_ENCODING_QUICKLIST) {
         return quicklistNextEqual(&li->iter, &entry->entry, o->ptr, object_len,
-                                  max, compared, cached_longval, cached_valid);
+                                  max, compared);
     } else if (li->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = li->subject->ptr;
         unsigned char *found, *last;
@@ -420,8 +418,7 @@ static int listTypeNextEqual(listTypeIterator *li, listTypeEntry *entry, robj *o
         *compared = 0;
         if (li->lpi == NULL) return 0;
         found = lpFindEqual(lp, li->lpi, li->direction == LIST_HEAD, o->ptr,
-                            object_len, max, compared, &last, cached_longval,
-                            cached_valid);
+                            object_len, max, compared, &last);
         entry->lpe = last;
         li->lpi = (li->direction == LIST_TAIL) ? lpNext(lp, last) : lpPrev(lp, last);
         return found != NULL;
@@ -594,12 +591,8 @@ void linsertCommand(client *c) {
     /* Seek pivot from head to tail */
     listTypeInitIterator(&iter, subject, 0, LIST_TAIL);
     const size_t object_len = sdslen(c->argv[3]->ptr);
-    long long cached_longval = 0;
-    int cached_valid = 0;
     unsigned long compared;
-    if (listTypeNextEqual(&iter,&entry,c->argv[3],object_len,0,&compared,
-                          &cached_longval,&cached_valid))
-    {
+    if (listTypeNextEqual(&iter,&entry,c->argv[3],object_len,0,&compared)) {
         listTypeInsert(&entry,c->argv[4],where);
         inserted = 1;
     }
@@ -1094,12 +1087,10 @@ void lposCommand(client *c) {
     long llen = listTypeLength(o);
     long index = 0, matches = 0, matchindex = -1, arraylen = 0;
     const size_t ele_len = sdslen(ele->ptr);
-    long long cached_longval = 0;
-    int cached_valid = 0;
     unsigned long compared;
     while ((maxlen == 0 || index < maxlen) &&
            listTypeNextEqual(&li,&entry,ele,ele_len,maxlen ? maxlen-index : 0,
-                             &compared,&cached_longval,&cached_valid))
+                             &compared))
     {
         index += compared - 1; /* Index of the equal entry. */
         matches++;
@@ -1153,15 +1144,11 @@ void lremCommand(client *c) {
 
     listTypeEntry entry;
     const size_t object_len = sdslen(c->argv[3]->ptr);
-    long long cached_longval = 0;
-    int cached_valid = 0;
     size_t oldsize = 0;
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(subject);
     unsigned long compared;
-    while (listTypeNextEqual(&li,&entry,obj,object_len,0,&compared,
-                             &cached_longval,&cached_valid))
-    {
+    while (listTypeNextEqual(&li,&entry,obj,object_len,0,&compared)) {
         listTypeDelete(&li, &entry);
         server.dirty++;
         removed++;

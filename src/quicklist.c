@@ -1542,14 +1542,13 @@ int quicklistNext(quicklistIter *iter, quicklistEntry *entry) {
  * left at the last one, so iteration can continue with quicklistNext(). */
 int quicklistNextEqual(quicklistIter *iter, quicklistEntry *entry,
                        unsigned char *p2, const size_t p2_len, unsigned long max,
-                       unsigned long *compared, long long *cached_longval,
-                       int *cached_valid) {
+                       unsigned long *compared) {
     unsigned long n = 0;
 
     while (max == 0 || n < max) {
         if (!quicklistNext(iter, entry)) break;
         n++;
-        if (quicklistCompare(entry, p2, p2_len, cached_longval, cached_valid)) {
+        if (quicklistCompare(entry, p2, p2_len, NULL, NULL)) {
             *compared = n;
             return 1;
         }
@@ -1565,8 +1564,7 @@ int quicklistNextEqual(quicklistIter *iter, quicklistEntry *entry,
         unsigned long cmp;
         unsigned char *last;
         unsigned char *found = lpFindEqual(lp, p, reverse, p2, p2_len,
-                                           max ? max - n : 0, &cmp, &last,
-                                           cached_longval, cached_valid);
+                                           max ? max - n : 0, &cmp, &last);
         n += cmp;
         iter->zi = last;
         iter->offset += reverse ? -(long)cmp : (long)cmp;

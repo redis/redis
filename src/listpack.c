@@ -120,7 +120,6 @@
 #define LP_BATCH_STACK_ENTRIES 64
 
 static inline void lpAssertValidEntry(unsigned char* lp, size_t lpbytes, unsigned char *p);
-static inline int lpValidateNextInternal(unsigned char *lp, unsigned char **pp, size_t lpbytes);
 
 /* Don't let listpacks grow over 1GB in any case, don't wanna risk overflow in
  * Total Bytes header field */
@@ -765,12 +764,8 @@ static inline unsigned char *lpGetWithSize(unsigned char *p, int64_t *count, uns
 /* Return the listpack element pointed by 'p'.
  *
  * The function has the same behaviour as lpGetWithSize when 'entry_size' is NULL,
- * but avoids a lot of unecesarry branching performance penalties.
- * Always inlined, for the scan in lpFindEqual(): otherwise GCC outlines it
- * under LTO and the scan pays for a call per entry. Other callers use
- * lpGetWithBuf(), which GCC inlines only where it decides to. */
-static inline __attribute__((always_inline))
-unsigned char *lpGetWithBufInternal(unsigned char *p, int64_t *count, unsigned char *intbuf) {
+ * but avoids a lot of unecesarry branching performance penalties. */
+static inline unsigned char *lpGetWithBuf(unsigned char *p, int64_t *count, unsigned char *intbuf) {
     int64_t val;
     uint64_t uval, negstart, negmax;
     assert(p); /* assertion for valgrind (avoid NPD) */
@@ -857,10 +852,6 @@ unsigned char *lpGetWithBufInternal(unsigned char *p, int64_t *count, unsigned c
     }
 }
 
-static inline unsigned char *lpGetWithBuf(unsigned char *p, int64_t *count, unsigned char *intbuf) {
-    return lpGetWithBufInternal(p, count, intbuf);
-}
-
 unsigned char *lpGet(unsigned char *p, int64_t *count, unsigned char *intbuf) {
     return lpGetWithBuf(p, count, intbuf);
 }
@@ -895,20 +886,36 @@ int lpGetIntegerValue(unsigned char *p, long long *lval) {
     return 0;
 }
 
+/* Scan options of lpFindCbInternal(), used by lpFindEqual(). */
+typedef struct {
+    int reverse;            /* Move towards the head instead of the tail. */
+    unsigned long max;      /* Compare at most 'max' entries, 0 means no limit. */
+    unsigned long compared; /* Set to the number of entries compared. */
+    unsigned char *last;    /* Set to the last entry compared (the found one). */
+} lpFindOpts;
+
 /* Find pointer to the entry with a comparator callback.
  *
  * 'cmp' is a comparator callback. If it returns zero, current entry pointer
  * will be returned. 'user' is passed to this callback.
  * Skip 'skip' entries between every comparison.
+ *
+ * 'opts' is NULL for lpFind() and lpFindCb(). Keep all the code for it behind
+ * 'if (opts)': GCC then sizes them about as without it, and keeps inlining
+ * lpFind() into callers such as zzlFind() and lpIsMember().
+ *
  * Returns NULL when the field could not be found. */
 static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *p,
-                                              void *user, lpCmp cmp, unsigned int skip)
+                                              void *user, lpCmp cmp, unsigned int skip,
+                                              lpFindOpts *opts)
 {
     int skipcnt = 0;
     unsigned char *value;
     int64_t ll;
     uint64_t entry_size = 123456789; /* initialized to avoid warning. */
     uint32_t lp_bytes = lpBytes(lp);
+    unsigned long n = 0;       /* Entries compared, if 'opts'. */
+    unsigned char *cur = NULL; /* Last entry compared, if 'opts'. */
 
     if (!p)
         p = lpFirst(lp);
@@ -921,24 +928,44 @@ static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *
                 assert(p >= lp + LP_HDR_SIZE && p + entry_size < lp + lp_bytes);
             }
 
-            if (unlikely(cmp(lp, p, user, value, ll) == 0))
+            if (opts) {
+                n++;
+                cur = p;
+            }
+            if (unlikely(cmp(lp, p, user, value, ll) == 0)) {
+                if (opts) {
+                    opts->compared = n;
+                    opts->last = p;
+                }
                 return p;
+            }
+            if (opts && n == opts->max) break; /* n >= 1, so 'max' 0 is no limit. */
 
             /* Reset skip count */
             skipcnt = skip;
-            p += entry_size;
+            if (!opts || !opts->reverse) p += entry_size;
         } else {
             /* Skip entry */
             skipcnt--;
 
             /* Move to next entry, avoid use `lpNext` due to `lpAssertValidEntry` in
             * `lpNext` will call `lpBytes`, will cause performance degradation */
-            p = lpSkip(p);
+            if (!opts || !opts->reverse) p = lpSkip(p);
+        }
+
+        if (opts && opts->reverse) {
+            if (p - lp == LP_HDR_SIZE) break; /* 'p' is the first entry. */
+            /* 'p' is past the header here, so lpSkipPrev() reads inside the
+             * listpack. A corrupt backlen can move 'p' below the header, which
+             * the check below doesn't catch, so assert the lower bound. */
+            p = lpSkipPrev(p);
+            assert(p >= lp + LP_HDR_SIZE);
         }
 
         /* The next call to lpGetWithSize could read at most 8 bytes past `p`
          * We use the slower validation call only when necessary. Otherwise `p`
-         * is in range already: it only moves forward from a valid entry, and
+         * is in range already: going forward it only moves forward from a
+         * valid entry, going backwards it was asserted above, and
          * p + 8 < lp + lp_bytes implies p < lp + lp_bytes. */
         if (p + 8 >= lp + lp_bytes)
             lpAssertValidEntry(lp, lp_bytes, p);
@@ -952,13 +979,17 @@ static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *
         if (p[0] == LP_EOF) break;
     }
 
+    if (opts) {
+        opts->compared = n;
+        opts->last = cur;
+    }
     return NULL;
 }
 
 unsigned char *lpFindCb(unsigned char *lp, unsigned char *p,
                         void *user, lpCmp cmp, unsigned int skip)
 {
-    return lpFindCbInternal(lp, p, user, cmp, skip);
+    return lpFindCbInternal(lp, p, user, cmp, skip, NULL);
 }
 
 struct lpFindArg {
@@ -1014,70 +1045,36 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s,
         .s = s,
         .slen = slen
     };
-    return lpFindCbInternal(lp, p, &arg, lpFindCmp, skip);
+    return lpFindCbInternal(lp, p, &arg, lpFindCmp, skip, NULL);
 }
 
-/* Compare entries with the string 's' of length 'slen' the way lpCompare()
- * does, starting at 'p' and moving towards the tail, or towards the head if
- * 'reverse' is set, until one is equal or 'max' entries were compared (0 means
- * no limit). 'p' must be an entry returned by the other listpack functions,
- * and every entry we move to is validated the way lpNext() or lpPrev()
- * validates it, decoding its header once for the validation and the move.
- * 'cached_longval' and 'cached_valid' work as in lpCompare(). Unlike in
- * lpCompare(), 'slen' isn't truncated to 32 bits, so a string of 4GB or more
- * is never equal to an entry.
+/* Like lpFind() with 'skip' 0, starting at the entry 'p' (not NULL) and moving
+ * towards the tail, or towards the head if 'reverse' is set, until an entry is
+ * equal to the string 's' of length 'slen' or 'max' entries were compared (0
+ * means no limit). Unlike lpFind(), 'slen' isn't truncated to 32 bits, so a
+ * string of 4GB or more is never equal to an entry.
  *
  * Returns the equal entry, or NULL if none. '*compared' is set to the number
  * of entries compared, and '*last' to the last entry compared, which is the
  * equal one if any. */
 unsigned char *lpFindEqual(unsigned char *lp, unsigned char *p, int reverse,
                            unsigned char *s, size_t slen, unsigned long max,
-                           unsigned long *compared, unsigned char **last,
-                           long long *cached_longval, int *cached_valid)
+                           unsigned long *compared, unsigned char **last)
 {
-    const size_t lpbytes = lpBytes(lp);
-    unsigned char *found = NULL;
-    unsigned char *after = NULL; /* Entry after 'p' once validated (forward). */
-    unsigned long n = 0;
-
-    while (1) {
-        int64_t ll;
-        unsigned char *value = lpGetWithBufInternal(p, &ll, NULL);
-        n++;
-        if (value) {
-            if ((size_t)ll == slen && memcmp(value, s, slen) == 0) {
-                found = p;
-                break;
-            }
-        } else {
-            if (*cached_valid == 0) {
-                *cached_valid = lpStringToInt64((const char*)s, slen,
-                                                (int64_t*)cached_longval) ? 1 : -1;
-            }
-            if (*cached_valid == 1 && ll == *cached_longval) {
-                found = p;
-                break;
-            }
-        }
-        if (max && n == max) break;
-
-        unsigned char *q;
-        if (!reverse) {
-            q = after ? after : lpSkip(p);
-            if (q[0] == LP_EOF) break;
-        } else {
-            if (p-lp == LP_HDR_SIZE) break;
-            q = lpSkipPrev(p);
-        }
-
-        /* Validate 'q' as lpNext() and lpPrev() do. This also moves 'after'
-         * past 'q', which is where the next forward step lands. */
-        after = q;
-        assert(lpValidateNextInternal(lp, &after, lpbytes));
-        p = q;
-    }
-    *compared = n;
-    *last = p;
+    /* No entry is UINT32_MAX bytes long, since that is the most a whole
+     * listpack can take, so a longer 's' clamped to it is never equal. */
+    struct lpFindArg arg = {
+        .s = s,
+        .slen = slen > UINT32_MAX ? UINT32_MAX : (uint32_t)slen
+    };
+    lpFindOpts opts = { .reverse = reverse, .max = max };
+    unsigned char *found = lpFindCbInternal(lp, p, &arg, lpFindCmp, 0, &opts);
+    /* The scan checks the entries it reads only as lpFind() does, but callers
+     * go on from '*last' with lpNext() or lpPrev(), which expect an entry
+     * that was fully validated. */
+    lpAssertValidEntry(lp, lpBytes(lp), opts.last);
+    *compared = opts.compared;
+    *last = opts.last;
     return found;
 }
 
@@ -1814,11 +1811,8 @@ unsigned char *lpValidateFirst(unsigned char *lp) {
 /* Validate the integrity of a single listpack entry and move to the next one.
  * The input argument 'pp' is a reference to the current record and is advanced on exit.
  *  the data pointed to by 'lp' will not be modified by the function.
- * Returns 1 if valid, 0 if invalid.
- * Always inlined, so the scan in lpFindEqual() validates every entry without
- * a call. */
-static inline __attribute__((always_inline))
-int lpValidateNextInternal(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
+ * Returns 1 if valid, 0 if invalid. */
+int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
 #define OUT_OF_RANGE(p) ( \
         (p) < lp + LP_HDR_SIZE || \
         (p) > lp + lpbytes - 1)
@@ -1864,10 +1858,6 @@ int lpValidateNextInternal(unsigned char *lp, unsigned char **pp, size_t lpbytes
     *pp = p;
     return 1;
 #undef OUT_OF_RANGE
-}
-
-int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
-    return lpValidateNextInternal(lp, pp, lpbytes);
 }
 
 /* Validate that the entry doesn't reach outside the listpack allocation. */

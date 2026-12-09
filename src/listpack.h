@@ -66,8 +66,7 @@ typedef int (*lpCmp)(const unsigned char *lp, unsigned char *p, void *user, unsi
 unsigned char *lpFindCb(unsigned char *lp, unsigned char *p, void *user, lpCmp cmp, unsigned int skip);
 unsigned char *lpFindEqual(unsigned char *lp, unsigned char *p, int reverse,
                            unsigned char *s, size_t slen, unsigned long max,
-                           unsigned long *compared, unsigned char **last,
-                           long long *cached_longval, int *cached_valid);
+                           unsigned long *compared, unsigned char **last);
 unsigned char *lpFirst(unsigned char *lp);
 unsigned char *lpLast(unsigned char *lp);
 unsigned char *lpNext(unsigned char *lp, unsigned char *p);
