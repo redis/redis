@@ -244,6 +244,20 @@ void zslFree(zskiplist *zsl) {
     zfree(zsl);
 }
 
+/* A dict and skiplist used together, without an object wrapper. */
+static zset *zsetCreate(void) {
+    zset *zs = zmalloc(sizeof(*zs));
+    zs->dict = dictCreate(&zsetDictType);
+    zs->zsl = zslCreate();
+    return zs;
+}
+
+void zsetFree(zset *zs) {
+    dictRelease(zs->dict);
+    zslFree(zs->zsl);
+    zfree(zs);
+}
+
 /* Return cached total memory used (in bytes) */
 size_t zslAllocSize(const zskiplist *zsl) { return zsl->alloc_size; }
 
@@ -1513,6 +1527,58 @@ static const unsigned char *zzlDecodeElement(unsigned char *eptr, char *buf,
     }
     *rawlen = vlen;
     return vstr;
+}
+
+/* Build a keyspace sorted set object from a linked skiplist result, choosing
+ * listpack or B+ tree encoding like zsetConvertAfterBulkInsert(). 'zs' is
+ * freed and must not be used afterwards. Both encodings copy the member
+ * bytes, so release each node as we go. */
+static robj *zsetCreateObjectFromSkiplist(zset *zs, size_t maxelelen, size_t totelelen) {
+    unsigned long length = zs->zsl->length;
+    unsigned char *lp = NULL;
+    zbtreeSet *bt = NULL;
+    zbtreeAppendBatch *batch = NULL;
+    robj *zobj;
+
+    if (length <= server.zset_max_listpack_entries &&
+        maxelelen <= server.zset_max_listpack_value &&
+        lpSafeToAdd(NULL, totelelen))
+    {
+        lp = lpNew(0);
+    } else {
+        bt = zbtreeCreate();
+        zbtreeReserve(bt, length);
+        batch = zbtreeAppendBatchCreate(bt);
+    }
+
+    dictRelease(zs->dict);
+    zskiplistNode *node = zs->zsl->header->level[0].forward;
+    while (node) {
+        zskiplistNode *next = node->level[0].forward;
+        sds ele = zslGetNodeElement(node);
+        /* The skiplist is Redis's own, always sorted, never corrupted, so the
+         * descent-free append path is safe: zslInsert never produces
+         * (score, member) out of order or duplicated. */
+        if (batch)
+            zbtreeAppendBatchAdd(batch, node->score, (unsigned char *)ele, sdslen(ele));
+        else
+            lp = zzlInsertAt(lp, NULL, ele, node->score);
+        zslFreeNode(zs->zsl, node);
+        node = next;
+    }
+    zfree(zs->zsl->header);
+    zfree(zs->zsl);
+    zfree(zs);
+
+    if (batch) {
+        zbtreeAppendBatchFinish(batch);
+        zobj = createObject(OBJ_ZSET, bt);
+        zobj->encoding = OBJ_ENCODING_BTREE;
+    } else {
+        zobj = createObject(OBJ_ZSET, lp);
+        zobj->encoding = OBJ_ENCODING_LISTPACK;
+    }
+    return zobj;
 }
 
 /* Converts a zset to the specified encoding, pre-sizing it for 'cap' elements. */
@@ -3302,9 +3368,6 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     int withscores = 0;
     unsigned long cardinality = 0;
     long limit = 0; /* Stop searching after reaching the limit. 0 means unlimited. */
-    int union_built_as_btree = 0; /* SET_OP_UNION only: result already converted
-                                    * to OBJ_ENCODING_BTREE in-line, skip the
-                                    * generic post-build conversion below. */
 
     /* expect setnum input keys to be given */
     if ((getLongFromObjectOrReply(c, c->argv[numkeysIndex], &setnum, NULL) != C_OK))
@@ -3427,14 +3490,11 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         qsort(src,setnum,sizeof(zsetopsrc),zuiCompareByCardinality);
     }
 
-    /* We need a temp zset object to store our union/inter/diff. If the dstkey
+    /* We need a temp zset to store our union/inter/diff. If the dstkey
      * is not NULL (that is, we are inside an ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE operation) then
-     * this zset object will be the resulting object to zset into the target key.
-     * In SINTERCARD case, we don't need the temp obj, so we can avoid creating it. */
-    if (!cardinality_only) {
-        dstobj = createZsetObject();
-        dstzset = dstobj->ptr;
-    }
+     * this zset will be converted into the object stored at the target key.
+     * In ZINTERCARD case, we don't need the temp zset, so we can avoid creating it. */
+    if (!cardinality_only) dstzset = zsetCreate();
 
     if (op == SET_OP_INTER) {
         /* Counting with a single distinct input: no need to iterate. */
@@ -3639,12 +3699,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
          * the encoding now, before paying for a skiplist link pass.
          *
          * If the result won't fit a listpack, it is going to end up
-         * BTREE-encoded either way (zsetConvertAfterBulkInsert() always
-         * converts a non-listpack-eligible SKIPLIST result to BTREE). The
+         * BTREE-encoded either way (zsetCreateObjectFromSkiplist() always
+         * builds a non-listpack-eligible result as BTREE). The
          * normal route gets there via zslInsertNode() here (a real
          * search-and-link skiplist build, one O(log n) descent per node in
-         * dict hash order) followed by zsetConvertAndExpand()'s SKIPLIST->
-         * BTREE branch re-walking that skiplist to bulk-append it into a
+         * dict hash order) followed by zsetCreateObjectFromSkiplist()
+         * re-walking that skiplist to bulk-append it into a
          * B+tree, then tearing the skiplist down again. Skip both passes:
          * sort the members captured above once (matches zslInsert()'s own
          * order -- score, then sdscmp(member)), and bulk-append directly
@@ -3678,13 +3738,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             zfree(dstzset->zsl);
             zfree(dstzset);
             dstzset = NULL;
-            dstobj->ptr = bt;
+            dstobj = createObject(OBJ_ZSET, bt);
             dstobj->encoding = OBJ_ENCODING_BTREE;
-            union_built_as_btree = 1;
         } else {
             /* Small result: still listpack-eligible, keep the normal
-             * skiplist-link path -- zsetConvertAfterBulkInsert() below will
-             * convert it to a listpack, never touching the B+tree side. */
+             * skiplist-link path -- zsetCreateObjectFromSkiplist() below
+             * will build a listpack, never touching the B+tree side. */
             dictInitIterator(&di, dstzset->dict);
             while((de = dictNext(&di)) != NULL) {
                 zskiplistNode *znode = dictGetKey(de);
@@ -3708,12 +3767,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     }
 
     if (dstkey) {
-        if (zsetLength(dstobj)) {
-            /* Already BTREE-encoded via the ZUNIONSTORE fast path above --
-             * dstzset (and its zsl) were freed there, nothing left to
-             * convert. */
-            if (!union_built_as_btree)
-                zsetConvertAfterBulkInsert(dstobj, maxelelen, totelelen);
+        /* dstzset is NULL when the ZUNIONSTORE fast path above already built dstobj. */
+        if (dstzset && dstzset->zsl->length) {
+            dstobj = zsetCreateObjectFromSkiplist(dstzset, maxelelen, totelelen);
+            dstzset = NULL;
+        }
+        if (dstobj) {
             setKey(c, c->db, dstkey, &dstobj, 0);
             addReplyLongLong(c, zsetLength(dstobj));
             notifyKeyspaceEvent(NOTIFY_ZSET,
@@ -3728,7 +3787,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 notifyKeyspaceEvent(NOTIFY_GENERIC, "del", dstkey, c->db->id);
                 server.dirty++;
             }
-            decrRefCount(dstobj);
+            zsetFree(dstzset);
         }
     } else if (cardinality_only) {
         addReplyLongLong(c, cardinality);
@@ -3750,8 +3809,10 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             if (withscores) addReplyDouble(c,zn->score);
             zn = zn->level[0].forward;
         }
-        server.lazyfree_lazy_server_del ? freeObjAsync(NULL, dstobj, -1) :
-                                          decrRefCount(dstobj);
+        if (server.lazyfree_lazy_server_del)
+            freeZsetAsync(dstzset);
+        else
+            zsetFree(dstzset);
     }
     zfree(src);
 }

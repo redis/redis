@@ -209,6 +209,23 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     }
 }
 
+static void lazyfreeFreeZset(void *args[]) {
+    zsetFree(args[0]);
+    atomicDecr(lazyfree_objects, 1);
+    atomicIncr(lazyfreed_objects, 1);
+}
+
+/* Free a temporary sorted set, in the background if it is large,
+ * like freeObjAsync() does for objects. */
+void freeZsetAsync(zset *zs) {
+    if (zs->zsl->length > LAZYFREE_THRESHOLD) {
+        atomicIncr(lazyfree_objects, 1);
+        bioCreateLazyFreeJob(lazyfreeFreeZset, 1, zs);
+    } else {
+        zsetFree(zs);
+    }
+}
+
 /* Free an object, if the object is huge enough, free it in async way. */
 void freeObjAsync(robj *key, robj *obj, int dbid) {
     size_t free_effort = lazyfreeGetFreeEffort(key,obj,dbid);
