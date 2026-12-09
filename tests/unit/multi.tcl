@@ -48,6 +48,25 @@ start_server {tags {"multi"}} {
         list [r exec] [r exists myset]
     } {a 0}
 
+    test {MULTI queued arguments are not overwritten by other commands} {
+        # Queued commands keep their arguments until EXEC. Other commands give
+        # theirs back to the pending command pool, where the next arguments of
+        # the same lengths overwrite them: a queued argument is never one of them.
+        set r2 [redis_client]
+        r del "{q}:a" "{q}:b" "{q}:c"
+        r multi
+        r set "{q}:a" aaaa:aaaa
+        r set "{q}:b" bbbb:bbbb
+        for {set i 0} {$i < 20} {incr i} {
+            $r2 set "{q}:c" cccc:cccc
+            $r2 echo zzzz:zzzz
+        }
+        assert_equal {OK OK} [r exec]
+        assert_equal aaaa:aaaa [r get "{q}:a"]
+        assert_equal bbbb:bbbb [r get "{q}:b"]
+        $r2 close
+    }
+
     test {WATCH inside MULTI is not allowed} {
         set err {}
         r multi
