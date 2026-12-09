@@ -3566,8 +3566,9 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 rdbReportReadError("Hash failed loading minExpire");
                 return NULL;
             }
-            if (minExpire > EB_EXPIRE_TIME_INVALID) {
+            if (minExpire > EB_EXPIRE_TIME_MAX) {
                 rdbReportCorruptRDB("Hash read invalid minExpire value");
+                return NULL;
             }
         }
 
@@ -3615,7 +3616,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 expireAt = ttl; /* Value is absolute */
             }
 
-            if (expireAt > EB_EXPIRE_TIME_MAX) {
+            if (ttl > EB_EXPIRE_TIME_INVALID || expireAt > EB_EXPIRE_TIME_MAX) {
                 rdbReportCorruptRDB("invalid expireAt time: %llu",
                                     (unsigned long long) expireAt);
                 decrRefCount(o);
