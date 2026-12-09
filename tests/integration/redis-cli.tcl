@@ -1565,7 +1565,7 @@ start_server {tags {"cli external:skip"}} {
             # normal screen does.
             assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
             assert_equal 1 [regexp -all {\x1b\[\?1049l} $result]
-            assert {[regexp {\x1b\[\?1049h.*[Ee]rror} $result]}
+            assert {[regexp -nocase {\x1b\[\?1049h.*error} $result]}
             assert_equal {CHILDSTATUS 1} [list [lindex $code 0] [lindex $code 2]]
 
             if {$mode eq "--hotkeys"} {
