@@ -8575,7 +8575,7 @@ static int clusterManagerCommandImport(int argc, char **argv) {
             }
         }
     }
-    cmdfmt = sdsnew("MIGRATE %s %d %s %d %d");
+    cmdfmt = sdsnew("MIGRATE %s %d %b %d %d");
     if (config.conn_info.auth) {
         if (config.conn_info.user) {
             cmdfmt = sdscatfmt(cmdfmt," AUTH2 %s %s", config.conn_info.user, config.conn_info.auth); 
@@ -8619,7 +8619,8 @@ static int clusterManagerCommandImport(int argc, char **argv) {
             printf("Migrating %s to %s:%d: ", key, target->ip, target->port);
             redisReply *r = reconnectingRedisCommand(src_ctx, cmdfmt,
                                                      target->ip, target->port,
-                                                     key, 0, timeout);
+                                                     key, (size_t)kr->len,
+                                                     0, timeout);
             if (!r || r->type == REDIS_REPLY_ERROR) {
                 if (r && r->str) {
                     clusterManagerLogErr("Source %s:%d replied with "
