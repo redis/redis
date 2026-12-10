@@ -6019,6 +6019,7 @@ void evictClients(void) {
  * only some of the clients are running on IO threads),
  * otherwise allocates a new pending command structure. */
 static pendingCommand *acquirePendingCommand(client *c) {
+    /* Ensure pool is empty when it is disabled to avoid race conditions */
     serverAssert(pendingCommandPoolEnabled() || server.cmd_pool.size == 0);
 
     int use_shared_pool = pendingCommandPoolEnabled() && c->tid == IOTHREAD_MAIN_THREAD_ID;
