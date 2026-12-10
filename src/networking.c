@@ -246,6 +246,7 @@ client *createClient(connection *conn) {
     c->last_memory_type = CLIENT_TYPE_NORMAL;
     c->last_memory_shared = 0;
     c->last_memory_unshared = 0;
+    c->last_shared_slack = 0;
     c->module_blocked_client = NULL;
     c->module_auth_ctx = NULL;
     c->auth_callback = NULL;
@@ -2422,6 +2423,8 @@ void freeClient(client *c) {
             c->last_memory_usage;
         server.stat_clients_shared_memory -= c->last_memory_shared;
         server.stat_clients_unshared_memory -= c->last_memory_unshared;
+        server.stat_clients_shared_slack -= c->last_shared_slack;
+        c->last_shared_slack = 0;
     }
 
     /* Unlink the client: this will close the socket, remove the I/O
@@ -5963,13 +5966,57 @@ size_t subtractClientsWatchPubsubOvercount(size_t mem) {
 void evictClients(void) {
     if (!server.client_mem_usage_buckets)
         return;
+    size_t client_eviction_limit = getClientEvictionLimit();
+    if (client_eviction_limit == 0)
+        return;
+
+    /* To avoid costly O(M) reply buffer scans on hot command execution paths,
+     * updateClientMemUsageAndBucketInternal() skips scanning when lower and
+     * upper bounds map to the same bucket. As a result, reply_bytes_unshared
+     * and stat_clients_type_memory can be stale for clients holding shared replies.
+     *
+     * Use the O(1) conservative upper bound (total_mem + stat_clients_shared_slack):
+     * each evictable client with shared replies could use at most an additional
+     * (reply_bytes_shared - reply_bytes_unshared) bytes if its referenced keys
+     * were deleted. Only when this conservative bound reaches or exceeds
+     * client_eviction_limit do we scan clients on clients_with_pending_ref_reply
+     * so eviction decisions and bucket placement rely on exact values. */
+    if (listLength(server.clients_with_pending_ref_reply)) {
+        size_t total_mem = subtractClientsWatchPubsubOvercount(
+            server.stat_clients_type_memory[CLIENT_TYPE_NORMAL] +
+            server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB]);
+        size_t conservative_total =
+            (total_mem + server.stat_clients_shared_slack < total_mem)
+            ? SIZE_MAX
+            : total_mem + server.stat_clients_shared_slack;
+
+        if (conservative_total >= client_eviction_limit) {
+            int allpaused = 0;
+            if (server.io_threads_num > 1) {
+                allpaused = 1;
+                pauseAllIOThreads();
+            }
+
+            listIter li;
+            listNode *ln;
+            listRewind(server.clients_with_pending_ref_reply, &li);
+            while ((ln = listNext(&li))) {
+                client *c = listNodeValue(ln);
+                if (!clientEvictionAllowed(c))
+                    continue;
+                if (c->reply_bytes_shared > 0)
+                    updateClientUnsharedReplyBytes(c);
+                updateClientMemUsageAndBucketInternal(c, 1);
+            }
+
+            if (allpaused) resumeAllIOThreads();
+        }
+    }
+
     /* Start eviction from topmost bucket (largest clients) */
     int curr_bucket = CLIENT_MEM_USAGE_BUCKETS-1;
     listIter bucket_iter;
     listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
-    size_t client_eviction_limit = getClientEvictionLimit();
-    if (client_eviction_limit == 0)
-        return;
     while (subtractClientsWatchPubsubOvercount(server.stat_clients_type_memory[CLIENT_TYPE_NORMAL] +
                                                server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB]) >= client_eviction_limit) {
         listNode *ln = listNext(&bucket_iter);

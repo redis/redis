@@ -353,18 +353,27 @@ start_server {} {
         set shared [client_field $cname omem-shared]
         set upper [expr {$lower + $shared}]
 
+        # Verify client holds pending shared reply bytes
+        assert {$shared > 0}
+
+        # Verify both lower and upper memory bounds fall strictly in the same power-of-two bucket
+        assert {[expr {int(log($lower)/log(2))}] == [expr {int(log($upper)/log(2))}]}
+
         # Set maxmemory-clients between lower and upper
         set target_limit [expr {$lower + ($shared / 2)}]
         r config set maxmemory-clients $target_limit
 
+        # Verify no eviction has occurred before DEL k
+        assert_equal $initial_evicted [getInfoProperty [r info stats] evicted_clients]
+
         # Delete key: pending GET reply is now the sole owner of the 300KB object.
         # Both lower and upper bounds fall in the same power-of-two memory bucket,
-        # so evictClients() relies on the cron pass refreshing reply_bytes_unshared.
+        # so evictClients() refreshes reply_bytes_unshared via the conservative upper-bound path.
         r del k
 
         # Verify client is evicted by cron without requiring CLIENT LIST or INFO memory
         wait_for_condition 50 100 {
-            [getInfoProperty [r info stats] evicted_clients] > $initial_evicted
+            [getInfoProperty [r info stats] evicted_clients] == [expr {$initial_evicted + 1}]
         } else {
             fail "client holding unshared reply bytes was not evicted"
         }

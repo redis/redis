@@ -1135,6 +1135,10 @@ void removeClientFromMemUsageBucket(client *c, int allow_eviction) {
             c->mem_usage_bucket_node = NULL;
         }
     }
+    if (!allow_eviction) {
+        server.stat_clients_shared_slack -= c->last_shared_slack;
+        c->last_shared_slack = 0;
+    }
 }
 
 /* This is called only if explicit clients when something changed their buffers,
@@ -1151,7 +1155,7 @@ void removeClientFromMemUsageBucket(client *c, int allow_eviction) {
  *
  * returns 1 if client eviction for this client is allowed, 0 otherwise.
  */
-static int updateClientMemUsageAndBucketInternal(client *c, int unshared_refreshed) {
+int updateClientMemUsageAndBucketInternal(client *c, int unshared_refreshed) {
     /* The unlikely case this function was called from a thread different
      * than the main one is a module call from a spawned thread. This is safe
      * since this call must have been made after calling
@@ -1172,21 +1176,26 @@ static int updateClientMemUsageAndBucketInternal(client *c, int unshared_refresh
     /* Include unshared reply bytes in the client's memory usage for eviction.
      * Walking the reply buffer is costly, so skip the scan when its outcome
      * cannot affect bucket placement: since 0 <= unshared <= shared, if both
-     * endpoints map to the same bucket the cached value is reused. */
-    if (!unshared_refreshed) {
-        if (c->reply_bytes_shared == 0) {
-            /* No shared bytes: clear any stale cached unshared. */
-            c->reply_bytes_unshared = 0;
-        } else {
-            size_t lower_bound = getClientMemoryUsage(c) - c->reply_bytes_unshared;
-            size_t upper_bound = lower_bound + c->reply_bytes_shared;
-            if (getMemUsageBucket(lower_bound) != getMemUsageBucket(upper_bound))
-                updateClientUnsharedReplyBytes(c);
-        }
+     * endpoints map to the same bucket the cached value is reused.
+     * When total client memory (including potential unshared replies) crosses
+     * maxmemory-clients, evictClients() refreshes reply_bytes_unshared for
+     * clients with pending shared replies before making eviction decisions. */
+    if (c->reply_bytes_shared == 0) {
+        /* No shared bytes: clear any stale cached unshared. */
+        c->reply_bytes_unshared = 0;
+    } else if (!unshared_refreshed) {
+        size_t lower_bound = getClientMemoryUsage(c) - c->reply_bytes_unshared;
+        size_t upper_bound = lower_bound + c->reply_bytes_shared;
+        if (getMemUsageBucket(lower_bound) != getMemUsageBucket(upper_bound))
+            updateClientUnsharedReplyBytes(c);
     }
 
-    /* Update client memory usage. */
+    /* Update client memory usage and potential unshared slack. */
     updateClientMemoryUsage(c);
+    size_t slack = c->reply_bytes_shared > c->reply_bytes_unshared
+                   ? c->reply_bytes_shared - c->reply_bytes_unshared : 0;
+    server.stat_clients_shared_slack = server.stat_clients_shared_slack - c->last_shared_slack + slack;
+    c->last_shared_slack = slack;
 
     /* Update the client in the mem usage buckets */
     clientMemUsageBucket *bucket = getMemUsageBucket(c->last_memory_usage);
@@ -3255,6 +3264,7 @@ void initServer(void) {
         server.stat_clients_type_memory[j] = 0;
     server.stat_clients_shared_memory = 0;
     server.stat_clients_unshared_memory = 0;
+    server.stat_clients_shared_slack = 0;
     server.stat_clients_watch_pubsub_shared_overcount = 0;
     server.stat_cluster_links_memory = 0;
     server.cron_malloc_stats.zmalloc_used = 0;
