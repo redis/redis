@@ -195,13 +195,14 @@ void execCommand(client *c) {
          * its keys and not against the EXEC command we are currently running. */
         int acl_errpos;
         int acl_retval = ACL_OK;
-        /* The client may need to AUTH again, e.g. if an earlier command in
-         * this transaction deleted its user. Reply -NOAUTH, as
-         * processCommand() does. */
-        int auth_required = !skip_acl_check && authRequired(c) &&
-                            !(c->cmd->flags & CMD_NO_AUTH);
-        if (!skip_acl_check && !auth_required) {
-            acl_retval = ACLCheckAllPerm(c,c->mstate.commands[j],&acl_errpos);
+        int auth_required = 0;
+        if (!skip_acl_check) {
+            /* The client may need to AUTH again, e.g. if an earlier command in
+             * this transaction deleted its user. Reply -NOAUTH, as
+             * processCommand() does. */
+            auth_required = authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH);
+            if (!auth_required)
+                acl_retval = ACLCheckAllPerm(c,c->mstate.commands[j],&acl_errpos);
         }
         if (auth_required) {
             addReplyErrorObject(c,shared.noautherr);
