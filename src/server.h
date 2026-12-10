@@ -2464,7 +2464,7 @@ struct redisServer {
     int aof_flush_sleep;            /* Micros to sleep before flush. (used by tests) */
     int aof_flush_force_stall;      /* Skip flush so the durable offset stalls. (used by tests) */
     int aof_flush_force_error;      /* Force flushAppendOnlyFile to fail. (used by tests) */
-    redisAtomic int aof_bio_fsync_force_error; /* Number of upcoming AOF fsyncs in bio to fail. (used by tests) */
+    redisAtomic int aof_bio_fsync_force_error; /* Force the AOF fsync in bio job to fail. (used by tests) */
     int aof_rewrite_scheduled;      /* Rewrite once BGSAVE terminates. */
     sds aof_buf;      /* AOF buffer, written before entering the event loop */
     int aof_fd;       /* File descriptor of currently selected AOF file */

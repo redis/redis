@@ -262,8 +262,7 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
 static int bioAofFsync(int fd) {
     int force_error;
     atomicGet(server.aof_bio_fsync_force_error, force_error);
-    if (force_error > 0) {
-        atomicDecr(server.aof_bio_fsync_force_error, 1);
+    if (force_error) {
         errno = EIO;
         return -1;
     }
