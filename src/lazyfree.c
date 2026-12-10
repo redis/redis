@@ -209,20 +209,24 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     }
 }
 
-static void lazyfreeFreeZset(void *args[]) {
-    zsetFree(args[0]);
+static void lazyfreeFreeZskiplist(void *args[]) {
+    dict *d = args[0];
+    zskiplist *zsl = args[1];
+    if (d) dictRelease(d);
+    zslFree(zsl);
     atomicDecr(lazyfree_objects, 1);
     atomicIncr(lazyfreed_objects, 1);
 }
 
-/* Free a temporary sorted set, in the background if it is large,
- * like freeObjAsync() does for objects. */
-void freeZsetAsync(zset *zs) {
-    if (zs->zsl->length > LAZYFREE_THRESHOLD) {
+/* Free a temporary sorted set skiplist (and optional dict), in the background
+ * if it is large, like freeObjAsync() does for objects. */
+void freeZskiplistAsync(dict *d, zskiplist *zsl) {
+    if (zsl->length > LAZYFREE_THRESHOLD) {
         atomicIncr(lazyfree_objects, 1);
-        bioCreateLazyFreeJob(lazyfreeFreeZset, 1, zs);
+        bioCreateLazyFreeJob(lazyfreeFreeZskiplist, 2, d, zsl);
     } else {
-        zsetFree(zs);
+        if (d) dictRelease(d);
+        zslFree(zsl);
     }
 }
 

@@ -244,20 +244,6 @@ void zslFree(zskiplist *zsl) {
     zfree(zsl);
 }
 
-/* A dict and skiplist used together, without an object wrapper. */
-static zset *zsetCreate(void) {
-    zset *zs = zmalloc(sizeof(*zs));
-    zs->dict = dictCreate(&zsetDictType);
-    zs->zsl = zslCreate();
-    return zs;
-}
-
-void zsetFree(zset *zs) {
-    dictRelease(zs->dict);
-    zslFree(zs->zsl);
-    zfree(zs);
-}
-
 /* Return cached total memory used (in bytes) */
 size_t zslAllocSize(const zskiplist *zsl) { return zsl->alloc_size; }
 
@@ -1530,11 +1516,11 @@ static const unsigned char *zzlDecodeElement(unsigned char *eptr, char *buf,
 }
 
 /* Build a keyspace sorted set object from a linked skiplist result, choosing
- * listpack or B+ tree encoding like zsetConvertAfterBulkInsert(). 'zs' is
+ * listpack or B+ tree encoding like zsetConvertAfterBulkInsert(). 'zsl' is
  * freed and must not be used afterwards. Both encodings copy the member
  * bytes, so release each node as we go. */
-static robj *zsetCreateObjectFromSkiplist(zset *zs, size_t maxelelen, size_t totelelen) {
-    unsigned long length = zs->zsl->length;
+static robj *zsetCreateObjectFromSkiplist(zskiplist *zsl, size_t maxelelen, size_t totelelen) {
+    unsigned long length = zsl->length;
     unsigned char *lp = NULL;
     zbtreeSet *bt = NULL;
     zbtreeAppendBatch *batch = NULL;
@@ -1551,8 +1537,7 @@ static robj *zsetCreateObjectFromSkiplist(zset *zs, size_t maxelelen, size_t tot
         batch = zbtreeAppendBatchCreate(bt);
     }
 
-    dictRelease(zs->dict);
-    zskiplistNode *node = zs->zsl->header->level[0].forward;
+    zskiplistNode *node = zsl->header->level[0].forward;
     while (node) {
         zskiplistNode *next = node->level[0].forward;
         sds ele = zslGetNodeElement(node);
@@ -1563,12 +1548,11 @@ static robj *zsetCreateObjectFromSkiplist(zset *zs, size_t maxelelen, size_t tot
             zbtreeAppendBatchAdd(batch, node->score, (unsigned char *)ele, sdslen(ele));
         else
             lp = zzlInsertAt(lp, NULL, ele, node->score);
-        zslFreeNode(zs->zsl, node);
+        zslFreeNode(zsl, node);
         node = next;
     }
-    zfree(zs->zsl->header);
-    zfree(zs->zsl);
-    zfree(zs);
+    zfree(zsl->header);
+    zfree(zsl);
 
     if (batch) {
         zbtreeAppendBatchFinish(batch);
@@ -3055,12 +3039,11 @@ int zuiFind(zsetopsrc *op, zsetopval *val, double *score, int reuse_hash) {
 }
 
 /* Add a member that is present in every input to the intersection. */
-static inline void zinterAddResult(zset *dstzset, zsetopval *val, double score,
+static inline void zinterAddResult(zskiplist *dstskiplist, zsetopval *val, double score,
                                    size_t *totelelen, size_t *maxelelen)
 {
     sds tmp = zuiNewSdsFromValue(val);
-    zskiplistNode *znode = zslInsert(dstzset->zsl, score, tmp);
-    dictAdd(dstzset->dict, znode, NULL);
+    zslInsert(dstskiplist, score, tmp);
     *totelelen += sdslen(tmp);
     if (sdslen(tmp) > *maxelelen) *maxelelen = sdslen(tmp);
     sdsfree(tmp); /* zslInsert copied it, we can free our copy */
@@ -3174,7 +3157,7 @@ static size_t zsetDictGetMaxElementLength(dict *d, size_t *totallen) {
     return maxelelen;
 }
 
-static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *maxelelen, size_t *totelelen) {
+static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zskiplist *dstskiplist, size_t *maxelelen, size_t *totelelen) {
     /* DIFF Algorithm 1:
      *
      * We perform the diff by iterating all the elements of the first set,
@@ -3190,7 +3173,6 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
      * The final complexity of this algorithm is O(N*M + K*log(K)). */
     int j;
     zsetopval zval;
-    zskiplistNode *znode;
     sds tmp;
 
     /* With algorithm 1 it is better to order the sets to subtract
@@ -3219,8 +3201,7 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
 
         if (!exists) {
             tmp = zuiNewSdsFromValue(&zval);
-            znode = zslInsert(dstzset->zsl,zval.score,tmp);
-            dictAdd(dstzset->dict, znode, NULL);
+            zslInsert(dstskiplist, zval.score, tmp);
             if (sdslen(tmp) > *maxelelen) *maxelelen = sdslen(tmp);
             (*totelelen) += sdslen(tmp);
             sdsfree(tmp); /* zslInsert copied it, we can free our copy */
@@ -3230,7 +3211,9 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
 }
 
 
-static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *maxelelen, size_t *totelelen) {
+static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zskiplist *dstskiplist,
+                            size_t *maxelelen, size_t *totelelen)
+{
     /* DIFF Algorithm 2:
      *
      * Add all the elements of the first set to the auxiliary set.
@@ -3240,7 +3223,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
      * This is O(L + (N-K)log(N)) where L is the sum of all the elements in every
      * set, N is the size of the first set, and K is the size of the result set.
      *
-     * Note that from the (L-N) dict searches, (N-K) got to the zsetRemoveFromSkiplist
+     * Note that from the (L-N) dict searches, (N-K) got to the zslDelete
      * which costs log(N)
      *
      * There is also a O(K) cost at the end for finding the largest element
@@ -3251,6 +3234,8 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
     zsetopval zval;
     zskiplistNode *znode;
     sds tmp;
+    dict *d = dictCreate(&zsetDictType);
+    *dstdict = d;
 
     for (j = 0; j < setnum; j++) {
         if (zuiLength(&src[j]) == 0) continue;
@@ -3260,17 +3245,21 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         while (zuiNext(&src[j],&zval)) {
             if (j == 0) {
                 tmp = zuiNewSdsFromValue(&zval);
-                znode = zslInsert(dstzset->zsl,zval.score,tmp);
-                dictAdd(dstzset->dict, znode, NULL);
+                znode = zslInsert(dstskiplist, zval.score, tmp);
+                dictAdd(d, znode, NULL);
                 cardinality++;
                 sdsfree(tmp); /* zslInsert copied it, we can free our copy */
             } else {
-                dictPauseAutoResize(dstzset->dict);
+                dictPauseAutoResize(d);
                 tmp = zuiSdsFromValue(&zval);
-                if (zsetRemoveFromSkiplist(dstzset, tmp)) {
+                dictEntry *de = dictUnlink(d, tmp);
+                if (de != NULL) {
+                    znode = dictGetKey(de);
+                    dictFreeUnlinkedEntry(d, de);
+                    zslDelete(dstskiplist, znode);
                     cardinality--;
                 }
-                dictResumeAutoResize(dstzset->dict);
+                dictResumeAutoResize(d);
             }
 
             /* Exit if result set is empty as any additional removal
@@ -3285,12 +3274,9 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         if (cardinality == 0) break;
     }
 
-    /* Resize dict if needed after removing multiple elements */
-    dictShrinkIfNeeded(dstzset->dict);
-
     /* Using this algorithm, we can't calculate the max element as we go,
      * we have to iterate through all elements to find the max one after. */
-    *maxelelen = zsetDictGetMaxElementLength(dstzset->dict, totelelen);
+    *maxelelen = zsetDictGetMaxElementLength(d, totelelen);
 }
 
 static int zsetChooseDiffAlgorithm(zsetopsrc *src, long setnum) {
@@ -3327,14 +3313,16 @@ static int zsetChooseDiffAlgorithm(zsetopsrc *src, long setnum) {
     return (algo_one_work <= algo_two_work) ? 1 : 2;
 }
 
-static void zdiff(zsetopsrc *src, long setnum, zset *dstzset, size_t *maxelelen, size_t *totelelen) {
+static void zdiff(zsetopsrc *src, long setnum, dict **dstdict, zskiplist *dstskiplist,
+                  size_t *maxelelen, size_t *totelelen)
+{
     /* Skip everything if the smallest input is empty. */
     if (zuiLength(&src[0]) > 0) {
         int diff_algo = zsetChooseDiffAlgorithm(src, setnum);
         if (diff_algo == 1) {
-            zdiffAlgorithm1(src, setnum, dstzset, maxelelen, totelelen);
+            zdiffAlgorithm1(src, setnum, dstskiplist, maxelelen, totelelen);
         } else if (diff_algo == 2) {
-            zdiffAlgorithm2(src, setnum, dstzset, maxelelen, totelelen);
+            zdiffAlgorithm2(src, setnum, dstdict, dstskiplist, maxelelen, totelelen);
         } else if (diff_algo != 0) {
             serverPanic("Unknown algorithm");
         }
@@ -3363,7 +3351,8 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     sds tmp;
     size_t maxelelen = 0, totelelen = 0;
     robj *dstobj = NULL;
-    zset *dstzset = NULL;
+    dict *dstdict = NULL;
+    zskiplist *dstskiplist = NULL;
     zskiplistNode *znode;
     int withscores = 0;
     unsigned long cardinality = 0;
@@ -3490,11 +3479,11 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         qsort(src,setnum,sizeof(zsetopsrc),zuiCompareByCardinality);
     }
 
-    /* We need a temp zset to store our union/inter/diff. If the dstkey
-     * is not NULL (that is, we are inside an ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE operation) then
-     * this zset will be converted into the object stored at the target key.
-     * In ZINTERCARD case, we don't need the temp zset, so we can avoid creating it. */
-    if (!cardinality_only) dstzset = zsetCreate();
+    /* We need a temp skiplist (and dict when needed) to store our union/inter/diff.
+     * If dstkey is not NULL (ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE) then it will be
+     * converted into the object stored at the target key.
+     * In ZINTERCARD case, we don't need it, so we can avoid creating it. */
+    if (!cardinality_only) dstskiplist = zslCreate();
 
     if (op == SET_OP_INTER) {
         /* Counting with a single distinct input: no need to iterate. */
@@ -3567,7 +3556,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 } else {
                     for (unsigned int k = 0; k < n; k++) {
                         if (!(alive & (1U << k))) continue;
-                        zinterAddResult(dstzset, &batch[k], scores[k],
+                        zinterAddResult(dstskiplist, &batch[k], scores[k],
                                         &totelelen, &maxelelen);
                     }
                 }
@@ -3615,7 +3604,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     /* Stop searching after reaching the limit. */
                     if (limit && cardinality >= (unsigned long)limit) break;
                 } else if (j == setnum) {
-                    zinterAddResult(dstzset, &zval, score, &totelelen,
+                    zinterAddResult(dstskiplist, &zval, score, &totelelen,
                                     &maxelelen);
                 }
             }
@@ -3628,11 +3617,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         double score;
 
         memset(&zval, 0, sizeof(zval));
+        dstdict = dictCreate(&zsetDictType);
 
         if (setnum) {
             /* Our union is at least as large as the largest set.
              * Resize the dictionary ASAP to avoid useless rehashing. */
-            dictExpand(dstzset->dict,zuiLength(&src[setnum-1]));
+            dictExpand(dstdict, zuiLength(&src[setnum-1]));
         }
 
         /* Only STORE needs the node/hash array for the B+tree bulk build.
@@ -3654,9 +3644,9 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
 
                 /* Search for this element in the dict (which stores node pointers). */
                 sds elesds = zuiSdsFromValue(&zval);
-                uint64_t hash = dictGetHash(dstzset->dict, elesds);
+                uint64_t hash = dictGetHash(dstdict, elesds);
                 dictEntryLink bucket, link;
-                link = dictFindLinkWithHash(dstzset->dict, elesds, hash, &bucket);
+                link = dictFindLinkWithHash(dstdict, elesds, hash, &bucket);
 
                 if (link == NULL) {  /* if not exists */
                     /* New element: create node and insert into dict */
@@ -3668,9 +3658,9 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                      if (sdslen(tmp) > maxelelen) maxelelen = sdslen(tmp);
 
                     /* Create node with embedded sds and score */
-                    znode = zslCreateNode(dstzset->zsl, zslRandomLevel(), score, tmp);
+                    znode = zslCreateNode(dstskiplist, zslRandomLevel(), score, tmp);
                     /* Add node pointer to dict using the bucket we already found */
-                    dictSetKeyAtLink(dstzset->dict, znode, &bucket, 1);
+                    dictSetKeyAtLink(dstdict, znode, &bucket, 1);
                     if (dstkey) {
                         if (nmembers == memberscap) {
                             serverAssert(memberscap <= SIZE_MAX / sizeof(*members) / 2);
@@ -3712,9 +3702,9 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
          *
          * Only safe when dstkey is set (ZUNIONSTORE): the STORE-less ZUNION
          * variant reuses this exact accumulation code but replies straight
-         * off dstzset->zsl's linked list a few lines below, so it must keep
+         * off dstskiplist's linked list a few lines below, so it must keep
          * getting a real, linked skiplist. */
-        unsigned long unioncount = dictSize(dstzset->dict);
+        unsigned long unioncount = dictSize(dstdict);
         if (dstkey && !(unioncount <= server.zset_max_listpack_entries &&
               maxelelen <= server.zset_max_listpack_value &&
               lpSafeToAdd(NULL, totelelen)))
@@ -3730,30 +3720,30 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 zbtreeAppendBatchAddWithHash(batch, node->score,
                                              (unsigned char *)ele, sdslen(ele),
                                              members[n].hash);
-                zslFreeNode(dstzset->zsl, node);
+                zslFreeNode(dstskiplist, node);
             }
             zbtreeAppendBatchFinish(batch);
-            dictRelease(dstzset->dict);
-            zfree(dstzset->zsl->header);
-            zfree(dstzset->zsl);
-            zfree(dstzset);
-            dstzset = NULL;
+            dictRelease(dstdict);
+            dstdict = NULL;
+            zfree(dstskiplist->header);
+            zfree(dstskiplist);
+            dstskiplist = NULL;
             dstobj = createObject(OBJ_ZSET, bt);
             dstobj->encoding = OBJ_ENCODING_BTREE;
         } else {
             /* Small result: still listpack-eligible, keep the normal
              * skiplist-link path -- zsetCreateObjectFromSkiplist() below
              * will build a listpack, never touching the B+tree side. */
-            dictInitIterator(&di, dstzset->dict);
+            dictInitIterator(&di, dstdict);
             while((de = dictNext(&di)) != NULL) {
                 zskiplistNode *znode = dictGetKey(de);
-                zslInsertNode(dstzset->zsl, znode);
+                zslInsertNode(dstskiplist, znode);
             }
             dictResetIterator(&di);
         }
         zfree(members);
     } else if (op == SET_OP_DIFF) {
-        zdiff(src, setnum, dstzset, &maxelelen, &totelelen);
+        zdiff(src, setnum, &dstdict, dstskiplist, &maxelelen, &totelelen);
     } else {
         serverPanic("Unknown operator");
     }
@@ -3767,10 +3757,14 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     }
 
     if (dstkey) {
-        /* dstzset is NULL when the ZUNIONSTORE fast path above already built dstobj. */
-        if (dstzset && dstzset->zsl->length) {
-            dstobj = zsetCreateObjectFromSkiplist(dstzset, maxelelen, totelelen);
-            dstzset = NULL;
+        /* dstskiplist is NULL when the ZUNIONSTORE fast path above already built dstobj. */
+        if (dstskiplist && dstskiplist->length) {
+            if (dstdict) {
+                dictRelease(dstdict);
+                dstdict = NULL;
+            }
+            dstobj = zsetCreateObjectFromSkiplist(dstskiplist, maxelelen, totelelen);
+            dstskiplist = NULL;
         }
         if (dstobj) {
             setKey(c, c->db, dstkey, &dstobj, 0);
@@ -3787,14 +3781,14 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 notifyKeyspaceEvent(NOTIFY_GENERIC, "del", dstkey, c->db->id);
                 server.dirty++;
             }
-            zsetFree(dstzset);
+            if (dstdict) dictRelease(dstdict);
+            zslFree(dstskiplist);
         }
     } else if (cardinality_only) {
         addReplyLongLong(c, cardinality);
     } else {
-        unsigned long length = dstzset->zsl->length;
-        zskiplist *zsl = dstzset->zsl;
-        zskiplistNode *zn = zsl->header->level[0].forward;
+        unsigned long length = dstskiplist->length;
+        zskiplistNode *zn = dstskiplist->header->level[0].forward;
         /* In case of WITHSCORES, respond with a single array in RESP2, and
          * nested arrays in RESP3. We can't use a map response type since the
          * client library needs to know to respect the order. */
@@ -3809,10 +3803,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             if (withscores) addReplyDouble(c,zn->score);
             zn = zn->level[0].forward;
         }
-        if (server.lazyfree_lazy_server_del)
-            freeZsetAsync(dstzset);
-        else
-            zsetFree(dstzset);
+        if (server.lazyfree_lazy_server_del) {
+            freeZskiplistAsync(dstdict, dstskiplist);
+        } else {
+            if (dstdict) dictRelease(dstdict);
+            zslFree(dstskiplist);
+        }
     }
     zfree(src);
 }
