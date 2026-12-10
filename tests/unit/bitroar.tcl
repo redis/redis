@@ -87,132 +87,207 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r config set bitmap-default-roaring no
     }
 
-    test {BITIMPORT creates and merges portable sets in both formats} {
-        # Independent no-run Roaring32 fixture: one array container with
-        # offsets 0 and 7. A Roaring64 bucket adds a count and a high32 key.
-        set array32 [binary format H* 3a30000001000000000001001000000000000700]
-        set array64 [binary format H* 010000000000000000000000]${array32}
-        set run32 [binary format H* 3b300000010000ff0001000012ff00]
-        foreach {format payload options} [list default $array64 {} \
-                wide $array64 {FORMAT ROARING64} narrow $array32 {format roaring32}] {
-            set key bitmap:import:$format
-            r del $key
-            r config set bitmap-default-roaring no
-            assert_equal OK [r bitimport $key $payload {*}$options]
-            assert_equal bitmap [r type $key]
-            assert_equal {0 7} [r bitrangeintarray $key 0 -1]
-            r pexpire $key 600000
-            set expiry [r pexpiretime $key]
-            assert_equal OK [r bitimport $key $run32 FORMAT ROARING32]
-            r watch $key
-            assert_equal OK [r bitimport $key $payload {*}$options]
-            r multi
-            r ping
-            assert_equal {PONG} [r exec]
-            assert_equal 258 [r bitcount $key]
-            assert_equal 1 [r getbit $key 4863]
-            assert_equal $expiry [r pexpiretime $key]
-        }
-
-        # Bitset container with every even bit set in a single 2^16-bit block.
-        set bitset32 [binary format H* 3a300000010000000000ff7f10000000]
-        append bitset32 [string repeat [binary format H* 55] 8192]
-        r del bitmap:import:bitset
-        r bitimport bitmap:import:bitset $bitset32 FORMAT ROARING32
-        assert_equal 32768 [r bitcount bitmap:import:bitset]
-        assert_equal 1 [r getbit bitmap:import:bitset 65534]
-        assert_equal 0 [r getbit bitmap:import:bitset 65535]
-
-        # A present, all-clear bitmap has zero logical bytes until extended.
-        set empty [binary format H* 0000000000000000]
-        r del bitmap:import:empty
-        assert_equal OK [r bitimport bitmap:import:empty $empty]
-        assert_equal bitmap [r type bitmap:import:empty]
-        assert_equal {} [r debug bitmap-raw bitmap:import:empty]
-        r setbit bitmap:import:empty 31 0
-        r bitimport bitmap:import:empty $array32 FORMAT ROARING32
-        assert_equal [binary format H* 81000000] [r debug bitmap-raw bitmap:import:empty]
+    test {BITIMPORT creates a native bitmap from either portable format} {
+        # A missing key becomes a native bitmap even with conversion off.
         r config set bitmap-default-roaring no
-        r del bitmap:import:default bitmap:import:wide bitmap:import:narrow \
-            bitmap:import:bitset bitmap:import:empty
+        set bits {0 7 65536}
+        foreach {payload options} [list \
+                [roaring64_array_payload $bits] {} \
+                [roaring64_array_payload $bits] {FORMAT ROARING64} \
+                [roaring32_array_payload $bits] {format roaring32}] {
+            r del bitmap:import
+            assert_equal OK [r bitimport bitmap:import $payload {*}$options] $options
+            assert_equal bitmap [r type bitmap:import]
+            assert_equal $bits [r bitrangeintarray bitmap:import 0 -1]
+            # The logical length is the shortest one that covers the highest bit.
+            assert_equal 8193 [string length [r debug bitmap-raw bitmap:import]]
+        }
+        r del bitmap:import
     } {undefined} {config:restore}
 
-    test {BITIMPORT validates the complete named layout before converting a string} {
-        set key bitmap:import:validation
-        set array32 [binary format H* 3a30000001000000000001001000000000000700]
-        set array64 [binary format H* 010000000000000000000000]${array32}
-        set bad32 [binary format H* 3a30000001000000000001001000000007000000]
-        r set $key [binary format H* 010000] PX 600000
-        set expiry [r pexpiretime $key]
-        r config set bitmap-default-roaring no
-        assert_error {WRONGTYPE*} {r bitimport $key $array32 FORMAT ROARING32}
+    test {BITIMPORT decodes bitset and run containers} {
+        # More than 4096 bits in one container are serialized as a bitset.
+        set even {}
+        for {set bit 0} {$bit < 65536} {incr bit 2} {lappend even $bit}
+        set bitset [roaring32_array_payload $even]
+        assert_equal [expr {16 + 8192}] [string length $bitset]
 
-        r config set bitmap-default-roaring yes
-        foreach {payload format} [list $array32 ROARING64 $array64 ROARING32 \
-                $bad32 ROARING32 ${array64}x ROARING64 [string range $array32 0 end-1] ROARING32 \
-                {} ROARING32 {} ROARING64] {
-            assert_error {ERR invalid Roaring*} {r bitimport $key $payload FORMAT $format}
-        }
-        foreach args {{FORMAT} {FORMAT OTHER} {FORMAT ROARING32 EXTRA}} {
-            assert_error {ERR syntax error} {r bitimport $key $array32 {*}$args}
-        }
-        assert_equal [binary format H* 010000] [r get $key]
-        assert_equal $expiry [r pexpiretime $key]
-        assert_equal OK [r bitimport $key $array32 FORMAT ROARING32]
-        assert_equal [binary format H* 810000] [r debug bitmap-raw $key]
-        assert_equal $expiry [r pexpiretime $key]
-        r config set bitmap-default-roaring no
-        r del $key
-    } {undefined} {config:restore}
+        r del bitmap:import
+        assert_equal OK [r bitimport bitmap:import $bitset FORMAT ROARING32]
+        assert_equal 32768 [r bitcount bitmap:import]
+        assert_equal {1 0} [list [r getbit bitmap:import 65534] [r getbit bitmap:import 65535]]
 
-    test {BITIMPORT checks serialized container offsets and run cardinalities in both layouts} {
-        # Two array containers start at bytes 24 and 26 of the 32-bit bitmap.
-        set arrays [binary format H* 3a300000020000000000000001000000180000001a00000000000500]
-        set bad_arrays [string replace $arrays 20 23 [binary format H* 19000000]]
-        # Two short runs could also be encoded as an array. This run encoding
-        # is valid and its declared cardinality (three) spans both runs.
-        set runs [binary format H* 3b300000010000020002000500010009000000]
-        set bad_runs [string replace $runs 7 8 [binary format H* 0100]]
-        set bucket [binary format H* 010000000000000000000000]
-        foreach {format prefix} [list ROARING32 {} ROARING64 $bucket] {
-            set key bitmap:import:metadata
-            r del $key
-            assert_equal OK [r bitimport $key ${prefix}${arrays} FORMAT $format]
-            assert_equal OK [r bitimport $key ${prefix}${runs} FORMAT $format]
-            r pexpire $key 600000
-            set expiry [r pexpiretime $key]
-            foreach invalid [list $bad_arrays $bad_runs] {
-                assert_error {ERR invalid Roaring*} {r bitimport $key ${prefix}${invalid} FORMAT $format}
-            }
-            assert_equal {0 5 6 9 65541} [r bitrangeintarray $key 0 -1]
-            assert_equal $expiry [r pexpiretime $key]
+        r del bitmap:import
+        set runs [roaring32_run_payload {{4608 4863} {70000 70002}}]
+        assert_equal OK [r bitimport bitmap:import $runs FORMAT ROARING32]
+        assert_equal 259 [r bitcount bitmap:import]
+        foreach {bit value} {4607 0 4608 1 4863 1 4864 0 70002 1} {
+            assert_equal $value [r getbit bitmap:import $bit] "bit $bit"
         }
-
-        # Older RDB readers used the run data and ignored the redundant
-        # cardinality. A legacy DUMP with that encoding can still be restored.
-        set payload ${bucket}${bad_runs}
-        set dump [binary format ccc 33 2 [string length $payload]]
-        append dump $payload [binary format H* 10000000000000000000]
-        assert_equal OK [r restore $key 0 $dump replace]
-        assert_equal {5 6 9} [r bitrangeintarray $key 0 -1]
-        r del $key
+        r del bitmap:import
     } {undefined}
 
-    test {BITIMPORT bounds the highest set bit and accepts sparse 64-bit offsets} {
-        set key bitmap:import:boundary
-        set oldlimit [lindex [r config get proto-max-bulk-len] 1]
-        set high [binary format H* 0100000000000000010000003a3000000100000000000000100000000000]
-        r del $key
+    test {BITIMPORT ORs into an existing bitmap and keeps its TTL} {
+        r del bitmap:import
+        r bitimport bitmap:import [roaring32_array_payload {0 7}] FORMAT ROARING32
+        r pexpire bitmap:import 600000
+        set expiry [r pexpiretime bitmap:import]
+
+        # Merge once in each format. Bit 7 is already set.
+        assert_equal OK [r bitimport bitmap:import [roaring32_run_payload {{4608 4863}}] FORMAT ROARING32]
+        assert_equal OK [r bitimport bitmap:import [roaring64_array_payload {7 8}]]
+        assert_equal {0 7 8} [r bitrangeintarray bitmap:import 0 4607 bit]
+        assert_equal [expr {3 + 256}] [r bitcount bitmap:import]
+        assert_equal 608 [string length [r debug bitmap-raw bitmap:import]]
+        assert_equal $expiry [r pexpiretime bitmap:import]
+        r del bitmap:import
+    } {undefined}
+
+    test {BITIMPORT of bits already present does not modify the key} {
+        r del bitmap:import
+        r bitimport bitmap:import [roaring32_array_payload {0 7 100}] FORMAT ROARING32
+        set dirty [s rdb_changes_since_last_save]
+
+        r watch bitmap:import
+        assert_equal OK [r bitimport bitmap:import [roaring32_array_payload {0 7}] FORMAT ROARING32]
+        r multi
+        r ping
+        # EXEC aborts if the import touched the watched key.
+        assert_equal PONG [r exec]
+        assert_equal $dirty [s rdb_changes_since_last_save]
+        assert_equal {0 7 100} [r bitrangeintarray bitmap:import 0 -1]
+        r del bitmap:import
+    } {undefined}
+
+    test {BITIMPORT of an empty payload creates an empty bitmap} {
+        r del bitmap:import
+        assert_equal OK [r bitimport bitmap:import [roaring64_array_payload {}]]
+        assert_equal bitmap [r type bitmap:import]
+        assert_equal {} [r debug bitmap-raw bitmap:import]
+        r del bitmap:import
+    } {undefined}
+
+    test {BITIMPORT never shortens the logical length} {
+        r config set bitmap-default-roaring no
+        r del bitmap:import
+        r bitimport bitmap:import [roaring64_array_payload {}]
+        # Extend the native bitmap to four bytes without setting a bit.
+        r setbit bitmap:import 31 0
+        assert_equal OK [r bitimport bitmap:import [roaring32_array_payload {0 7}] FORMAT ROARING32]
+        assert_equal [binary format H* 81000000] [r debug bitmap-raw bitmap:import]
+        r del bitmap:import
+    } {undefined} {config:restore}
+
+    test {BITIMPORT into a string requires bitmap-default-roaring and keeps the TTL} {
+        r set bitmap:import [binary format H* 010000] PX 600000
+        set expiry [r pexpiretime bitmap:import]
+        set payload [roaring32_array_payload {0}]
+
+        r config set bitmap-default-roaring no
+        assert_error {WRONGTYPE*} {r bitimport bitmap:import $payload FORMAT ROARING32}
+        assert_equal string [r type bitmap:import]
+
+        r config set bitmap-default-roaring yes
+        assert_equal OK [r bitimport bitmap:import $payload FORMAT ROARING32]
+        assert_equal bitmap [r type bitmap:import]
+        # The string already had bit 7. The import adds bit 0 and keeps the length.
+        assert_equal [binary format H* 810000] [r debug bitmap-raw bitmap:import]
+        assert_equal $expiry [r pexpiretime bitmap:import]
+        r del bitmap:import
+    } {undefined} {config:restore}
+
+    test {BITIMPORT rejects a malformed payload before converting the key} {
+        r set bitmap:import [binary format H* 010000] PX 600000
+        set expiry [r pexpiretime bitmap:import]
+        r config set bitmap-default-roaring yes
+
+        set p32 [roaring32_array_payload {0 7}]
+        set p64 [roaring64_wrap $p32]
+        foreach {what payload format} [list \
+                "32-bit layout named ROARING64" $p32 ROARING64 \
+                "64-bit layout named ROARING32" $p64 ROARING32 \
+                "unsorted array container" [roaring32_array_payload {7 0} {sort 0}] ROARING32 \
+                "trailing byte" ${p64}x ROARING64 \
+                "truncated container" [string range $p32 0 end-1] ROARING32 \
+                "empty ROARING32 payload" {} ROARING32 \
+                "empty ROARING64 payload" {} ROARING64] {
+            assert_error {ERR invalid Roaring*} {r bitimport bitmap:import $payload FORMAT $format} $what
+        }
+        assert_equal string [r type bitmap:import]
+        assert_equal [binary format H* 010000] [r get bitmap:import]
+        assert_equal $expiry [r pexpiretime bitmap:import]
+        r del bitmap:import
+    } {undefined} {config:restore}
+
+    test {BITIMPORT rejects unknown and incomplete options} {
+        r del bitmap:import
+        set payload [roaring32_array_payload {0}]
+        foreach args {{FORMAT} {FORMAT OTHER} {FORMAT ROARING3} {FORMATS ROARING32} {FORMAT ROARING32 EXTRA}} {
+            assert_error {ERR syntax error} {r bitimport bitmap:import $payload {*}$args} $args
+        }
+        assert_equal 0 [r exists bitmap:import]
+    } {undefined}
+
+    test {BITIMPORT rejects container metadata that disagrees with the data} {
+        # Each case is a valid 32-bit payload, the same payload with one
+        # redundant header field changed, and the bits the valid one holds.
+        set four_runs {{0 1} {65536 65536} {131072 131073} {196608 196608}}
+        set cases [list \
+            "array container offsets" \
+                [roaring32_array_payload {0 65541}] \
+                [roaring32_array_payload {0 65541} {offsets {24 25}}] \
+                {0 65541} \
+            "run container cardinality" \
+                [roaring32_run_payload {{5 6} {9 9}}] \
+                [roaring32_run_payload {{5 6} {9 9}} {cards {2}}] \
+                {5 6 9} \
+            "run container offsets, present from four containers" \
+                [roaring32_run_payload $four_runs] \
+                [roaring32_run_payload $four_runs {offsets {37 44 49 55}}] \
+                {0 1 65536 131072 131073 196608}]
+
+        foreach format {ROARING32 ROARING64} {
+            foreach {what valid invalid bits} $cases {
+                r del bitmap:import
+                assert_error {ERR invalid Roaring*} \
+                    {r bitimport bitmap:import [roaring_as_format $format $invalid] FORMAT $format} \
+                    "$format: $what"
+                assert_equal 0 [r exists bitmap:import]
+                assert_equal OK [r bitimport bitmap:import [roaring_as_format $format $valid] FORMAT $format]
+                assert_equal $bits [r bitrangeintarray bitmap:import 0 -1] "$format: $what"
+            }
+        }
+        r del bitmap:import
+    } {undefined}
+
+    test {RESTORE still accepts a run cardinality that disagrees with the runs} {
+        # Older RDB readers used the runs and ignored the redundant cardinality,
+        # so unlike BITIMPORT, RESTORE must keep accepting this encoding.
+        set portable [roaring64_wrap [roaring32_run_payload {{5 6} {9 9}} {cards {2}}]]
+        # RDB_TYPE_BITMAP, logical length 2 and the payload length (each fits in
+        # one 6-bit length byte), the payload, RDB_VERSION 16, a zero checksum.
+        set dump [binary format ccc 33 2 [string length $portable]]
+        append dump $portable [binary format H* 10000000000000000000]
+        r del bitmap:import
+        assert_equal OK [r restore bitmap:import 0 $dump]
+        assert_equal {5 6 9} [r bitrangeintarray bitmap:import 0 -1]
+        r del bitmap:import
+    } {undefined}
+
+    test {BITIMPORT limits the highest bit to proto-max-bulk-len} {
+        # Bit 2^32 needs a logical length of 2^29 + 1 bytes, while the payload
+        # and the resulting bitmap hold a single sparse container.
+        set payload [roaring64_array_payload {4294967296}]
+        r del bitmap:import
         r config set proto-max-bulk-len 536870912
-        assert_error {ERR *out of range} {r bitimport $key $high}
-        assert_equal 0 [r exists $key]
+        assert_error {ERR *out of range} {r bitimport bitmap:import $payload}
+        assert_equal 0 [r exists bitmap:import]
+
         r config set proto-max-bulk-len 536870913
-        assert_equal OK [r bitimport $key $high]
-        assert_equal 1 [r getbit $key 4294967296]
-        assert_equal 1 [r bitcount $key]
-        assert_lessthan [r memory usage $key] 65536
-        r config set proto-max-bulk-len $oldlimit
-        r del $key
+        assert_equal OK [r bitimport bitmap:import $payload]
+        assert_equal {4294967296} [r bitrangeintarray bitmap:import 0 -1]
+        assert_lessthan [r memory usage bitmap:import] 65536
+        r del bitmap:import
     } {undefined} {config:restore}
 
     test {Internal BITCONVERT replay primitive has narrow semantics} {
@@ -1831,21 +1906,21 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "external:skip" "clu
     }
 
     test {BITIMPORT replays conversion and sparse chunks with lower local limits} {
-        set oldlimit [lindex [r config get proto-max-bulk-len] 1]
-        set high [binary format H* 0100000000000000010000003a3000000100000000000000100000000000]
+        # Convert a string while importing bit 2^32, which the default
+        # proto-max-bulk-len rejects. AOF replay must not apply that limit.
         set key bitmap:aof:import
         r set $key [binary format H* 80] PX 600000
         set expiry [r pexpiretime $key]
         r config set bitmap-default-roaring yes
         r config set proto-max-bulk-len 536870913
-        assert_equal OK [r bitimport $key $high]
+        assert_equal OK [r bitimport $key [roaring64_array_payload {4294967296}]]
+
         r config set proto-max-bulk-len 536870912
         r config set bitmap-default-roaring no
         r debug loadaof
         assert_equal bitmap [r type $key]
         assert_equal {0 4294967296} [r bitrangeintarray $key 0 -1]
         assert_equal $expiry [r pexpiretime $key]
-        r config set proto-max-bulk-len $oldlimit
         r del $key
     } {undefined} {config:restore}
 
@@ -1876,7 +1951,7 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "external:skip" "clu
     test {BITIMPORT into a logically expired destination survives AOF replay} {
         r del bitmap:aof-expired:import:str bitmap:aof-expired:import:bmp
         r debug set-active-expire 0
-        set array32 [binary format H* 3a30000001000000000001001000000000000700]
+        set payload [roaring32_array_payload {0 7}]
 
         # An expired string destination under bitmap-default-roaring yes must
         # emit DEL before BITIMPORT without resurrecting old bits or emitting BITCONVERT.
@@ -1890,9 +1965,9 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "external:skip" "clu
         after 20
 
         r config set bitmap-default-roaring yes
-        assert_equal OK [r bitimport bitmap:aof-expired:import:str $array32 FORMAT ROARING32]
+        assert_equal OK [r bitimport bitmap:aof-expired:import:str $payload FORMAT ROARING32]
         r config set bitmap-default-roaring no
-        assert_equal OK [r bitimport bitmap:aof-expired:import:bmp $array32 FORMAT ROARING32]
+        assert_equal OK [r bitimport bitmap:aof-expired:import:bmp $payload FORMAT ROARING32]
 
         set digest_before [debug_digest]
         r debug loadaof
@@ -5609,25 +5684,26 @@ start_server {tags {"bitmap" "bitmap-roaring"}} {
         set list_key bitmap:import:list
         foreach k [list $key $list_key] {r del $k}
 
-        set array32 [binary format H* 3a30000001000000000001001000000000000700]
+        set payload [roaring32_array_payload {0 7}]
         r set $key 12345
         assert_equal int [r object encoding $key]
 
         r config set bitmap-default-roaring no
-        assert_error {WRONGTYPE*} {r bitimport $key $array32 FORMAT ROARING32}
+        assert_error {WRONGTYPE*} {r bitimport $key $payload FORMAT ROARING32}
         assert_equal int [r object encoding $key]
         assert_equal 12345 [r get $key]
 
         r config set bitmap-default-roaring yes
-        assert_equal OK [r bitimport $key $array32 FORMAT ROARING32]
+        assert_equal OK [r bitimport $key $payload FORMAT ROARING32]
         assert_equal bitmap [r type $key]
+        # "12345" is 0x31 0x32 0x33 0x34 0x35. Bit 0 is new and bit 7 was set.
         assert_equal {0 2 3 7 10 11 14 18 19 22 23 26 27 29 34 35 37 39} \
             [r bitrangeintarray $key 0 -1]
         r config set bitmap-default-roaring no
 
         # Payload validation runs before key lookup / type checking.
         r lpush $list_key item
-        assert_error {WRONGTYPE*} {r bitimport $list_key $array32 FORMAT ROARING32}
+        assert_error {WRONGTYPE*} {r bitimport $list_key $payload FORMAT ROARING32}
         assert_error {ERR invalid Roaring*} {r bitimport $list_key {}}
         assert_equal list [r type $list_key]
 
@@ -5637,12 +5713,12 @@ start_server {tags {"bitmap" "bitmap-roaring"}} {
     if {[s arch_bits] == 64} {
         test {BITIMPORT enforces BITROAR_MAX_BYTES independent of proto-max-bulk-len} {
             foreach k {bitmap:import:max:ok bitmap:import:max:bad} {r del $k}
-            set oldlimit [config_get_set proto-max-bulk-len 9223372036854775807]
+            r config set proto-max-bulk-len 9223372036854775807
 
-            # Bit 0x7ffffffffffffff7 (9223372036854775799) ends at byte 2^60 - 1 (BITROAR_MAX_BYTES).
-            set ok_payload [binary format H* 0100000000000000ffffff7f3a30000001000000ffff000010000000f7ff]
-            # Bit 0x7ffffffffffffff8 (9223372036854775800) requires byte 2^60 (> BITROAR_MAX_BYTES).
-            set bad_payload [binary format H* 0100000000000000ffffff7f3a30000001000000ffff000010000000f8ff]
+            # BITROAR_MAX_BYTES is INT64_MAX >> 3. Bit 0x7ffffffffffffff7 is in
+            # its last byte, and bit 0x7ffffffffffffff8 would need one more.
+            set ok_payload [roaring64_array_payload {9223372036854775799}]
+            set bad_payload [roaring64_array_payload {9223372036854775800}]
 
             assert_equal OK [r bitimport bitmap:import:max:ok $ok_payload]
             assert_equal 1 [r getbit bitmap:import:max:ok 9223372036854775799]
@@ -5651,7 +5727,6 @@ start_server {tags {"bitmap" "bitmap-roaring"}} {
             assert_error {ERR *out of range} {r bitimport bitmap:import:max:bad $bad_payload}
             assert_equal 0 [r exists bitmap:import:max:bad]
 
-            r config set proto-max-bulk-len $oldlimit
             foreach k {bitmap:import:max:ok bitmap:import:max:bad} {r del $k}
         } {undefined} {config:restore}
     }
@@ -5708,9 +5783,9 @@ start_server {tags {"bitmap" "bitmap-roaring" "external:skip" "needs:debug" "clu
     r debug allocsize-slots-assert 1
 
     test {BITIMPORT maintains keysize histogram and slot alloc size accounting} {
-        set array32_a [binary format H* 3a30000001000000000001001000000000000700]
-        set array32_b [binary format H* 3a3000000100000000000000100000000f00]
-        set array32_c [binary format H* 3a3000000100000000000000100000000300]
+        set array32_a [roaring32_array_payload {0 7}]
+        set array32_b [roaring32_array_payload {15}]
+        set array32_c [roaring32_array_payload {3}]
 
         r del bitmap:hist:new bitmap:hist:conv
 

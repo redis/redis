@@ -1183,13 +1183,12 @@ start_server [list overrides [list loadmodule "$testmodule" enable-debug-command
             $master keymeta.set [cname 1] $key primary_meta
             $replica keymeta.set [cname 1] $key replica_meta
 
-            # A one-element ROARING32 array. First convert the string and
-            # import bit 1, then merge bit 2 into the existing native bitmap.
-            set header 3a300000010000000000000010000000
+            # First convert the string and import bit 1, then merge bit 2
+            # into the existing native bitmap.
             $master config set bitmap-default-roaring yes
-            assert_equal OK [$master bitimport $key [binary format H* ${header}0100] FORMAT ROARING32]
+            assert_equal OK [$master bitimport $key [roaring32_array_payload {1}] FORMAT ROARING32]
             $master config set bitmap-default-roaring no
-            assert_equal OK [$master bitimport $key [binary format H* ${header}0200] FORMAT ROARING32]
+            assert_equal OK [$master bitimport $key [roaring32_array_payload {2}] FORMAT ROARING32]
             wait_for_ofs_sync $master $replica
 
             foreach client [list $master $replica] expected {primary_meta replica_meta} {

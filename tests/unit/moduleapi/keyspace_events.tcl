@@ -864,8 +864,7 @@ tags "modules external:skip" {
                 set import_type_del bitmap:transition:delete-type-zero:repl-import
                 set import_bitmap_del bitmap:transition:delete-bitmap:repl-import
                 set import_list bitmap:transition:replace-type-list:repl-import
-                # ROARING32 array containing only offset 0.
-                set import_payload [binary format H* 3a3000000100000000000000100000000000]
+                set import_payload [roaring32_array_payload {0}]
 
                 $master config set bitmap-default-roaring no
                 $master del $type_setbit $type_bitfield \
