@@ -325,9 +325,6 @@ void *bioProcessBackgroundJobs(void *arg) {
             }
             close(job->fd_args.fd);
         } else if (job_type == BIO_AOF_FSYNC || job_type == BIO_CLOSE_AOF) {
-            /* The fd may be closed by main thread and reused for another
-             * socket, pipe, or file. We just ignore these errno because
-             * aof fsync did not really fail. */
             /* A failed fsync is not cleared by a later successful one: the
              * kernel reports a writeback error only once and may have dropped
              * the dirty pages, so from then on we can't tell what reached the
@@ -335,6 +332,10 @@ void *bioProcessBackgroundJobs(void *arg) {
              * rewrite clears it, see backgroundRewriteDoneHandler(). */
             int last_status;
             atomicGet(server.aof_bio_fsync_status,last_status);
+
+            /* The fd may be closed by main thread and reused for another
+             * socket, pipe, or file. We just ignore these errno because
+             * aof fsync did not really fail. */
             if (bioAofFsync(job->fd_args.fd) == -1 &&
                 errno != EBADF && errno != EINVAL)
             {
