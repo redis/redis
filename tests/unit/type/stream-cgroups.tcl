@@ -1488,6 +1488,27 @@ start_server {
             assert_equal 0 [r XNACK mystream mygroup FAIL IDS 1 3-0 FORCE]
             assert_equal 2 [llength [r XPENDING mystream mygroup - + 10]]
         }
+
+        test {XNACK FORCE does not propagate skipped IDs to AOF} {
+            r DEL mystream
+            r XADD mystream 1-0 f v1
+            r XGROUP CREATE mystream mygroup 0
+
+            # 2-0 and 3-0 have no stream entry so the primary skips them.
+            # Replaying the AOF must not turn them into phantom PEL entries.
+            assert_equal 1 [r XNACK mystream mygroup FAIL IDS 3 2-0 1-0 3-0 FORCE]
+            set before [r XPENDING mystream mygroup - + 10]
+            assert_equal 1 [llength $before]
+            assert_equal 1-0 [lindex $before 0 0]
+
+            r debug loadaof
+            assert_equal $before [r XPENDING mystream mygroup - + 10]
+
+            # Nothing applied at all must leave the PEL untouched as well.
+            assert_equal 0 [r XNACK mystream mygroup FAIL IDS 2 4-0 5-0 FORCE]
+            r debug loadaof
+            assert_equal $before [r XPENDING mystream mygroup - + 10]
+        }
     }
 
     test {Consumer group read counter and lag in empty streams} {
@@ -1918,6 +1939,28 @@ start_server {
                     assert_equal [llength [$replica XPENDING x grp - + 10 Alice]] 1
                 }
             }
+        }
+
+        test {XNACK FORCE does not propagate skipped IDs to replicas} {
+            $replica replicaof $master_host $master_port
+            wait_for_condition 50 100 {[s 0 master_link_status] eq {up}} else {
+                fail "Replication not started."
+            }
+            $master DEL x
+            $master XADD x 1-0 f v
+            $master XGROUP CREATE x grp 0
+            wait_for_ofs_sync $master $replica
+
+            # 2-0 and 3-0 have no stream entry, so the master skips them. The
+            # replica must not create PEL entries for them either.
+            assert_equal 1 [$master XNACK x grp FAIL IDS 3 2-0 1-0 3-0 FORCE]
+            assert_equal 0 [$master XNACK x grp FAIL IDS 2 4-0 5-0 FORCE]
+            wait_for_ofs_sync $master $replica
+
+            set expected [$master XPENDING x grp - + 10]
+            assert_equal 1 [llength $expected]
+            assert_equal $expected [$replica XPENDING x grp - + 10]
+            assert_equal [$master XPENDING x grp] [$replica XPENDING x grp]
         }
 
         foreach unowned {0 1} {

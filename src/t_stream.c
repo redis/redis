@@ -4486,6 +4486,7 @@ void xnackCommand(client *c) {
 
     streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
     streamID *ids = static_ids;
+    int *applied = NULL; /* Argument offsets of the IDs that were applied. */
     if (numids > STREAMID_STATIC_VECTOR_LEN)
         ids = zmalloc(sizeof(streamID)*numids);
     for (int j = 0; j < numids; j++) {
@@ -4494,6 +4495,7 @@ void xnackCommand(client *c) {
 
     stream *s = kv->ptr;
     int nacked = 0;
+    int skipped_force = 0; /* IDs FORCE ignored because the entry is gone. */
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
     int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
     for (int j = 0; j < numids; j++) {
@@ -4520,8 +4522,10 @@ void xnackCommand(client *c) {
              * entry exists, otherwise skip silently (same as XCLAIM).
              * AOF/replication replay is exempt: the rewrite emits FORCE
              * for PEL entries whose stream item was deleted. */
-            if (!streamEntryExists(s, &ids[j]) && !mustObeyClient(c))
+            if (!streamEntryExists(s, &ids[j]) && !mustObeyClient(c)) {
+                skipped_force++;
                 continue;
+            }
             streamNACK *nack = streamCreateNACK(s, NULL, &ids[j]);
             
             /* streamCreateNACK() initialises delivery_count to 1 (a real
@@ -4537,12 +4541,37 @@ void xnackCommand(client *c) {
         } else {
             continue;
         }
-        nacked++;
+        if (applied == NULL) applied = zmalloc(sizeof(int)*numids);
+        applied[nacked++] = ids_start + j;
     }
 
     if (nacked > 0) {
         server.dirty += nacked;
         keyModified(c,c->db,c->argv[1],kv,0);
+
+        /* AOF and replicas replay FORCE for IDs whose stream entry was
+         * deleted (see above), so they would turn the IDs skipped here into
+         * phantom PEL entries. Propagate only the IDs that were applied. */
+        if (skipped_force) {
+            int argc = 0;
+            robj **argv = zmalloc(sizeof(robj*)*(4+2+nacked+1+2));
+            for (int i = 0; i < 4; i++) {
+                argv[argc] = c->argv[i];
+                incrRefCount(argv[argc++]);
+            }
+            argv[argc++] = createStringObject("IDS",3);
+            argv[argc++] = createStringObjectFromLongLong(nacked);
+            for (int i = 0; i < nacked; i++) {
+                argv[argc] = c->argv[applied[i]];
+                incrRefCount(argv[argc++]);
+            }
+            argv[argc++] = createStringObject("FORCE",5);
+            if (retrycount >= 0) {
+                argv[argc++] = createStringObject("RETRYCOUNT",10);
+                argv[argc++] = createStringObjectFromLongLong(retrycount);
+            }
+            replaceClientCommandVector(c,argc,argv);
+        }
         /* XNACK can make entries immediately claimable. */
         signalKeyAsReady(c->db, c->argv[1], OBJ_STREAM);
     }
@@ -4555,6 +4584,7 @@ void xnackCommand(client *c) {
 
 cleanup:
     if (ids != static_ids) zfree(ids);
+    zfree(applied);
 }
 
 /* Used by xackdelCommand() */
