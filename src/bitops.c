@@ -50,18 +50,24 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
                               uint64_t *bit_end, unsigned char *first_byte_neg_mask,
                               unsigned char *last_byte_neg_mask, long long strlen, int isbit);
 
-static int parseRoaringFormat(robj *arg, int *format32) {
-    sds format = arg->ptr;
-    if (sdslen(format) != 9) return C_ERR;
+static int bitmapArgEquals(sds arg, const char *name) {
+    return sdslen(arg) == strlen(name) && !strcasecmp(arg, name);
+}
 
-    if (!strcasecmp(format, "roaring32")) {
-        *format32 = 1;
-    } else if (!strcasecmp(format, "roaring64")) {
-        *format32 = 0;
-    } else {
-        return C_ERR;
+static int parseRoaringFormat(client *c, int *index, int *format32) {
+    if (*index + 1 < c->argc) {
+        sds value = c->argv[++(*index)]->ptr;
+        if (bitmapArgEquals(value, "roaring32")) {
+            *format32 = 1;
+            return C_OK;
+        }
+        if (bitmapArgEquals(value, "roaring64")) {
+            *format32 = 0;
+            return C_OK;
+        }
     }
-    return C_OK;
+    addReplyErrorObject(c, shared.syntaxerr);
+    return C_ERR;
 }
 
 /* -----------------------------------------------------------------------------
@@ -2280,23 +2286,19 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
 
 /* BITEXPORT key [RANGE start end] [FORMAT ROARING64|ROARING32] */
 void bitexportCommand(client *c) {
-    int range_given = 0, format_given = 0, format32 = 0;
+    int range_given = 0, format32 = -1;
     long long start = 0, end = -1;
 
     for (int j = 2; j < c->argc; j++) {
         sds option = c->argv[j]->ptr;
         int remaining = c->argc - j - 1;
-        if (!range_given && remaining >= 2 && sdslen(option) == 5 && !strcasecmp(option, "range")) {
+        if (!range_given && remaining >= 2 && bitmapArgEquals(option, "range")) {
             if (getLongLongFromObjectOrReply(c, c->argv[++j], &start, NULL) != C_OK ||
                 getLongLongFromObjectOrReply(c, c->argv[++j], &end, NULL) != C_OK)
                 return;
             range_given = 1;
-        } else if (!format_given && remaining >= 1 && sdslen(option) == 6 && !strcasecmp(option, "format")) {
-            if (parseRoaringFormat(c->argv[++j], &format32) != C_OK) {
-                addReplyErrorObject(c, shared.syntaxerr);
-                return;
-            }
-            format_given = 1;
+        } else if (format32 == -1 && bitmapArgEquals(option, "format")) {
+            if (parseRoaringFormat(c, &j, &format32) != C_OK) return;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
@@ -2325,7 +2327,7 @@ void bitexportCommand(client *c) {
     if (byte_len != 0 && !(start < 0 && end < 0 && start > end))
         normalizeBitRange(&start, &end, &bit_start, &bit_end, NULL, NULL, byte_len, 1);
 
-    sds payload = bitroarExportPortable(o, raw, bit_start, bit_end, format32);
+    sds payload = bitroarExportPortable(o, raw, bit_start, bit_end, format32 == 1);
     if (payload == NULL) {
         addReplyError(c, "bitmap contains offsets outside the ROARING32 range");
         return;

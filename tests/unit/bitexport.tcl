@@ -215,6 +215,8 @@ start_server {tags {"bitmap"}} {
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT unknown}
+        assert_error {ERR syntax error} {r bitexport export:missing "RANGE\x00" 0 1}
+        assert_error {ERR syntax error} {r bitexport export:missing FORMAT "ROARING32\x00"}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING32 FORMAT ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 RANGE 0 1}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 extra}
