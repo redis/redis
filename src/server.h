@@ -2487,9 +2487,7 @@ struct redisServer {
     int aof_use_rdb_preamble;       /* Specify base AOF to use RDB encoding on AOF rewrites. */
     redisAtomic int aof_bio_fsync_status; /* Status of AOF fsync in bio job. */
     redisAtomic int aof_bio_fsync_errno;  /* Errno of AOF fsync in bio job. */
-    redisAtomic int aof_bio_fsync_err_since_close; /* An AOF fsync failed in bio job after the
-                                           * last BIO_CLOSE_AOF job: once the bio thread is
-                                           * idle, that means on the current AOF file. */
+    redisAtomic int aof_bio_fsync_err_since_close; /* AOF fsync failed since last BIO_CLOSE_AOF. */
     aofManifest *aof_manifest;       /* Used to track AOFs. */
     int aof_disable_auto_gc;         /* If disable automatically deleting HISTORY type AOFs?
                                         default no. (for testings). */
