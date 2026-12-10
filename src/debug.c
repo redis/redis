@@ -616,11 +616,12 @@ void debugCommand(client *c) {
 "STREAM-STATS-EPOCH",
 "    Return the generation the INFO streams histograms of the selected",
 "    database were last reset in, 0 if never.",
-"STREAM-STATS-LAG-GROUPS-LIMIT [<n>]",
-"    Return the number of groups above which a stream has no sample in the",
-"    max-lag histogram, or set it to <n>, from 1 to 16777216. Setting it",
-"    rebuilds the INFO streams histograms, or resets them at the next enable",
-"    while stream-stats is off. For testing the limit.",
+"STREAM-STATS-GROUPS-LIMIT [<n>]",
+"    Return the number of groups above which a stream has no sample in",
+"    stream_distrib_streams_max_entries_behind, or set it to <n>, from 1 to",
+"    16777216. Setting it rebuilds the INFO streams histograms, or resets",
+"    them at the next enable while stream-stats is off. For testing the",
+"    limit.",
 "KEYMETA-AOF-DUMP <key>",
 "    Return a DUMP payload without KeyMeta for an AOF rewrite.",
 "LOADAOF",
@@ -794,7 +795,7 @@ NULL
     } else if (!strcasecmp(c->argv[1]->ptr,"STREAM-STATS-EPOCH") && c->argc == 2) {
         kvstoreMetadata *meta = kvstoreGetMetadata(c->db->keys);
         addReplyLongLong(c, meta->stream_stats_epoch);
-    } else if (!strcasecmp(c->argv[1]->ptr,"STREAM-STATS-LAG-GROUPS-LIMIT") &&
+    } else if (!strcasecmp(c->argv[1]->ptr,"STREAM-STATS-GROUPS-LIMIT") &&
                (c->argc == 2 || c->argc == 3))
     {
         if (c->argc == 2) {

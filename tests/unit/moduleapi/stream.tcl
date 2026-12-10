@@ -201,7 +201,7 @@ start_server {tags {"modules external:skip"}} {
     # equals its length and every call shows in the row. A row prints a bin
     # by its lower bound: lengths 4 to 7 read as "4". The validator armed at
     # the top of this file also checks the row after each command.
-    test {Module stream API keeps the INFO streams max-lag row in sync} {
+    test {Module stream API keeps stream_distrib_streams_max_entries_behind in sync} {
         # The row of whichever db the test client is on, e.g. "4=1".
         proc module_stream_lag_row {} {
             regexp {db\d+_stream_distrib_streams_max_entries_behind:(\S+)} [r info streams] -> row

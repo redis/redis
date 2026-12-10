@@ -12,8 +12,8 @@
 #     has a group whose position is known: the worst group lag, entries_added
 #     minus the group's entries_read, capped at the stream length. A group
 #     created without ENTRIESREAD, at 0, $ or an explicit id, has an unknown
-#     position and no lag until a read pins its counter down (reading the
-#     first entry of a tombstone-free stream, or reaching its last entry).
+#     position and is not counted until a read pins its counter down (reading
+#     the first entry of a tombstone-free stream, or reaching its last entry).
 # Collection is gated on the stream-stats directive and reconstructed exactly
 # from RDB / replication.
 ################################################################################
@@ -242,6 +242,14 @@ proc count_stream_keys {server} {
 # Seed a stream with 'n' entries 1-1..n-1.
 proc seed_stream {server key n} {
     for {set i 1} {$i <= $n} {incr i} { $server xadd $key $i-1 f v }
+}
+
+# The value of 'field' that XINFO GROUPS reports for 'group' of stream 'key'.
+proc xinfo_group_field {server key group field} {
+    foreach g [$server xinfo groups $key] {
+        if {[dict get $g name] eq $group} { return [dict get $g $field] }
+    }
+    error "stream $key has no group $group"
 }
 
 proc test_all_stream_stats { {replMode 0} } {
@@ -571,7 +579,7 @@ proc test_all_stream_stats { {replMode 0} } {
         verify_streams_max_entries_behind {$server xadd st 9-1 f v} {db0_LAG:1=1}
     }
 
-    test "STREAM-STATS - streams_max_entries_behind: an unknown position is not a lag $suffix" {
+    test "STREAM-STATS - streams_max_entries_behind: a group with an unknown position is not counted $suffix" {
         verify_streams_max_entries_behind {$server FLUSHALL} {}
         seed_stream $server st 8
         # Created at an explicit id without ENTRIESREAD: unknown, no sample.
@@ -614,6 +622,58 @@ proc test_all_stream_stats { {replMode 0} } {
         verify_streams_max_entries_behind {$server xgroup destroy st g1} {db0_LAG:2=1}
         # Lowering without a clamp: g2 has read 3, below 4; only its lag moves.
         verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 4} {db0_LAG:1=1}
+    }
+
+    # redis.conf lists three ways in which the sample differs from the lag of
+    # XINFO GROUPS. The next three tests pin them in that order, with the two
+    # values side by side. They are the only tests that read XINFO's lag
+    # field.
+    test "STREAM-STATS - streams_max_entries_behind: an unread entry deleted by ID still counts, where XINFO GROUPS reports a nil lag $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
+        seed_stream $server st 10
+        $server xgroup create st g 0
+        # The group has read 2 of 10 entries: the sample and the lag are both 8.
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 2 streams st >} {db0_LAG:8=1}
+        assert_equal 8 [xinfo_group_field $server st g lag]
+        # An entry that the group has not read is deleted by ID. XINFO GROUPS
+        # now reports a nil lag. The sample still counts the deleted entry...
+        verify_streams_max_entries_behind {$server xdel st 9-1} {db0_LAG:8=1}
+        assert_equal {} [xinfo_group_field $server st g lag]
+        # ...so it is an upper bound: the sample is 8, and the group has 7
+        # entries left to read. They take its pending entries from 2 to 9.
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 100 streams st >} {db0_LAG:0=1}
+        assert_equal 9 [xinfo_group_field $server st g pending]
+    }
+
+    test "STREAM-STATS - streams_max_entries_behind: the sample can be 0 while a group with a nil entries-read has entries left to read $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
+        seed_stream $server st 8
+        # g1 is created at 0 and reads nothing. Its entries-read is nil, so it
+        # is not counted, while XINFO GROUPS works its lag out: all 8 entries.
+        verify_streams_max_entries_behind {$server xgroup create st g1 0} {}
+        assert_equal {} [xinfo_group_field $server st g1 entries-read]
+        assert_equal 8 [xinfo_group_field $server st g1 lag]
+        # g2 reads everything. It is the only group with a known entries-read,
+        # so the sample is its 0, and g1 is still 8 entries behind.
+        $server xgroup create st g2 0
+        verify_streams_max_entries_behind {$server xreadgroup group g2 c count 8 streams st >} {db0_LAG:0=1}
+        assert_equal 8 [xinfo_group_field $server st g1 lag]
+    }
+
+    # The example that redis.conf gives: the sample stays entries-added minus
+    # entries-read, capped at the length, while XINFO GROUPS reports the
+    # difference uncapped.
+    test "STREAM-STATS - streams_max_entries_behind: a counter set by a client makes the sample differ from the XINFO GROUPS lag $suffix" {
+        verify_streams_max_entries_behind {$server FLUSHALL} {}
+        seed_stream $server st 8
+        $server xgroup create st g 0
+        # The group has read all 8 entries: the sample and the lag are both 0.
+        verify_streams_max_entries_behind {$server xreadgroup group g c count 8 streams st >} {db0_LAG:0=1}
+        assert_equal 0 [xinfo_group_field $server st g lag]
+        # entries-added set to 100 on the stream of 8 entries: XINFO GROUPS
+        # reports 100 - 8, and the sample is the length.
+        verify_streams_max_entries_behind {$server xsetid st 8-1 entriesadded 100} {db0_LAG:8=1}
+        assert_equal 92 [xinfo_group_field $server st g lag]
     }
 
     # XADD stops incrementing entries_added at 2^63-1, a value only XSETID
@@ -1071,7 +1131,8 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_cgroups_pel:2=1" [get_info_stream_field r stream_distrib_cgroups_pel]
         assert_equal "db0_stream_distrib_cgroups_consumers:1=1" [get_info_stream_field r stream_distrib_cgroups_consumers]
         # SETID without ENTRIESREAD makes the position unknown: the group
-        # enrols, but an unknown position is not a lag, so no sample...
+        # enrols, but a group with an unknown position is not counted, so no
+        # sample...
         assert_equal "" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
         # ...and with ENTRIESREAD 0 the lag is the whole stream, capped at 4.
         r xgroup setid s g 0 entriesread 0
@@ -1093,7 +1154,7 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
         assert_equal "db0_stream_distrib_streams_max_entries_behind:2=1" [get_info_stream_field r stream_distrib_streams_max_entries_behind]
     }
 
-    test "STREAM-STATS - lazy enable: the lag row sees a group only once it is touched" {
+    test "STREAM-STATS - lazy enable: streams_max_entries_behind sees a group only once it is touched" {
         # Membership in the stream's heap is lazy per group, like every row's
         # sample. Until the laggard is touched, the stream's sample is the worst
         # over the members it has, not over all its groups.
@@ -1788,12 +1849,12 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
     r select 0
     r debug stream-stats-assert 1
 
-    test "STREAM-STATS - DEBUG STREAM-STATS-LAG-GROUPS-LIMIT reads and sets the group limit" {
+    test "STREAM-STATS - DEBUG STREAM-STATS-GROUPS-LIMIT reads and sets the group limit" {
         r FLUSHALL
-        assert_equal 16777216 [r debug stream-stats-lag-groups-limit]
-        assert_error "*out of range*" {r debug stream-stats-lag-groups-limit 0}
-        assert_error "*out of range*" {r debug stream-stats-lag-groups-limit 16777217}
-        assert_equal 16777216 [r debug stream-stats-lag-groups-limit]
+        assert_equal 16777216 [r debug stream-stats-groups-limit]
+        assert_error "*out of range*" {r debug stream-stats-groups-limit 0}
+        assert_error "*out of range*" {r debug stream-stats-groups-limit 16777217}
+        assert_equal 16777216 [r debug stream-stats-groups-limit]
 
         # Ten entries and two groups. g1 has read none of them: lag 10, which
         # falls in the bucket for 8 to 15.
@@ -1803,14 +1864,14 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         verify_streams_max_entries_behind {} {db0_LAG:8=1}
         # A new limit rebuilds the rows. The stream has no sample under a
         # limit of one group, and has it again under a limit of two.
-        verify_streams_max_entries_behind {r debug stream-stats-lag-groups-limit 1} {}
-        verify_streams_max_entries_behind {r debug stream-stats-lag-groups-limit 2} {db0_LAG:8=1}
-        assert_equal 2 [r debug stream-stats-lag-groups-limit]
+        verify_streams_max_entries_behind {r debug stream-stats-groups-limit 1} {}
+        verify_streams_max_entries_behind {r debug stream-stats-groups-limit 2} {db0_LAG:8=1}
+        assert_equal 2 [r debug stream-stats-groups-limit]
     }
 
     test "STREAM-STATS - streams_max_entries_behind: the sample leaves when the stream goes over the group limit" {
         r FLUSHALL
-        r debug stream-stats-lag-groups-limit 4
+        r debug stream-stats-groups-limit 4
         # Ten entries. g1 has read none of them: lag 10, in the bucket for 8
         # to 15. The other three groups have read them all.
         seed_stream r st 10
@@ -1889,10 +1950,10 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
         r debug stream-stats-assert 0
         r config set stream-stats no
         set epoch [r debug stream-stats-epoch]
-        r debug stream-stats-lag-groups-limit 8
+        r debug stream-stats-groups-limit 8
         r config set stream-stats yes
         assert {[r debug stream-stats-epoch] != $epoch}
-        assert_equal 8 [r debug stream-stats-lag-groups-limit]
+        assert_equal 8 [r debug stream-stats-groups-limit]
     }
 }
 

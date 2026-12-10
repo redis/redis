@@ -1314,7 +1314,8 @@ typedef enum {
     STREAM_DISTRIB_STREAMS_CGROUPS = 0, /* stream_distrib_streams_cgroups */
     STREAM_DISTRIB_CGROUPS_PEL,         /* stream_distrib_cgroups_pel */
     STREAM_DISTRIB_CGROUPS_CONSUMERS,   /* stream_distrib_cgroups_consumers */
-    /* stream_distrib_streams_max_entries_behind */
+    /* stream_distrib_streams_max_entries_behind. The code calls it the
+     * max-lag row: see NAMING under "the max-lag row" in t_stream.c. */
     STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND,
     STREAM_DISTRIB_MAX
 } streamDistribMetric;

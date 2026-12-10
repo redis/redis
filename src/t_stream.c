@@ -151,6 +151,11 @@ unsigned long streamLength(const robj *subject) {
  * under-count until then and never over-count; streamUpdateStat() explains
  * how that is kept safe. Only properties stored on the stream or group itself
  * are tracked, so a write updates one object.
+ *
+ * The fourth histogram, stream_distrib_streams_max_entries_behind, is the
+ * exception: a stream's sample there depends on the positions of its groups,
+ * so a group command can also move its stream's sample. It has a section of
+ * its own below, "the max-lag row".
  * -------------------------------------------------------------------------- */
 
 /* The INFO field name of each metric, indexed by streamDistribMetric, so a
@@ -338,10 +343,32 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
  * from a heap that is gone, so streamLagIsMember() believes the bit only if
  * the slot holds the group.
  *
- * The lag here does not account for tombstones between the group's position
- * and the end of the stream, so it is an upper bound of the undelivered
- * count, capped at the stream length. XINFO GROUPS' estimate is not used:
- * a sample taken on change would drift with the stream.
+ * NAMING
+ *
+ * The value approximates the largest lag among the stream's groups. It is
+ * not exact, so that the row stays cheap: keeping the exact value would mean
+ * going through a stream's groups or entries whenever entries are added,
+ * trimmed or deleted. This one costs an XADD, a trim or a delete O(1), and a
+ * group command O(log groups).
+ *
+ * The code and its comments call this value the lag, and the row the max-lag
+ * row. The INFO field is named "max entries behind" instead, so that it is
+ * not taken for the lag of XINFO GROUPS, from which it differs in three
+ * ways:
+ * - It does not account for entries deleted by ID between the group's
+ *   position and the end of the stream. So it is an upper bound of what
+ *   that group has yet to read, capped at the stream length, where XINFO
+ *   GROUPS may report a nil lag.
+ * - A group whose entries_read is unknown is not counted, although XINFO
+ *   GROUPS may report a lag for it. So a stream's sample can be lower than
+ *   the lag of its group that is furthest behind.
+ * - It is entries_added minus entries_read, capped at the stream length,
+ *   also when a client set those counters to values that do not match the
+ *   stream: XSETID ENTRIESADDED, or ENTRIESREAD of XGROUP CREATE and XGROUP
+ *   SETID. XINFO GROUPS follows its own rules there. For example it reports
+ *   the difference uncapped, which can be above the stream length.
+ * XINFO GROUPS' estimate is not used: a sample taken on change would drift
+ * with the stream.
  *
  * WHICH HOOK TO CALL
  *
@@ -414,7 +441,7 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
 #define STREAM_LAG_MAX_MEMBERS (1u << 24) /* the stamp's slot has 24 bits */
 
 /* The number of groups above which a stream has no sample. It is the range
- * of the slot, unless DEBUG STREAM-STATS-LAG-GROUPS-LIMIT lowered it for a
+ * of the slot, unless DEBUG STREAM-STATS-GROUPS-LIMIT lowered it for a
  * test. The background slot trim reads it on the BIO thread, through
  * streamLagSample(), so a test must not set it while a trim runs.
  *
@@ -7434,7 +7461,7 @@ void streamStatsRebuild(void) {
     }
 }
 
-/* DEBUG STREAM-STATS-LAG-GROUPS-LIMIT: the number of groups above which a
+/* DEBUG STREAM-STATS-GROUPS-LIMIT: the number of groups above which a
  * stream has no sample in the max-lag row. */
 uint32_t dbgStreamLagGroupsLimit(void) {
     return stream_lag_max_members;
