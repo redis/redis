@@ -4444,3 +4444,192 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_asm_done
     }
 }
+
+# Index of the replica of the given master.
+proc asm_replica_of {master_id} {
+    set port [get_port $master_id]
+    set nodes [expr {$::cluster_master_nodes + $::cluster_replica_nodes}]
+    for {set i $::cluster_master_nodes} {$i < $nodes} {incr i} {
+        if {[lindex [R $i role] 2] == $port} {return $i}
+    }
+    fail "node $master_id has no replica"
+}
+
+# Node 1 needs one replica to accept writes. The long max lag keeps a paused
+# replica good, so node 1 still accepts the import stream.
+proc asm_require_replica_on_dest {} {
+    R 1 config set min-replicas-max-lag 60
+    R 1 config set min-replicas-to-write 1
+}
+
+# Import slot 0 from node 0 to node 1 and stop right after STREAM-EOF: the
+# replica of node 1 is paused, so node 1 has to wait for it before the takeover.
+proc asm_import_until_takeover_wait {replica_pid} {
+    # Node 1 needs no replica yet. Node 0 is held before the handoff.
+    R 0 debug asm-failpoint migrate-main-channel handoff-prep
+    set task_id [R 1 CLUSTER MIGRATION IMPORT 0 0]
+    wait_for_condition 1000 10 {
+        [migration_status 1 $task_id state] eq "wait-stream-eof" &&
+        [migration_status 0 $task_id state] eq "send-stream"
+    } else {
+        fail "import did not reach wait-stream-eof: [migration_status 1 $task_id state]"
+    }
+
+    # Block node 0 and let the ACKs of node 1 queue up. Node 0 leaves the
+    # failpoint when it wakes up, then starts the handoff on a queued ACK.
+    set rd [redis_deferring_client 0]
+    $rd multi
+    $rd debug sleep 2
+    $rd debug asm-failpoint "" ""
+    $rd exec
+    after 500
+
+    # From now on, node 1 needs its replica, which does not answer.
+    set loglines [count_log_lines -1]
+    pause_process $replica_pid
+    asm_require_replica_on_dest
+
+    assert_equal OK [$rd read]
+    assert_equal QUEUED [$rd read]
+    assert_equal QUEUED [$rd read]
+    assert_equal {OK OK} [$rd read]
+    $rd close
+
+    wait_for_log_messages -1 {"*waits for 1 replicas to acknowledge*"} $loglines 1000 10
+    return $task_id
+}
+
+start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 60000 cluster-allow-replica-migration no}} {
+    test "Handoff does not start while the replica of the destination lags behind" {
+        populate_slot 100 -idx 0 -slot 0
+        set replica [asm_replica_of 1]
+        set replica_pid [srv -$replica pid]
+        set drain_timeout [lindex [R 1 config get cluster-slot-migration-sync-buffer-drain-timeout] 1]
+        R 1 config set cluster-slot-migration-sync-buffer-drain-timeout 3000
+        asm_require_replica_on_dest
+
+        pause_process $replica_pid
+        set task_id [R 1 CLUSTER MIGRATION IMPORT 0 0]
+        wait_for_condition 1000 10 {
+            [migration_status 1 $task_id state] eq "wait-stream-eof"
+        } else {
+            fail "import did not reach wait-stream-eof: [migration_status 1 $task_id state]"
+        }
+
+        # Node 0 does not pause writes, it keeps streaming them.
+        after 300
+        assert_equal "send-stream" [migration_status 0 $task_id state]
+        assert_equal OK [R 0 set [slot_key 0 extra] v]
+        assert_equal 0 [count_log_message 0 "pausing writes for slot handoff"]
+
+        # Node 1 gives up after the timeout, node 0 keeps the slot.
+        wait_for_condition 1000 10 {
+            [string match {*Replicas did not catch up*} [migration_status 1 $task_id last_error]]
+        } else {
+            fail "import did not fail: [migration_status 1 $task_id state] [migration_status 1 $task_id last_error]"
+        }
+        assert_equal 1 [node_owns_slots 0 0 0]
+        assert_equal 0 [count_log_message 0 "pausing writes for slot handoff"]
+
+        # The retry completes once the replica is back.
+        resume_process $replica_pid
+        wait_for_condition 2000 10 {
+            [migration_status 1 $task_id state] eq "completed"
+        } else {
+            fail "import did not complete: [migration_status 1 $task_id state] [migration_status 1 $task_id last_error]"
+        }
+        wait_for_asm_done
+        assert_equal 101 [R 1 cluster countkeysinslot 0]
+        wait_for_ofs_sync [Rn 1] [Rn $replica]
+        assert_equal 101 [R $replica cluster countkeysinslot 0]
+
+        # cleanup
+        R 1 config set min-replicas-to-write 0
+        R 1 config set cluster-slot-migration-sync-buffer-drain-timeout $drain_timeout
+        R 1 flushall
+        R 0 cluster migration import 0 0
+        wait_for_asm_done
+    }
+
+    test "Destination takes over the slots once its replica acknowledges the imported data" {
+        populate_slot 100 -idx 0 -slot 0
+        set replica [asm_replica_of 1]
+        set replica_pid [srv -$replica pid]
+        # Node 1 waits for its replica for half of this timeout.
+        R 0 config set cluster-slot-migration-write-pause-timeout 60000
+        R 1 config set cluster-slot-migration-write-pause-timeout 60000
+
+        set task_id [asm_import_until_takeover_wait $replica_pid]
+
+        # Node 0 paused writes and sent STREAM-EOF, node 1 did not take over.
+        assert_equal "stream-eof" [migration_status 0 $task_id state]
+        assert_equal "wait-stream-eof" [migration_status 1 $task_id state]
+        assert_equal 1 [node_owns_slots 0 0 0]
+        assert_equal 0 [node_owns_slots 1 0 0]
+
+        resume_process $replica_pid
+        wait_for_condition 2000 10 {
+            [migration_status 1 $task_id state] eq "completed" &&
+            [migration_status 0 $task_id state] eq "completed"
+        } else {
+            fail "migration did not complete: [migration_status 1 $task_id state] [migration_status 1 $task_id last_error]"
+        }
+        wait_for_asm_done
+        assert_equal 1 [node_owns_slots 1 0 0]
+        wait_for_ofs_sync [Rn 1] [Rn $replica]
+        assert_equal 100 [R $replica cluster countkeysinslot 0]
+
+        # cleanup
+        R 1 config set min-replicas-to-write 0
+        R 0 config set cluster-slot-migration-write-pause-timeout 10000
+        R 1 config set cluster-slot-migration-write-pause-timeout 10000
+        R 1 flushall
+        R 0 cluster migration import 0 0
+        wait_for_asm_done
+    }
+
+    test "Import fails if the replica of the destination does not acknowledge the imported data in time" {
+        populate_slot 100 -idx 0 -slot 0
+        set replica [asm_replica_of 1]
+        set replica_pid [srv -$replica pid]
+        R 0 config set cluster-slot-migration-write-pause-timeout 4000
+        R 1 config set cluster-slot-migration-write-pause-timeout 4000
+
+        set task_id [asm_import_until_takeover_wait $replica_pid]
+
+        # Node 1 gives up at half of the timeout and node 0 at the timeout.
+        wait_for_condition 1000 10 {
+            [string match {*Replicas did not acknowledge the imported data*} [migration_status 1 $task_id last_error]]
+        } else {
+            fail "import did not fail: [migration_status 1 $task_id state] [migration_status 1 $task_id last_error]"
+        }
+        wait_for_condition 1000 10 {
+            [string match {*Write pause timeout*} [migration_status 0 $task_id last_error]]
+        } else {
+            fail "migration did not fail: [migration_status 0 $task_id state] [migration_status 0 $task_id last_error]"
+        }
+
+        # Node 0 keeps the slot and the keys, and accepts writes again.
+        assert_equal 1 [node_owns_slots 0 0 0]
+        assert_equal 100 [R 0 cluster countkeysinslot 0]
+        assert_equal OK [R 0 set [slot_key 0 extra] v]
+
+        # The retry completes once the replica is back.
+        resume_process $replica_pid
+        wait_for_condition 2000 10 {
+            [migration_status 1 $task_id state] eq "completed"
+        } else {
+            fail "import did not complete: [migration_status 1 $task_id state] [migration_status 1 $task_id last_error]"
+        }
+        wait_for_asm_done
+        assert_equal 101 [R 1 cluster countkeysinslot 0]
+
+        # cleanup
+        R 1 config set min-replicas-to-write 0
+        R 0 config set cluster-slot-migration-write-pause-timeout 10000
+        R 1 config set cluster-slot-migration-write-pause-timeout 10000
+        R 1 flushall
+        R 0 cluster migration import 0 0
+        wait_for_asm_done
+    }
+}
