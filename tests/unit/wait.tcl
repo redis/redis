@@ -112,6 +112,53 @@ start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes
     }
 }
 
+start_server {tags {"wait aof network external:skip needs:debug"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0}}} {
+    test {WAITAOF doesn't acknowledge an offset whose background fsync failed} {
+        waitForBgrewriteaof r
+        r set k1 v
+        assert_equal {1 0} [r waitaof 1 0 10000]
+
+        r debug aof-bio-fsync-force-error 1
+        r set k2 v
+        wait_for_log_messages 0 {"*Fail to fsync the AOF file*"} 0 100 100
+
+        # Longer than a second, so the cron flushes with an empty buffer too.
+        assert_equal {0 0} [r waitaof 1 0 1500]
+
+        assert_error {MISCONF*} {r set k3 v}
+
+        # Only a rewrite makes the data durable again.
+        r bgrewriteaof
+        assert_equal {1 0} [r waitaof 1 0 10000]
+        r set k3 v
+        assert_equal {1 0} [r waitaof 1 0 10000]
+    }
+}
+
+start_server {tags {"wait aof network external:skip needs:debug"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0}}} {
+    test {WAITAOF fsync error on the INCR file of a running rewrite survives that rewrite} {
+        waitForBgrewriteaof r
+        r set k1 v
+        assert_equal {1 0} [r waitaof 1 0 10000]
+
+        r config set rdb-key-save-delay 3000000
+        r bgrewriteaof
+        # Let the closing fsync of the previous INCR file complete.
+        after 200
+        r debug aof-bio-fsync-force-error 1
+        r set k2 v
+        wait_for_log_messages 0 {"*Fail to fsync the AOF file*"} 0 100 100
+
+        # The running rewrite doesn't cover k2, it takes another one.
+        waitForBgrewriteaof r
+        assert_equal {0 0} [r waitaof 1 0 1500]
+
+        r config set rdb-key-save-delay 0
+        r bgrewriteaof
+        assert_equal {1 0} [r waitaof 1 0 10000]
+    }
+}
+
 tags {"wait aof network external:skip"} {
     start_server {overrides {appendonly {yes} auto-aof-rewrite-percentage {0}}} {
         set master [srv 0 client]

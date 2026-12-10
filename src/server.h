@@ -2464,6 +2464,7 @@ struct redisServer {
     int aof_flush_sleep;            /* Micros to sleep before flush. (used by tests) */
     int aof_flush_force_stall;      /* Skip flush so the durable offset stalls. (used by tests) */
     int aof_flush_force_error;      /* Force flushAppendOnlyFile to fail. (used by tests) */
+    redisAtomic int aof_bio_fsync_force_error; /* Number of upcoming AOF fsyncs in bio to fail. (used by tests) */
     int aof_rewrite_scheduled;      /* Rewrite once BGSAVE terminates. */
     sds aof_buf;      /* AOF buffer, written before entering the event loop */
     int aof_fd;       /* File descriptor of currently selected AOF file */
@@ -2486,6 +2487,9 @@ struct redisServer {
     int aof_use_rdb_preamble;       /* Specify base AOF to use RDB encoding on AOF rewrites. */
     redisAtomic int aof_bio_fsync_status; /* Status of AOF fsync in bio job. */
     redisAtomic int aof_bio_fsync_errno;  /* Errno of AOF fsync in bio job. */
+    redisAtomic int aof_bio_fsync_err_since_close; /* An AOF fsync failed in bio job after the
+                                           * last BIO_CLOSE_AOF job: once the bio thread is
+                                           * idle, that means on the current AOF file. */
     aofManifest *aof_manifest;       /* Used to track AOFs. */
     int aof_disable_auto_gc;         /* If disable automatically deleting HISTORY type AOFs?
                                         default no. (for testings). */

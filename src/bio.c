@@ -258,6 +258,18 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bioSubmitJob(BIO_AOF_FSYNC, job);
 }
 
+/* fsync the AOF, honoring DEBUG AOF-BIO-FSYNC-FORCE-ERROR (test-only). */
+static int bioAofFsync(int fd) {
+    int force_error;
+    atomicGet(server.aof_bio_fsync_force_error, force_error);
+    if (force_error > 0) {
+        atomicDecr(server.aof_bio_fsync_force_error, 1);
+        errno = EIO;
+        return -1;
+    }
+    return redis_fsync(fd);
+}
+
 void *bioProcessBackgroundJobs(void *arg) {
     bio_job *job;
     unsigned long worker = (unsigned long) arg;
@@ -317,19 +329,24 @@ void *bioProcessBackgroundJobs(void *arg) {
             /* The fd may be closed by main thread and reused for another
              * socket, pipe, or file. We just ignore these errno because
              * aof fsync did not really fail. */
-            if (redis_fsync(job->fd_args.fd) == -1 &&
+            /* A failed fsync is not cleared by a later successful one: the
+             * kernel reports a writeback error only once and may have dropped
+             * the dirty pages, so from then on we can't tell what reached the
+             * disk, and the fsynced offset must stay where it is. Only an AOF
+             * rewrite clears it, see backgroundRewriteDoneHandler(). */
+            int last_status;
+            atomicGet(server.aof_bio_fsync_status,last_status);
+            if (bioAofFsync(job->fd_args.fd) == -1 &&
                 errno != EBADF && errno != EINVAL)
             {
-                int last_status;
-                atomicGet(server.aof_bio_fsync_status,last_status);
                 atomicSet(server.aof_bio_fsync_status,C_ERR);
                 atomicSet(server.aof_bio_fsync_errno,errno);
+                atomicSet(server.aof_bio_fsync_err_since_close,1);
                 if (last_status == C_OK) {
                     serverLog(LL_WARNING,
                         "Fail to fsync the AOF file: %s",strerror(errno));
                 }
-            } else {
-                atomicSet(server.aof_bio_fsync_status,C_OK);
+            } else if (last_status == C_OK) {
                 atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
             }
 
@@ -338,8 +355,11 @@ void *bioProcessBackgroundJobs(void *arg) {
                     serverLog(LL_NOTICE,"Unable to reclaim page cache: %s", strerror(errno));
                 }
             }
-            if (job_type == BIO_CLOSE_AOF)
+            if (job_type == BIO_CLOSE_AOF) {
                 close(job->fd_args.fd);
+                /* The jobs that follow are for the next AOF file. */
+                atomicSet(server.aof_bio_fsync_err_since_close,0);
+            }
         } else if (job_type == BIO_LAZY_FREE) {
             job->free_args.free_fn(job->free_args.free_args);
         } else if ((job_type == BIO_COMP_RQ_CLOSE_FILE) ||

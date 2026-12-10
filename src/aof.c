@@ -1455,6 +1455,7 @@ static int aofFlushFaultInjection(int force) {
 void flushAppendOnlyFile(int force) {
     ssize_t nwritten;
     int sync_in_progress = 0;
+    int bio_fsync_status;
     mstime_t latency;
 
     /* Test-only: DEBUG AOF-FLUSH-FORCE-* fault injection. */
@@ -1469,8 +1470,10 @@ void flushAppendOnlyFile(int force) {
              * the AOF POV, to call fsync) and then WAITAOF may wait on the higher offset
              * (which contains data that was only propagated to replicas, and not to AOF)
              * Also wait for BIO_CLOSE_AOF: the size check above covers only the
-             * current INCR file, not the closing fsync on the previous file. */
-            if (!bioHasPendingAofFsyncJobs())
+             * current INCR file, not the closing fsync on the previous file.
+             * And a requested fsync is not a successful one. */
+            atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
+            if (!bioHasPendingAofFsyncJobs() && bio_fsync_status == C_OK)
                 atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,
@@ -1656,7 +1659,10 @@ try_fsync:
         latencyAddSampleIfNeeded("aof-fsync-always",latency);
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
-        atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+        /* We may have switched from 'everysec' with a failed fsync behind us. */
+        atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
+        if (bio_fsync_status == C_OK)
+            atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
                server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
@@ -4124,6 +4130,22 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+
+        /* The files a background fsync failed on are history now, so the
+         * error is solved, unless it happened on the INCR file opened for
+         * this rewrite. Wait for the bio thread to be idle: this makes the
+         * flag below refer to the current file, and no new failure can be
+         * reported while we clear the error. */
+        int bio_fsync_status, err_since_close;
+        atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
+        if (bio_fsync_status == C_ERR) {
+            bioDrainWorker(BIO_AOF_FSYNC);
+            atomicGet(server.aof_bio_fsync_err_since_close, err_since_close);
+            if (!err_since_close) {
+                serverLog(LL_NOTICE, "AOF fsync error is solved by the AOF rewrite.");
+                atomicSet(server.aof_bio_fsync_status, C_OK);
+            }
+        }
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */
