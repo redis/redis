@@ -105,8 +105,8 @@
 #endif
 
 /*
- * Whether to pass the LZF_STATE variable as argument, or allocate it
- * on the stack. For small-stack environments, define this to 1.
+ * Whether to pass the LZF_STATE variable as argument, or keep it in
+ * static storage.
  * NOTE: this breaks the prototype in lzf.h.
  */
 #ifndef LZF_STATE_ARG
