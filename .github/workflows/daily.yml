@@ -586,13 +586,20 @@ jobs:
         make REDIS_CFLAGS='-Werror' BUILD_COMPRESSION=yes
     - name: testprep
       run: sudo apt-get install tcl8.6 tclx
-    - name: test
+    - name: test-all
       if: true && !contains(github.event.inputs.skiptests, 'redis')
       # Running with less than default(16) clients as compression slows down
       # replication and some tests start to fail because of timing errors.
       # This is similar to why we run tsan with only 1 client which is even
       # more extreme case
       run: ./runtest --clients 2 --config io-threads 4 --config repl-compression 1 --compression --accurate --verbose --tags "repl network iothreads psync2" --dump-logs ${{github.event.inputs.test_args}}
+    - name: test-replication-compressed
+      if: true && !contains(github.event.inputs.skiptests, 'redis')
+      # this is basically the same run but the io-threads are only used for
+      # the replication-compressed clients. Although it makes the running time
+      # of the daily longer, at least we cover all ground
+      run: ./runtest --clients 2 --config io-threads 2 --config io-threads-client-types replication-compressed --config repl-compression 1 --compression --accurate --verbose --tags "repl network iothreads psync2" --dump-logs ${{github.event.inputs.test_args}}
+
 
   test-ubuntu-reclaim-cache:
     runs-on: ubuntu-latest

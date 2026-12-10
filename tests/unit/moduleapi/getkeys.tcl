@@ -92,7 +92,7 @@ start_server {tags {"modules external:skip"}} {
 # the main thread executes writes. Otherwise pending propagation can be skipped
 # or flushed by an IO thread, causing assertions or replication crashes (#16042).
 start_server {overrides {save ""} tags {iothreads repl network modules external:skip}} {
-start_server {overrides {io-threads 4 save ""}} {
+start_server {overrides {io-threads 4 io-threads-client-types all save ""}} {
     set master [srv 0 client]
     set slave [srv -1 client]
     $master module load $testmodule

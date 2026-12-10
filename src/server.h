@@ -1438,6 +1438,14 @@ typedef struct pendingCommandPool {
     int min_size;           /* Minimum size since last check (indicates peak usage) */
 } pendingCommandPool;
 
+/* The pending command pool is not thread safe, so only main thread clients
+ * may use it. It stays enabled with IO threads active as long as
+ * io-threads-client-types is not 'all', since some client types (e.g. normal
+ * clients) are then still handled by the main thread. */
+#define pendingCommandPoolEnabled() \
+    (!server.io_threads_active || \
+     server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL)
+
 typedef enum {
     CONFIG_SOURCE_DEFAULT, /* No explicit source has been recorded. */
     CONFIG_SOURCE_MAIN,    /* Loaded from the main configuration file. */
@@ -3581,7 +3589,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int class);
-void flushSlavesOutputBuffers(void);
+void flushSlavesOutputBuffers(int skip_iothread_clients);
 void flushSlavesOutputBuffersIfNeeded(void);
 void disconnectSlaves(void);
 void evictClients(void);
