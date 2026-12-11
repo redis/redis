@@ -1533,6 +1533,56 @@ int quicklistNext(quicklistIter *iter, quicklistEntry *entry) {
     }
 }
 
+/* Same as calling quicklistNext() and then quicklistCompare() on the entry
+ * until one compares equal to 'p2' of length 'p2_len', comparing at most 'max'
+ * entries (0 means no limit), but comparing the entries of a listpack node in
+ * place in one pass. Returns 1 with 'entry' set to the equal entry the way
+ * quicklistNext() would set it, or 0 if no entry compares equal. In both cases
+ * '*compared' is set to the number of entries compared, and the iterator is
+ * left at the last one, so iteration can continue with quicklistNext(). */
+int quicklistNextEqual(quicklistIter *iter, quicklistEntry *entry,
+                       unsigned char *p2, const size_t p2_len, unsigned long max,
+                       unsigned long *compared) {
+    unsigned long n = 0;
+
+    while (max == 0 || n < max) {
+        if (!quicklistNext(iter, entry)) break;
+        n++;
+        if (quicklistCompare(entry, p2, p2_len, NULL, NULL)) {
+            *compared = n;
+            return 1;
+        }
+        if (unlikely(QL_NODE_IS_PLAIN(entry->node)) || n == max) continue;
+
+        /* Compare the rest of the node in place. If 'zi' is the last entry,
+         * the next quicklistNext() moves to the next node. */
+        unsigned char *lp = entry->node->entry;
+        int reverse = iter->direction == AL_START_TAIL;
+        unsigned char *p = reverse ? lpPrev(lp, iter->zi) : lpNext(lp, iter->zi);
+        if (!p) continue;
+
+        unsigned long cmp;
+        unsigned char *last;
+        unsigned char *found = lpFindEqual(lp, p, reverse, p2, p2_len,
+                                           max ? max - n : 0, &cmp, &last);
+        n += cmp;
+        iter->zi = last;
+        iter->offset += reverse ? -(long)cmp : (long)cmp;
+        if (found) {
+            unsigned int sz = 0;
+            entry->zi = found;
+            entry->offset = iter->offset;
+            entry->longval = -123456789; /* As set by initEntry(). */
+            entry->value = lpGetValue(found, &sz, &entry->longval);
+            entry->sz = sz;
+            *compared = n;
+            return 1;
+        }
+    }
+    *compared = n;
+    return 0;
+}
+
 /* Sets the direction of a quicklist iterator. */
 void quicklistSetDirection(quicklistIter *iter, int direction) {
     iter->direction = direction;
