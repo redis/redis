@@ -203,7 +203,8 @@ static void bitroarAppendRawBitsetContainer(roaring64_bitmap_t *roaring,
  * The optimize pass is only worth paying for bitmaps that are kept
  * (run_optimize/shrink_to_fit walk every container); BITOP operand temporaries
  * are freed within the command, so their callers pass optimize=0. */
-static roaring64_bitmap_t *bitroarFromRaw(const unsigned char *buf, size_t len, int optimize) {
+static roaring64_bitmap_t *bitroarFromRawWithOffset(const unsigned char *buf, size_t len,
+                                                  uint64_t first_high48, int optimize) {
     roaring64_bitmap_t *roaring = roaring64_bitmap_create();
 
     const size_t container_bytes = BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
@@ -212,7 +213,7 @@ static roaring64_bitmap_t *bitroarFromRaw(const unsigned char *buf, size_t len, 
         if (chunk_len > container_bytes)
             chunk_len = container_bytes;
 
-        uint64_t high48 = offset / container_bytes;
+        uint64_t high48 = first_high48 + offset / container_bytes;
         int cardinality;
         if (bitroarRawChunkFitsArray(buf + offset, chunk_len, &cardinality)) {
             if (cardinality == 0) continue;
@@ -228,6 +229,10 @@ static roaring64_bitmap_t *bitroarFromRaw(const unsigned char *buf, size_t len, 
         roaring64_bitmap_shrink_to_fit(roaring);
     }
     return roaring;
+}
+
+static roaring64_bitmap_t *bitroarFromRaw(const unsigned char *buf, size_t len, int optimize) {
+    return bitroarFromRawWithOffset(buf, len, 0, optimize);
 }
 
 static int bitroarNormalizeAlignment(size_t *alignment) {
@@ -1361,12 +1366,123 @@ sds bitroarMaterializeForDebug(const robj *o) {
  * format. Its size is proportional to resident bitmap data rather than the
  * logical byte length, so sparse bitmaps with high offsets remain cheap to
  * persist. */
-sds bitroarSerializePortable(const robj *o) {
-    bitroar *bitmap = bitroarGet(o);
-    size_t len = roaring64_bitmap_portable_size_in_bytes(bitmap->roaring);
+static sds bitroarSerializePortable64(const roaring64_bitmap_t *roaring) {
+    size_t len = roaring64_bitmap_portable_size_in_bytes(roaring);
     sds payload = sdsnewlen(SDS_NOINIT, len);
-    size_t written = roaring64_bitmap_portable_serialize(bitmap->roaring, payload);
+    size_t written = roaring64_bitmap_portable_serialize(roaring, payload);
     serverAssert(written == len);
+    return payload;
+}
+
+sds bitroarSerializePortable(const robj *o) {
+    return bitroarSerializePortable64(bitroarGet(o)->roaring);
+}
+
+/* ROARING32 uses the same containers as the low bucket of a 64-bit bitmap.
+ * Borrow those containers while serializing, as the 64-bit serializer does. */
+static sds bitroarSerializePortable32(const roaring64_bitmap_t *roaring) {
+    if (!roaring64_bitmap_is_empty(roaring) && roaring64_bitmap_maximum(roaring) > UINT32_MAX)
+        return NULL;
+
+    roaring_bitmap_t r32;
+    ra_init(&r32.high_low_container);
+    art_iterator_t it = art_init_iterator((art_t *)&roaring->art, 1);
+    while (it.value != NULL) {
+        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
+        ra_append(&r32.high_low_container, (uint16_t)bitroarArtKeyToHigh48(it.key),
+                  roaring->containers[roaring64_leaf_index(leaf)], roaring64_leaf_typecode(leaf));
+        art_iterator_next(&it);
+    }
+    size_t len = roaring_bitmap_portable_size_in_bytes(&r32);
+    sds payload = sdsnewlen(SDS_NOINIT, len);
+    size_t written = roaring_bitmap_portable_serialize(&r32, payload);
+    serverAssert(written == len);
+    ra_clear_without_containers(&r32.high_low_container);
+    return payload;
+}
+
+/* Copy only containers in [start, end), clipping the two boundary containers.
+ * A range over a sparse bitmap takes time proportional to the containers it
+ * contains. The copied containers keep their original keys and bit offsets. */
+static roaring64_bitmap_t *bitroarCopyExportRange(const roaring64_bitmap_t *source,
+                                                 uint64_t start, uint64_t end)
+{
+    roaring64_bitmap_t *result = roaring64_bitmap_create();
+    if (start >= end) return result;
+
+    uint64_t first_high48 = start >> 16;
+    uint64_t last_high48 = (end - 1) >> 16;
+    art_key_chunk_t key[ART_KEY_BYTES];
+    bitroarArtKeyFromHigh48(first_high48, key);
+    art_iterator_t it = art_lower_bound((art_t *)&source->art, key);
+    while (it.value != NULL) {
+        uint64_t high48 = bitroarArtKeyToHigh48(it.key);
+        if (high48 > last_high48) break;
+
+        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
+        uint8_t typecode = roaring64_leaf_typecode(leaf);
+        const container_t *container = source->containers[roaring64_leaf_index(leaf)];
+        uint16_t first = high48 == first_high48 ? (uint16_t)start : 0;
+        uint16_t last = high48 == last_high48 ? (uint16_t)(end - 1) : UINT16_MAX;
+        container_t *copy;
+        if (first == 0 && last == UINT16_MAX) {
+            container = container_unwrap_shared(container, &typecode);
+            copy = container_clone(container, typecode);
+        } else {
+            uint8_t mask_type;
+            container_t *mask = container_range_of_ones(first, (uint32_t)last + 1, &mask_type);
+            copy = container_and(container, typecode, mask, mask_type, &typecode);
+            container_free(mask, mask_type);
+        }
+        if (container_nonzero_cardinality(copy, typecode))
+            bitroarAppendContainer(result, high48, copy, typecode);
+        else
+            container_free(copy, typecode);
+
+        art_iterator_next(&it);
+    }
+    return result;
+}
+
+static roaring64_bitmap_t *bitroarExportRangeFromRaw(const unsigned char *raw,
+                                                    uint64_t start, uint64_t end)
+{
+    if (start >= end) return roaring64_bitmap_create();
+
+    /* Convert only bytes covered by the range, rounding the start down to a
+     * container boundary so the raw conversion keeps absolute bit offsets. */
+    uint64_t first_high48 = start >> 16;
+    size_t first_byte = (size_t)(first_high48 << 13);
+    size_t end_byte = (size_t)((end + 7) >> 3);
+    roaring64_bitmap_t *result = bitroarFromRawWithOffset(raw + first_byte,
+        end_byte - first_byte, first_high48, 0);
+    roaring64_bitmap_remove_range(result, first_high48 << 16, start);
+    roaring64_bitmap_remove_range(result, end, (uint64_t)end_byte << 3);
+    roaring64_bitmap_run_optimize(result);
+    return result;
+}
+
+/* Export the selected bits from a native bitmap or a decoded string bitmap.
+ * A full native export serializes the existing containers directly. */
+sds bitroarExportPortable(const robj *o, const unsigned char *raw,
+                          uint64_t start, uint64_t end, int format32)
+{
+    const roaring64_bitmap_t *source;
+    roaring64_bitmap_t *tmp = NULL;
+    if (o->type == OBJ_BITMAP) {
+        bitroar *bitmap = bitroarGet(o);
+        source = bitmap->roaring;
+        if (start != 0 || end != bitmap->byte_len * 8) {
+            tmp = bitroarCopyExportRange(source, start, end);
+            source = tmp;
+        }
+    } else {
+        tmp = bitroarExportRangeFromRaw(raw, start, end);
+        source = tmp;
+    }
+
+    sds payload = format32 ? bitroarSerializePortable32(source) : bitroarSerializePortable64(source);
+    if (tmp) roaring64_bitmap_free(tmp);
     return payload;
 }
 

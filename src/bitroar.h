@@ -107,8 +107,11 @@ robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxl
 /* Serialization. MaterializeForDebug flattens to the logical raw string bytes
  * for DEBUG BITMAP-RAW and rejects lengths above proto-max-bulk-len.
  * SerializePortable emits the RoaringFormatSpec 64-bit portable format, whose
- * size tracks resident data rather than the logical length. */
+ * size tracks resident data rather than the logical length. ExportPortable
+ * serializes [start, end) and returns NULL if an offset cannot fit in ROARING32. */
 sds bitroarMaterializeForDebug(const robj *o);
 sds bitroarSerializePortable(const robj *o);
+sds bitroarExportPortable(const robj *o, const unsigned char *raw,
+                          uint64_t start, uint64_t end, int format32);
 
 #endif /* __BITROAR_H */

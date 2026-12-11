@@ -1,0 +1,89 @@
+{
+    "BITEXPORT": {
+        "summary": "Exports the set bits of a bitmap in a Roaring portable format.",
+        "complexity": "O(N + M) where N is the number of bytes processed for a string or the number of bitmap containers processed for a native bitmap, and M is the number of bytes in the serialized payload.",
+        "group": "bitmap",
+        "since": "8.14.0",
+        "arity": -2,
+        "function": "bitexportCommand",
+        "command_flags": [
+            "READONLY"
+        ],
+        "acl_categories": [
+            "BITMAP"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RO",
+                    "ACCESS"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "range": {
+                        "lastkey": 0,
+                        "step": 1,
+                        "limit": 0
+                    }
+                }
+            }
+        ],
+        "arguments": [
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0
+            },
+            {
+                "name": "range",
+                "token": "RANGE",
+                "type": "block",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "start",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "end",
+                        "type": "integer"
+                    }
+                ]
+            },
+            {
+                "name": "format",
+                "token": "FORMAT",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "roaring64",
+                        "type": "pure-token",
+                        "token": "ROARING64"
+                    },
+                    {
+                        "name": "roaring32",
+                        "type": "pure-token",
+                        "token": "ROARING32"
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "oneOf": [
+                {
+                    "description": "The set bits in the inclusive bit range with their original offsets, serialized in the requested portable format (ROARING64 by default). Negative indexes count from the end of the bitmap. An empty value or range returns a serialized empty bitmap.",
+                    "type": "string"
+                },
+                {
+                    "description": "Key does not exist.",
+                    "type": "null"
+                }
+            ]
+        }
+    }
+}
