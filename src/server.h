@@ -2465,9 +2465,11 @@ struct redisServer {
     int aof_flush_force_stall;      /* Skip flush so the durable offset stalls. (used by tests) */
     int aof_flush_force_error;      /* Force flushAppendOnlyFile to fail. (used by tests) */
     redisAtomic int aof_fsync_force_error; /* Force the AOF fsyncs to fail. (used by tests) */
+    redisAtomic int aof_fsync_sleep; /* Micros to sleep in the AOF fsyncs. (used by tests) */
     int aof_rewrite_scheduled;      /* Rewrite once BGSAVE terminates. */
     sds aof_buf;      /* AOF buffer, written before entering the event loop */
     int aof_fd;       /* File descriptor of currently selected AOF file */
+    long long aof_fd_gen; /* Generation of aof_fd, incremented for each new AOF file. */
     int aof_selected_db; /* Currently selected DB in AOF */
     mstime_t aof_flush_postponed_start; /* mstime of postponed AOF flush */
     mstime_t aof_last_fsync;            /* mstime of last fsync() */
@@ -2485,9 +2487,11 @@ struct redisServer {
     int aof_load_truncated;         /* Don't stop on unexpected AOF EOF. */
     off_t aof_load_corrupt_tail_max_size; /* The max size of broken AOF tail than can be ignored. */
     int aof_use_rdb_preamble;       /* Specify base AOF to use RDB encoding on AOF rewrites. */
-    redisAtomic int aof_bio_fsync_status; /* Status of AOF fsync in bio job. */
     redisAtomic int aof_bio_fsync_errno;  /* Errno of AOF fsync in bio job. */
-    redisAtomic int aof_bio_fsync_err_since_close; /* AOF fsync failed since last BIO_CLOSE_AOF. */
+    redisAtomic long long aof_fsync_err_gen; /* Newest aof_fd_gen an AOF fsync failed on, -1 if none. */
+    redisAtomic long long aof_fsync_err_cleared_gen; /* Fsync failures on files of an older
+                                                      * generation are cleared, see aofFsyncFailed(). */
+    long long aof_rewrite_start_gen; /* First aof_fd_gen not covered by the running AOFRW. */
     aofManifest *aof_manifest;       /* Used to track AOFs. */
     int aof_disable_auto_gc;         /* If disable automatically deleting HISTORY type AOFs?
                                         default no. (for testings). */
@@ -3816,6 +3820,8 @@ int bg_unlink(const char *filename);
 void flushAppendOnlyFile(int force);
 int aofFsync(int fd);
 int aofFsyncCurrentFile(void);
+int aofFsyncFailed(void);
+int aofFsyncRecordError(long long gen, int err);
 void feedAppendOnlyFile(int dictid, robj **argv, int argc, long long duration);
 void aofRemoveTempFile(pid_t childpid);
 int rewriteAppendOnlyFileBackground(void);

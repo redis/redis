@@ -97,6 +97,7 @@ typedef union bio_job {
         int type;
         int fd; /* Fd for file based background jobs */
         long long offset; /* A job-specific offset, if applicable */
+        long long aof_gen; /* Generation of the AOF file, for AOF fsync jobs */
         unsigned need_fsync:1; /* A flag to indicate that a fsync is required before
                                 * the file is closed. */
         unsigned need_reclaim_cache:1; /* A flag to indicate that reclaim cache is required before
@@ -239,9 +240,10 @@ void bioCreateCloseJob(int fd, int need_fsync, int need_reclaim_cache) {
     bioSubmitJob(BIO_CLOSE_FILE, job);
 }
 
-void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache) {
+void bioCreateCloseAofJob(int fd, long long aof_gen, long long offset, int need_reclaim_cache) {
     bio_job *job = zmalloc(sizeof(*job));
     job->fd_args.fd = fd;
+    job->fd_args.aof_gen = aof_gen;
     job->fd_args.offset = offset;
     job->fd_args.need_fsync = 1;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
@@ -249,9 +251,10 @@ void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache) {
     bioSubmitJob(BIO_CLOSE_AOF, job);
 }
 
-void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
+void bioCreateFsyncJob(int fd, long long aof_gen, long long offset, int need_reclaim_cache) {
     bio_job *job = zmalloc(sizeof(*job));
     job->fd_args.fd = fd;
+    job->fd_args.aof_gen = aof_gen;
     job->fd_args.offset = offset;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
@@ -314,13 +317,10 @@ void *bioProcessBackgroundJobs(void *arg) {
             }
             close(job->fd_args.fd);
         } else if (job_type == BIO_AOF_FSYNC || job_type == BIO_CLOSE_AOF) {
-            /* A failed fsync is not cleared by a later successful one: the
-             * kernel reports a writeback error only once and may have dropped
-             * the dirty pages, so from then on we can't tell what reached the
-             * disk, and the fsynced offset must stay where it is. Only an AOF
-             * rewrite clears it, see backgroundRewriteDoneHandler(). */
-            int last_status;
-            atomicGet(server.aof_bio_fsync_status,last_status);
+            /* A failed fsync is not cleared by a later successful one, see
+             * aofFsyncFailed(): once one failed, the fsynced offset must stay
+             * where it is. */
+            int failed_before = aofFsyncFailed();
 
             /* The fd may be closed by main thread and reused for another
              * socket, pipe, or file. We just ignore these errno because
@@ -328,18 +328,20 @@ void *bioProcessBackgroundJobs(void *arg) {
             if (aofFsync(job->fd_args.fd) == -1 &&
                 errno != EBADF && errno != EINVAL)
             {
-                atomicSet(server.aof_bio_fsync_status,C_ERR);
-                atomicSet(server.aof_bio_fsync_errno,errno);
-                atomicSet(server.aof_bio_fsync_err_since_close,1);
-                if (last_status == C_OK) {
+                int err = errno;
+                if (!aofFsyncRecordError(job->fd_args.aof_gen, err)) {
+                    serverLog(LL_NOTICE,
+                        "Ignoring a failed fsync of an AOF file that an AOF "
+                        "rewrite replaced: %s", strerror(err));
+                } else if (!failed_before) {
                     serverLog(LL_WARNING,
                         "Fail to fsync the AOF file: %s. Data written before "
                         "the failure may be lost, so writes are refused and "
                         "WAITAOF doesn't advance until an AOF rewrite "
                         "succeeds: run BGREWRITEAOF to recover.",
-                        strerror(errno));
+                        strerror(err));
                 }
-            } else if (last_status == C_OK) {
+            } else if (!failed_before) {
                 atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
             }
 
@@ -348,11 +350,8 @@ void *bioProcessBackgroundJobs(void *arg) {
                     serverLog(LL_NOTICE,"Unable to reclaim page cache: %s", strerror(errno));
                 }
             }
-            if (job_type == BIO_CLOSE_AOF) {
+            if (job_type == BIO_CLOSE_AOF)
                 close(job->fd_args.fd);
-                /* The jobs that follow are for the next AOF file. */
-                atomicSet(server.aof_bio_fsync_err_since_close,0);
-            }
         } else if (job_type == BIO_LAZY_FREE) {
             job->free_args.free_fn(job->free_args.free_args);
         } else if ((job_type == BIO_COMP_RQ_CLOSE_FILE) ||

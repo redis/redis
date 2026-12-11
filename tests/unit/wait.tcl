@@ -158,6 +158,28 @@ start_server {tags {"wait aof network external:skip needs:debug"} overrides {app
     }
 }
 
+start_server {tags {"wait aof network external:skip needs:debug"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0}}} {
+    test {WAITAOF ignores a late fsync error on the INCR file a finished rewrite replaced} {
+        waitForBgrewriteaof r
+        r set k1 v
+        assert_equal {1 0} [r waitaof 1 0 10000]
+
+        # The rewrite closes the old INCR file with a background fsync, which
+        # fails only after the rewrite has finished.
+        r debug aof-fsync-sleep 3000000
+        r debug aof-fsync-force-error 1
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        wait_for_log_messages 0 {"*Ignoring a failed fsync of an AOF file that an AOF rewrite replaced*"} 0 200 50
+        r debug aof-fsync-force-error 0
+        r debug aof-fsync-sleep 0
+
+        # The new BASE holds k1, so the failure doesn't count.
+        r set k2 v
+        assert_equal {1 0} [r waitaof 1 0 10000]
+    }
+}
+
 start_server {tags {"wait aof network external:skip needs:debug"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0} save {}}} {
     test {WAITAOF doesn't acknowledge an offset whose fsync failed in an aborted SHUTDOWN} {
         waitForBgrewriteaof r

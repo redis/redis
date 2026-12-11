@@ -780,6 +780,7 @@ void aofOpenIfNeededOnServerStart(void) {
             aof_name, strerror(errno));
         exit(1);
     }
+    server.aof_fd_gen++;
 
     /* Make the truncation durable before the manifest names the new INCR. */
     if (!incr_aof_len && redis_fsync(server.aof_fd) == -1) {
@@ -1120,6 +1121,7 @@ int openNewIncrAofForAppend(void) {
         server.aof_last_fsync = server.mstime;
     }
     server.aof_fd = newfd;
+    server.aof_fd_gen++;
 
     /* Reset the aof_last_incr_size. */
     server.aof_last_incr_size = 0;
@@ -1248,14 +1250,15 @@ int aofFsyncInProgress(void) {
 }
 
 /* Starts a background task that performs fsync() against the specified
- * file descriptor (the one of the AOF file) in another thread. */
+ * file descriptor (the one of the current AOF file) in another thread. */
 void aof_background_fsync(int fd) {
-    bioCreateFsyncJob(fd, server.master_repl_offset, 1);
+    bioCreateFsyncJob(fd, server.aof_fd_gen, server.master_repl_offset, 1);
 }
 
-/* Close the fd on the basis of aof_background_fsync. */
+/* Close the fd on the basis of aof_background_fsync. Called before aof_fd
+ * is replaced, so the fd is still the one of generation aof_fd_gen. */
 void aof_background_fsync_and_close(int fd) {
-    bioCreateCloseAofJob(fd, server.master_repl_offset, 1);
+    bioCreateCloseAofJob(fd, server.aof_fd_gen, server.master_repl_offset, 1);
 }
 
 /* Kills an AOFRW child process if exists */
@@ -1313,6 +1316,15 @@ void stopAppendOnly(void) {
 int startAppendOnly(void) {
     serverAssert(server.aof_state == AOF_OFF);
 
+    /* If AOF fsync error in bio job, we just ignore it and log the event.
+     * This covers the files of the previous AOF, including a late failure of
+     * a fsync job still pending on them: the next file is opened below, or
+     * when the scheduled rewrite starts. */
+    if (aofFsyncFailed())
+        serverLog(LL_WARNING,
+            "AOF reopen, just ignore the AOF fsync error in bio job");
+    atomicSet(server.aof_fsync_err_cleared_gen, server.aof_fd_gen + 1);
+
     server.aof_state = AOF_WAIT_REWRITE;
     if (hasActiveChildProcess() && server.child_type != CHILD_TYPE_AOF) {
         server.aof_rewrite_scheduled = 1;
@@ -1336,14 +1348,6 @@ int startAppendOnly(void) {
         }
     }
     server.aof_last_fsync = server.mstime;
-    /* If AOF fsync error in bio job, we just ignore it and log the event. */
-    int aof_bio_fsync_status;
-    atomicGet(server.aof_bio_fsync_status, aof_bio_fsync_status);
-    if (aof_bio_fsync_status == C_ERR) {
-        serverLog(LL_WARNING,
-            "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomicSet(server.aof_bio_fsync_status,C_OK);
-    }
 
     /* If AOF was in error state, we just ignore it and log the event. */
     if (server.aof_last_write_status == C_ERR) {
@@ -1433,9 +1437,12 @@ static int aofFlushFaultInjection(int force) {
     return 0;
 }
 
-/* fsync the AOF, honoring DEBUG AOF-FSYNC-FORCE-ERROR (test-only). */
+/* fsync the AOF, honoring DEBUG AOF-FSYNC-SLEEP and AOF-FSYNC-FORCE-ERROR
+ * (test-only). */
 int aofFsync(int fd) {
-    int force_error;
+    int sleep_usec, force_error;
+    atomicGet(server.aof_fsync_sleep, sleep_usec);
+    if (sleep_usec) debugDelay(sleep_usec);
     atomicGet(server.aof_fsync_force_error, force_error);
     if (force_error) {
         errno = EIO;
@@ -1444,20 +1451,50 @@ int aofFsync(int fd) {
     return redis_fsync(fd);
 }
 
+/* Return true if an AOF fsync failed. A failed fsync is not cleared by a later
+ * successful one: the kernel reports a writeback error only once and may have
+ * dropped the dirty pages, so from then on we can't tell what reached the
+ * disk, and the fsynced offset must stay where it is.
+ *
+ * Instead, the failure is recorded with the generation of the AOF file it hit
+ * (aof_fsync_err_gen), and failures on files older than
+ * aof_fsync_err_cleared_gen don't count: a successful AOF rewrite raises it,
+ * since its BASE holds what the INCR files opened before it held, and so does
+ * re-enabling the AOF. Keeping the status derived from these two values means
+ * the main thread never has to wait for the bio thread to clear an error: a
+ * fsync of an old file that fails late doesn't count either. */
+int aofFsyncFailed(void) {
+    long long err_gen, cleared_gen;
+    atomicGet(server.aof_fsync_err_gen, err_gen);
+    atomicGet(server.aof_fsync_err_cleared_gen, cleared_gen);
+    return err_gen != -1 && err_gen >= cleared_gen;
+}
+
+/* Record a failed fsync of the AOF file of generation 'gen'. Return 0 if the
+ * failure doesn't count, see aofFsyncFailed().
+ *
+ * Only the bio thread calls this, or the main thread while the bio thread is
+ * idle, so aof_fsync_err_gen has one writer at a time and only grows. */
+int aofFsyncRecordError(long long gen, int err) {
+    long long err_gen, cleared_gen;
+    atomicGet(server.aof_fsync_err_cleared_gen, cleared_gen);
+    if (gen < cleared_gen) return 0;
+    atomicSet(server.aof_bio_fsync_errno, err);
+    atomicGet(server.aof_fsync_err_gen, err_gen);
+    if (gen > err_gen) atomicSet(server.aof_fsync_err_gen, gen);
+    return 1;
+}
+
 /* fsync the current AOF file from the main thread. A failure is kept like a
  * failed background fsync: the kernel reports it to this fsync only, so the
  * next background fsync of the file would succeed and publish its offset.
- * The bio thread is drained first, so that a pending BIO_CLOSE_AOF of the
- * previous file can't reset aof_bio_fsync_err_since_close after we set it. */
+ * The bio thread is drained first, see aofFsyncRecordError(). */
 int aofFsyncCurrentFile(void) {
     bioDrainWorker(BIO_AOF_FSYNC);
     if (aofFsync(server.aof_fd) == 0) return 0;
     int err = errno;
-    if (err != EBADF && err != EINVAL) {
-        atomicSet(server.aof_bio_fsync_errno, err);
-        atomicSet(server.aof_bio_fsync_err_since_close, 1);
-        atomicSet(server.aof_bio_fsync_status, C_ERR);
-    }
+    if (err != EBADF && err != EINVAL)
+        aofFsyncRecordError(server.aof_fd_gen, err);
     errno = err;
     return -1;
 }
@@ -1484,7 +1521,6 @@ int aofFsyncCurrentFile(void) {
 void flushAppendOnlyFile(int force) {
     ssize_t nwritten;
     int sync_in_progress = 0;
-    int bio_fsync_status;
     mstime_t latency;
 
     /* Test-only: DEBUG AOF-FLUSH-FORCE-* fault injection. */
@@ -1502,11 +1538,8 @@ void flushAppendOnlyFile(int force) {
              * current INCR file, not the closing fsync on the previous file.
              * And a requested fsync is not a successful one. Check the jobs
              * first: the status is read after the last one has finished. */
-            if (!bioHasPendingAofFsyncJobs()) {
-                atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
-                if (bio_fsync_status == C_OK)
-                    atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
-            }
+            if (!bioHasPendingAofFsyncJobs() && !aofFsyncFailed())
+                atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,
              * because previously in AOF_FSYNC_EVERYSEC mode, fsync is
@@ -1693,11 +1726,8 @@ try_fsync:
         server.aof_last_fsync = server.mstime;
         /* We may have switched from 'everysec' with a failed fsync behind us,
          * or with fsync jobs still pending, possibly on the previous file. */
-        if (!bioHasPendingAofFsyncJobs()) {
-            atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
-            if (bio_fsync_status == C_OK)
-                atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
-        }
+        if (!bioHasPendingAofFsyncJobs() && !aofFsyncFailed())
+            atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
                server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
@@ -3420,6 +3450,8 @@ int rewriteAppendOnlyFileBackground(void) {
         server.aof_lastbgrewrite_status = C_ERR;
         return C_ERR;
     }
+    /* The files before this one are covered by this rewrite. */
+    server.aof_rewrite_start_gen = server.aof_fd_gen;
 
     if (server.aof_state == AOF_WAIT_REWRITE) {
         /* Wait for all bio jobs related to AOF to drain. This prevents a race
@@ -4166,21 +4198,16 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
 
-        /* The files a background fsync failed on are history now, so the
-         * error is solved, unless it happened on the INCR file opened for
-         * this rewrite. Wait for the bio thread to be idle: this makes the
-         * flag below refer to the current file, and no new failure can be
-         * reported while we clear the error. */
-        int bio_fsync_status, err_since_close;
-        atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
-        if (bio_fsync_status == C_ERR) {
-            bioDrainWorker(BIO_AOF_FSYNC);
-            atomicGet(server.aof_bio_fsync_err_since_close, err_since_close);
-            if (!err_since_close) {
-                serverLog(LL_NOTICE, "AOF fsync error is solved by the AOF rewrite.");
-                atomicSet(server.aof_bio_fsync_status, C_OK);
-            }
-        }
+        /* The new BASE holds what the INCR files opened before this rewrite
+         * held, so a failed fsync on them doesn't count anymore. A failure on
+         * the INCR file opened for this rewrite isn't covered by it. */
+        int fsync_failed = aofFsyncFailed();
+        long long cleared_gen;
+        atomicGet(server.aof_fsync_err_cleared_gen, cleared_gen);
+        if (server.aof_rewrite_start_gen > cleared_gen)
+            atomicSet(server.aof_fsync_err_cleared_gen, server.aof_rewrite_start_gen);
+        if (fsync_failed && !aofFsyncFailed())
+            serverLog(LL_NOTICE, "AOF fsync error is solved by the AOF rewrite.");
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */
