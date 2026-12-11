@@ -265,6 +265,12 @@ start_server {overrides {save {3600 1} repl-ping-replica-period 3600 repl-timeou
 
         # Stop the replica, then the master: both save an RDB with the replication info.
         stop_and_save 0
+        # A shutdown GETACK would advance only the master's replication offset.
+        wait_for_condition 50 100 {
+            [status $master connected_slaves] == 0
+        } else {
+            fail "Master did not detect replica disconnect"
+        }
         stop_and_save -1
 
         # The replica restarts as a replica of the (still down) master, then is promoted.
