@@ -11,6 +11,7 @@
 #define __REDIS_UTIL_H
 
 #include <stdint.h>
+#include <string.h>
 #include "sds.h"
 
 /* The maximum number of characters needed to represent a long double
@@ -100,6 +101,14 @@ static inline int log2ceil(size_t x) {
 static inline int nearestNextPowerOf2(unsigned int count) {
     if (count <= 1) return 1;
     return 1 << (32 - __builtin_clz(count-1));
+}
+
+/* Compare two byte strings the way sdscmp() does: memcmp() over the shorter
+ * length, then the shorter string first. */
+static inline int memcmplen(const void *a, size_t alen, const void *b, size_t blen) {
+    int cmp = memcmp(a, b, alen < blen ? alen : blen);
+    if (cmp != 0) return cmp;
+    return (alen > blen) - (alen < blen);
 }
 
 /* Check for __builtin_add_overflow() */

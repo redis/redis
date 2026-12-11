@@ -57,11 +57,31 @@ start_server {tags {"modules external:skip"}} {
         r config set zset-max-listpack-entries $old_max_entries
     }
 
-    foreach encoding {listpack btree} {
+    foreach encoding {hashpack listpack btree} {
+        test "Module zset lex range ends - $encoding" {
+            set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
+            r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
+            r config set zset-hashpack-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
+            r del k
+            r zadd k 0 alpha 0 beta 0 delta 0 gamma
+            assert_encoding $encoding k
+            assert_equal {beta 0 delta 0} [r zset.range k lex first \[beta \(gamma]
+            assert_equal {delta 0 beta 0} [r zset.range k lex last \[beta \(gamma]
+            # The member before 'max' and the one after 'min' are both
+            # outside the range, so either end finds nothing.
+            assert_equal {} [r zset.range k lex first \[c \(d]
+            assert_equal {} [r zset.range k lex last \[c \(d]
+            r config set zset-max-listpack-entries $old_max_entries
+            r config set zset-hashpack-encoding yes
+        }
+    }
+
+    foreach encoding {hashpack listpack btree} {
         foreach count {3 1000} {
             test "Module zset NaN score bounds are empty - $encoding, $count members" {
                 set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
-                r config set zset-max-listpack-entries [expr {$encoding eq "listpack" ? 2000 : 0}]
+                r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 2000}]
+                r config set zset-hashpack-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
                 r del k
                 set elements {}
                 for {set j 1} {$j <= $count} {incr j} {
@@ -88,17 +108,20 @@ start_server {tags {"modules external:skip"}} {
         }
     }
 
-    test {Module zset range iteration ends after its saved rank is invalidated} {
-        set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
-        r config set zset-max-listpack-entries 0
+    # Not listpack: its iterator holds a pointer into the listpack.
+    foreach encoding {hashpack btree} {
+        test "Module zset range iteration ends after its saved rank is invalidated - $encoding" {
+            set old_max_entries [lindex [r config get zset-max-listpack-entries] 1]
+            r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
 
-        r del k
-        r zadd k 1 a 2 b 3 c
-        assert_encoding btree k
-        assert_equal OK [r zset.range-mutate k]
-        assert_equal {c} [r zrange k 0 -1]
+            r del k
+            r zadd k 1 a 2 b 3 c
+            assert_encoding $encoding k
+            assert_equal OK [r zset.range-mutate k]
+            assert_equal {c} [r zrange k 0 -1]
 
-        r config set zset-max-listpack-entries $old_max_entries
+            r config set zset-max-listpack-entries $old_max_entries
+        }
     }
 
     test {Module zset - KEYSIZES is updated as expected (like test at hash.tcl)} {
@@ -184,7 +207,7 @@ start_server {tags {"modules external:skip"}} {
 
     test {Module reads a sorted set emptied by a pop from its notification} {
         r del k
-        foreach member [list a [string repeat x 80]] encoding {listpack btree} {
+        foreach member [list a [string repeat x 80]] encoding [list [small_zset_encoding] btree] {
             foreach pop {zpopmin zpopmax} {
                 r zadd k 1 $member
                 assert_encoding $encoding k

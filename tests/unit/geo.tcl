@@ -368,6 +368,26 @@ start_server {tags {"geo"}} {
         assert_equal $ret2 {Catania Palermo eage2 edge1}
     }
 
+    test {GEOSEARCH on a hashpack and a listpack} {
+        foreach {key packed} {Sicily yes Sicily2 no} {
+            r config set zset-hashpack-encoding $packed
+            r del $key
+            r geoadd $key 13.361389 38.115556 "Palermo" 15.087269 37.502669 "Catania"
+            r geoadd $key 12.758489 38.788135 "edge1" 17.241510 38.788135 "edge2" 14 37 100
+        }
+        r config set zset-hashpack-encoding yes
+        assert_encoding hashpack Sicily
+        assert_encoding listpack Sicily2
+        foreach args {
+            {fromlonlat 15 37 byradius 200 km asc withcoord withdist withhash}
+            {frommember Palermo bybox 400 400 km desc count 2}
+            {fromlonlat 0 0 byradius 1 km}
+        } {
+            assert_equal [r geosearch Sicily {*}$args] [r geosearch Sicily2 {*}$args]
+        }
+        assert_equal 5 [llength [r geosearch Sicily fromlonlat 15 37 byradius 500 km]]
+    }
+
     test {GEOSEARCH non square, long and narrow} {
         r del Sicily
         r geoadd Sicily 12.75 36.995 "test1"
