@@ -851,7 +851,7 @@ void dismissStreamObject(robj *o, size_t size_hint) {
         raxStart(&ri,rax);
         raxSeek(&ri,"^",NULL,0);
         while (raxNext(&ri)) {
-            dismissMemory(ri.data, lpBytes(ri.data));
+            dismissMemory(ri.data, spBytes(ri.data));
         }
         raxStop(&ri);
     }

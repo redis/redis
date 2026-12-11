@@ -101,6 +101,8 @@ char *rdb_type_string[] = {
 #else
     "unused",
 #endif
+    "unused",
+    "stream-spack",
 };
 
 /* Show a few stats collected into 'rdbstate' */

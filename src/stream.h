@@ -3,6 +3,7 @@
 
 #include "rax.h"
 #include "listpack.h"
+#include "spack.h"
 #include "dict.h"
 #include "xxhash.h"
 
@@ -66,16 +67,16 @@ typedef struct stream {
 } stream;
 
 /* We define an iterator to iterate stream items in an abstract way, without
- * caring about the radix tree + listpack representation. Technically speaking
+ * caring about the radix tree + spack representation. Technically speaking
  * the iterator is only used inside streamReplyWithRange(), so could just
  * be implemented inside the function, but practically there is the AOF
  * rewriting code that also needs to iterate the stream to emit the XADD
  * commands. */
 typedef struct streamIterator {
     stream *stream;         /* The stream we are iterating. */
-    streamID master_id;     /* ID of the master entry at listpack head. */
+    streamID master_id;     /* ID of the master entry of the current node. */
     uint64_t master_fields_count;       /* Master entries # of fields. */
-    unsigned char *master_fields_start; /* Master entries start in listpack. */
+    unsigned char *master_fields_start; /* First master field in the node. */
     unsigned char *master_fields_ptr;   /* Master field to emit next. */
     int entry_flags;                    /* Flags of entry we are emitting. */
     int rev;                /* True if iterating end to start (reverse). */
@@ -88,15 +89,16 @@ typedef struct streamIterator {
     uint64_t end_ms;
     uint64_t end_seq;
     raxIterator ri;         /* Rax iterator. */
-    unsigned char *lp;      /* Current listpack. */
-    unsigned char *lp_last_ele; /* Previous listpack element position for corruption detection. */
-    unsigned char *lp_ele;  /* Current listpack cursor. */
-    unsigned char *lp_flags; /* Current entry flags pointer. */
-    /* Buffers used to hold the string of lpGet() when the element is
-     * integer encoded, so that there is no string representation of the
-     * element inside the listpack itself. */
-    unsigned char field_buf[LP_INTBUF_SIZE];
-    unsigned char value_buf[LP_INTBUF_SIZE];
+    unsigned char *sp;      /* Current node, NULL before the first node and
+                             * once a node is exhausted. */
+    spackCols cols;         /* Columns of 'sp'. */
+    long next;              /* Index of the next entry to examine in 'sp'. */
+    long cur;               /* Index of the entry returned by GetID(). */
+    unsigned char *rec;     /* Next field/value of the current entry. */
+    /* Buffers used to hold the string of an integer encoded field or value,
+     * which has no string representation inside the node itself. */
+    unsigned char field_buf[SPACK_INTBUF_SIZE];
+    unsigned char value_buf[SPACK_INTBUF_SIZE];
 } streamIterator;
 
 /* Forward declarations */
@@ -228,6 +230,8 @@ int streamDecrID(streamID *id);
 void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds consumername);
 robj *streamDup(robj *o);
 int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep);
+unsigned char *streamNodeFromListpack(unsigned char *lp, streamID *master_id);
+int streamGetNodeEdgeID(unsigned char *sp, int first, streamID *master_id, streamID *edge_id);
 int streamParseID(const robj *o, streamID *id);
 robj *createObjectFromStreamID(streamID *id);
 size_t streamIDToBuffer(char *buf, streamID *id);

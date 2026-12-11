@@ -752,7 +752,7 @@ int rdbSaveObjectType(rio *rdb, robj *o) {
         } else
             serverPanic("Unknown hash encoding");
     case OBJ_STREAM:
-        return rdbSaveType(rdb,RDB_TYPE_STREAM_LISTPACKS_5);
+        return rdbSaveType(rdb,RDB_TYPE_STREAM_SPACK);
 #ifdef ENABLE_GCRA
     case OBJ_GCRA:
         return rdbSaveType(rdb,RDB_TYPE_GCRA);
@@ -1557,21 +1557,25 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
         if ((n = rdbSaveLen(rdb,raxSize(rax))) == -1) return -1;
         nwritten += n;
 
-        /* Serialize all the listpacks inside the radix tree as they are,
-         * when loading back, we'll use the first entry of each listpack
-         * to insert it back into the radix tree. */
+        /* Serialize all the nodes inside the radix tree as they are, each
+         * after its key (the master ID): the entries inside a node are
+         * delta-encoded relatively to it. */
         raxIterator ri;
         raxStart(&ri,rax);
         raxSeek(&ri,"^",NULL,0);
         while (raxNext(&ri)) {
-            unsigned char *lp = ri.data;
-            size_t lp_bytes = lpBytes(lp);
+            /* The tail node is saved without its reserved slots. */
+            unsigned char *copy = spCompactCopy(ri.data);
+            unsigned char *sp = copy ? copy : ri.data;
             if ((n = rdbSaveRawString(rdb,ri.key,ri.key_len)) == -1) {
+                zfree(copy);
                 raxStop(&ri);
                 return -1;
             }
             nwritten += n;
-            if ((n = rdbSaveRawString(rdb,lp,lp_bytes)) == -1) {
+            n = rdbSaveRawString(rdb,sp,spBytes(sp));
+            zfree(copy);
+            if (n == -1) {
                 raxStop(&ri);
                 return -1;
             }
@@ -4128,7 +4132,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_2 ||
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_3 ||
                rdbtype == RDB_TYPE_STREAM_LISTPACKS_4 ||
-               rdbtype == RDB_TYPE_STREAM_LISTPACKS_5)
+               rdbtype == RDB_TYPE_STREAM_LISTPACKS_5 ||
+               rdbtype == RDB_TYPE_STREAM_SPACK)
     {
         o = createStreamObject();
         stream *s = o->ptr;
@@ -4158,76 +4163,99 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 return NULL;
             }
 
-            /* Load the listpack. */
-            size_t lp_size;
-            unsigned char *lp =
-                rdbGenericLoadStringObject(rdb,RDB_LOAD_PLAIN,&lp_size);
-            if (lp == NULL) {
+            streamID master_id;
+            streamDecodeID(nodekey,&master_id);
+
+            /* Load the node. */
+            size_t blob_size;
+            unsigned char *blob =
+                rdbGenericLoadStringObject(rdb,RDB_LOAD_PLAIN,&blob_size);
+            if (blob == NULL) {
                 rdbReportReadError("Stream listpacks loading failed.");
                 sdsfree(nodekey);
                 decrRefCount(o);
                 return NULL;
             }
 
-            /* Listpacks saved by Redis 8.8 - 8.10 may hold the compact boundary
-             * backlen, rewrite them before the integrity check below. */
-            lp = rdbUpgradeListpack(lp, &lp_size, rdbver);
+            unsigned char *sp;
+            if (rdbtype == RDB_TYPE_STREAM_SPACK) {
+                /* The readers trust the node layout, so it is checked in
+                 * full on every load, whatever sanitize-dump-payload says. */
+                if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
+                if (!spValidate(blob,blob_size,master_id.ms,master_id.seq)) {
+                    rdbReportCorruptRDB("Stream node integrity check failed.");
+                    sdsfree(nodekey);
+                    decrRefCount(o);
+                    zfree(blob);
+                    return NULL;
+                }
+                sp = blob;
+            } else {
+                /* A listpack from an older version. Listpacks saved by
+                 * Redis 8.8 - 8.10 may hold the compact boundary backlen,
+                 * rewrite them before the integrity check below. */
+                unsigned char *lp = rdbUpgradeListpack(blob, &blob_size, rdbver);
 
-            if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
-            if (!streamValidateListpackIntegrity(lp, lp_size, deep_integrity_validation)) {
-                rdbReportCorruptRDB("Stream listpack integrity check failed.");
-                sdsfree(nodekey);
-                decrRefCount(o);
+                /* The conversion reads every element, so the listpack is
+                 * always checked in full. */
+                if (deep_integrity_validation) server.stat_dump_payload_sanitizations++;
+                if (!streamValidateListpackIntegrity(lp, blob_size, 1)) {
+                    rdbReportCorruptRDB("Stream listpack integrity check failed.");
+                    sdsfree(nodekey);
+                    decrRefCount(o);
+                    zfree(lp);
+                    return NULL;
+                }
+
+                /* XTRIM MINID before Redis 8.12 (#15815) could leave a node
+                 * whose entries are all deleted. Nothing in it is visible, so
+                 * silently discard it and continue loading. */
+                long long lp_live;
+                unsigned char *first = lpFirst(lp);
+                if (first == NULL || !lpGetIntegerValue(first, &lp_live) || lp_live < 0) {
+                    rdbReportCorruptRDB("Stream listpack bad entry count");
+                    sdsfree(nodekey);
+                    decrRefCount(o);
+                    zfree(lp);
+                    return NULL;
+                }
+                if (lp_live == 0) {
+                    sdsfree(nodekey);
+                    zfree(lp);
+                    continue;
+                }
+
+                sp = streamNodeFromListpack(lp, &master_id);
                 zfree(lp);
-                return NULL;
+                if (sp == NULL) {
+                    rdbReportCorruptRDB("Stream listpack entries out of order");
+                    sdsfree(nodekey);
+                    decrRefCount(o);
+                    return NULL;
+                }
             }
 
-            /* Under shallow validation (sanitize-dump-payload no) only the
-             * listpack header was checked, so validate the first entry here:
-             * reject an empty listpack, and ensure the entry is well-formed
-             * before lpGetIntegerValue() below decodes it unchecked. */
-            unsigned char *first, *next;
-            first = next = lpValidateFirst(lp);
-            if (first == NULL || !lpValidateNext(lp, &next, lp_size)) {
-                rdbReportCorruptRDB("Stream listpack integrity check failed.");
-                sdsfree(nodekey);
-                decrRefCount(o);
-                zfree(lp);
-                return NULL;
-            }
-
-            long long lp_live;
-            if (!lpGetIntegerValue(first, &lp_live) || lp_live < 0 ||
-                (uint64_t)lp_live > UINT64_MAX - live_entries)
-            {
+            uint64_t node_live = spLive(sp);
+            if (node_live > UINT64_MAX - live_entries) {
                 rdbReportCorruptRDB("Stream listpack bad entry count");
                 sdsfree(nodekey);
                 decrRefCount(o);
-                zfree(lp);
+                zfree(sp);
                 return NULL;
             }
-
-            /* XTRIM MINID before Redis 8.12 (#15815) could leave a node
-             * whose entries are all deleted. Nothing in it is visible, so
-             * silently discard it and continue loading. */
-            if (lp_live == 0) {
-                sdsfree(nodekey);
-                zfree(lp);
-                continue;
-            }
-            live_entries += lp_live;
+            live_entries += node_live;
 
             /* Insert the key in the radix tree. */
             int retval = raxTryInsert(s->rax,
-                (unsigned char*)nodekey,sizeof(streamID),lp,NULL);
+                (unsigned char*)nodekey,sizeof(streamID),sp,NULL);
             sdsfree(nodekey);
             if (!retval) {
                 rdbReportCorruptRDB("Listpack re-added with existing key");
                 decrRefCount(o);
-                zfree(lp);
+                zfree(sp);
                 return NULL;
             }
-            s->alloc_size += lpBytes(lp);
+            s->alloc_size += spContentBytes(sp);
         }
         /* Load total number of items inside the stream. */
         s->length = rdbLoadLen(rdb,NULL);
