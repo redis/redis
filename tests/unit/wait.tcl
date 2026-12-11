@@ -123,7 +123,8 @@ start_server {tags {"wait aof network external:skip needs:debug"} overrides {app
 
         # Longer than a second, so the cron flushes with an empty buffer too.
         assert_equal {0 0} [r waitaof 1 0 1500]
-        assert_error {MISCONF*} {r set k3 v}
+        assert_error {MISCONF*fsync failed*run BGREWRITEAOF to recover*} {r set k3 v}
+        verify_log_message 0 "*Fail to fsync the AOF file*run BGREWRITEAOF to recover*" 0
         r debug aof-fsync-force-error 0
 
         # Only a rewrite makes the data durable again.
@@ -178,7 +179,7 @@ start_server {tags {"wait aof network external:skip needs:debug"} overrides {app
         # The next background fsync succeeds, but k2 may be lost.
         r config set appendfsync everysec
         assert_equal {0 0} [r waitaof 1 0 1500]
-        assert_error {MISCONF*} {r set k3 v}
+        assert_error {MISCONF*fsync failed*run BGREWRITEAOF to recover*} {r set k3 v}
 
         r bgrewriteaof
         assert_equal {1 0} [r waitaof 1 0 10000]

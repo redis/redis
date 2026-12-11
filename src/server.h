@@ -3803,6 +3803,7 @@ int allPersistenceDisabled(void);
 #define DISK_ERROR_TYPE_AOF 1       /* Don't accept writes: AOF errors. */
 #define DISK_ERROR_TYPE_RDB 2       /* Don't accept writes: RDB errors. */
 #define DISK_ERROR_TYPE_NONE 0      /* No problems, we can accept writes. */
+#define DISK_ERROR_TYPE_AOF_FSYNC 3 /* Don't accept writes: AOF fsync errors. */
 int writeCommandsDeniedByDiskError(void);
 sds writeCommandsGetDiskErrorMessage(int);
 

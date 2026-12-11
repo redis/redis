@@ -5553,6 +5553,7 @@ error:
  * DISK_ERROR_TYPE_NONE:    No problems, we can accept writes.
  * DISK_ERROR_TYPE_AOF:     Don't accept writes: AOF errors.
  * DISK_ERROR_TYPE_RDB:     Don't accept writes: RDB errors.
+ * DISK_ERROR_TYPE_AOF_FSYNC: Don't accept writes: AOF fsync errors.
  */
 int writeCommandsDeniedByDiskError(void) {
     if (server.stop_writes_on_bgsave_err &&
@@ -5569,7 +5570,7 @@ int writeCommandsDeniedByDiskError(void) {
         atomicGet(server.aof_bio_fsync_status,aof_bio_fsync_status);
         if (aof_bio_fsync_status == C_ERR) {
             atomicGet(server.aof_bio_fsync_errno,server.aof_last_write_errno);
-            return DISK_ERROR_TYPE_AOF;
+            return DISK_ERROR_TYPE_AOF_FSYNC;
         }
     }
 
@@ -5580,6 +5581,14 @@ sds writeCommandsGetDiskErrorMessage(int error_code) {
     sds ret = NULL;
     if (error_code == DISK_ERROR_TYPE_RDB) {
         ret = sdsdup(shared.bgsaveerr->ptr);
+    } else if (error_code == DISK_ERROR_TYPE_AOF_FSYNC) {
+        /* Only a successful AOF rewrite clears a failed fsync, so tell how
+         * to recover. */
+        ret = sdscatfmt(sdsempty(),
+                "-MISCONF Errors writing to the AOF file: fsync failed: %s. "
+                "Data written before the failure may be lost; "
+                "run BGREWRITEAOF to recover.\r\n",
+                strerror(server.aof_last_write_errno));
     } else {
         ret = sdscatfmt(sdsempty(),
                 "-MISCONF Errors writing to the AOF file: %s\r\n",

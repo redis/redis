@@ -333,7 +333,11 @@ void *bioProcessBackgroundJobs(void *arg) {
                 atomicSet(server.aof_bio_fsync_err_since_close,1);
                 if (last_status == C_OK) {
                     serverLog(LL_WARNING,
-                        "Fail to fsync the AOF file: %s",strerror(errno));
+                        "Fail to fsync the AOF file: %s. Data written before "
+                        "the failure may be lost, so writes are refused and "
+                        "WAITAOF doesn't advance until an AOF rewrite "
+                        "succeeds: run BGREWRITEAOF to recover.",
+                        strerror(errno));
                 }
             } else if (last_status == C_OK) {
                 atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
