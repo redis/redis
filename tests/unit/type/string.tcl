@@ -890,6 +890,84 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         dict get [r LCS virus1{t} virus2{t} IDX WITHMATCHLEN MINMATCHLEN 5] matches
     } {{{1 222} {13 234} 222}}
 
+    # LCS from the full dynamic programming table, walking back the same way
+    # as the server: on a mismatch, up if that cell is larger, else left.
+    proc lcs_reference {a b} {
+        set blen [string length $b]
+        set prev [lrepeat [expr {$blen+1}] 0]
+        set rows [list $prev]
+        foreach ca [split $a {}] {
+            set row {0}
+            for {set j 1} {$j <= $blen} {incr j} {
+                if {$ca eq [string index $b $j-1]} {
+                    lappend row [expr {[lindex $prev $j-1]+1}]
+                } else {
+                    set up [lindex $prev $j]
+                    set left [lindex $row end]
+                    lappend row [expr {$up > $left ? $up : $left}]
+                }
+            }
+            lappend rows $row
+            set prev $row
+        }
+        set res {}
+        set i [string length $a]
+        set j $blen
+        while {$i > 0 && $j > 0} {
+            set ca [string index $a $i-1]
+            if {$ca eq [string index $b $j-1]} {
+                set res $ca$res
+                incr i -1
+                incr j -1
+            } elseif {[lindex $rows $i-1 $j] > [lindex $rows $i $j-1]} {
+                incr i -1
+            } else {
+                incr j -1
+            }
+        }
+        return $res
+    }
+
+    test {LCS matches a reference implementation on random strings} {
+        # Lengths around the 64-bit word boundaries of the server's rows.
+        set lengths {0 1 63 64 65 127 128 129 200}
+        foreach type {compr alpha binary} {
+            foreach la $lengths {
+                set lb [lindex $lengths [randomInt [llength $lengths]]]
+                set a [randstring $la $la $type]
+                set b [randstring $lb $lb $type]
+                r set lcs1{t} $a
+                r set lcs2{t} $b
+                set expected [lcs_reference $a $b]
+                assert_equal $expected [r LCS lcs1{t} lcs2{t}]
+                assert_equal [string length $expected] [r LCS lcs1{t} lcs2{t} LEN]
+                assert_equal $a [r LCS lcs1{t} lcs1{t}]
+
+                # The matches, listed from the end, must spell the LCS.
+                set reply [r LCS lcs1{t} lcs2{t} IDX WITHMATCHLEN]
+                set spelled {}
+                foreach match [dict get $reply matches] {
+                    lassign $match a_range b_range len
+                    set part [string range $a {*}$a_range]
+                    assert_equal $part [string range $b {*}$b_range]
+                    assert_equal $len [string length $part]
+                    set spelled $part$spelled
+                }
+                assert_equal $expected $spelled
+                assert_equal [string length $expected] [dict get $reply len]
+            }
+        }
+    }
+
+    test {LCS carries across a whole 64-bit word} {
+        # Row 1 overflows out of word 0 and the carry must ripple through
+        # word 1, which has no match, into word 2.
+        r set lcs1{t} x
+        r set lcs2{t} "[string repeat y 63]x[string repeat y 64]x"
+        assert_equal 1 [r LCS lcs1{t} lcs2{t} LEN]
+        assert_equal x [r LCS lcs1{t} lcs2{t}]
+    }
+
     test {SETRANGE with huge offset} {
         foreach value {9223372036854775807 2147483647} {
             catch {[r setrange K $value A]} res
