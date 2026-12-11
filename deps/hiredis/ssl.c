@@ -36,6 +36,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -532,7 +533,8 @@ static ssize_t redisSSLWrite(redisContext *c) {
     redisSSL *rssl = c->privctx;
 
     size_t len = rssl->lastLen ? rssl->lastLen : hi_sdslen(c->obuf);
-    int rv = SSL_write(rssl->ssl, c->obuf, len);
+    if (len > INT_MAX) len = INT_MAX;
+    int rv = SSL_write(rssl->ssl, c->obuf, (int)len);
 
     if (rv > 0) {
         rssl->lastLen = 0;
