@@ -1743,6 +1743,7 @@ typedef struct client {
     int last_memory_type;
     size_t last_memory_shared;
     size_t last_memory_unshared;
+    size_t last_shared_slack; /* Potential unshared slack included in server.stat_clients_shared_slack */
 
     listNode *mem_usage_bucket_node;
     clientMemUsageBucket *mem_usage_bucket;
@@ -2374,6 +2375,7 @@ struct redisServer {
     size_t stat_clients_type_memory[CLIENT_TYPE_COUNT];/* Mem usage by type */
     size_t stat_clients_shared_memory;   /* Sum of clients' reply_bytes_shared */
     size_t stat_clients_unshared_memory; /* Sum of clients' reply_bytes_unshared */
+    size_t stat_clients_shared_slack;    /* Sum of evictable clients' (reply_bytes_shared - reply_bytes_unshared) */
     size_t stat_clients_watch_pubsub_shared_overcount; /* Extra charges of WATCH key and Pub/Sub names held by more than one client */
     size_t stat_cluster_links_memory; /* Mem usage by cluster links */
     long long stat_unexpected_error_replies; /* Number of unexpected (aof-loading, replica to master, etc.) error replies */
@@ -3609,6 +3611,8 @@ void blockingOperationStarts(void);
 void blockingOperationEnds(void);
 int handleClientsWithPendingWrites(void);
 int clientHasPendingReplies(client *c);
+int clientEvictionAllowed(client *c);
+int updateClientMemUsageAndBucketInternal(client *c, int unshared_refreshed);
 int updateClientMemUsageAndBucket(client *c);
 void removeClientFromMemUsageBucket(client *c, int allow_eviction);
 void unlinkClient(client *c);
