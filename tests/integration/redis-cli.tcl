@@ -1224,6 +1224,8 @@ start_server {tags {"cli external:skip"}} {
     test "key analysis modes do not alter key LFU metadata" {
         r config set maxmemory-policy allkeys-lfu
         r config set lfu-log-factor 0
+        # Keep OBJECT FREQ stable across minute boundaries.
+        r config set lfu-decay-time 0
 
         foreach mode {--bigkeys --memkeys --keystats --hotkeys} {
             r set key value
@@ -1238,6 +1240,7 @@ start_server {tags {"cli external:skip"}} {
         r del key
         r config set maxmemory-policy noeviction
         r config set lfu-log-factor 10
+        r config set lfu-decay-time 1
     }
 
     test "key size analysis continues when CLIENT NO-TOUCH is unavailable" {
