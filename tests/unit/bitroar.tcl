@@ -143,6 +143,20 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r del bitmap:import
     } {undefined}
 
+    test {BITIMPORT merges overlapping chunks out of order and accepts retries} {
+        foreach format {ROARING32 ROARING64} {
+            r del bitmap:import
+            set tail [roaring_as_format $format [roaring32_array_payload {65536 70000}]]
+            set head [roaring_as_format $format [roaring32_array_payload {0 7 8 65535 65536}]]
+            assert_equal OK [r bitimport bitmap:import $tail FORMAT $format]
+            assert_equal {65536 70000} [r bitrangeintarray bitmap:import 0 -1]
+            assert_equal OK [r bitimport bitmap:import $head FORMAT $format]
+            assert_equal OK [r bitimport bitmap:import $tail FORMAT $format]
+            assert_equal {0 7 8 65535 65536 70000} [r bitrangeintarray bitmap:import 0 -1]
+        }
+        r del bitmap:import
+    } {undefined}
+
     test {BITIMPORT of bits already present does not modify the key} {
         r del bitmap:import
         r bitimport bitmap:import [roaring32_array_payload {0 7 100}] FORMAT ROARING32
@@ -219,10 +233,11 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r del bitmap:import
     } {undefined} {config:restore}
 
-    test {BITIMPORT rejects unknown and incomplete options} {
+    test {BITIMPORT rejects unknown, incomplete and duplicate options} {
         r del bitmap:import
         set payload [roaring32_array_payload {0}]
-        foreach args {{FORMAT} {FORMAT OTHER} {FORMAT ROARING3} {FORMATS ROARING32} {FORMAT ROARING32 EXTRA}} {
+        foreach args {{FORMAT} {FORMAT OTHER} {FORMAT ROARING3} {FORMATS ROARING32}
+                      {FORMAT ROARING32 EXTRA} {FORMAT ROARING64 FORMAT ROARING32}} {
             assert_error {ERR syntax error} {r bitimport bitmap:import $payload {*}$args} $args
         }
         assert_equal 0 [r exists bitmap:import]
@@ -2078,6 +2093,20 @@ start_server {tags {"bitmap" "bitmap-roaring" "repl" "external:skip" "cluster:sk
         $replica replicaof $master_host $master_port
         wait_for_sync $replica
         wait_for_ofs_sync $master $replica
+
+        test {BITIMPORT replicates a sparse bit above the replica's local bulk limit} {
+            $master config set proto-max-bulk-len 2mb
+            $replica config set proto-max-bulk-len 1mb
+            # Offset 2^23 requires a logical bitmap length of 1 MiB plus one byte.
+            set bits {7 8388608}
+            set key bitmap:repl:import:bulk-limit
+            assert_equal OK [$master bitimport $key [roaring64_array_payload $bits]]
+            wait_for_ofs_sync $master $replica
+            foreach client [list $master $replica] {
+                assert_equal $bits [$client bitrangeintarray $key 0 -1]
+            }
+            $master del $key
+        } {undefined} {config:restore}
 
         test {Roaring bitmap public creation replicates deterministic type transitions} {
             # The replica stays in bitmap-default-roaring no: type decisions must arrive

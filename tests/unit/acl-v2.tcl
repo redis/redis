@@ -350,6 +350,10 @@ start_server {tags {"acl external:skip"}} {
     test {Test various odd commands for key permissions} {
         r ACL setuser command-test +@all %R~read* %W~write* %RW~rw*
 
+        set payload [roaring64_array_payload {0}]
+        assert_equal OK [r ACL DRYRUN command-test BITIMPORT write $payload]
+        assert_match {*has no permissions to access the 'read' key*} [r ACL DRYRUN command-test BITIMPORT read $payload]
+
         # Test migrate, which is marked with incomplete keys
         assert_equal "OK" [r ACL DRYRUN command-test MIGRATE whatever whatever rw 0 500]
         assert_match {*has no permissions to access the 'read' key*} [r ACL DRYRUN command-test MIGRATE whatever whatever read 0 500]
