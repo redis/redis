@@ -2655,6 +2655,14 @@ struct redisServer {
     /* Limits */
     unsigned int maxclients;            /* Max number of simultaneous clients */
     unsigned long long maxmemory;   /* Max number of memory bytes to use */
+    /* === [Feature 1: Container cgroup Auto-Limit & Warning] === */
+    unsigned long long cgroup_memory_limit;     /* Detected container/cgroup memory limit */
+    int cgroup_auto_maxmemory;                  /* 1 if maxmemory was auto-set from cgroup */
+    int cgroup_limit_ratio;                     /* Ratio (%) of cgroup limit for maxmemory */
+    long long cgroup_limit_change_count;        /* Number of dynamic cgroup limit changes */
+    int maxmemory_warn_threshold_perc;          /* Warning threshold (%) of maxmemory */
+    int maxmemory_warn_active;                  /* 1 if warning is currently active */
+    long long maxmemory_warn_count;             /* Total warning trigger count */
     ssize_t maxmemory_clients;       /* Memory limit for total client buffers */
     int maxmemory_policy;           /* Policy for key eviction */
     int maxmemory_samples;          /* Precision of random sampling */
