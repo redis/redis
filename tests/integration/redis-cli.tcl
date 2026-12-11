@@ -1293,10 +1293,12 @@ start_server {tags {"cli external:skip"}} {
 }
 
 start_server {tags {"cli external:skip"}} {
+    # Run a keyspace scan mode of redis-cli (--keystats, --bigkeys, --memkeys or
+    # --hotkeys) and return its output.
     # Capture terminal output without a shell redrawing its prompt. For interrupted
     # scans, wait for a live refresh (TTY) or an actual SCAN (non-TTY) before SIGINT.
-    proc keystats_output {options {tty 0} {interrupt 0}} {
-        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --keystats {*}$options]]
+    proc scan_output {mode options {tty 0} {interrupt 0}} {
+        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum $mode {*}$options]]
         if {$tty} {
             set cmd [linsert $cmd 0 env FAKETTY=1]
         }
@@ -1310,7 +1312,7 @@ start_server {tags {"cli external:skip"}} {
             set result ""
             if {$interrupt} {
                 if {$tty} {
-                    set result [read_cli_until $fd {\x1b\[[0-9]+A\r} 10000]
+                    set result [read_cli_until $fd {\x1b\[0J} 10000]
                 } else {
                     wait_for_condition 1000 10 {
                         [string match "*cmdstat_scan:*" [r info commandstats]]
@@ -1337,6 +1339,26 @@ start_server {tags {"cli external:skip"}} {
         if {$status} {return -options $opts $err}
         if {$close_status} {error $close_err}
         return [string trimright $result "\n"]
+    }
+
+    proc keystats_output {options {tty 0} {interrupt 0}} {
+        return [scan_output --keystats $options $tty $interrupt]
+    }
+
+    # Check the terminal output of a scan that lasted long enough for a live
+    # refresh. The header is printed once on the normal screen, before the
+    # live view, and not again after it. The live view is entered and left
+    # once, and never moves the cursor up.
+    proc assert_live_view_once {result} {
+        assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
+        assert_equal 1 [regexp -all {\x1b\[\?1049l} $result]
+        set before [string range $result 0 [expr {[string first "\x1b\[?1049h" $result] - 1}]]
+        set after [string range $result [string first "\x1b\[?1049l" $result] end]
+        assert_match "\n# Scanning the entire keyspace*\n\n" $before
+        assert_equal -1 [string first "\x1b" $before]
+        assert_no_match "*# Scanning the entire keyspace*" $after
+        assert {[regexp {\x1b\[\?1049h\x1b\[H.*Keys sampled:.*\x1b\[0J} $result]}
+        assert {![regexp {\x1b\[[0-9]+A} $result]}
     }
 
     test "keystats exits before scanning an empty database" {
@@ -1400,17 +1422,20 @@ start_server {tags {"cli external:skip"}} {
                 }
                 set result [keystats_output [list --cursor $cursor --pattern missing:* --count 1 -i 0.1] 1 $interrupt]
 
-                # The cursor must return above the live report, then the entire
-                # remaining report must be erased before the shorter final message.
-                assert {[regexp {Keys sampled: 0.*\x1b\[[0-9]+A\r.*\x1b\[0J\x1b\[2K\r(No keys matched|Scan interrupted: no keys matched)} $result]}
-                set final [string range $result [string last "\x1b\[0J" $result] end]
+                # The header is printed first, on the normal screen. The live
+                # report is drawn on the alternate screen, which is left before
+                # the final message is printed on the normal one.
+                assert {[regexp {^\n# Scanning the entire keyspace[^\x1b]*\n\n\x1b\[\?1049h\x1b\[H.*Keys sampled: 0.*\x1b\[0J.*\x1b\[\?1049l\x1b\[2K\r(No keys matched|Scan interrupted: no keys matched)} $result]}
+                assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
+                assert_equal 1 [regexp -all {\x1b\[\?1049l} $result]
+                set final [string range $result [string last "\x1b\[?1049l" $result] end]
                 assert_no_match "*Keys sampled:*" $final
                 assert_no_match "*Keys size:*" $final
                 assert_no_match "*--- Top*" $final
                 if {$interrupt} {
                     assert_match "*Scan interrupted: no keys matched the specified pattern in the scanned portion.*" $final
                     assert_equal 1 [regexp -all {interrupted} $final]
-                    assert {[regexp {\x1b\[2K\rUse 'redis-cli --keystats --cursor ([0-9]+)' to restart from the last cursor\.$} $final -> restart_cursor]}
+                    assert {[regexp {\nUse 'redis-cli --keystats --cursor ([0-9]+)' to restart from the last cursor\.$} $final -> restart_cursor]}
                     assert {$restart_cursor != 0}
                 } elseif {$resumed} {
                     assert_match "*No keys matched the specified pattern in the scanned portion of the keyspace.*" $final
@@ -1421,6 +1446,132 @@ start_server {tags {"cli external:skip"}} {
                 }
                 r flushdb
             }
+        }
+    }
+
+    test "keystats prints the final report on the normal screen after live refreshes" {
+        # Same timing as above: 3000 keys with SCAN COUNT 1 and -i 0.1 make
+        # the scan last long enough for at least one live refresh.
+        r debug populate 3000
+        set long_name "long:[string repeat x 300]"
+        r set $long_name value
+        set result [keystats_output {--count 1 -i 0.1} 1]
+
+        assert_live_view_once $result
+
+        # Each refresh starts with the header, so Ctrl-C and the other notes stay in view.
+        assert {[regexp {\x1b\[H\x1b\[2K# Scanning the entire keyspace.*\x1b\[2K# Ctrl-C to stop the scan\.\n.*Keys sampled:.*\x1b\[0J} $result]}
+
+        # The final report follows on the normal screen, with key names in full.
+        set final [string range $result [string last "\x1b\[?1049l" $result] end]
+        assert_match "*Keys sampled: 3001*" $final
+        assert_match "*\"$long_name\"*" $final
+        assert_match "*Key size Percentile*" $final
+        assert_match "*Type * Total keys*" $final
+        r flushdb
+    }
+
+    foreach mode {--bigkeys --memkeys --hotkeys} {
+        test "$mode draws live refreshes on the alternate screen" {
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy allkeys-lfu
+            }
+            # Same timing as the keystats tests: at least one live refresh.
+            r debug populate 3000
+            set result [scan_output $mode {--count 1 -i 0.1} 1]
+
+            assert_live_view_once $result
+
+            # Each refresh starts with the header.
+            assert {[regexp {\x1b\[H\x1b\[2K# Scanning the entire keyspace.*\x1b\[2K# per 100 SCAN commands \(not usually needed\)\.\n.*Keys sampled:.*\x1b\[0J} $result]}
+
+            # The final progress bar and the summary follow on the normal screen.
+            set final [string range $result [string last "\x1b\[?1049l" $result] end]
+            assert_match "*Keys sampled: 3000*-------- summary -------*" $final
+            if {$mode eq "--hotkeys"} {
+                assert_match "*hot key found with counter:*" $final
+                r config set maxmemory-policy noeviction
+            } else {
+                assert_match "*Biggest string found*" $final
+            }
+            r flushdb
+        }
+    }
+
+    # Start a scan on a fake terminal, wait for its first live refresh, then
+    # run the action script, where $cli_pid is the redis-cli process. Return
+    # the output (stderr included) and the [close] error code: NONE on exit 0,
+    # {CHILDSTATUS pid code} on another exit code, {CHILDKILLED pid SIGNAL msg}
+    # when a signal ended the process.
+    proc scan_after_refresh {cmd action} {
+        set fd [open |[list env FAKETTY=1 {*}$cmd 2>@1] r]
+        fconfigure $fd -blocking false -translation binary
+        set cli_pid [pid $fd]
+        set status [catch {
+            set result [read_cli_until $fd {\x1b\[0J} 10000]
+            eval $action
+            set deadline [expr {[clock milliseconds] + 10000}]
+            while {![eof $fd]} {
+                append result [read $fd]
+                if {[clock milliseconds] >= $deadline} {
+                    fail "redis-cli did not exit: $result"
+                }
+                after 10
+            }
+        } err opts]
+        if {$status} {
+            catch {exec kill -KILL {*}$cli_pid}
+        }
+        fconfigure $fd -blocking true
+        set code NONE
+        if {[catch {close $fd}]} {set code $::errorCode}
+        if {$status} {return -options $opts $err}
+        return [list $result $code]
+    }
+
+    foreach mode {--keystats --bigkeys --memkeys --hotkeys} {
+        test "$mode restores the terminal when terminated by a signal" {
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy allkeys-lfu
+            }
+            r debug populate 3000
+            set cmd [rediscli [srv host] [srv port] [list -n $::dbnum $mode --count 1 -i 0.1]]
+            lassign [scan_after_refresh $cmd {exec kill -TERM {*}$cli_pid}] result code
+
+            # The normal screen comes back last, and the process still dies
+            # from SIGTERM, as it would without the live view.
+            assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
+            assert {[string match "*\x1b\\\[?1049l" $result]}
+            assert_equal {CHILDKILLED SIGTERM} [list [lindex $code 0] [lindex $code 2]]
+
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy noeviction
+            }
+            r flushdb
+        }
+
+        test "$mode restores the terminal when the server closes the connection" {
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy allkeys-lfu
+            }
+            # Over a Unix socket, the first write after the server closes the
+            # connection raises SIGPIPE, which must not end the process before
+            # it restores the terminal: the scan fails with an error instead.
+            r debug populate 3000
+            set cmd [rediscli_unixsocket [srv unixsocket] [list -n $::dbnum $mode --count 1 -i 0.1]]
+            lassign [scan_after_refresh $cmd {r client kill type normal skipme yes}] result code
+
+            # stderr is a pipe here, not held, so the error comes before the
+            # normal screen does.
+            assert_equal 1 [regexp -all {\x1b\[\?1049h} $result]
+            assert_equal 1 [regexp -all {\x1b\[\?1049l} $result]
+            assert {[regexp -nocase {\x1b\[\?1049h.*error} $result]}
+            assert_equal {CHILDSTATUS 1} [list [lindex $code 0] [lindex $code 2]]
+
+            if {$mode eq "--hotkeys"} {
+                r config set maxmemory-policy noeviction
+            }
+            r flushdb
         }
     }
 
