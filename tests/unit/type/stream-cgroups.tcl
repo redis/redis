@@ -1460,6 +1460,64 @@ start_server {
             assert_equal {Alice Bob Charlie Dave Eve} [lsort $names]
         }
 
+        test {AOF rewrite keeps PEL entries whose stream entry was deleted} {
+            r DEL mystream
+            r XADD mystream 1-0 f v1
+            r XADD mystream 2-0 f v2
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup consumer1 COUNT 2 STREAMS mystream >
+            r XCLAIM mystream mygroup consumer1 0 1-0 RETRYCOUNT 7 JUSTID
+            r XNACK mystream mygroup FAIL IDS 1 2-0 RETRYCOUNT 9
+            r XDEL mystream 1-0 2-0
+            set pel [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pel]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            set pel [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pel]
+            assert_equal {1-0 2-0} [list [lindex $pel 0 0] [lindex $pel 1 0]]
+            assert_equal consumer1 [lindex $pel 0 1]
+            assert_equal {} [lindex $pel 1 1]
+            assert_equal 7 [lindex $pel 0 3]
+            assert_equal 9 [lindex $pel 1 3]
+
+            # Regular clients still cannot FORCE PEL entries for IDs that
+            # have no stream entry.
+            r XADD mystream 3-0 f v3
+            r XDEL mystream 3-0
+            assert_equal {} [r XCLAIM mystream mygroup consumer2 0 3-0 JUSTID FORCE]
+            assert_equal 0 [r XNACK mystream mygroup FAIL IDS 1 3-0 FORCE]
+            assert_equal 2 [llength [r XPENDING mystream mygroup - + 10]]
+        }
+
+        test {XNACK FORCE does not propagate skipped IDs to AOF} {
+            r DEL mystream
+            foreach id {1-0 6-0 7-0} {r XADD mystream $id f v}
+            r XGROUP CREATE mystream mygroup 0
+
+            # 2-0, 3-0 and 9-0 have no stream entry so the primary skips them.
+            # Replaying the AOF must not turn them into phantom PEL entries.
+            assert_equal [r XNACK mystream mygroup FAIL IDS 3 2-0 1-0 3-0 FORCE] 1
+            # RETRYCOUNT must survive the rewritten command and win over the mode.
+            assert_equal [r XNACK mystream mygroup SILENT IDS 2 9-0 6-0 FORCE RETRYCOUNT 4] 1
+            # Without RETRYCOUNT the mode must survive: FATAL gives LLONG_MAX.
+            assert_equal [r XNACK mystream mygroup FATAL IDS 2 7-0 9-0 FORCE] 1
+
+            set expected {{1-0 {} -1 0} {6-0 {} -1 4} {7-0 {} -1 9223372036854775807}}
+            assert_equal [r XPENDING mystream mygroup - + 10] $expected
+
+            r debug loadaof
+            assert_equal [r XPENDING mystream mygroup - + 10] $expected
+
+            # Nothing applied at all must leave the PEL untouched as well.
+            assert_equal [r XNACK mystream mygroup FAIL IDS 2 4-0 5-0 FORCE] 0
+            r debug loadaof
+            assert_equal [r XPENDING mystream mygroup - + 10] $expected
+        }
+
         test {XREADGROUP from PEL keeps the delivery count and time in AOF} {
             r del mystream
             r XADD mystream 1-0 f v
@@ -1911,6 +1969,32 @@ start_server {
                     assert_equal [llength [$replica XPENDING x grp - + 10 Alice]] 1
                 }
             }
+        }
+
+        test {XNACK FORCE does not propagate skipped IDs to replicas} {
+            $replica replicaof $master_host $master_port
+            wait_for_condition 50 100 {[s 0 master_link_status] eq {up}} else {
+                fail "Replication not started."
+            }
+            $master DEL x
+            foreach id {1-0 6-0 7-0} {$master XADD x $id f v}
+            $master XGROUP CREATE x grp 0
+            wait_for_ofs_sync $master $replica
+
+            # 2-0, 3-0 and 9-0 have no stream entry, so the master skips them.
+            # The replica must not create PEL entries for them either, and
+            # RETRYCOUNT and the mode must survive the rewritten command.
+            assert_equal [$master XNACK x grp FAIL IDS 3 2-0 1-0 3-0 FORCE] 1
+            assert_equal [$master XNACK x grp SILENT IDS 2 9-0 6-0 FORCE RETRYCOUNT 4] 1
+            assert_equal [$master XNACK x grp FATAL IDS 2 7-0 9-0 FORCE] 1
+            assert_equal [$master XNACK x grp FAIL IDS 2 4-0 5-0 FORCE] 0
+            wait_for_ofs_sync $master $replica
+
+            set expected {{1-0 {} -1 0} {6-0 {} -1 4} {7-0 {} -1 9223372036854775807}}
+            assert_equal [$master XPENDING x grp - + 10] $expected
+            assert_equal [$replica XPENDING x grp - + 10] $expected
+            assert_equal [$replica XPENDING x grp] [$master XPENDING x grp]
+            assert_equal [s 0 master_link_status] up
         }
 
         foreach unowned {0 1} {
