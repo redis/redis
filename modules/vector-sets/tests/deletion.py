@@ -1,5 +1,6 @@
 from test import TestCase, fill_redis_with_vectors, generate_random_vector
 import random
+import struct
 
 """
 A note about this test:
@@ -171,3 +172,67 @@ class VREM(TestCase):
 
             raise AssertionError(f"Test failed: Problem with item {failed_item} ({failed_reason}). *** IMPORTANT *** This test may fail from time to time without indicating that there is a bug. However normally it should pass. The fact is that it's a quite extreme test where we destroy 50% of nodes of top results and still expect perfect recall, with vectors that are very hostile because of the distribution used.")
 
+
+
+class EntryPointSelection(TestCase):
+    """Deleting the entry point must leave the tallest surviving node as the
+    entry point.
+
+    Replacing an existing member deletes its node and inserts a replacement,
+    so a stream of replacements runs the entry point selection every time the
+    replaced node happens to be the entry point. If the replacement is chosen
+    from the deleted node's own links, a taller node can survive elsewhere
+    while `max_level` drops below its height. A later reconnect then searches
+    above the replacement's allocation and reads past it, which crashes the
+    server. The unmodified build crashes within roughly twenty thousand
+    replacement cycles here; the corrected selection completes the whole run.
+    """
+
+    members = 40
+    iterations = 25000
+    iterations_per_pipeline = 50
+
+    def getname(self):
+        return "[regression] Entry point selection during member replacements"
+
+    def estimated_runtime(self):
+        return 25
+
+    def teardown(self):
+        # The server can be gone when this test catches the bug.
+        try:
+            super().teardown()
+        except Exception:
+            pass
+
+    def test(self):
+        dim = 2
+        seed = struct.pack(f'{dim}f', 0.0, 0.0)
+        for i in range(self.members):
+            self.redis.execute_command('VADD', self.test_key, 'FP32', seed, f'm{i}', 'M', 4)
+
+        done = 0
+        while done < self.iterations:
+            batch = min(self.iterations_per_pipeline, self.iterations - done)
+            pipe = self.redis.pipeline(transaction=False)
+            for cycle in range(done, done + batch):
+                vec = struct.pack(f'{dim}f',
+                                  ((cycle * 7) % 97) / 97,
+                                  ((cycle * 13) % 31) / 31)
+                for i in range(self.members):
+                    pipe.execute_command('VADD', self.test_key, 'FP32', vec,
+                                         f'm{i}', 'M', 4)
+            try:
+                pipe.execute()
+            except Exception as e:
+                raise AssertionError(
+                    f'Redis stopped responding after {done} replacement cycles '
+                    f'({self.members} members each): {e}') from e
+            done += batch
+
+        # Nothing was lost and every member is still searchable.
+        assert self.redis.execute_command('VCARD', self.test_key) == self.members
+        results = self.redis.execute_command(
+            'VSIM', self.test_key, 'VALUES', dim, '0.25', '0.75', 'COUNT', self.members)
+        assert len(results) == self.members, \
+            f'only {len(results)} of {self.members} members returned'
