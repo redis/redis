@@ -1433,6 +1433,35 @@ static int aofFlushFaultInjection(int force) {
     return 0;
 }
 
+/* fsync the AOF, honoring DEBUG AOF-FSYNC-FORCE-ERROR (test-only). */
+int aofFsync(int fd) {
+    int force_error;
+    atomicGet(server.aof_fsync_force_error, force_error);
+    if (force_error) {
+        errno = EIO;
+        return -1;
+    }
+    return redis_fsync(fd);
+}
+
+/* fsync the current AOF file from the main thread. A failure is kept like a
+ * failed background fsync: the kernel reports it to this fsync only, so the
+ * next background fsync of the file would succeed and publish its offset.
+ * The bio thread is drained first, so that a pending BIO_CLOSE_AOF of the
+ * previous file can't reset aof_bio_fsync_err_since_close after we set it. */
+int aofFsyncCurrentFile(void) {
+    bioDrainWorker(BIO_AOF_FSYNC);
+    if (aofFsync(server.aof_fd) == 0) return 0;
+    int err = errno;
+    if (err != EBADF && err != EINVAL) {
+        atomicSet(server.aof_bio_fsync_errno, err);
+        atomicSet(server.aof_bio_fsync_err_since_close, 1);
+        atomicSet(server.aof_bio_fsync_status, C_ERR);
+    }
+    errno = err;
+    return -1;
+}
+
 /* Write the append only file buffer on disk.
  *
  * Since we are required to write the AOF before replying to the client,
@@ -1471,10 +1500,13 @@ void flushAppendOnlyFile(int force) {
              * (which contains data that was only propagated to replicas, and not to AOF)
              * Also wait for BIO_CLOSE_AOF: the size check above covers only the
              * current INCR file, not the closing fsync on the previous file.
-             * And a requested fsync is not a successful one. */
-            atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
-            if (!bioHasPendingAofFsyncJobs() && bio_fsync_status == C_OK)
-                atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+             * And a requested fsync is not a successful one. Check the jobs
+             * first: the status is read after the last one has finished. */
+            if (!bioHasPendingAofFsyncJobs()) {
+                atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
+                if (bio_fsync_status == C_OK)
+                    atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+            }
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,
              * because previously in AOF_FSYNC_EVERYSEC mode, fsync is
@@ -1659,10 +1691,13 @@ try_fsync:
         latencyAddSampleIfNeeded("aof-fsync-always",latency);
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
-        /* We may have switched from 'everysec' with a failed fsync behind us. */
-        atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
-        if (bio_fsync_status == C_OK)
-            atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+        /* We may have switched from 'everysec' with a failed fsync behind us,
+         * or with fsync jobs still pending, possibly on the previous file. */
+        if (!bioHasPendingAofFsyncJobs()) {
+            atomicGet(server.aof_bio_fsync_status, bio_fsync_status);
+            if (bio_fsync_status == C_OK)
+                atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+        }
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
                server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
@@ -3852,7 +3887,7 @@ static void backupSealCommand(client *c) {
     /* Flush and fsync the current INCR before pinning it. In the appendonly-yes
      * path the later rotation is what stops this INCR from receiving writes. */
     flushAppendOnlyFile(1);
-    if (redis_fsync(server.aof_fd) == -1) {
+    if (aofFsyncCurrentFile() == -1) {
         char err[256];
         snprintf(err, sizeof(err), "failed to fsync incr file: %s", strerror(errno));
         backupSetFailed(err);

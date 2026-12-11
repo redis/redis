@@ -2515,7 +2515,7 @@ void initServerConfig(void) {
     server.aof_flush_sleep = 0;
     server.aof_flush_force_stall = 0;
     server.aof_flush_force_error = 0;
-    server.aof_bio_fsync_force_error = 0;
+    server.aof_fsync_force_error = 0;
     server.aof_last_fsync = time(NULL) * 1000;
     server.aof_cur_timestamp = 0;
     atomicSet(server.aof_bio_fsync_status,C_OK);
@@ -5469,7 +5469,7 @@ int finishShutdown(void) {
         /* Append only file: flush buffers and fsync() the AOF at exit */
         serverLog(LL_NOTICE,"Calling fsync() on the AOF file.");
         flushAppendOnlyFile(1);
-        if (redis_fsync(server.aof_fd) == -1) {
+        if (aofFsyncCurrentFile() == -1) {
             serverLog(LL_WARNING,"Fail to fsync the AOF file: %s.",
                                  strerror(errno));
         }

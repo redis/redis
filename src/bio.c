@@ -258,17 +258,6 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bioSubmitJob(BIO_AOF_FSYNC, job);
 }
 
-/* fsync the AOF, honoring DEBUG AOF-BIO-FSYNC-FORCE-ERROR (test-only). */
-static int bioAofFsync(int fd) {
-    int force_error;
-    atomicGet(server.aof_bio_fsync_force_error, force_error);
-    if (force_error) {
-        errno = EIO;
-        return -1;
-    }
-    return redis_fsync(fd);
-}
-
 void *bioProcessBackgroundJobs(void *arg) {
     bio_job *job;
     unsigned long worker = (unsigned long) arg;
@@ -336,7 +325,7 @@ void *bioProcessBackgroundJobs(void *arg) {
             /* The fd may be closed by main thread and reused for another
              * socket, pipe, or file. We just ignore these errno because
              * aof fsync did not really fail. */
-            if (bioAofFsync(job->fd_args.fd) == -1 &&
+            if (aofFsync(job->fd_args.fd) == -1 &&
                 errno != EBADF && errno != EINVAL)
             {
                 atomicSet(server.aof_bio_fsync_status,C_ERR);
