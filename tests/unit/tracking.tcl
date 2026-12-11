@@ -425,6 +425,89 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert_match {*flags off*} [r CLIENT TRACKINGINFO]
     }
 
+    test {BCAST prefix collisions are detected regardless of prefix order} {
+        r CLIENT TRACKING OFF
+        # Colliding pair in the middle of the list, not adjacent in the input.
+        catch {r CLIENT TRACKING ON BCAST PREFIX b PREFIX a1 PREFIX c PREFIX a PREFIX d} output
+        assert_match {ERR Prefix 'a1' overlaps with another provided prefix 'a'*} $output
+        # Duplicated prefix.
+        catch {r CLIENT TRACKING ON BCAST PREFIX a PREFIX b PREFIX a} output
+        assert_match {ERR Prefix 'a' overlaps with another provided prefix 'a'*} $output
+        # A prefix that collides with several others.
+        catch {r CLIENT TRACKING ON BCAST PREFIX xy PREFIX x PREFIX xyz PREFIX q} output
+        assert_match {ERR Prefix '*' overlaps with another provided prefix '*'*} $output
+        # Empty prefix collides with everything.
+        catch {r CLIENT TRACKING ON BCAST PREFIX a PREFIX {}} output
+        assert_match {ERR Prefix 'a' overlaps with another provided prefix ''*} $output
+        assert_match {*flags off*} [r CLIENT TRACKINGINFO]
+
+        # Non colliding prefixes that share a long common part are fine.
+        r CLIENT TRACKING ON BCAST PREFIX aaa PREFIX aab PREFIX ab PREFIX b PREFIX c
+        r CLIENT TRACKING OFF
+    }
+
+    test {BCAST prefix collisions with existing prefixes} {
+        r CLIENT TRACKING OFF
+        r CLIENT TRACKING ON BCAST PREFIX user:1: PREFIX user:3: PREFIX user:5: PREFIX zzz
+        # Existing prefix is a prefix of the new one.
+        catch {r CLIENT TRACKING ON BCAST PREFIX user:3:name} output
+        assert_match {ERR Prefix 'user:3:name' overlaps with an existing prefix 'user:3:'*} $output
+        # New prefix is a prefix of an existing one.
+        catch {r CLIENT TRACKING ON BCAST PREFIX user:} output
+        assert_match {ERR Prefix 'user:' overlaps with an existing prefix 'user:*'*} $output
+        # Same prefix as an existing one.
+        catch {r CLIENT TRACKING ON BCAST PREFIX zzz} output
+        assert_match {ERR Prefix 'zzz' overlaps with an existing prefix 'zzz'*} $output
+        # Empty prefix collides with any existing prefix.
+        catch {r CLIENT TRACKING ON BCAST PREFIX {}} output
+        assert_match {ERR Prefix '' overlaps with an existing prefix*} $output
+        # A collision later in the list is also detected.
+        catch {r CLIENT TRACKING ON BCAST PREFIX user:2: PREFIX user:4: PREFIX zzz1} output
+        assert_match {ERR Prefix 'zzz1' overlaps with an existing prefix 'zzz'*} $output
+        # Prefixes that fall between and around the existing ones are fine.
+        r CLIENT TRACKING ON BCAST PREFIX user:2: PREFIX user:4: PREFIX user:6: PREFIX a PREFIX zzy
+        assert_equal 9 [llength [dict get [r CLIENT TRACKINGINFO] prefixes]]
+        r CLIENT TRACKING OFF
+    }
+
+    test {BCAST prefix collisions with the implicit empty prefix} {
+        r CLIENT TRACKING OFF
+        # BCAST without PREFIX registers the empty prefix, which is allowed
+        # even if the client already has other prefixes.
+        r CLIENT TRACKING ON BCAST PREFIX a
+        r CLIENT TRACKING ON BCAST
+        assert_equal {{} a} [dict get [r CLIENT TRACKINGINFO] prefixes]
+        # The empty prefix matches every key, so no other prefix can be added.
+        catch {r CLIENT TRACKING ON BCAST PREFIX b} output
+        assert_match {ERR Prefix 'b' overlaps with an existing prefix ''*} $output
+        catch {r CLIENT TRACKING ON BCAST PREFIX a PREFIX c} output
+        assert_match {ERR Prefix 'a' overlaps with an existing prefix ''*} $output
+        assert_equal {{} a} [dict get [r CLIENT TRACKINGINFO] prefixes]
+        r CLIENT TRACKING OFF
+    }
+
+    test {BCAST with many prefixes is handled efficiently} {
+        r CLIENT TRACKING OFF
+        set args {}
+        for {set i 0} {$i < 30000} {incr i} {
+            lappend args PREFIX [format "prefix:%08d:" $i]
+        }
+        set start [clock milliseconds]
+        r CLIENT TRACKING ON BCAST {*}$args
+        set elapsed [expr {[clock milliseconds] - $start}]
+        assert_equal 30000 [llength [dict get [r CLIENT TRACKINGINFO] prefixes]]
+        # Used to take seconds due to quadratic collision checking.
+        if {!$::no_latency} {
+            assert_lessthan $elapsed 500
+        }
+
+        # A collision at the very end is still found.
+        r CLIENT TRACKING OFF
+        catch {r CLIENT TRACKING ON BCAST {*}$args PREFIX prefix:00000007:x} output
+        assert_match {ERR Prefix 'prefix:00000007:*' overlaps with another provided prefix 'prefix:00000007:*'*} $output
+        r CLIENT TRACKING OFF
+    }
+
     test {hdel deliver invalidate message after response in the same connection} {
         r CLIENT TRACKING off
         r HELLO 3

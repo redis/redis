@@ -81,54 +81,127 @@ void disableTracking(client *c) {
     }
 }
 
+/* A prefix of the BCAST prefixes list, together with its position in the
+ * command arguments. Used to sort the prefixes without losing track of the
+ * order in which the user provided them. */
+typedef struct {
+    robj *prefix;
+    size_t idx;
+} bcastPrefixEntry;
+
+/* Return 1 if the first 'len' bytes of 's1' and 's2' are equal, where
+ * 'len' is the length of the shorter string, i.e. one of the strings is a
+ * prefix of the other (or they are equal). Otherwise return 0. */
 static int stringCheckPrefix(unsigned char *s1, size_t s1_len, unsigned char *s2, size_t s2_len) {
     size_t min_length = s1_len < s2_len ? s1_len : s2_len;
-    return memcmp(s1,s2,min_length) == 0;   
+    return memcmp(s1,s2,min_length) == 0;
+}
+
+/* Lexicographic order, a shorter string sorts before a longer string that
+ * it is a prefix of. */
+static int bcastPrefixEntryCompare(const void *a, const void *b) {
+    const bcastPrefixEntry *ea = a, *eb = b;
+    sds sa = ea->prefix->ptr, sb = eb->prefix->ptr;
+    size_t la = sdslen(sa), lb = sdslen(sb);
+    int cmp = memcmp(sa,sb,la < lb ? la : lb);
+    if (cmp != 0) return cmp;
+    if (la != lb) return la < lb ? -1 : 1;
+    return ea->idx < eb->idx ? -1 : (ea->idx > eb->idx);
+}
+
+/* Check if 'prefix' collides with one of the prefixes stored in 'prefixes'
+ * (a rax whose keys are prefixes that are known not to collide with one
+ * another). If so, return 1 and set '*collision' to a new sds with the
+ * colliding prefix, otherwise return 0.
+ *
+ * Since the keys of 'prefixes' do not collide with each other, a collision can
+ * only be caused by the smallest key that is >= 'prefix' (if 'prefix' is a
+ * prefix of it) or by the biggest key that is <= 'prefix' (if it is a prefix
+ * of 'prefix'). Any key sorted between a key K and a string starting with K
+ * also starts with K, so no other key can be the one colliding.
+ * This takes O(log(N)) rather than a scan of all the keys.
+ *
+ * The only exception to the keys not colliding is the empty prefix, which
+ * enableTracking() registers implicitly when BCAST is enabled without any
+ * PREFIX, even if the client already has other prefixes. The empty prefix
+ * matches every key, so it collides with every prefix and is checked first. */
+static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t len, sds *collision) {
+    int found = 0;
+    void *unused;
+    raxIterator ri;
+    if (raxFind(prefixes,(unsigned char*)"",0,&unused)) {
+        *collision = sdsempty();
+        return 1;
+    }
+    raxStart(&ri,prefixes);
+    if (raxSeek(&ri,">=",prefix,len) && raxNext(&ri) &&
+        stringCheckPrefix(ri.key,ri.key_len,prefix,len))
+    {
+        found = 1;
+    } else if (raxSeek(&ri,"<=",prefix,len) && raxPrev(&ri) &&
+               stringCheckPrefix(ri.key,ri.key_len,prefix,len))
+    {
+        found = 1;
+    }
+    if (found) *collision = sdsnewlen(ri.key,ri.key_len);
+    raxStop(&ri);
+    return found;
 }
 
 /* Check if any of the provided prefixes collide with one another or
  * with an existing prefix for the client. A collision is defined as two 
  * prefixes that will emit an invalidation for the same key. If no prefix 
  * collision is found, 1 is return, otherwise 0 is returned and the client 
- * has an error emitted describing the error. */
+ * has an error emitted describing the error.
+ *
+ * The check takes O(N*log(N) + N*log(M)) for N new prefixes and M existing
+ * prefixes. This matters since N is controlled by the user. */
 int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) {
-    for (size_t i = 0; i < numprefix; i++) {
-        /* Check input list has no overlap with existing prefixes. */
-        if (c->client_tracking_prefixes) {
-            raxIterator ri;
-            raxStart(&ri,c->client_tracking_prefixes);
-            raxSeek(&ri,"^",NULL,0);
-            while(raxNext(&ri)) {
-                if (stringCheckPrefix(ri.key,ri.key_len,
-                    prefixes[i]->ptr,sdslen(prefixes[i]->ptr))) 
-                {
-                    sds collision = sdsnewlen(ri.key,ri.key_len);
-                    addReplyErrorFormat(c,
-                        "Prefix '%s' overlaps with an existing prefix '%s'. "
-                        "Prefixes for a single client must not overlap.",
-                        (unsigned char *)prefixes[i]->ptr,
-                        (unsigned char *)collision);
-                    sdsfree(collision);
-                    raxStop(&ri);
-                    return 0;
-                }
-            }
-            raxStop(&ri);
-        }
-        /* Check input has no overlap with itself. */
-        for (size_t j = i + 1; j < numprefix; j++) {
-            if (stringCheckPrefix(prefixes[i]->ptr,sdslen(prefixes[i]->ptr),
-                prefixes[j]->ptr,sdslen(prefixes[j]->ptr)))
+    /* Check input list has no overlap with existing prefixes. */
+    if (c->client_tracking_prefixes) {
+        for (size_t i = 0; i < numprefix; i++) {
+            sds collision;
+            if (prefixCollidesWithRax(c->client_tracking_prefixes,
+                    (unsigned char *)prefixes[i]->ptr,
+                    sdslen(prefixes[i]->ptr),&collision))
             {
                 addReplyErrorFormat(c,
-                    "Prefix '%s' overlaps with another provided prefix '%s'. "
+                    "Prefix '%s' overlaps with an existing prefix '%s'. "
                     "Prefixes for a single client must not overlap.",
                     (unsigned char *)prefixes[i]->ptr,
-                    (unsigned char *)prefixes[j]->ptr);
+                    (unsigned char *)collision);
+                sdsfree(collision);
                 return 0;
             }
         }
     }
+
+    /* Check input has no overlap with itself. After sorting, if a prefix
+     * collides with any other one it also collides with its neighbor, since
+     * everything sorted between a string and a string starting with it also
+     * starts with it. So only adjacent entries need to be compared. */
+    if (numprefix < 2) return 1;
+    bcastPrefixEntry *sorted = zmalloc(sizeof(*sorted) * numprefix);
+    for (size_t i = 0; i < numprefix; i++) {
+        sorted[i].prefix = prefixes[i];
+        sorted[i].idx = i;
+    }
+    qsort(sorted,numprefix,sizeof(*sorted),bcastPrefixEntryCompare);
+    for (size_t i = 0; i + 1 < numprefix; i++) {
+        robj *a = sorted[i].prefix, *b = sorted[i+1].prefix;
+        if (stringCheckPrefix(a->ptr,sdslen(a->ptr),b->ptr,sdslen(b->ptr))) {
+            /* Report the pair in the order the user provided it. */
+            if (sorted[i].idx > sorted[i+1].idx) { robj *t = a; a = b; b = t; }
+            addReplyErrorFormat(c,
+                "Prefix '%s' overlaps with another provided prefix '%s'. "
+                "Prefixes for a single client must not overlap.",
+                (unsigned char *)a->ptr,
+                (unsigned char *)b->ptr);
+            zfree(sorted);
+            return 0;
+        }
+    }
+    zfree(sorted);
     return 1;
 }
 

@@ -4917,7 +4917,12 @@ NULL
                 options |= CLIENT_TRACKING_NOLOOP;
             } else if (!strcasecmp(c->argv[j]->ptr,"prefix") && moreargs) {
                 j++;
-                prefix = zrealloc(prefix,sizeof(robj*)*(numprefix+1));
+                /* Allocate room for the most prefixes the arguments can hold
+                 * once, rather than growing the array one entry at a time,
+                 * which is quadratic when realloc has to copy. Each prefix
+                 * takes two arguments, after "CLIENT TRACKING ON". */
+                if (prefix == NULL)
+                    prefix = zmalloc(sizeof(robj*)*((c->argc-3)/2));
                 prefix[numprefix++] = c->argv[j];
             } else {
                 zfree(prefix);
