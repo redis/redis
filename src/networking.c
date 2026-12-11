@@ -3274,7 +3274,7 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
     size_t querylen;
 
     /* Search for end of line */
-    newline = strchr(c->querybuf+c->qb_pos,'\n');
+    newline = memchr(c->querybuf+c->qb_pos,'\n',sdslen(c->querybuf)-c->qb_pos);
 
     /* Nothing to do without a \r\n */
     if (newline == NULL) {
@@ -3290,6 +3290,12 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
 
     /* Split the input buffer up to the \r\n */
     querylen = newline-(c->querybuf+c->qb_pos);
+    /* sdssplitargs() treats NUL as the end of the string, so a NUL byte would
+     * silently truncate the command. Reject it instead. */
+    if (memchr(c->querybuf+c->qb_pos,'\0',querylen) != NULL) {
+        pcmd->read_error = CLIENT_READ_NUL_IN_INLINE_REQUEST;
+        return C_ERR;
+    }
     aux = sdsnewlen(c->querybuf+c->qb_pos,querylen);
     argv = sdssplitargs(aux,&argc);
     sdsfree(aux);
@@ -3429,7 +3435,7 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
         serverAssertWithInfo(c,NULL,pcmd->argc == 0);
 
         /* Multi bulk length cannot be read without a \r\n */
-        newline = strchr(c->querybuf+c->qb_pos,'\r');
+        newline = memchr(c->querybuf+c->qb_pos,'\r',querybuf_len-c->qb_pos);
         if (newline == NULL) {
             if (querybuf_len-c->qb_pos > PROTO_INLINE_MAX_SIZE) {
                 pcmd->read_error = CLIENT_READ_TOO_BIG_MBULK_COUNT_STRING;
@@ -3771,6 +3777,10 @@ void handleClientReadError(client *c) {
         case CLIENT_READ_UNBALANCED_QUOTES:
             addReplyError(c,"Protocol error: unbalanced quotes in request");
             setProtocolError("unbalanced quotes in request",c);
+            break;
+        case CLIENT_READ_NUL_IN_INLINE_REQUEST:
+            addReplyError(c,"Protocol error: NUL byte in inline request");
+            setProtocolError("NUL byte in inline request",c);
             break;
         case CLIENT_READ_MASTER_USING_INLINE_PROTOCOL:
             serverLog(LL_WARNING,"WARNING: Receiving inline protocol from master, master stream corruption? Closing the master connection and discarding the cached master.");
