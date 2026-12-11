@@ -1418,7 +1418,14 @@ void addReplyBulk(client *c, robj *obj) {
  * Assemble the "$<len>\r\n" header on the stack and emit the header, payload and
  * trailing CRLF as a single batched append. The payload is handed over by
  * reference rather than copied into a scratch buffer, so this collapses the
- * three per-call passes into one for payloads of any size. */
+ * three per-call passes into one for payloads of any size.
+ *
+ * This function is sensitive to code alignment on x86-64: commands that reply
+ * with many elements (LRANGE, HGETALL) are about 10% slower when it starts in
+ * the second half of a cache line. Align it to keep its placement stable. */
+#if defined(__x86_64__)
+__attribute__((aligned(CACHE_LINE_SIZE)))
+#endif
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (_prepareClientToWrite(c) != C_OK) return;
     const char *hdr;
