@@ -1391,16 +1391,13 @@ typedef struct bitroarRawOpSource {
     size_t len;
 } bitroarRawOpSource;
 
-/* Dense mixed operands are cheaper to flatten and combine as machine words
- * than to convert every string source into a temporary Roaring bitmap. This is
- * the only non-debug raw materialization path. Keep it deliberately narrow:
- * Roaring-only and sparse workloads retain Roaring algebra, while the 1 MiB
- * result and aggregate-input caps bound all temporary raw buffers. */
+/* All-string and dense mixed operands are cheaper to combine as machine
+ * words than to convert every string source into a temporary Roaring bitmap.
+ * Roaring-only and sparse mixed workloads retain Roaring algebra, while the
+ * 1 MiB result and aggregate-input caps bound mixed-path raw buffers. */
 static int bitroarUseMixedRawOp(robj **objects, size_t numkeys, uint64_t maxlen) {
     int has_string = 0;
     int has_roaring = 0;
-
-    if (maxlen > BITROAR_BITOP_FAST_RESULT_MAX_BYTES) return 0;
 
     for (size_t i = 0; i < numkeys; i++) {
         robj *o = objects[i];
@@ -1414,7 +1411,8 @@ static int bitroarUseMixedRawOp(robj **objects, size_t numkeys, uint64_t maxlen)
         }
     }
 
-    if (!has_string || !has_roaring) return 0;
+    if (has_string && !has_roaring) return 1;
+    if (!has_string || !has_roaring || maxlen > BITROAR_BITOP_FAST_RESULT_MAX_BYTES) return 0;
 
     /* Cardinality is a full container walk, so only pay it after the cheap
      * type scan proves this is a genuinely mixed operation. Keep the sum of
@@ -1841,8 +1839,8 @@ static roaring64_bitmap_t *bitroarExactlyOneOpSources(bitroarOpSources *sources)
 /* Compute a BITOP over string and Roaring bitmap sources and return the result
  * as a new Roaring bitmap object whose logical length is 'maxlen', matching the
  * string semantics where the destination length equals the longest source.
- * Sparse, large and Roaring-only operations stay entirely in Roaring space;
- * bounded dense mixed operands use the raw-word path above. With 'try_alloc'
+ * All-string and bounded dense mixed operands use the raw-word path above;
+ * other operations stay in Roaring space. With 'try_alloc'
  * set, failing to allocate that path's raw temporaries returns NULL instead
  * of aborting; otherwise this never returns NULL. */
 robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxlen,
