@@ -575,8 +575,6 @@ void debugCommand(client *c) {
 "    STALL: skip the AOF flush so the durable offset stalls (no error).",
 "AOF-FSYNC-FORCE-ERROR <0|1>",
 "    Make the AOF fsyncs fail with EIO.",
-"AOF-FSYNC-SLEEP <microsec>",
-"    Make the AOF fsyncs sleep before they run.",
 "ASSERT",
 "    Crash by assertion failed.",
 "BITMAP-RAW <key>",
@@ -1188,11 +1186,6 @@ NULL
                c->argc == 3)
     {
         atomicSet(server.aof_fsync_force_error, atoi(c->argv[2]->ptr));
-        addReply(c,shared.ok);
-    } else if (!strcasecmp(c->argv[1]->ptr,"aof-fsync-sleep") &&
-               c->argc == 3)
-    {
-        atomicSet(server.aof_fsync_sleep, atoi(c->argv[2]->ptr));
         addReply(c,shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr,"aof-flush-force") && c->argc == 4) {
         if (!strcasecmp(c->argv[2]->ptr,"error")) {

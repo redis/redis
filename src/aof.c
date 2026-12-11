@@ -1437,12 +1437,9 @@ static int aofFlushFaultInjection(int force) {
     return 0;
 }
 
-/* fsync the AOF, honoring DEBUG AOF-FSYNC-SLEEP and AOF-FSYNC-FORCE-ERROR
- * (test-only). */
+/* fsync the AOF, honoring DEBUG AOF-FSYNC-FORCE-ERROR (test-only). */
 int aofFsync(int fd) {
-    int sleep_usec, force_error;
-    atomicGet(server.aof_fsync_sleep, sleep_usec);
-    if (sleep_usec) debugDelay(sleep_usec);
+    int force_error;
     atomicGet(server.aof_fsync_force_error, force_error);
     if (force_error) {
         errno = EIO;

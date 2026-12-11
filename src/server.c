@@ -2516,7 +2516,6 @@ void initServerConfig(void) {
     server.aof_flush_force_stall = 0;
     server.aof_flush_force_error = 0;
     server.aof_fsync_force_error = 0;
-    server.aof_fsync_sleep = 0;
     server.aof_last_fsync = time(NULL) * 1000;
     server.aof_cur_timestamp = 0;
     server.aof_fd_gen = 0;
