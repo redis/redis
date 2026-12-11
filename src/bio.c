@@ -97,6 +97,7 @@ typedef union bio_job {
         int type;
         int fd; /* Fd for file based background jobs */
         long long offset; /* A job-specific offset, if applicable */
+        long long aof_fd_gen; /* INCR AOF fd generation when the job was queued */
         unsigned need_fsync:1; /* A flag to indicate that a fsync is required before
                                 * the file is closed. */
         unsigned need_reclaim_cache:1; /* A flag to indicate that reclaim cache is required before
@@ -243,6 +244,7 @@ void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = zmalloc(sizeof(*job));
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.aof_fd_gen = server.aof_fd_gen;
     job->fd_args.need_fsync = 1;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
@@ -253,6 +255,7 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = zmalloc(sizeof(*job));
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.aof_fd_gen = server.aof_fd_gen;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
     bioSubmitJob(BIO_AOF_FSYNC, job);
@@ -314,23 +317,47 @@ void *bioProcessBackgroundJobs(void *arg) {
             }
             close(job->fd_args.fd);
         } else if (job_type == BIO_AOF_FSYNC || job_type == BIO_CLOSE_AOF) {
-            /* The fd may be closed by main thread and reused for another
-             * socket, pipe, or file. We just ignore these errno because
-             * aof fsync did not really fail. */
-            if (redis_fsync(job->fd_args.fd) == -1 &&
-                errno != EBADF && errno != EINVAL)
-            {
-                int last_status;
-                atomicGet(server.aof_bio_fsync_status,last_status);
-                atomicSet(server.aof_bio_fsync_status,C_ERR);
-                atomicSet(server.aof_bio_fsync_errno,errno);
-                if (last_status == C_OK) {
-                    serverLog(LL_WARNING,
-                        "Fail to fsync the AOF file: %s",strerror(errno));
+            /* A background AOF fsync error stays latched until a covering AOF
+             * rewrite or an AOF reopen clears it (see aofClearCoveredFsyncError):
+             * a later fdatasync() on the failed fd may return success under
+             * Linux errseq_t semantics without proving the pages dropped by
+             * the failed writeback reached the disk, so it must neither clear
+             * the error nor publish an offset crossing the failed extent.
+             * While latched, skip the fsync altogether. */
+            int aof_bio_fsync_status;
+            atomicGet(server.aof_bio_fsync_status, aof_bio_fsync_status);
+            if (aof_bio_fsync_status == C_OK) {
+                /* Test-only fault injection (DEBUG AOF-FLUSH-FORCE BIO-ERROR):
+                 * fail the next AOF fsync with EIO. Consumed one shot. */
+                int aof_bio_fsync_force_error;
+                atomicGet(server.aof_bio_fsync_force_error, aof_bio_fsync_force_error);
+                if (aof_bio_fsync_force_error)
+                    atomicSet(server.aof_bio_fsync_force_error, 0);
+
+                int fsync_errno = 0;
+                if (aof_bio_fsync_force_error) {
+                    fsync_errno = EIO;
+                } else if (redis_fsync(job->fd_args.fd) == -1 &&
+                    /* The fd may be closed by main thread and reused for another
+                     * socket, pipe, or file. We just ignore these errno because
+                     * aof fsync did not really fail. */
+                    errno != EBADF && errno != EINVAL)
+                {
+                    fsync_errno = errno;
                 }
-            } else {
-                atomicSet(server.aof_bio_fsync_status,C_OK);
-                atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
+
+                if (fsync_errno != 0) {
+                    atomicSet(server.aof_bio_fsync_errno, fsync_errno);
+                    atomicSet(server.aof_bio_fsync_error_gen, job->fd_args.aof_fd_gen);
+                    atomicSet(server.aof_bio_fsync_status, C_ERR);
+                    serverLog(LL_WARNING,
+                        "Fail to fsync the AOF file: %s. Writes are rejected until a "
+                        "covering AOF rewrite (BGREWRITEAOF) succeeds or the AOF is reopened.",
+                        strerror(fsync_errno));
+                } else {
+                    atomicSet(server.aof_bio_fsync_status, C_OK);
+                    atomicSet(server.fsynced_reploff_pending, job->fd_args.offset);
+                }
             }
 
             if (job->fd_args.need_reclaim_cache) {

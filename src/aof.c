@@ -796,6 +796,7 @@ void aofOpenIfNeededOnServerStart(void) {
 
     server.aof_last_incr_size = getAppendOnlyFileSize(aof_name, NULL);
     server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+    server.aof_fd_gen++;
 
     if (incr_aof_len) {
         serverLog(LL_NOTICE, "Opening AOF incr file %s on server start", aof_name);
@@ -1120,6 +1121,10 @@ int openNewIncrAofForAppend(void) {
         server.aof_last_fsync = server.mstime;
     }
     server.aof_fd = newfd;
+    /* The new INCR starts a new fd generation. The base written by the
+     * rewrite that triggered this rotation covers all previous generations. */
+    server.aof_fd_gen++;
+    server.aof_rewrite_base_fd_gen = server.aof_fd_gen;
 
     /* Reset the aof_last_incr_size. */
     server.aof_last_incr_size = 0;
@@ -1308,6 +1313,41 @@ void stopAppendOnly(void) {
     backupSetFailed("appendonly is stopped");
 }
 
+/* Reset the latched BIO AOF fsync error metadata before storing C_OK. */
+static void aofResetBioFsyncError(void) {
+    atomicSet(server.aof_bio_fsync_errno, 0);
+    atomicSet(server.aof_bio_fsync_error_gen, 0);
+    atomicSet(server.aof_bio_fsync_status, C_OK);
+}
+
+/* Clear a latched BIO fsync error once the failed incremental file is covered
+ * by a committed rewrite base and no rotation is pending. BIO_AOF_FSYNC and
+ * BIO_CLOSE_AOF share a FIFO worker, so no pending jobs means every
+ * pre-rotation job has finished. Requiring aof_committed_base_fd_gen ==
+ * aof_fd_gen ensures no incremental file retired after the committed base
+ * skipped its fsync under the error. Reset aof_last_incr_fsync_offset so the
+ * current incremental delta must be fsynced again before
+ * fsynced_reploff_pending can advance. */
+void aofClearCoveredFsyncError(void) {
+    if (server.aof_state == AOF_OFF || server.aof_committed_base_fd_gen == 0) return;
+    if (server.aof_committed_base_fd_gen != server.aof_fd_gen) return;
+
+    int aof_bio_fsync_status;
+    atomicGet(server.aof_bio_fsync_status, aof_bio_fsync_status);
+    if (aof_bio_fsync_status != C_ERR) return;
+
+    long long aof_bio_fsync_error_gen;
+    atomicGet(server.aof_bio_fsync_error_gen, aof_bio_fsync_error_gen);
+    if (aof_bio_fsync_error_gen >= server.aof_committed_base_fd_gen) return;
+
+    if (bioHasPendingAofFsyncJobs()) return;
+
+    server.aof_last_incr_fsync_offset = 0;
+    aofResetBioFsyncError();
+    serverLog(LL_NOTICE,
+        "Background AOF rewrite covered the failed AOF fsync; AOF error state cleared");
+}
+
 /* Called when the user switches from "appendonly no" to "appendonly yes"
  * at runtime using the CONFIG command. */
 int startAppendOnly(void) {
@@ -1336,13 +1376,16 @@ int startAppendOnly(void) {
         }
     }
     server.aof_last_fsync = server.mstime;
-    /* If AOF fsync error in bio job, we just ignore it and log the event. */
+    /* Drain pending AOF bio jobs (fsync and close share one worker) so the
+     * error check below sees the final status, then treat an fsync error as
+     * resolved: the AOF is reopened. */
+    bioDrainWorker(BIO_AOF_FSYNC);
     int aof_bio_fsync_status;
     atomicGet(server.aof_bio_fsync_status, aof_bio_fsync_status);
     if (aof_bio_fsync_status == C_ERR) {
         serverLog(LL_WARNING,
             "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomicSet(server.aof_bio_fsync_status,C_OK);
+        aofResetBioFsyncError();
     }
 
     /* If AOF was in error state, we just ignore it and log the event. */
@@ -1457,6 +1500,9 @@ void flushAppendOnlyFile(int force) {
     int sync_in_progress = 0;
     mstime_t latency;
 
+    /* A committed rewrite base may have covered a latched fsync error. */
+    aofClearCoveredFsyncError();
+
     /* Test-only: DEBUG AOF-FLUSH-FORCE-* fault injection. */
     if (aofFlushFaultInjection(force)) return;
 
@@ -1469,9 +1515,18 @@ void flushAppendOnlyFile(int force) {
              * the AOF POV, to call fsync) and then WAITAOF may wait on the higher offset
              * (which contains data that was only propagated to replicas, and not to AOF)
              * Also wait for BIO_CLOSE_AOF: the size check above covers only the
-             * current INCR file, not the closing fsync on the previous file. */
-            if (!bioHasPendingAofFsyncJobs())
+             * current INCR file, not the closing fsync on the previous file.
+             * Only advance when the last write and the last background fsync
+             * both succeeded: a latched bio fsync error means the already
+             * submitted bytes are not proven durable (see aofClearCoveredFsyncError). */
+            int aof_bio_fsync_status;
+            atomicGet(server.aof_bio_fsync_status, aof_bio_fsync_status);
+            if (server.aof_last_write_status == C_OK &&
+                aof_bio_fsync_status == C_OK &&
+                !bioHasPendingAofFsyncJobs())
+            {
                 atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+            }
         } else {
             /* Check if we need to do fsync even the aof buffer is empty,
              * because previously in AOF_FSYNC_EVERYSEC mode, fsync is
@@ -1656,7 +1711,13 @@ try_fsync:
         latencyAddSampleIfNeeded("aof-fsync-always",latency);
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
-        atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
+        /* The synchronous fsync above succeeded, but a latched bio fsync error
+         * (or a pending rotation close-fsync) means earlier bytes are not
+         * proven durable: do not publish the offset across them. */
+        int aof_bio_fsync_status;
+        atomicGet(server.aof_bio_fsync_status, aof_bio_fsync_status);
+        if (aof_bio_fsync_status == C_OK && !bioHasPendingAofFsyncJobs())
+            atomicSet(server.fsynced_reploff_pending, server.master_repl_offset);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
                server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
@@ -4124,6 +4185,16 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+
+        /* The new BASE was rewritten from memory and fsynced by the child, so
+         * it covers every incremental file retired before the rotation.
+         * Record the covered fd generation and clear a latched fsync error
+         * whose failed bytes are now covered. */
+        if (server.aof_state != AOF_OFF) {
+            if (server.aof_rewrite_base_fd_gen > server.aof_committed_base_fd_gen)
+                server.aof_committed_base_fd_gen = server.aof_rewrite_base_fd_gen;
+            aofClearCoveredFsyncError();
+        }
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */
