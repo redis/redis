@@ -21,6 +21,10 @@ To start a temporary Redis Cluster:
 This starts the Redis instances, waits for them to become ready, and creates
 the cluster automatically without prompting for confirmation.
 
+By default, the temporary cluster disables AOF and automatic RDB snapshots. To enable AOF, add this to config.sh:
+
+    ADDITIONAL_OPTIONS="--appendonly yes"
+
 The command stays running until Ctrl+C is pressed. It then stops the instances
 and removes the temporary data, configuration files, and logs. SIGTERM and
 startup or cluster creation failures also trigger cleanup. Temporary files

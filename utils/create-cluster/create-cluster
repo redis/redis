@@ -128,7 +128,8 @@ then
             --cluster-enabled yes \
             --cluster-bus-port-protected-mode "$BUS_PROTECTED_MODE" \
             --cluster-node-timeout "$TIMEOUT" \
-            --appendonly yes \
+            --appendonly no \
+            --save "" \
             ${ADDITIONAL_OPTIONS} \
             --port "$p" --cluster-port "$((p+10000))" \
             --cluster-config-file "nodes-${p}.conf" \
