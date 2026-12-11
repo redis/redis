@@ -2517,9 +2517,13 @@ void initServerConfig(void) {
     server.aof_flush_sleep = 0;
     server.aof_flush_force_stall = 0;
     server.aof_flush_force_error = 0;
+    server.aof_fsync_force_error = 0;
     server.aof_last_fsync = time(NULL) * 1000;
     server.aof_cur_timestamp = 0;
-    atomicSet(server.aof_bio_fsync_status,C_OK);
+    server.aof_fd_gen = 0;
+    server.aof_rewrite_start_gen = 0;
+    atomicSet(server.aof_fsync_err_gen,-1);
+    atomicSet(server.aof_fsync_err_cleared_gen,0);
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
     server.aof_lastbgrewrite_status = C_OK;
@@ -5470,7 +5474,7 @@ int finishShutdown(void) {
         /* Append only file: flush buffers and fsync() the AOF at exit */
         serverLog(LL_NOTICE,"Calling fsync() on the AOF file.");
         flushAppendOnlyFile(1);
-        if (redis_fsync(server.aof_fd) == -1) {
+        if (aofFsyncCurrentFile() == -1) {
             serverLog(LL_WARNING,"Fail to fsync the AOF file: %s.",
                                  strerror(errno));
         }
@@ -5554,6 +5558,7 @@ error:
  * DISK_ERROR_TYPE_NONE:    No problems, we can accept writes.
  * DISK_ERROR_TYPE_AOF:     Don't accept writes: AOF errors.
  * DISK_ERROR_TYPE_RDB:     Don't accept writes: RDB errors.
+ * DISK_ERROR_TYPE_AOF_FSYNC: Don't accept writes: AOF fsync errors.
  */
 int writeCommandsDeniedByDiskError(void) {
     if (server.stop_writes_on_bgsave_err &&
@@ -5566,11 +5571,9 @@ int writeCommandsDeniedByDiskError(void) {
             return DISK_ERROR_TYPE_AOF;
         }
         /* AOF fsync error. */
-        int aof_bio_fsync_status;
-        atomicGet(server.aof_bio_fsync_status,aof_bio_fsync_status);
-        if (aof_bio_fsync_status == C_ERR) {
+        if (aofFsyncFailed()) {
             atomicGet(server.aof_bio_fsync_errno,server.aof_last_write_errno);
-            return DISK_ERROR_TYPE_AOF;
+            return DISK_ERROR_TYPE_AOF_FSYNC;
         }
     }
 
@@ -5581,6 +5584,14 @@ sds writeCommandsGetDiskErrorMessage(int error_code) {
     sds ret = NULL;
     if (error_code == DISK_ERROR_TYPE_RDB) {
         ret = sdsdup(shared.bgsaveerr->ptr);
+    } else if (error_code == DISK_ERROR_TYPE_AOF_FSYNC) {
+        /* Only a successful AOF rewrite clears a failed fsync, so tell how
+         * to recover. */
+        ret = sdscatfmt(sdsempty(),
+                "-MISCONF Errors writing to the AOF file: fsync failed: %s. "
+                "Data written before the failure may be lost; "
+                "run BGREWRITEAOF to recover.\r\n",
+                strerror(server.aof_last_write_errno));
     } else {
         ret = sdscatfmt(sdsempty(),
                 "-MISCONF Errors writing to the AOF file: %s\r\n",
@@ -6998,8 +7009,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
         } else if (server.stat_current_save_keys_total) {
             fork_perc = ((double)server.stat_current_save_keys_processed / server.stat_current_save_keys_total) * 100;
         }
-        int aof_bio_fsync_status;
-        atomicGet(server.aof_bio_fsync_status,aof_bio_fsync_status);
+        int aof_fsync_failed = aofFsyncFailed();
 
         info = sdscatprintf(info, "# Persistence\r\n" FMTARGS(
             "loading:%d\r\n", (int)(server.loading && !server.async_loading),
@@ -7034,7 +7044,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "aof_rewrites:%lld\r\n", server.stat_aof_rewrites,
             "aof_rewrites_consecutive_failures:%lld\r\n", server.stat_aofrw_consecutive_failures,
             "aof_last_write_status:%s\r\n", (server.aof_last_write_status == C_OK &&
-                                             aof_bio_fsync_status == C_OK) ? "ok" : "err",
+                                             !aof_fsync_failed) ? "ok" : "err",
             "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes,
             "backup_in_progress:%d\r\n", backupIsInProgress(),
             "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
