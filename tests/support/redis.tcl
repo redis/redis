@@ -45,6 +45,7 @@ array set ::redis::readraw {}
 array set ::redis::attributes {} ;# Holds the RESP3 attributes from the last call
 array set ::redis::reconnect {}
 array set ::redis::tls {}
+array set ::redis::auth {}
 array set ::redis::callback {}
 array set ::redis::state {} ;# State in non-blocking reply reading
 array set ::redis::statestack {} ;# Stack of states, for nested mbulks
@@ -54,7 +55,18 @@ array set ::redis::testing_resp3 {} ;# Indicating if the current client is using
 set ::force_resp3 0
 set ::log_req_res 0
 
-proc redis {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {readraw 0}} {
+proc ::redis::external_auth {host port} {
+    if {[info exists ::external] && $::external && [info exists ::auth] &&
+        $host eq $::host && $port == $::port} {
+        return $::auth
+    }
+    return {}
+}
+
+proc redis {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {readraw 0} {auth {}}} {
+    if {$auth eq {}} {
+        set auth [::redis::external_auth $server $port]
+    }
     if {$tls} {
         package require tls
         ::tls::init \
@@ -77,8 +89,39 @@ proc redis {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {re
     set ::redis::curr_argv($id) 0
     set ::redis::testing_resp3($id) 0
     set ::redis::tls($id) $tls
+    set ::redis::auth($id) $auth
     ::redis::redis_reset_state $id
+    if {[catch {::redis::authenticate $id} message options]} {
+        ::redis::__method__close $id $::redis::fd($id)
+        return -options $options $message
+    }
     interp alias {} ::redis::redisHandle$id {} ::redis::__dispatch__ $id
+}
+
+proc ::redis::authenticate {id} {
+    if {$::redis::auth($id) eq {}} {
+        return
+    }
+    set saved {}
+    foreach name {blocking deferred readraw curr_argv} {
+        lappend saved [set ::redis::${name}($id)]
+    }
+    set fd $::redis::fd($id)
+    set ::redis::blocking($id) 1
+    set ::redis::deferred($id) 0
+    set ::redis::readraw($id) 0
+    fconfigure $fd -blocking 1
+    catch {::redis::__dispatch__raw__ $id AUTH [list $::redis::auth($id)]} message options
+    foreach name {blocking deferred readraw curr_argv} value $saved {
+        set ::redis::${name}($id) $value
+    }
+    if {[dict get $options -code] != 0} {
+        catch {close $fd}
+        set ::redis::fd($id) {}
+    } else {
+        fconfigure $fd -blocking $::redis::blocking($id)
+    }
+    return -options $options $message
 }
 
 # On recent versions of tcl-tls/OpenSSL, reading from a dropped connection
@@ -134,6 +177,7 @@ proc ::redis::__dispatch__raw__ {id method argv} {
             set ::redis::fd($id) [socket $host $port]
         }
         fconfigure $::redis::fd($id) -translation binary
+        ::redis::authenticate $id
         set fd $::redis::fd($id)
     }
 
@@ -233,6 +277,7 @@ proc ::redis::__method__close {id fd} {
     catch {unset ::redis::attributes($id)}
     catch {unset ::redis::reconnect($id)}
     catch {unset ::redis::tls($id)}
+    catch {unset ::redis::auth($id)}
     catch {unset ::redis::state($id)}
     catch {unset ::redis::statestack($id)}
     catch {unset ::redis::callback($id)}
