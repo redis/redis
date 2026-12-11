@@ -1388,4 +1388,27 @@ test {corrupt payload: stream XTRIM with non-minimally encoded flags} {
     }
 }
 
+# RDB_TYPE_HASH_METADATA payload: [type 24][minExpire LE64][len 1][ttl 64bit len][field "f"][value "v"]
+# Footer is RDB version 17 and a zero CRC (zero CRC skips verification).
+proc hash_metadata_payload {minexpire ttl} {
+    set mask 0xFFFFFFFFFFFFFFFF
+    set minle [binary format w [expr {$minexpire & $mask}]]
+    set ttlbe [binary format H* [format %016llx [expr {$ttl & $mask}]]]
+    return "\x18${minle}\x01\x81${ttlbe}\x01f\x01v\x11\x00[string repeat \x00 8]"
+}
+
+test {corrupt payload: hash metadata ttl/minExpire that wrap expireAt are rejected} {
+    start_server {overrides {loglevel verbose}} {
+        # Each pair makes ttl + minExpire - 1 wrap to 4e12: first a huge ttl,
+        # then an oversized minExpire with a small ttl.
+        foreach minexpire [list 0x0000FFFFFFFFFFFF [expr {2**64 - 1000}]] {
+            set ttl [expr {4000000000000 - $minexpire + 1}]
+            catch {r restore key 0 [hash_metadata_payload $minexpire $ttl]} err
+            assert_match {*Bad data format*} $err
+            assert_equal 0 [r exists key]
+        }
+        assert_equal PONG [r ping]
+    }
+}
+
 } ;# tags
