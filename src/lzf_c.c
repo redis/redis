@@ -128,7 +128,12 @@ lzf_compress (const void *const in_data, size_t in_len,
               )
 {
 #if !LZF_STATE_ARG
-  LZF_STATE htab;
+  /* Performance fix: the table is static instead of being on the stack.
+   * With a 512 KB stack frame, GCC on Ubuntu (-fstack-clash-protection is
+   * on by default) touches every stack page on each call, which is very
+   * slow for small inputs. Because of this, the function must not be
+   * called from two threads at the same time. */
+  static LZF_STATE htab;
 #endif
   const u8 *ip = (const u8 *)in_data;
         u8 *op = (u8 *)out_data;
