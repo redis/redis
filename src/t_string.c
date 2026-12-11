@@ -939,7 +939,7 @@ void incrDecrCommand(client *c, long long incr) {
             dbAddByLink(c->db, c->argv[1], &new, &link);
         }
     }
-    addReplyLongLongFromStr(c,new);
+    addReplyLongLong(c,value);
     keyModified(c,c->db,c->argv[1],new,1);
     notifyKeyspaceEvent(NOTIFY_STRING,"incrby",c->argv[1],c->db->id);
     server.dirty++;
