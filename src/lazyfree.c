@@ -209,6 +209,27 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     }
 }
 
+static void lazyfreeFreeZskiplist(void *args[]) {
+    dict *d = args[0];
+    zskiplist *zsl = args[1];
+    if (d) dictRelease(d);
+    zslFree(zsl);
+    atomicDecr(lazyfree_objects, 1);
+    atomicIncr(lazyfreed_objects, 1);
+}
+
+/* Free a temporary sorted set skiplist (and optional dict), in the background
+ * if it is large, like freeObjAsync() does for objects. */
+void freeZskiplistAsync(dict *d, zskiplist *zsl) {
+    if (zsl->length > LAZYFREE_THRESHOLD) {
+        atomicIncr(lazyfree_objects, 1);
+        bioCreateLazyFreeJob(lazyfreeFreeZskiplist, 2, d, zsl);
+    } else {
+        if (d) dictRelease(d);
+        zslFree(zsl);
+    }
+}
+
 /* Free an object, if the object is huge enough, free it in async way. */
 void freeObjAsync(robj *key, robj *obj, int dbid) {
     size_t free_effort = lazyfreeGetFreeEffort(key,obj,dbid);

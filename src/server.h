@@ -4625,6 +4625,7 @@ void emptyDbDataAsync(kvstore *keys, kvstore *expires, ebuckets hexpires,
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
+void freeZskiplistAsync(dict *d, zskiplist *zsl);
 void freeObjAsync(robj *key, robj *obj, int dbid);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 
