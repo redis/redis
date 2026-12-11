@@ -1,7 +1,7 @@
 {
     "GET": {
         "summary": "Returns the slow log's entries.",
-        "complexity": "O(N) where N is the number of entries returned",
+        "complexity": "O(N) where N is the number of entries returned, or O(M) with AFTER where M is the number of retained entries",
         "group": "server",
         "since": "2.2.12",
         "arity": -2,
@@ -28,7 +28,7 @@
         ],
         "reply_schema": {
             "type": "array",
-            "description": "Entries from the slow log in chronological order.",
+            "description": "Entries from the slow log, newest first by default and oldest eligible first with AFTER. IDs are local to a server process; trimmed or reset entries are unavailable.",
             "uniqueItems": true,
             "items": {
                 "type": "array",
@@ -78,9 +78,22 @@
         },
         "arguments": [
             {
-                "name": "count",
-                "type": "integer",
-                "optional": true
+                "name": "range",
+                "type": "block",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "count",
+                        "type": "integer"
+                    },
+                    {
+                        "token": "AFTER",
+                        "name": "id",
+                        "type": "integer",
+                        "optional": true,
+                        "summary": "Return retained entries with an ID greater than this cursor, oldest first. Use -1 to start."
+                    }
+                ]
             }
         ]
     }
