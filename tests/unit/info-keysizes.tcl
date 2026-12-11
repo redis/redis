@@ -120,7 +120,14 @@ proc eval_db_histogram {server dbid} {
                 set type "STREAM"
             }
             "bitmap" {
-                set value [string length [$server debug bitmap-raw $key]]
+                # The key can expire between TYPE and here (the complex
+                # dataset sets 0-1 s TTLs): skip it, as TYPE would. Unlike the
+                # length commands above, DEBUG BITMAP-RAW fails on a missing key.
+                if {[catch {$server debug bitmap-raw $key} raw]} {
+                    if {[string match "*no such key*" $raw]} continue
+                    error $raw
+                }
+                set value [string length $raw]
                 set type "BITMAP"
             }
             default {

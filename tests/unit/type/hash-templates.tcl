@@ -1386,7 +1386,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
             assert_encoding $encoding aof:k2
             assert_encoding $encoding aof:k3
 
-            set plain_enc [expr {$encoding eq "template-array" ? "hashtable" : "listpack"}]
+            set plain_enc [expr {$encoding eq "template-array" ? "hashtable" : [small_hash_encoding]}]
             assert_equal [r object encoding aof:plain1] $plain_enc
             assert_equal [r object encoding aof:plain2] $plain_enc
 
@@ -1795,7 +1795,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip"}
     if {$encoding eq "template-array"} { r config set hash-max-listpack-entries 0 }
 
     # Plain (non-template) encoding of a small hash under the current config.
-    set plain_enc [expr {$encoding eq "template-array" ? "hashtable" : "listpack"}]
+    set plain_enc [expr {$encoding eq "template-array" ? "hashtable" : [small_hash_encoding]}]
 
     test "bound: hash within min..max auto-converts ($encoding)" {
         r flushall
@@ -2019,10 +2019,10 @@ start_server {tags {"hash" "memory" "needs:debug" "cluster:skip"}
         lappend hset_pairs   $name $value
     }
 
-    foreach {plain_enc tmpl_enc lp_entries} {
-        listpack  template-listpack 128
-        hashtable template-array     0
-    } {
+    foreach {plain_enc tmpl_enc lp_entries} [list \
+        [small_hash_encoding] template-listpack 128 \
+        hashtable             template-array      0 \
+    ] {
         test "template $tmpl_enc uses less memory than plain $plain_enc" {
             r flushall
             r config set hash-max-listpack-entries $lp_entries
@@ -2176,12 +2176,12 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         assert_equal 0 [lindex [r config get hash-rdb-load-min-template-entries] 1]
         for {set i 0} {$i < 5}   {incr i} { r hset small f$i v$i }
         for {set i 0} {$i < 200} {incr i} { r hset big f$i v$i }
-        assert_equal listpack  [r object encoding small]
+        assert_equal [small_hash_encoding] [r object encoding small]
         assert_equal hashtable [r object encoding big]
         r save
         restart_server 0 true false
         assert_equal 0 [s hash_templates]   ;# the guard: nothing was converted on load
-        assert_equal listpack  [r object encoding small]
+        assert_equal [small_hash_encoding] [r object encoding small]
         assert_equal hashtable [r object encoding big]
         assert_equal v3   [r hget small f3]
         assert_equal v100 [r hget big f100]
@@ -2218,7 +2218,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         
         for {set i 0} {$i < 5}   {incr i} { r hset src_lp f$i v$i }
         for {set i 0} {$i < 200} {incr i} { r hset src_ht f$i v$i }
-        assert_equal listpack  [r object encoding src_lp]
+        assert_equal [small_hash_encoding] [r object encoding src_lp]
         assert_equal hashtable [r object encoding src_ht]
         
         set lp_payload [r dump src_lp]
@@ -2229,7 +2229,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         r restore dst_lp 0 $lp_payload
         r restore dst_ht 0 $ht_payload
         
-        assert_equal listpack  [r object encoding dst_lp]
+        assert_equal [small_hash_encoding] [r object encoding dst_lp]
         assert_equal hashtable [r object encoding dst_ht]
         assert_equal 0 [s hash_templates]
         assert_equal v3   [r hget dst_lp f3]
@@ -2266,7 +2266,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         assert_equal template-listpack [r object encoding shared1]
         assert_equal template-listpack [r object encoding shared2]
         assert_equal template-listpack [r object encoding shared3]
-        assert_equal listpack          [r object encoding lone]
+        assert_equal [small_hash_encoding] [r object encoding lone]
         assert_equal 1 [s hash_templates]
         assert_equal 3 [s hash_template_keys]
         assert_equal 4 [r hget shared1 d]
@@ -2304,7 +2304,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         }
 
         # Still plain before the load-time conversion; snapshot the dataset.
-        assert_equal listpack [r object encoding surv_0_0]
+        assert_equal [small_hash_encoding] [r object encoding surv_0_0]
         assert_equal hashtable [r object encoding surv_5_0]
         assert_equal 0 [s hash_templates]
         set digest [r debug digest]
@@ -2325,8 +2325,8 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         assert_equal 20 [s hash_template_keys]
 
         # Pruned: disassembled back to plain hashes
-        assert_equal listpack [r object encoding lone_0]
-        assert_equal listpack [r object encoding lone_1]
+        assert_equal [small_hash_encoding] [r object encoding lone_0]
+        assert_equal [small_hash_encoding] [r object encoding lone_1]
         assert_equal hashtable [r object encoding lone_2]
         verify_log_message 0 "*disassembled 3 templates (3 keys) back to plain hashes*" 0
 
@@ -2382,8 +2382,8 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         # they were throttled (never created) or disassembled at end of load.
         assert_equal 0 [s hash_templates]
         assert_equal 0 [s hash_template_keys]
-        assert_equal listpack [r object encoding k0]
-        assert_equal listpack [r object encoding k1099]
+        assert_equal [small_hash_encoding] [r object encoding k0]
+        assert_equal [small_hash_encoding] [r object encoding k1099]
         assert_equal 4 [r hget k0 0_d]
         assert_equal 4 [r hget k1099 1099_d]
     }
@@ -2430,8 +2430,8 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         assert_equal 300 [s hash_template_keys]
         assert_equal template-listpack [r object encoding sh0_k0]
         assert_equal template-array    [r object encoding sh3_k0]
-        assert_equal listpack [r object encoding lone0]
-        assert_equal listpack [r object encoding lone1099]
+        assert_equal [small_hash_encoding] [r object encoding lone0]
+        assert_equal [small_hash_encoding] [r object encoding lone1099]
 
         # Whole dataset intact.
         assert_equal $digest [r debug digest]
@@ -2501,7 +2501,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         restart_server 0 true false
 
         # Both single-use templates disassembled back to plain encodings.
-        assert_equal listpack  [r object encoding lp4]
+        assert_equal [small_hash_encoding] [r object encoding lp4]
         assert_equal hashtable [r object encoding big]
         assert_equal 0 [s hash_templates]
 
@@ -2534,7 +2534,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         assert_equal template-listpack [r object encoding tmpl]
 
         r hset plain e 1 f 2 g 3 h 4
-        assert_equal listpack [r object encoding plain]
+        assert_equal [small_hash_encoding] [r object encoding plain]
         assert_equal 1 [s hash_templates]
 
         # Enable both load-time conversion and a pruning threshold...
@@ -2547,7 +2547,7 @@ start_server {tags {"hash" "needs:debug" "cluster:skip" "external:skip"}
         # Existing template header turns both config off: the template survives
         # (not disassembled) and the plain hash is NOT converted.
         assert_equal template-listpack [r object encoding tmpl]
-        assert_equal listpack [r object encoding plain]
+        assert_equal [small_hash_encoding] [r object encoding plain]
         assert_equal 1 [s hash_templates]
         assert_equal 1 [s hash_template_keys]
         assert_equal 4 [r hget tmpl d]

@@ -493,7 +493,7 @@ run_solo {defrag} {
             r config set stream-node-max-entries 5
             r config set hash-max-listpack-entries 10
             r hmset hash_lp h1 v1 h2 v2 h3 v3
-            assert_encoding listpack hash_lp
+            assert_encoding [small_hash_encoding] hash_lp
             r hmset hash_ht h1 v1 h2 v2 h3 v3 h4 v4 h5 v5 h6 v6 h7 v7 h8 v8 h9 v9 h10 v10 h11 v11
             assert_encoding hashtable hash_ht
             r lpush list a b c d

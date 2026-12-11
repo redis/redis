@@ -282,6 +282,13 @@ void dictSetHashFunctionSeed(uint8_t *seed) {
     memcpy(dict_hash_function_seed,seed,sizeof(dict_hash_function_seed));
 }
 
+/* The first 8 bytes of the seed, for hashes that take a 64-bit seed. */
+uint64_t dictHashFunctionSeed64(void) {
+    uint64_t v;
+    memcpy(&v, dict_hash_function_seed, sizeof(v));
+    return v;
+}
+
 /* The default hashing function uses SipHash implementation
  * in siphash.c. */
 

@@ -184,6 +184,205 @@ test {Zset listpack duplicate members are rejected by sanitization and assert on
     }
 }
 
+# A type-38 (hash hashpack) DUMP payload: 'count' pairs, the length bytes 'lens',
+# the data bytes and the tags (zero if not given). RDB version 18, the first
+# with type 38, and a zero CRC: the tests skip checksum validation. Deep
+# sanitization rejects wrong tags, so a payload meant to pass it takes the
+# real ones. Any other load computes the tags again.
+proc hash_hashpack_payload {count lens data {flags 0} {bytes ""} {tags ""}} {
+    if {$bytes eq ""} {
+        set bytes [expr {8 + $count + [llength $lens] + [string length $data]}]
+    }
+    if {$tags eq ""} {set tags [lrepeat $count 0]}
+    set blob [binary format isccc*c*a* $bytes $count $flags 0 $tags $lens $data]
+    # The blob's RDB length: 6 bits in one byte, or 14 bits in two.
+    set len [string length $blob]
+    if {$len < 64} {
+        set rdblen [binary format c $len]
+    } else {
+        set rdblen [binary format S [expr {0x4000 | $len}]]
+    }
+    return [binary format c 38]$rdblen[binary format a*sw $blob 18 0]
+}
+
+# The tags of fields a and b, from the DUMP of a real hashpack {a x b 12}: type
+# 38, the blob length (18, too short to be compressed), then the blob, whose
+# tags start at its byte 8.
+proc hash_hashpack_tags_ab {} {
+    r config set hash-hashpack-encoding yes
+    r del tagsrc
+    r hset tagsrc a x b 12
+    assert_encoding hashpack tagsrc
+    set d [r dump tagsrc]
+    r del tagsrc
+    binary scan $d cucu type len
+    assert_equal {38 18} [list $type $len]
+    binary scan $d x10cucu ta tb
+    list $ta $tb
+}
+
+test {Hash hashpack payloads are checked for layout on every load} {
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r debug set-skip-checksum-validation 1
+        set tags [hash_hashpack_tags_ab]
+        # a -> x, b -> 12
+        r restore good 0 [hash_hashpack_payload 2 {1 1 1 0x81} "axb\x0c" 0 "" $tags]
+        assert_encoding hashpack good
+        assert_equal {x 12} [r hmget good a b]
+        set invalid [list \
+            [hash_hashpack_payload 2 {2 1 1 0x81} "axb\x0c"] \
+            [hash_hashpack_payload 2 {1 1 1 0x89} "axb[string repeat \x00 9]"] \
+            [hash_hashpack_payload 2 {1 1 1 0x80} "axb"] \
+            [hash_hashpack_payload 2 {1 1 1 0x81} "axb\x0c" 1] \
+            [hash_hashpack_payload 9 {1 1} "ax"] \
+            [hash_hashpack_payload 2 {1 1 1 0x81} "axb\x0c" 0 17] \
+            [binary format cca*sw 38 4 "\x04\x00\x00\x00" 18 0] \
+        ]
+        # Every access trusts the layout, so it is checked with or without
+        # sanitization, whatever the hash becomes.
+        foreach {sanitize limit} {no 512 yes 512 no 1} {
+            r config set sanitize-dump-payload $sanitize
+            r config set hash-max-listpack-entries $limit
+            foreach payload $invalid {
+                assert_error {*Bad data format*} {r restore bad 0 $payload}
+                assert_equal 0 [r exists bad]
+            }
+        }
+        r config set hash-max-listpack-entries 1
+        r restore good2 0 [hash_hashpack_payload 2 {1 1 1 0x81} "axb\x0c" 0 "" $tags]
+        assert_encoding hashtable good2
+        assert_equal {x 12} [r hmget good2 a b]
+        assert_equal PONG [r ping]
+        r config set hash-max-listpack-entries 512
+        r debug set-skip-checksum-validation 0
+    }
+}
+
+test {Hash hashpack entries are checked by deep sanitization only} {
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r debug set-skip-checksum-validation 1
+        set tags [hash_hashpack_tags_ab]
+        lassign $tags ta tb
+        # A canonical integer stored as a string, an integer not in its
+        # smallest width, a wrong tag, a repeated field, and a field repeated
+        # under two tags.
+        set deeponly [list \
+            [hash_hashpack_payload 2 {1 1 1 1} "axb7" 0 "" $tags] \
+            [hash_hashpack_payload 2 {1 1 1 0x82} "axb\x0c\x00" 0 "" $tags] \
+            [hash_hashpack_payload 2 {1 1 1 0x81} "axb\x0c" 0 "" [list $ta [expr {$tb ^ 1}]]] \
+            [hash_hashpack_payload 2 {1 1 1 1} "axay" 0 "" [list $ta $ta]] \
+            [hash_hashpack_payload 2 {1 1 1 1} "axay" 0 "" [list $ta [expr {$ta ^ 1}]]] \
+        ]
+        r config set sanitize-dump-payload yes
+        foreach payload $deeponly {
+            assert_error {*Bad data format*} {r restore bad 0 $payload}
+            assert_equal 0 [r exists bad]
+        }
+        r config set sanitize-dump-payload no
+        r restore bad1 0 [lindex $deeponly 0]
+        r restore bad2 0 [lindex $deeponly 1]
+        assert_encoding hashpack bad1
+        assert_equal {x 7} [r hmget bad1 a b]
+        assert_equal {x 12} [r hmget bad2 a b]
+        # Without sanitization the entries are trusted, as a listpack's are,
+        # but the tags are computed again: a field saved with a wrong tag is
+        # found. A repeated field is counted twice, and the hash stays usable.
+        r restore bad3 0 [lindex $deeponly 2]
+        assert_equal {x 12} [r hmget bad3 a b]
+        assert_equal {a x b 12} [r hgetall bad3]
+        r restore bad4 0 [lindex $deeponly 3]
+        assert_equal 2 [r hlen bad4]
+        assert_equal x [r hget bad4 a]
+        r del bad4
+        assert_equal PONG [r ping]
+        r debug set-skip-checksum-validation 0
+    }
+}
+
+test {Hash hashpack: deep sanitization finds a repeated field in a large hash} {
+    # Above 128 pairs the deep check finds a repeat by a hash with a random
+    # seed, not by tag: a payload could give every field the same tag. At
+    # both sides of that size a valid payload loads, and one whose last field
+    # repeats the first doesn't. The tags come from a real hashpack of the same
+    # fields, f000 -> x, f001 -> x, ...
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r debug set-skip-checksum-validation 1
+        r config set rdbcompression no
+        foreach n {128 129 300} {
+            set args {}
+            set data ""
+            for {set i 0} {$i < $n} {incr i} {
+                lappend args [format f%03d $i] x
+                append data [format f%03dx $i]
+            }
+            r del src
+            r hset src {*}$args
+            assert_encoding hashpack src
+            # Type 38, the blob length (8 + 8n) as a 14-bit RDB length, then
+            # the blob, whose tags start at its byte 8.
+            set d [r dump src]
+            binary scan $d cuSu type len
+            assert_equal [list 38 [expr {0x4000 | (8 + 8 * $n)}]] [list $type $len]
+            binary scan $d x11cu$n tags
+            set lens [lrepeat $n 4 1]
+
+            r config set sanitize-dump-payload yes
+            r restore good$n 0 [hash_hashpack_payload $n $lens $data 0 "" $tags]
+            assert_encoding hashpack good$n
+            assert_equal $n [r hlen good$n]
+            assert_equal {x x} [r hmget good$n f000 [format f%03d [expr {$n - 1}]]]
+
+            set dup [string replace $data end-4 end-1 f000]
+            set duptags [lreplace $tags end end [lindex $tags 0]]
+            assert_error {*Bad data format*} {r restore bad 0 [hash_hashpack_payload $n $lens $dup 0 "" $duptags]}
+            assert_equal 0 [r exists bad]
+        }
+        assert_equal PONG [r ping]
+        r debug set-skip-checksum-validation 0
+    }
+}
+
+test {Hash hashpack: a wrong saved tag can't make HSET add a field twice} {
+    # Every pair of the payload is valid but a tag. If the load trusted that
+    # tag, field b would be unreachable: HSET b would append a second b, and
+    # growing the hash to a hashtable would then panic on the repeat.
+    start_server [list overrides [list use-exit-on-panic yes crash-memcheck-enabled no]] {
+        r debug set-skip-checksum-validation 1
+        lassign [hash_hashpack_tags_ab] ta tb
+        set payload [hash_hashpack_payload 2 {1 1 1 0x81} "axb\x0c" 0 "" [list $ta [expr {$tb ^ 1}]]]
+        r config set sanitize-dump-payload no
+        foreach {key limit} {k1 512 k2 2} {
+            r config set hash-max-listpack-entries 512
+            r restore $key 0 $payload
+            assert_encoding hashpack $key
+            assert_equal 12 [r hget $key b]
+            assert_equal 1 [r hexists $key b]
+            assert_equal 0 [r hset $key b 13]
+            assert_equal 2 [r hlen $key]
+            assert_equal 14 [r hincrby $key b 1]
+            assert_equal 1 [r hdel $key b]
+            assert_equal 1 [r hset $key b 15]
+            assert_equal 2 [r hlen $key]
+            # Past the limit, to a hashtable: no repeat to panic on.
+            r config set hash-max-listpack-entries $limit
+            r hset $key c 1 d 2
+            assert_equal 4 [r hlen $key]
+            assert_encoding [expr {$limit == 2 ? "hashtable" : "hashpack"}] $key
+            assert_equal {a b c d} [lsort [r hkeys $key]]
+            assert_equal {x 15 1 2} [r hmget $key a b c d]
+        }
+        # DEBUG RELOAD saves the computed tags: still one b.
+        r config set hash-max-listpack-entries 512
+        r restore k3 0 $payload
+        r debug reload
+        assert_encoding hashpack k3
+        assert_equal 0 [r hset k3 b 13]
+        assert_equal 2 [r hlen k3]
+        assert_equal PONG [r ping]
+        r debug set-skip-checksum-validation 0
+    }
+}
+
 test {corrupt payload: #7445 - with sanitize} {
     start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
         r config set sanitize-dump-payload yes
