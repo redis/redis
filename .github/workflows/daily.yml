@@ -1363,6 +1363,15 @@ jobs:
         profile: ${{ vars.TRACEBIT_PROFILE }}
         profile-region: ${{ vars.TRACEBIT_REGION }}
         async: true
+    # Workaround for cross-platform-actions/action writing StrictHostKeyChecking
+    # before "Host cross_platform_actions_host", which gets scoped into any
+    # preceding Host block in ~/.ssh/config (such as the one written by Tracebit).
+    - name: Workaround SSH host key config for FreeBSD VM
+      run: |
+        mkdir -p ~/.ssh
+        chmod 700 ~/.ssh
+        printf '\nHost cross_platform_actions_host\n  StrictHostKeyChecking accept-new\n' >> ~/.ssh/config
+        chmod 600 ~/.ssh/config
     - name: Start FreeBSD VM
       uses: cross-platform-actions/action@v1.6.0
       with:
