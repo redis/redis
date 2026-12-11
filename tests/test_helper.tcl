@@ -23,6 +23,7 @@ source tests/support/cluster_util.tcl
 source tests/support/tmpfile.tcl
 source tests/support/test.tcl
 source tests/support/util.tcl
+source tests/support/roaring.tcl
 
 set dir [pwd]
 set ::all_tests []

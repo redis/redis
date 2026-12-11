@@ -1173,6 +1173,31 @@ start_server [list overrides [list loadmodule "$testmodule" enable-debug-command
             assert_equal 0 [$master keymeta.active]
             assert_equal 0 [$replica keymeta.active]
         }
+
+        test {Replication: BITIMPORT retains node-local metadata across conversion and native merges} {
+            set key bitmap:repl-meta:bitimport
+            $master set $key [binary format H* 80]
+            $master pexpire $key 600000
+            set expire_at [$master pexpiretime $key]
+            wait_for_ofs_sync $master $replica
+            $master keymeta.set [cname 1] $key primary_meta
+            $replica keymeta.set [cname 1] $key replica_meta
+
+            # First convert the string and import bit 1, then merge bit 2
+            # into the existing native bitmap.
+            $master config set bitmap-default-roaring yes
+            assert_equal OK [$master bitimport $key [roaring32_array_payload {1}] FORMAT ROARING32]
+            $master config set bitmap-default-roaring no
+            assert_equal OK [$master bitimport $key [roaring32_array_payload {2}] FORMAT ROARING32]
+            wait_for_ofs_sync $master $replica
+
+            foreach client [list $master $replica] expected {primary_meta replica_meta} {
+                assert_equal bitmap [$client type $key]
+                assert_equal [binary format H* e0] [$client debug bitmap-raw $key]
+                assert_equal $expire_at [$client pexpiretime $key]
+                assert_equal $expected [$client keymeta.get [cname 1] $key]
+            }
+        }
     }
 }
 
