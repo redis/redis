@@ -175,6 +175,7 @@ static inline int isDictWithMetaHFE(dict *d) {
 /* Returned value of hashTypeSetEx() */
 typedef enum SetExRes {
     HSETEX_OK =                1,   /* Expiration time set/updated as expected */
+    HSETEX_EXPIRED =          -3,   /* Field already expired, not updated */
     HSETEX_NO_FIELD =         -2,   /* No such hash-field */
     HSETEX_NO_CONDITION_MET =  0,   /* Specified NX | XX | GT | LT condition not met */
     HSETEX_DELETED =           2,   /* Field deleted because the specified time is in the past */
@@ -198,6 +199,7 @@ typedef struct HashTypeSetEx {
 
     /*** config ***/
     ExpireSetCond expireSetCond;        /* [XX | NX | GT | LT] */
+    int rejectExpired;                  /* Don't revive an already expired field */
 
     /*** metadata ***/
     uint64_t minExpire;                 /* if uninit EB_EXPIRE_TIME_INVALID */
@@ -1878,6 +1880,23 @@ static void listpackExUpdateExpiry(robj *o, sds field,
     sdsfree(tmpval);
 }
 
+/* Returns 1 if the field is already expired and must not be updated. Lazy
+ * deletes it, unless that is not allowed (replica, loading, paused). */
+static int hashTypeSetExFieldExpired(HashTypeSetEx *ex, sds field, uint64_t prevExpire) {
+    if (!ex->rejectExpired || mustObeyClient(ex->c) ||
+        !hashTypeIsExpired(ex->hashObj, prevExpire))
+        return 0;
+
+    if (!server.masterhost && !server.loading &&
+        !isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE))
+    {
+        propagateHashFieldDeletion(ex->db, ex->key->ptr, field, sdslen(field));
+        hashTypeDelete(ex->hashObj, field);
+        server.stat_expired_subkeys++;
+    }
+    return 1;
+}
+
 /* Update field expire time. */
 SetExRes hashTypeSetExpiryListpack(HashTypeSetEx *ex, sds field,
                                    unsigned char *fptr, unsigned char *vptr,
@@ -1890,6 +1909,8 @@ SetExRes hashTypeSetExpiryListpack(HashTypeSetEx *ex, sds field,
 
     if (expireTime != HASH_LP_NO_TTL) {
         prevExpire = (uint64_t) expireTime;
+        if (hashTypeSetExFieldExpired(ex, field, prevExpire))
+            return HSETEX_EXPIRED;
     }
 
     /* Special value of EXPIRE_TIME_INVALID indicates field should be persisted.*/
@@ -2493,6 +2514,10 @@ SetExRes hashTypeSetExpiryHT(HashTypeSetEx *exInfo, sds field, uint64_t expireAt
 
     dictEntry *existingEntry = *link;
     HashEntry *hOldEntry = dictGetKey(existingEntry);
+    if (hEntryHasExpiry(hOldEntry) &&
+        hashTypeSetExFieldExpired(exInfo, field, hEntryGetExpiry(hOldEntry)))
+        return HSETEX_EXPIRED;
+
     /* Special value of EXPIRE_TIME_INVALID indicates field should be persisted.*/
     if (expireAt == EB_EXPIRE_TIME_INVALID) {
         /* Return error if already there is no ttl. */
@@ -2623,6 +2648,7 @@ int hashTypeSetExInit(robj *key, kvobj *o, client *c, redisDb *db,
 {
     dict *ht = o->ptr;
     ex->expireSetCond = expireSetCond;
+    ex->rejectExpired = 0;
     ex->minExpire = EB_EXPIRE_TIME_INVALID;
     ex->c = c;
     ex->db = db;
@@ -6623,6 +6649,7 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
 
     HashTypeSetEx exCtx;
     hashTypeSetExInit(keyArg, hashObj, c, c->db, args.expireCondition, &exCtx);
+    exCtx.rejectExpired = 1;
     addReplyArrayLen(c, args.fieldCount);
 
     /* Lazy allocation of fieldsToRemove - only allocate when failures occur */
@@ -6630,14 +6657,19 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
     int removeCount = 0;
 
     /* Track fields for subkey notifications. */
-    fieldvec fvupdated, fvdeleted;
+    fieldvec fvupdated, fvdeleted, fvexpired;
     vec *vupdated = fieldvecInit(&fvupdated, args.fieldCount);
     vec *vdeleted = fieldvecInit(&fvdeleted, args.fieldCount);
+    vec *vexpired = fieldvecInit(&fvexpired, args.fieldCount);
 
     for (int i = 0; i < args.fieldCount; i++) {
         int fieldPos = args.firstFieldPos + i;
         sds field = c->argv[fieldPos]->ptr;
         SetExRes res = hashTypeSetEx(hashObj, field, args.expireTime, &exCtx);
+        if (res == HSETEX_EXPIRED) {
+            vecPush(vexpired, c->argv[fieldPos]);
+            res = HSETEX_NO_FIELD;
+        }
         if (res == HSETEX_OK) {
             vecPush(vupdated, c->argv[fieldPos]);
         } else if (res == HSETEX_DELETED) {
@@ -6660,9 +6692,11 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(keyArg->ptr), hashObj, oldsize, kvobjAllocSize(hashObj));
 
-    if (vecSize(vdeleted) + vecSize(vupdated) > 0) {
+    if (vecSize(vexpired) + vecSize(vdeleted) + vecSize(vupdated) > 0) {
         server.dirty += vecSize(vdeleted) + vecSize(vupdated);
         keyModified(c, c->db, keyArg, hashObj, 1);
+        if (vecSize(vexpired)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hexpired",
+                                keyArg, c->db->id, (robj**)vecData(vexpired), vecSize(vexpired));
         if (vecSize(vdeleted)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hdel",
                                 keyArg, c->db->id, (robj**)vecData(vdeleted), vecSize(vdeleted));
         if (vecSize(vupdated)) notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hexpire",
@@ -6686,6 +6720,7 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
     if (vecSize(vupdated) == 0) {
         vecRelease(vupdated);
         vecRelease(vdeleted);
+        vecRelease(vexpired);
         preventCommandPropagation(c);
         zfree(fieldsToRemove);
         return;
@@ -6716,6 +6751,7 @@ static void hexpireGenericCommand(client *c, long long basetime, int unit) {
 
     vecRelease(vupdated);
     vecRelease(vdeleted);
+    vecRelease(vexpired);
 }
 
 /* HPEXPIRE key milliseconds [ NX | XX | GT | LT] FIELDS numfields <field [field ...]> */
