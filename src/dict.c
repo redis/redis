@@ -3207,6 +3207,7 @@ static int prefetchCheckLookup(dict *d, const void *key, int present) {
     prefetch_value_entry = NULL;
     prefetch_value_calls = 0;
     dictPrefetchInit(&st, d, key);
+    assert(st.done || dictPrefetchHash(&st) == hash);
     while (!st.done) {
         addr = dictPrefetchNext(&st);
         /* A top-level bucket per table, the child buckets, the entries, the end. */

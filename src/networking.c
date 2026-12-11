@@ -1381,6 +1381,37 @@ static int tryAvoidBulkStrCopyToReply(client *c, robj *obj, size_t len) {
     return C_OK;
 }
 
+/* Emit "$<len>\r\n", the payload and the trailing CRLF as a single batched
+ * append. The payload is handed over by reference rather than copied into a
+ * scratch buffer. The caller must have called _prepareClientToWrite(). */
+static inline __attribute__((always_inline))
+void _addReplyBulkFrame(client *c, const void *p, size_t len) {
+    const char *hdr;
+    size_t hdr_len;
+    /* '$' + up to 20 digits (64-bit) + "\r\n"; LONG_STR_SIZE already budgets the NUL. */
+    char hdrbuf[LONG_STR_SIZE + 3];
+    if (likely(len < OBJ_SHARED_BULKHDR_LEN)) {
+        /* Point straight at the shared "$<len>\r\n" object — no copy needed. */
+        hdr = shared.bulkhdr[len]->ptr;
+        hdr_len = OBJ_SHARED_HDR_STRLEN(len);
+    } else {
+        char *h = hdrbuf;
+        *h++ = '$';
+        /* Room left after '$', reserving the 2 trailing bytes for "\r\n". */
+        h += ll2string(h, sizeof(hdrbuf) - (size_t)(h - hdrbuf) - 2, (long long)len);
+        *h++ = '\r';
+        *h++ = '\n';
+        hdr = hdrbuf;
+        hdr_len = (size_t)(h - hdrbuf);
+    }
+    replySegment seg[3] = {
+        { hdr,    hdr_len },
+        { p,      len },
+        { "\r\n", 2 },
+    };
+    _addReplySegmentsToBufferOrList(c, seg, sizeof(seg) / sizeof(seg[0]));
+}
+
 /* Add a Redis Object as a bulk reply.
  * If avoid_copy is non-zero, attempt to use copy avoidance optimization. */
 void addReplyBulkWithFlag(client *c, robj *obj, int avoid_copy) {
@@ -1388,11 +1419,12 @@ void addReplyBulkWithFlag(client *c, robj *obj, int avoid_copy) {
 
     if (sdsEncodedObject(obj)) {
         const size_t len = sdslen(obj->ptr);
-        if (avoid_copy && tryAvoidBulkStrCopyToReply(c, obj, len) == C_OK)
+        /* Only RAW strings can be referenced (see isCopyAvoidPreferred()):
+         * test that first, so EMBSTR replies skip the call. */
+        if (avoid_copy && obj->encoding == OBJ_ENCODING_RAW &&
+            tryAvoidBulkStrCopyToReply(c, obj, len) == C_OK)
             return;
-        _addReplyLongLongBulk(c, len);
-        _addReplyToBufferOrList(c,obj->ptr,len);
-        _addReplyToBufferOrList(c,"\r\n",2);
+        _addReplyBulkFrame(c, obj->ptr, len);
     } else if (obj->encoding == OBJ_ENCODING_INT) {
         /* For integer encoded strings we just convert it into a string
          * using our optimized function, and attach the resulting string
@@ -1421,30 +1453,7 @@ void addReplyBulk(client *c, robj *obj) {
  * three per-call passes into one for payloads of any size. */
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (_prepareClientToWrite(c) != C_OK) return;
-    const char *hdr;
-    size_t hdr_len;
-    /* '$' + up to 20 digits (64-bit) + "\r\n"; LONG_STR_SIZE already budgets the NUL. */
-    char hdrbuf[LONG_STR_SIZE + 3];
-    if (likely(len < OBJ_SHARED_BULKHDR_LEN)) {
-        /* Point straight at the shared "$<len>\r\n" object — no copy needed. */
-        hdr = shared.bulkhdr[len]->ptr;
-        hdr_len = OBJ_SHARED_HDR_STRLEN(len);
-    } else {
-        char *h = hdrbuf;
-        *h++ = '$';
-        /* Room left after '$', reserving the 2 trailing bytes for "\r\n". */
-        h += ll2string(h, sizeof(hdrbuf) - (size_t)(h - hdrbuf) - 2, (long long)len);
-        *h++ = '\r';
-        *h++ = '\n';
-        hdr = hdrbuf;
-        hdr_len = (size_t)(h - hdrbuf);
-    }
-    replySegment seg[3] = {
-        { hdr,    hdr_len },
-        { p,      len },
-        { "\r\n", 2 },
-    };
-    _addReplySegmentsToBufferOrList(c, seg, sizeof(seg) / sizeof(seg[0]));
+    _addReplyBulkFrame(c, p, len);
 }
 
 /* Add sds to reply (takes ownership of sds and frees it) */
