@@ -14818,6 +14818,7 @@ int moduleConfigValidityCheck(RedisModule *module, const char *name, unsigned in
 unsigned int maskModuleConfigFlags(unsigned int flags) {
     unsigned int new_flags = 0;
     if (flags & REDISMODULE_CONFIG_DEFAULT) new_flags |= MODIFIABLE_CONFIG;
+    if (flags & REDISMODULE_CONFIG_SENSITIVE) new_flags |= SENSITIVE_CONFIG;
     if (flags & REDISMODULE_CONFIG_IMMUTABLE) new_flags |= IMMUTABLE_CONFIG;
     if (flags & REDISMODULE_CONFIG_HIDDEN) new_flags |= HIDDEN_CONFIG;
     if (flags & REDISMODULE_CONFIG_PROTECTED) new_flags |= PROTECTED_CONFIG;
