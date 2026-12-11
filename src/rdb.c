@@ -4363,7 +4363,6 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 streamNACK *nack = streamCreateNACK(s, NULL, &nack_id);
                 nack->delivery_time = rdbLoadMillisecondTime(rdb,RDB_VERSION);
                 nack->delivery_count = rdbLoadLen(rdb,NULL);
-                nack->cgroup_ref_node = streamLinkCGroupToEntry(s, cgroup, rawid);
                 if (rioGetReadError(rdb)) {
                     rdbReportReadError("Stream PEL NACK loading failed.");
                     streamFreeNACK(s, nack);
@@ -4384,6 +4383,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     decrRefCount(o);
                     return NULL;
                 }
+                streamLinkCGroupToEntry(s, cgroup, rawid);
 
                 /* Insert in sorted order since RDB entries may not be time-ordered */
                 pelListInsertSorted(cgroup, nack);
