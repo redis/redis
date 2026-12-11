@@ -38,8 +38,16 @@ then
     exit 0
 fi
 
-if [ "$1" == "start-and-create" ]
+if [ "$1" == "run" ]
 then
+    keep_logs=no
+    if [ "$#" -eq 2 ] && [ "$2" == "--dont-clean" ]; then
+        keep_logs=yes
+    elif [ "$#" -ne 1 ]; then
+        echo "Usage: $0 run [--dont-clean]" >&2
+        exit 1
+    fi
+
     # Redis may still bind IPv6 when an IPv4 port is occupied. Check both the
     # client and bus ports before launching any nodes.
     for ((p=PORT+1; p<=ENDPORT; p++)); do
@@ -53,7 +61,8 @@ then
 
     # Resolve paths before changing to the temporary working directory.
     BIN_PATH=$(cd -- "$BIN_PATH" && pwd) || exit 1
-    TMP_BASE=$(cd -- "${TMPDIR:-/tmp}" && pwd) || exit 1
+    TMP_BASE="$SCRIPT_DIR/tmp"
+    mkdir -p -- "$TMP_BASE" || exit 1
     RUN_DIR=""
 
     cleanup() {
@@ -86,7 +95,13 @@ then
         fi
         wait
         if [ -n "$RUN_DIR" ]; then
-            rm -rf -- "$RUN_DIR" || status=1
+            if [ "$keep_logs" == "yes" ]; then
+                rm -rf -- "$RUN_DIR/data" || status=1
+                printf 'Logs kept in %s\n' "$RUN_DIR"
+            else
+                rm -rf -- "$RUN_DIR" || status=1
+                rmdir -- "$TMP_BASE" 2>/dev/null || true
+            fi
         fi
         exit "$status"
     }
@@ -95,7 +110,9 @@ then
     trap 'exit 130' INT
     trap 'exit 143' TERM
     RUN_DIR=$(mktemp -d "$TMP_BASE/redis-cluster.XXXXXX") || exit 1
-    cd -- "$RUN_DIR" || exit 1
+    DATA_DIR="$RUN_DIR/data"
+    mkdir -- "$DATA_DIR" || exit 1
+    cd -- "$DATA_DIR" || exit 1
 
     # Wait interruptibly, with a deadline: redis-cli can otherwise wait forever
     # for a reply or for the cluster bus to converge. Track it as our own job.
@@ -137,7 +154,7 @@ then
             --appenddirname "appendonlydir-${p}" \
             --dbfilename "dump-${p}.rdb" \
             --logfile "$RUN_DIR/${p}.log" \
-            --dir "$RUN_DIR" --pidfile "$RUN_DIR/redis-${p}.pid" \
+            --dir "$DATA_DIR" --pidfile "$DATA_DIR/redis-${p}.pid" \
             --daemonize no --supervised no &
         node_pid=$!
         NODE_PIDS+=("$node_pid")
@@ -166,7 +183,31 @@ then
     run_cli 60 --cluster create "${HOSTS[@]}" \
         --cluster-replicas "$REPLICAS" --cluster-yes || exit $?
 
-    echo "Cluster ready. Press Ctrl+C to stop and clean up."
+    first_port=$((PORT + 1))
+    masters=$((NODES / (REPLICAS + 1)))
+
+    if (( NODES % (REPLICAS + 1) == 0 )); then
+        printf 'Redis Cluster is ready: %s masters, %s replica(s) each, ports %s-%s.\n' \
+            "$masters" "$REPLICAS" "$first_port" "$ENDPORT"
+    else
+        printf 'Redis Cluster is ready: %s masters across %s nodes, ports %s-%s.\n' \
+            "$masters" "$NODES" "$first_port" "$ENDPORT"
+    fi
+    printf 'Data and logs: %s\n\n' "$RUN_DIR"
+
+    printf '  Connect:    %q -c -h %q -p %s\n' \
+        "$BIN_PATH/redis-cli" "$CLUSTER_HOST" "$first_port"
+    printf '  Benchmark:  %q --cluster -h %q -p %s\n' \
+        "$BIN_PATH/redis-benchmark" "$CLUSTER_HOST" "$first_port"
+    printf '              memtier_benchmark --cluster-mode -s %q -p %s\n' \
+        "$CLUSTER_HOST" "$first_port"
+    printf '  Logs:       tail -f %q/*.log\n' "$RUN_DIR"
+    if [ "$keep_logs" == "yes" ]; then
+        printf '\nPress Ctrl+C to stop the cluster and keep its logs.\n'
+    else
+        printf '\nPress Ctrl+C to stop the cluster and delete its data and logs.\n'
+    fi
+
     while true; do
         for pid in "${NODE_PIDS[@]}"; do
             if ! kill -0 "$pid" 2>/dev/null; then
@@ -276,9 +317,10 @@ then
     exit 0
 fi
 
-echo "Usage: $0 [start|start-and-create|create|stop|restart|watch|tail|tailall|clean|clean-logs|call]"
+echo "Usage: $0 [start|run|create|stop|restart|watch|tail|tailall|clean|clean-logs|call]"
 echo "start       -- Launch Redis Cluster instances."
-echo "start-and-create -- Run a temporary cluster; Ctrl+C stops and cleans up."
+echo "run [--dont-clean] -- Run a temporary cluster. Ctrl+C stops it."
+echo "                      Use --dont-clean to keep the node logs on exit."
 echo "create [-f] -- Create a cluster using redis-cli --cluster create."
 echo "stop        -- Stop Redis Cluster instances."
 echo "restart     -- Restart Redis Cluster instances."
