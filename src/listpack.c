@@ -1785,6 +1785,10 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     /* move to the next entry */
     p += entrylen;
 
+    /* the back length must not continue to the left of its own field */
+    if ((*(p - encodedBacklen) & 128) != 0)
+        return 0;
+
     /* make sure the encoded length at the end patches the one at the beginning. */
     uint64_t prevlen = lpDecodeBacklen(p-1);
     if (prevlen + encodedBacklen != entrylen)
@@ -3501,6 +3505,19 @@ int listpackTest(int argc, char *argv[], int flags) {
         lp = createList();
         long count = 0;
         assert(lpValidateIntegrity(lp, lpBytes(lp), 1, lpValidation, &count) == 1);
+        lpFree(lp);
+    }
+
+    TEST("Test lpValidateIntegrity rejects a backlen that continues past its field") {
+        /* One empty string: encoding byte 0x80 at offset 6, backlen 0x01 at
+         * offset 7. With the continuation bit set on the backlen (0x81),
+         * lpDecodeBacklen() reads on through the entry and into the header,
+         * and still returns 1. */
+        lp = lpAppend(lpNew(0), (unsigned char*)"", 0);
+        assert(lpValidateIntegrity(lp, lpBytes(lp), 1, NULL, NULL) == 1);
+        assert(lp[LP_HDR_SIZE + 1] == 0x01);
+        lp[LP_HDR_SIZE + 1] = 0x81;
+        assert(lpValidateIntegrity(lp, lpBytes(lp), 1, NULL, NULL) == 0);
         lpFree(lp);
     }
 
