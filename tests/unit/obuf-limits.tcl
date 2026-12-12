@@ -355,24 +355,24 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
             $rr client setname stale_test
             $rr read   ;# consume the OK of CLIENT SETNAME
 
-            # Pipeline 20 big GETs on different keys without reading, so the
-            # replies (2MB) can't all fit in the socket and stay in Redis' buffer.
-            for {set i 0} {$i < 20} {incr i} {
+            # Pipeline 50 big GETs on different keys without reading, so the
+            # replies (5MB) can't all fit in the socket and stay in Redis' buffer.
+            for {set i 0} {$i < 50} {incr i} {
                 r set k$i [string repeat v 100000]
                 $rr get k$i
             }
             $rr flush
 
             # Make sure all GETs ran before the keys are deleted
-            # (22 commands: SELECT/PING on connect + SETNAME + 20 GETs).
+            # (52 commands: SELECT/PING on connect + SETNAME + 50 GETs).
             wait_for_condition 50 100 {
-                [string match "*tot-cmds=22 *" [lsearch -inline [split [r client list] "\r\n"] *name=stale_test*]]
+                [string match "*tot-cmds=52 *" [lsearch -inline [split [r client list] "\r\n"] *name=stale_test*]]
             } else {
                 fail "GETs were not processed"
             }
 
             # Delete the keys: the pending replies now solely own those values.
-            for {set i 0} {$i < 20} {incr i} { r del k$i }
+            for {set i 0} {$i < 50} {incr i} { r del k$i }
 
             # clientsCron refreshes omem-unshared about once per second.
             wait_for_condition 50 100 {
@@ -384,7 +384,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
             # Stop clientsCron so it can't hide a stale omem-unshared value.
             r debug pause-cron 1
 
-            for {set i 0} {$i < 20} {incr i} { $rr read }
+            for {set i 0} {$i < 50} {incr i} { $rr read }
             wait_for_condition 50 100 {
                 [lindex [omem_by_name stale_test] 0] == 0
             } else {
