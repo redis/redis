@@ -2052,6 +2052,9 @@ void lpRandomPairs(unsigned char *lp, unsigned int count, listpackEntry *keys, l
 
     assert(tuple_len >= 2);
 
+    /* Nothing to pick. */
+    if (count == 0) return;
+
     /* Notice: the index member must be first due to the use in uintCompare */
     typedef struct {
         unsigned int index;
