@@ -337,4 +337,64 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
 
         $rr close
     }
+
+    # Returns {omem_shared omem_unshared} for the client with the given name.
+    proc omem_by_name {name} {
+        set c [lsearch -inline [split [r client list] "\r\n"] *name=$name*]
+        regexp {omem-shared=([0-9]+)} $c - omem_shared
+        regexp {omem-unshared=([0-9]+)} $c - omem_unshared
+        return [list $omem_shared $omem_unshared]
+    }
+
+    tags {"needs:debug"} {
+        test "omem-unshared is not stale after shared reply bytes are released" {
+            r flushdb
+            r config set client-output-buffer-limit {normal 0 0 0}
+
+            set rr [redis_deferring_client]
+            $rr client setname stale_test
+            $rr read   ;# consume the OK of CLIENT SETNAME
+
+            # Pipeline 20 big GETs on different keys without reading, so the
+            # replies (2MB) can't all fit in the socket and stay in Redis' buffer.
+            for {set i 0} {$i < 20} {incr i} {
+                r set k$i [string repeat v 100000]
+                $rr get k$i
+            }
+            $rr flush
+
+            # Make sure all GETs ran before the keys are deleted
+            # (22 commands: SELECT/PING on connect + SETNAME + 20 GETs).
+            wait_for_condition 50 100 {
+                [string match "*tot-cmds=22 *" [lsearch -inline [split [r client list] "\r\n"] *name=stale_test*]]
+            } else {
+                fail "GETs were not processed"
+            }
+
+            # Delete the keys: the pending replies now solely own those values.
+            for {set i 0} {$i < 20} {incr i} { r del k$i }
+
+            # clientsCron refreshes omem-unshared about once per second.
+            wait_for_condition 50 100 {
+                [lindex [omem_by_name stale_test] 1] > 0
+            } else {
+                fail "omem-unshared never became non-zero"
+            }
+
+            # Stop clientsCron so it can't hide a stale omem-unshared value.
+            r debug pause-cron 1
+
+            for {set i 0} {$i < 20} {incr i} { $rr read }
+            wait_for_condition 50 100 {
+                [lindex [omem_by_name stale_test] 0] == 0
+            } else {
+                fail "omem-shared never dropped to 0"
+            }
+            # Resume cron before asserting, so a failure doesn't leave it paused.
+            set unshared [lindex [omem_by_name stale_test] 1]
+            r debug pause-cron 0
+            assert_equal 0 $unshared
+            $rr close
+        }
+    }
 }
