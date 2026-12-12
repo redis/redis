@@ -538,7 +538,7 @@ unsigned char *lpNextN(unsigned char *lp, unsigned char *p, unsigned long n) {
         /* Near the end, fully validate so the next lpSkip() can't run past
          * the allocation; otherwise a cheap range check is enough, since
          * lpSkip() reads at most 5 bytes of encoding from the entry start.*/
-        if (p + 5 >= lp + lpbytes) {
+        if ((size_t)(p - lp) + 5 >= lpbytes) {
             lpAssertValidEntry(lp, lpbytes, p);
             validated = 1;
         } else {
@@ -930,13 +930,14 @@ static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *
         /* The next call to lpGetWithSize could read at most 8 bytes past `p`
          * We use the slower validation call only when necessary. Otherwise `p`
          * is in range already: it only moves forward from a valid entry, and
-         * p + 8 < lp + lp_bytes implies p < lp + lp_bytes. */
-        if (p + 8 >= lp + lp_bytes)
+         * an offset below lp_bytes - 8 is below lp_bytes. The offset is compared
+         * rather than `p + 8`, which may point past the allocation. */
+        if ((size_t)(p - lp) + 8 >= lp_bytes)
             lpAssertValidEntry(lp, lp_bytes, p);
 #if UINTPTR_MAX == 0xffffffff
         /* On 32-bit a corrupt entry length can wrap `p` around the address
-         * space: below the header, or so close to the top that `p + 8` itself
-         * wraps and the check above is skipped. Keep both bounds there. */
+         * space: below the header, or so close to the top that the offset + 8
+         * itself wraps and the check above is skipped. Keep both bounds there. */
         else
             assert(p >= lp + LP_HDR_SIZE && p < lp + lp_bytes);
 #endif
@@ -1743,15 +1744,19 @@ unsigned char *lpValidateFirst(unsigned char *lp) {
  *  the data pointed to by 'lp' will not be modified by the function.
  * Returns 1 if valid, 0 if invalid. */
 int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
-#define OUT_OF_RANGE(p) ( \
-        (p) < lp + LP_HDR_SIZE || \
-        (p) > lp + lpbytes - 1)
+#define OUT_OF_RANGE(off) ( \
+        (off) < LP_HDR_SIZE || \
+        (off) >= lpbytes)
     unsigned char *p = *pp;
     if (!p)
         return 0;
 
+    /* The range checks compare offsets from 'lp', so that no pointer outside
+     * the listpack is formed or compared. */
+    size_t poff = (size_t)(p - lp);
+
     /* Before accessing p, make sure it's valid. */
-    if (unlikely(OUT_OF_RANGE(p)))
+    if (unlikely(OUT_OF_RANGE(poff)))
         return 0;
 
     if (*p == LP_EOF) {
@@ -1765,7 +1770,7 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
         return 0;
 
     /* make sure the encoded entry length doesn't reach outside the edge of the listpack */
-    if (unlikely(OUT_OF_RANGE(p + lenbytes)))
+    if (unlikely(OUT_OF_RANGE(poff + lenbytes)))
         return 0;
 
     /* get the entry length and encoded backlen. */
@@ -1774,7 +1779,7 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     entrylen += encodedBacklen;
 
     /* make sure the entry doesn't reach outside the edge of the listpack */
-    if (unlikely(OUT_OF_RANGE(p + entrylen)))
+    if (unlikely(OUT_OF_RANGE(poff + entrylen)))
         return 0;
 
     /* move to the next entry */
