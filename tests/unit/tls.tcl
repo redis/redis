@@ -68,7 +68,7 @@ start_server {tags {"tls"}} {
     if {$::tls} {
         package require tls
 
-        proc tls_redis_cli {host port groups} {
+        proc tls_redis_cli {host port groups {command PING}} {
             set tlsdir [file join [pwd] tests tls]
             set cmd [list src/redis-cli \
                 -h $host \
@@ -79,7 +79,7 @@ start_server {tags {"tls"}} {
                 --cacert [file join $tlsdir ca.crt] \
                 --tls-ciphers ECDHE-RSA-AES128-GCM-SHA256 \
                 --tls-groups $groups \
-                PING]
+                {*}$command]
             exec {*}$cmd 2>@1
         }
 
@@ -371,6 +371,74 @@ start_server {tags {"tls"}} {
                 # TLS is not even enabled here: strict mode is validated regardless.
                 catch {exec src/redis-server --port 0 --save "" {*}$args} err
                 assert_match {*tls-groups-mode strict requires tls-groups*} $err
+            }
+        }
+
+        # The tls-group field of CLIENT LIST / CLIENT INFO: the key exchange
+        # group of the connection, which is how one checks that a connection
+        # really used a hybrid post-quantum key exchange.
+        proc client_tls_group {info} {
+            if {![regexp {tls-group=(\S*)} $info -> group]} {
+                fail "no tls-group field in client info: $info"
+            }
+            return $group
+        }
+
+        test {TLS: CLIENT INFO reports the key exchange group of the connection} {
+            set group [client_tls_group [r CLIENT INFO]]
+            # The test client negotiates a classical group; which one depends
+            # on its own TLS library, so only the shape is checked here.
+            assert {$group ne "" && $group ne "none" && $group ne "unavailable"}
+        }
+
+        test {TLS: tls-group names the group the client negotiated} {
+            # OpenSSL 3.2 and later report TLS group names (secp256r1, x25519);
+            # 3.0 and 3.1 have no name API, so the group's short name is used
+            # instead (prime256v1, X25519).
+            set host [srv 0 host]; set port [srv 0 port]
+            set g [string tolower [client_tls_group [tls_redis_cli $host $port prime256v1 "CLIENT INFO"]]]
+            assert {$g in {secp256r1 prime256v1}}
+            set g [string tolower [client_tls_group [tls_redis_cli $host $port X25519 "CLIENT INFO"]]]
+            assert_equal x25519 $g
+        }
+
+        test {TLS: tls-group is none for a handshake without a key exchange group} {
+            # A TLSv1.2 static RSA cipher has no (EC)DHE key exchange.
+            set h [openssl_s_client_open [srv 0 host] [srv 0 port] -tls1_2 -cipher AES256-GCM-SHA384 \
+                -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+            wait_for_condition 50 100 {
+                [string match {*tls-group=none*} [r CLIENT LIST]]
+            } else {
+                openssl_s_client_close $h
+                fail "no client with tls-group=none in: [r CLIENT LIST]"
+            }
+            openssl_s_client_close $h
+        }
+
+        test {TLS: tls-group marks a resumed session} {
+            set sess [file join [pwd] tests/tmp tls-group-resume.[pid].pem]
+            set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+            file delete $sess
+            set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -sess_out $sess]
+            assert_match {*New, TLSv1*} $out
+            set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -sess_in $sess]
+            wait_for_condition 50 100 {
+                [string match {*tls-group=resumed:*} [r CLIENT LIST]]
+            } else {
+                openssl_s_client_close $h
+                fail "no client with a resumed tls-group in: [r CLIENT LIST]"
+            }
+            set out [openssl_s_client_close $h]
+            assert_match {*Reused, TLSv1*} $out
+            file delete $sess
+        }
+
+        if {[tls_hybrid_supported]} {
+            test {TLS: tls-group shows the hybrid group negotiated under strict mode} {
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+                set g [client_tls_group [tls_redis_cli [srv 0 host] [srv 0 port] X25519MLKEM768 "CLIENT INFO"]]
+                assert_equal X25519MLKEM768 $g
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
             }
         }
 

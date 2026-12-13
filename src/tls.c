@@ -1676,6 +1676,56 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
 /* Fetch the peer certificate used for authentication on the specified
  * connection and return it as a PEM-encoded sds.
  */
+/* The key exchange group of a TLS connection, as shown in the tls-group field
+ * of CLIENT LIST. This is how an operator checks that a connection really
+ * used a hybrid post-quantum key exchange. Values:
+ *
+ *   <group>          the group OpenSSL reports for the handshake, in OpenSSL's
+ *                    own spelling (x25519, secp256r1, X25519MLKEM768, ...)
+ *   resumed:<group>  the same, for a resumed session
+ *   none             the handshake had no key exchange group, as with a
+ *                    TLSv1.2 static RSA cipher (or resumed:none)
+ *   id:0x<hex>       a group OpenSSL knows by its TLS group id only
+ *   unavailable      the linked OpenSSL predates the readout APIs (3.0)
+ *   (empty)          the handshake has not completed yet
+ *
+ * SSL_get0_group_name needs OpenSSL 3.2; before it, SSL_get_negotiated_group
+ * (3.0) gives a NID, which is mapped to its short name. */
+static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
+    tls_connection *conn = (tls_connection *) conn_;
+    buf[0] = '\0';
+    if (conn_->type != connectionTypeTls() || !conn->ssl || !SSL_is_init_finished(conn->ssl))
+        return buf;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+    const char *prefix = SSL_session_reused(conn->ssl) ? "resumed:" : "";
+    const char *name = NULL;
+    char idbuf[32];
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+    name = SSL_get0_group_name(conn->ssl);
+#endif
+    if (!name) {
+        int nid = SSL_get_negotiated_group(conn->ssl);
+        if (nid == NID_undef) {
+            name = "none";
+        } else if (nid & TLSEXT_nid_unknown) {
+            /* Not an OpenSSL built-in group: the TLS group id is all we have. */
+            snprintf(idbuf, sizeof(idbuf), "id:0x%x", nid & 0xffff);
+            name = idbuf;
+        } else {
+            name = OBJ_nid2sn(nid);
+            if (!name) {
+                snprintf(idbuf, sizeof(idbuf), "id:0x%x", nid);
+                name = idbuf;
+            }
+        }
+    }
+    snprintf(buf, buflen, "%s%s", prefix, name);
+#else
+    snprintf(buf, buflen, "unavailable");
+#endif
+    return buf;
+}
+
 static sds connTLSGetPeerCert(connection *conn_) {
     tls_connection *conn = (tls_connection *) conn_;
     if ((conn_->type != connectionTypeTls()) || !conn->ssl) return NULL;
@@ -1750,6 +1800,7 @@ static ConnectionType CT_TLS = {
     .get_peer_cert = connTLSGetPeerCert,
     .get_peer_username = tlsGetPeerUsername,
     .set_verify_name = connTLSSetVerifyName,
+    .get_key_exchange_group = connTLSGetKeyExchangeGroup,
 };
 
 int RedisRegisterConnectionTypeTLS(void) {

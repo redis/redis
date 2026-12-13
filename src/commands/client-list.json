@@ -43,6 +43,10 @@
             [
                 "8.0.0",
                 "Added `io-thread` field."
+            ],
+            [
+                "10.0.0",
+                "Added `tls-group` field."
             ]
         ],
         "command_flags": [
