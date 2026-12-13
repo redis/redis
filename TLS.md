@@ -302,12 +302,100 @@ the syntax supported by `SSL_CTX_set1_groups_list()` (or the older
     tls-groups X25519:prime256v1
 
 Redis does not filter the list, so any group name accepted by the linked
-OpenSSL build can be used.
+OpenSSL build can be used. Two lists are refused, with the reason in the log:
+one that names a group the linked OpenSSL does not know (`unknown group
+'<name>'`; an optional name, `?<name>`, is allowed next to a known one), and one
+that leaves no usable group at all, such as `?bogus` alone, which some OpenSSL
+versions accept although every handshake would then fail. A list using a
+modifier the linked OpenSSL does not have (`?` and `*` need 3.3, `/` tuples
+need 3.5) is refused as unsupported syntax.
 
 The setting applies to both the server context and Redis' client context used
 for replication, cluster, and other server-to-server TLS connections. The
 client and server must have at least one group in common for the handshake to
 succeed.
+
+#### Quantum-resistant (hybrid post-quantum) key exchange
+
+OpenSSL 3.5 and later provide the hybrid groups `X25519MLKEM768` and
+`SecP256r1MLKEM768`, which combine a classical key exchange with ML-KEM so that
+the session keys stay secret even against an attacker who records the traffic
+now and breaks the classical part with a quantum computer later. They are plain
+group names, so an OpenSSL 3.5+ build accepts them in `tls-groups` with no Redis
+change. OpenSSL 3.5+ also negotiates `X25519MLKEM768` by default when both ends
+offer it, which a 3.5+ `redis-cli` and a 3.5+ server do.
+
+To prefer the hybrid groups while still accepting classical clients:
+
+    tls-groups X25519MLKEM768:SecP256r1MLKEM768:X25519:prime256v1
+
+To require them, use `tls-groups-mode`:
+
+    tls-groups X25519MLKEM768:SecP256r1MLKEM768
+    tls-groups-mode strict
+
+* `permissive` (default): `tls-groups` is a preference, passed to OpenSSL as
+  is. A client that offers none of the hybrid groups connects with a classical
+  key exchange.
+* `strict`: only hybrid post-quantum key exchange is accepted. `tls-groups`
+  must list the allowed hybrid groups by plain name (no `?`, `*`, `-` or `/`
+  modifiers and no `DEFAULT`, so nothing can be dropped silently), every name
+  must be a hybrid group known to the linked OpenSSL, and the list may not be
+  empty. Only TLSv1.3 is enabled, whatever `tls-protocols` says: hybrid key
+  exchange exists only in TLSv1.3, and a TLSv1.2 peer would otherwise still
+  connect with a classical (or even static RSA) key exchange. A client that
+  offers no hybrid group fails the handshake with `no suitable key share`.
+
+The two directives are validated together, at startup in either order and on
+`CONFIG SET`, where a refused change is rolled back as a whole. Since strict
+mode needs a non-empty list, set the list first or in the same command:
+
+    CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+
+A change applies to new handshakes only; established connections stay up.
+Strict mode applies to every TLS connection the server accepts or opens:
+clients, replication and the cluster bus. A replica or cluster peer whose
+OpenSSL has no hybrid groups (before 3.5) cannot connect to a strict server, so
+in a mixed fleet upgrade OpenSSL everywhere first, run permissive with the
+hybrid groups listed, check the readout below, and only then switch to strict.
+
+#### Seeing which group a connection used
+
+* `CLIENT LIST` and `CLIENT INFO` end with a `tls-group` field.
+* `INFO replication` has `master_link_tls_group`, the group of the replica's
+  link to its master; the master sees its replicas in `CLIENT LIST TYPE replica`.
+* `CLUSTER LINKS` has a `tls-group` entry per link.
+* Whenever the TLS contexts are built (startup, `CONFIG SET`), the log has a
+  `TLS configured:` line with the running OpenSSL version and the groups
+  settings.
+
+Values:
+
+| Value | Meaning |
+|---|---|
+| `X25519MLKEM768`, `x25519`, `secp256r1`, ... | the group OpenSSL reports, in OpenSSL's own spelling |
+| `resumed:<group>` | the same, on a resumed session |
+| `none` | no key exchange group, as with a TLSv1.2 static RSA cipher |
+| `id:0x<hex>` | a group OpenSSL knows by its TLS group id only |
+| `unavailable` | the linked OpenSSL predates the readout APIs (3.0) |
+| empty | plain TCP, or the TLS handshake has not completed yet |
+
+OpenSSL 3.2 and later report TLS group names (`x25519`, `secp256r1`); 3.0 and
+3.1 have no name API, so Redis maps the negotiated group's NID to its short
+name there (`X25519`, `prime256v1`).
+
+#### OpenSSL version matrix
+
+| OpenSSL | Hybrid groups | `?`/`*` list modifiers | Group name readout |
+|---|---|---|---|
+| 3.0, 3.1 | no | no (list refused) | NID short name |
+| 3.2 | no | no | yes |
+| 3.3, 3.4 | no | yes | yes |
+| 3.5+ | yes, default when both ends have it | yes (`/` tuples too) | yes |
+
+Redis itself needs no newer OpenSSL than before. Strict mode on a server whose
+OpenSSL has no hybrid groups is refused at startup and on `CONFIG SET`, with the
+refused group named in the log.
 
 This option requires OpenSSL 1.0.2 or newer, which provides the
 `SSL_CTX_set1_curves_list()` API used by Redis. Newer OpenSSL versions also
