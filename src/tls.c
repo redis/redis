@@ -290,7 +290,88 @@ static int tlsGroupsListUsable(const char *list, char *unknown_name, size_t unkn
     }
     return chk.usable;
 }
+
+/* A hybrid post-quantum group combines a classical key exchange with ML-KEM;
+ * OpenSSL names them <classical>MLKEM<n>, such as X25519MLKEM768 and
+ * SecP256r1MLKEM768. A name that starts with MLKEM is a pure post-quantum
+ * group, which is not what strict mode promises. */
+static int tlsIsHybridGroupName(const char *name) {
+    const char *p = name;
+    while (*p) {
+        if (!strncasecmp(p, "MLKEM", 5)) return p != name;
+        p++;
+    }
+    return 0;
+}
+
+typedef struct tlsStrictCheck {
+    SSL_CTX *probe;
+    const char *bad;    /* Points into bad_buf when a group was refused. */
+    const char *why;
+    char bad_buf[128];  /* The walker frees its copy of the list, so keep the name. */
+} tlsStrictCheck;
+
+static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
+    tlsStrictCheck *chk = privdata;
+    (void)optional; (void)removal; /* Prefixes were already refused on the raw list. */
+    snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
+    chk->bad = chk->bad_buf;
+    if (!strcasecmp(name, "DEFAULT")) {
+        chk->why = "DEFAULT is not allowed, list the hybrid groups explicitly";
+    } else if (!tlsIsHybridGroupName(name)) {
+        chk->why = "not a hybrid post-quantum group";
+    } else if (!tlsGroupNameKnown(chk->probe, name)) {
+        chk->why = "not supported by the linked OpenSSL";
+    } else {
+        chk->bad = NULL;
+        return 0;
+    }
+    return 1;
+}
 #endif
+
+/* Check the tls-groups settings without touching the live contexts. Only
+ * strict mode has rules of its own: the list must be non-empty, made of plain
+ * names (no '?', '*', '-', '/' or DEFAULT, so nothing can be silently dropped),
+ * every name must be a hybrid post-quantum group the linked OpenSSL knows, and
+ * TLS 1.3 must be available, since hybrid key exchange only exists there.
+ * Permissive mode is checked when the contexts are built, exactly as before.
+ * Logs the reason and returns C_ERR on failure. */
+static int tlsValidateConfig(void *priv) {
+    redisTLSContextConfig *ctx_config = priv;
+    if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) return C_OK;
+
+#ifndef TLS1_3_VERSION
+    serverLog(LL_WARNING, "tls-groups-mode strict requires TLS 1.3, which this OpenSSL does not support");
+    return C_ERR;
+#endif
+#if !CONN_TLS_SUPPORTS_GROUPS
+    serverLog(LL_WARNING, "tls-groups-mode strict requires TLS groups support, which this build lacks");
+    return C_ERR;
+#else
+    if (!ctx_config->groups || !ctx_config->groups[0]) {
+        serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to list the allowed hybrid "
+                  "post-quantum groups, for example X25519MLKEM768:SecP256r1MLKEM768");
+        return C_ERR;
+    }
+    if (strpbrk(ctx_config->groups, "?*-/")) {
+        serverLog(LL_WARNING, "tls-groups-mode strict accepts plain group names only: '%s' uses a "
+                  "'?', '*', '-' or '/' modifier", ctx_config->groups);
+        return C_ERR;
+    }
+    tlsStrictCheck chk = {0};
+    chk.probe = SSL_CTX_new(SSLv23_method());
+    if (!chk.probe) return C_ERR;
+    tlsForEachGroupEntry(ctx_config->groups, tlsStrictEntryCheck, &chk);
+    SSL_CTX_free(chk.probe);
+    if (chk.bad) {
+        serverLog(LL_WARNING, "tls-groups-mode strict refuses group '%s' in tls-groups '%s': %s",
+                  chk.bad, ctx_config->groups, chk.why);
+        return C_ERR;
+    }
+    return C_OK;
+#endif
+}
 
 /* Create a *base* SSL_CTX using the SSL configuration provided. The base context
  * includes everything that's common for both client-side and server-side connections.
@@ -448,8 +529,22 @@ static int tlsConfigure(void *priv, int reconfigure) {
         goto error;
     }
 
+    if (tlsValidateConfig(ctx_config) == C_ERR) goto error;
+
     int protocols = parseProtocolsConfig(ctx_config->protocols);
     if (protocols == -1) goto error;
+
+#ifdef TLS1_3_VERSION
+    /* Hybrid key exchange exists only in TLS 1.3. A TLS 1.2 peer would
+     * otherwise still connect, with a classical or even static-RSA key
+     * exchange, which is exactly what strict mode promises cannot happen. */
+    if (ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT) {
+        if (protocols != REDIS_TLS_PROTO_TLSv1_3)
+            serverLog(LL_NOTICE, "tls-groups-mode strict: only TLSv1.3 is enabled; "
+                      "tls-protocols is overridden");
+        protocols = REDIS_TLS_PROTO_TLSv1_3;
+    }
+#endif
 
     /* Create server-side contexts with identical TLS settings but distinct
      * session namespaces. */
@@ -1612,6 +1707,7 @@ static ConnectionType CT_TLS = {
     .init = tlsInit,
     .cleanup = tlsCleanup,
     .configure = tlsConfigure,
+    .validate_config = tlsValidateConfig,
 
     /* ae & accept & listen & error & address handler */
     .ae_handler = tlsEventHandler,

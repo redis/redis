@@ -715,6 +715,10 @@ typedef enum {
 #define TLS_CLIENT_FIELD_OFF 0
 #define TLS_CLIENT_FIELD_CN 1
 
+/* tls-groups-mode: how the tls-groups list is enforced. */
+#define TLS_GROUPS_MODE_PERMISSIVE 0 /* Pass the list to OpenSSL as-is. */
+#define TLS_GROUPS_MODE_STRICT 1     /* Hybrid post-quantum groups only, TLS 1.3 only. */
+
 /* Sanitize dump payload */
 #define SANITIZE_DUMP_NO 0
 #define SANITIZE_DUMP_YES 1
@@ -2093,6 +2097,7 @@ typedef struct redisTLSContextConfig {
     char *ciphers;
     char *ciphersuites;
     char *groups;
+    int groups_mode;                /* TLS_GROUPS_MODE_* */
     int prefer_server_ciphers;
     int session_caching;
     int session_cache_size;

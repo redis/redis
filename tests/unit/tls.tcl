@@ -237,6 +237,143 @@ start_server {tags {"tls"}} {
             }
         }
 
+        # Whether the linked OpenSSL knows the X25519+ML-KEM hybrid group
+        # (OpenSSL 3.5 and later). Tests that need it skip otherwise.
+        proc tls_hybrid_supported {} {
+            set ok [expr {![catch {r CONFIG SET tls-groups X25519MLKEM768}]}]
+            r CONFIG SET tls-groups ""
+            return $ok
+        }
+
+        test {TLS: tls-groups-mode defaults to permissive} {
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+        }
+
+        test {TLS: tls-groups-mode strict refuses an empty or non-hybrid tls-groups} {
+            # Strict alone, with the empty default list, is refused.
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups-mode strict} e
+            assert_match {*Invalid tls-groups-mode strict*} $e
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+            verify_log_message 0 "*requires tls-groups to list*" $loglines
+
+            # Each list is set together with strict in one call, so the strict
+            # rules are what refuses it (pure MLKEM768 is unknown to OpenSSL
+            # before 3.5, so permissive mode would refuse it too on its own).
+            # Both values must be rolled back.
+            foreach {list reason} {
+                "prime256v1"             "not a hybrid post-quantum group"
+                "MLKEM768"               "not a hybrid post-quantum group"
+                "DEFAULT"                "DEFAULT is not allowed"
+            } {
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
+                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+                verify_log_message 0 "*$reason*" $loglines
+            }
+        }
+
+        test {TLS: tls-groups-mode strict accepts plain group names only} {
+            foreach list {"?X25519MLKEM768" "*X25519MLKEM768" "X25519MLKEM768/SecP256r1MLKEM768"} {
+                # Set both in one call so the list itself needs no OpenSSL support.
+                catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
+                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+            }
+        }
+
+        test {TLS: tls-groups-mode strict refuses a hybrid group unknown to this OpenSSL} {
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups X25519MLKEM9999 tls-groups-mode strict} e
+            assert_match {*Invalid tls-groups-mode strict*} $e
+            verify_log_message 0 "*X25519MLKEM9999*not supported by the linked OpenSSL*" $loglines
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+        }
+
+        if {[tls_hybrid_supported]} {
+            test {TLS: tls-groups-mode strict needs the list set first, or both in one call} {
+                # Strict alone, with an empty list, is refused.
+                catch {r CONFIG SET tls-groups-mode strict} e
+                assert_match {*Invalid tls-groups-mode strict*} $e
+                # Both parameters in one call succeed in either order.
+                assert_equal {OK} [r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict]
+                assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+                assert_equal {OK} [r CONFIG SET tls-groups-mode strict tls-groups X25519MLKEM768]
+                assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                # Changing the list to a classical group under strict is refused
+                # and the old list stays.
+                catch {r CONFIG SET tls-groups prime256v1} e
+                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_equal {X25519MLKEM768} [lindex [r CONFIG GET tls-groups] 1]
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+            }
+
+            test {TLS: tls-groups-mode strict keeps existing connections and only accepts hybrid} {
+                # The test client connected before strict mode; it stays usable.
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+                assert_equal {PONG} [r PING]
+
+                # A client offering only a classical group is refused ...
+                assert_equal 1 [catch {tls_redis_cli [srv 0 host] [srv 0 port] X25519} e]
+                assert_match {*handshake failure*} $e
+                # ... and one offering the hybrid group connects.
+                assert_match {*PONG*} [tls_redis_cli [srv 0 host] [srv 0 port] X25519MLKEM768]
+
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+            }
+
+            test {TLS: tls-groups-mode strict refuses TLS 1.2 even when tls-protocols allows it} {
+                r CONFIG SET tls-protocols "TLSv1.2 TLSv1.3"
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+                # A TLS 1.2-only client cannot connect ...
+                assert_equal 1 [catch {
+                    set s [redis [srv 0 host] [srv 0 port] 0 1 {-tls1.3 0 -tls1.2 1}]
+                    $s PING
+                } e]
+                catch {$s close}
+                # ... while a default client (TLS 1.3) can.
+                set s [redis [srv 0 host] [srv 0 port] 0 1]
+                assert_equal {PONG} [$s PING]
+                $s close
+
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+                r CONFIG SET tls-protocols ""
+            }
+
+            test {TLS: tls-groups-mode strict in a config file works in either directive order} {
+                foreach overrides {
+                    {tls-groups-mode strict tls-groups X25519MLKEM768}
+                    {tls-groups X25519MLKEM768 tls-groups-mode strict}
+                } {
+                    start_server [list overrides $overrides] {
+                        assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                        assert_equal {X25519MLKEM768} [lindex [r CONFIG GET tls-groups] 1]
+                    }
+                }
+            }
+        }
+
+        test {TLS: tls-groups-mode strict with a classical list refuses to start in either order} {
+            set tlsdir [file join [pwd] tests tls]
+            foreach args {
+                {--tls-groups-mode strict --tls-groups prime256v1}
+                {--tls-groups prime256v1 --tls-groups-mode strict}
+                {--tls-groups-mode strict}
+            } {
+                # TLS is not even enabled here: strict mode is validated regardless.
+                catch {exec src/redis-server --port 0 --save "" {*}$args} err
+                assert_match {*tls-groups-mode strict requires tls-groups*} $err
+            }
+        }
+
         test {TLS: Verify tls-groups with a common group} {
             set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
             r CONFIG SET tls-protocols TLSv1.2

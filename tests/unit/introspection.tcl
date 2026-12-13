@@ -766,6 +766,7 @@ start_server {tags {"introspection"}} {
                 tls-ciphers
                 tls-ciphersuites
                 tls-groups
+                tls-groups-mode
                 tls-port
             }
         }

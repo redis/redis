@@ -52,6 +52,10 @@ typedef struct ConnectionType {
     void (*init)(void); /* auto-call during register */
     void (*cleanup)(void);
     int (*configure)(void *priv, int reconfigure);
+    /* Check a configuration without applying it, so that settings which must
+     * hold even while the type is not in use (tls-groups-mode strict with TLS
+     * disabled) are refused at config load and CONFIG SET. Optional. */
+    int (*validate_config)(void *priv);
 
     /* ae & accept & listen & error & address handler */
     void (*ae_handler)(struct aeEventLoop *el, int fd, void *clientData, int mask);
@@ -452,6 +456,13 @@ static inline connection *connCreateAccepted(struct aeEventLoop *el, ConnectionT
  * reconfigure is boolean type to specify if overwrite the original config */
 static inline int connTypeConfigure(ConnectionType *ct, void *priv, int reconfigure) {
     return ct->configure(priv, reconfigure);
+}
+
+/* Validate a configuration without applying it. Types without a validator
+ * accept everything. */
+static inline int connTypeValidateConfig(ConnectionType *ct, void *priv) {
+    if (!ct->validate_config) return 0; /* C_OK; server.h is not visible here. */
+    return ct->validate_config(priv);
 }
 
 /* Walk all the connection types and cleanup them all if possible */
