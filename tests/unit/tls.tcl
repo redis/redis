@@ -191,6 +191,52 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-groups ""
         }
 
+        test {TLS: tls-groups names the unknown group in the server log} {
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups "prime256v1:bogus-group"} e
+            assert_match {*Unable to update TLS configuration*} $e
+            verify_log_message 0 "*unknown group 'bogus-group'*" $loglines
+            # The failed CONFIG SET keeps the previous value.
+            assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+        }
+
+        # Whether the linked OpenSSL understands the "?" (optional group)
+        # prefix in a groups list. OpenSSL 3.3 added it; 3.0 rejects it.
+        proc tls_optional_prefix_supported {} {
+            set ok [expr {![catch {r CONFIG SET tls-groups "?prime256v1"}]}]
+            r CONFIG SET tls-groups ""
+            return $ok
+        }
+
+        # Whatever the OpenSSL version does with "?bogus" (3.0 to 3.2 refuse the
+        # prefix, 3.3 and 3.4 refuse the empty result, 3.5+ accept it), the
+        # server must refuse it with the same explanation.
+        test {TLS: tls-groups refuses a list with no usable group} {
+            set loglines [count_log_lines 0]
+            foreach list {"?bogus-group" "?bogus-a:?bogus-b"} {
+                catch {r CONFIG SET tls-groups $list} e
+                assert_match {*Unable to update TLS configuration*} $e
+            }
+            verify_log_message 0 "*no group in the list is supported*" $loglines
+            assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+        }
+
+        if {[tls_optional_prefix_supported]} {
+            test {TLS: tls-groups accepts an optional unknown name next to a known one} {
+                assert_equal {OK} [r CONFIG SET tls-groups "?bogus-group:prime256v1"]
+                assert_equal {OK} [r CONFIG SET tls-groups "prime256v1:?bogus-group"]
+                r CONFIG SET tls-groups ""
+            }
+        } else {
+            test {TLS: tls-groups explains an unsupported list syntax on old OpenSSL} {
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups "?bogus-group:prime256v1"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*list syntax is not supported*" $loglines
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+            }
+        }
+
         test {TLS: Verify tls-groups with a common group} {
             set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
             r CONFIG SET tls-protocols TLSv1.2
