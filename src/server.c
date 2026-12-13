@@ -1420,10 +1420,16 @@ static inline void updateCachedTimeWithUs(int update_daylight_info, const long l
      * localtime_r and cache the result. However calling localtime_r in this
      * context is safe since we will never fork() while here, in the main
      * thread. The logging function will call a thread safe version of
-     * localtime that has no locks. */
-    if (update_daylight_info) {
+     * localtime that has no locks.
+     *
+     * Note that localtime_r() can be expensive on macOS, and DST can't
+     * change within the same second, so we only refresh the cached flag
+     * when the unix time changes. */
+    static time_t last_daylight_check_time = -1;
+    if (update_daylight_info && unixtime != last_daylight_check_time) {
         struct tm tm;
-        time_t ut = server.unixtime;
+        time_t ut = unixtime;
+        last_daylight_check_time = unixtime;
         localtime_r(&ut,&tm);
         atomicSet(server.daylight_active, tm.tm_isdst);
     }
