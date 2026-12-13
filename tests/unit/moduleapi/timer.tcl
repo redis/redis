@@ -104,6 +104,8 @@ start_server {tags {"modules external:skip"}} {
         return [getInfoProperty [r info stats] eventloop_cycles]
     }
 
+    # Active defrag keeps an idle server's event loop busy by itself, so the
+    # cycle count says nothing about timers there.
     test {RM_CreateTimer: a timer longer than INT_MAX ms does not spin the event loop} {
         r set "timer-incr-key" 0
         # 100 s short of 2^32 ms. Truncated to an int, the delay to it is about
@@ -137,7 +139,7 @@ start_server {tags {"modules external:skip"}} {
 
         assert_equal {} [r get timer-long-key]
         assert_equal 1 [r test.stoptimer $long_id]
-    }
+    } {} {debug_defrag:skip}
 
     test {RM_CreateTimer: a period near LLONG_MAX ms does not overflow} {
         set id [r test.createtimer 9223372036854775807 timer-huge-key]
@@ -146,5 +148,16 @@ start_server {tags {"modules external:skip"}} {
         set remaining [lindex [r test.gettimer $id] 1]
         assert_morethan $remaining 2147483647
         assert_equal 1 [r test.stoptimer $id]
+    }
+
+    test {RM_CreateTimer: a negative period fires at once} {
+        # Far enough below zero that the expiry time would wrap past the
+        # host's uptime and never come due.
+        r test.createtimer -1000000000000 timer-negative-key
+        wait_for_condition 50 100 {
+            [r get timer-negative-key] == 1
+        } else {
+            fail "Timer with a negative period not fired"
+        }
     }
 }

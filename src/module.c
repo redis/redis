@@ -10697,6 +10697,9 @@ RedisModuleTimerID RM_CreateTimer(RedisModuleCtx *ctx, mstime_t period, RedisMod
     timer->callback = callback;
     timer->data = data;
     timer->dbid = ctx->client ? ctx->client->db->id : 0;
+    /* A negative period would wrap the unsigned expiry time, so treat it as 0:
+     * the timer fires at once. */
+    if (period < 0) period = 0;
     if (period > MODULE_TIMER_MAX_PERIOD_MS) period = MODULE_TIMER_MAX_PERIOD_MS;
     uint64_t expiretime = getMonotonicUs() + period * 1000;
     uint64_t key;
