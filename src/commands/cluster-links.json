@@ -7,6 +7,12 @@
         "arity": 2,
         "container": "CLUSTER",
         "function": "clusterCommand",
+        "history": [
+            [
+                "10.0.0",
+                "Added `tls-group` field."
+            ]
+        ],
         "command_flags": [
             "LOADING",
             "STALE"
@@ -52,6 +58,10 @@
                     "send-buffer-used": {
                         "description": "size of the portion of the link's send buffer that is currently holding data(messages)",
                         "type": "integer"
+                    },
+                    "tls-group": {
+                        "description": "key exchange group negotiated on the link when the cluster bus uses TLS (same values as the tls-group field of CLIENT LIST), empty otherwise",
+                        "type": "string"
                     }
                 },
                 "additionalProperties": false

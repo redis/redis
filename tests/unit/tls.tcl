@@ -433,6 +433,34 @@ start_server {tags {"tls"}} {
             file delete $sess
         }
 
+        test {TLS: the log says which OpenSSL and groups the server runs with} {
+            set loglines [count_log_lines 0]
+            r CONFIG SET tls-groups X25519
+            verify_log_message 0 "*TLS configured: OpenSSL*tls-groups: X25519; tls-groups-mode: permissive*" $loglines
+            r CONFIG SET tls-groups ""
+            verify_log_message 0 "*tls-groups: (OpenSSL default)*" $loglines
+        }
+
+        test {TLS: INFO replication reports the key exchange group of the master link} {
+            set master_host [srv 0 host]
+            set master_port [srv 0 port]
+            start_server {} {
+                set replica [srv 0 client]
+                $replica replicaof $master_host $master_port
+                wait_for_condition 50 100 {
+                    [status $replica master_link_status] eq "up"
+                } else {
+                    fail "replica did not connect"
+                }
+                set group [status $replica master_link_tls_group]
+                assert {$group ne "" && $group ne "none" && $group ne "unavailable"}
+                # The master sees the same group on its side of the link.
+                assert_equal $group [client_tls_group [r -1 CLIENT LIST TYPE replica]]
+                $replica replicaof no one
+                assert_equal {} [status $replica master_link_tls_group]
+            }
+        }
+
         if {[tls_hybrid_supported]} {
             test {TLS: tls-group shows the hybrid group negotiated under strict mode} {
                 r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict

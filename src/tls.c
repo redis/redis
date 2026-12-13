@@ -577,6 +577,19 @@ static int tlsConfigure(void *priv, int reconfigure) {
     redis_tls_client_ctx = client_ctx;
     redis_tls_cluster_ctx = cluster_ctx;
 
+    /* One line an operator can check: which OpenSSL the server actually
+     * runs with (hybrid groups need 3.5+) and what it was told about groups. */
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+    const char *openssl_version = OpenSSL_version(OPENSSL_VERSION);
+#else
+    const char *openssl_version = SSLeay_version(SSLEAY_VERSION);
+#endif
+    serverLog(LL_NOTICE, "TLS configured: %s; tls-groups: %s; tls-groups-mode: %s; tls-protocols: %s",
+              openssl_version,
+              ctx_config->groups ? ctx_config->groups : "(OpenSSL default)",
+              ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT ? "strict" : "permissive",
+              ctx_config->protocols ? ctx_config->protocols : "(default)");
+
     return C_OK;
 
 error:

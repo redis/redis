@@ -163,13 +163,33 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         set lines [R 0 cluster links]
         foreach l $lines {
             if {$l eq {}} continue
-            assert_equal [llength $l] 12
+            assert_equal [llength $l] 14
             assert_equal 1 [dict exists $l "direction"]
             assert_equal 1 [dict exists $l "node"]
             assert_equal 1 [dict exists $l "create-time"]
             assert_equal 1 [dict exists $l "events"]
             assert_equal 1 [dict exists $l "send-buffer-allocated"]
             assert_equal 1 [dict exists $l "send-buffer-used"]
+            assert_equal 1 [dict exists $l "tls-group"]
+        }
+    }
+
+    test {Cluster links report their TLS key exchange group} {
+        # The harness runs the bus over TLS (tls-cluster yes) in TLS mode,
+        # where every established link negotiated a group; over plain TCP
+        # the field is empty.
+        wait_for_condition 50 100 {
+            [number_of_peers 0]*2 == [number_of_links 0]
+        } else {
+            fail "links did not stabilize"
+        }
+        foreach l [R 0 cluster links] {
+            set group [dict get $l tls-group]
+            if {$::tls} {
+                assert {$group ne "" && $group ne "none" && $group ne "unavailable"}
+            } else {
+                assert_equal {} $group
+            }
         }
     }
 
