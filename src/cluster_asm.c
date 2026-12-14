@@ -61,11 +61,6 @@
 
 #define ASM_AOF_MIN_ITEMS_PER_KEY 512 /* Minimum number of items per key to use AOF format encoding */
 
-/* ACK state of a destination that applied the stream while its replicas did
- * not catch up yet. A source ignores an ACK with a state it does not know, so
- * it does not pause writes on it. */
-#define ASM_ACK_STATE_WAIT_REPLICAS "wait-replicas"
-
 /* ASM Task: Represents a single slot migration operation.
  * Each task tracks the complete lifecycle of migrating one or more slot ranges
  * from a source node to a destination node. The task exists on both sides but
@@ -178,6 +173,7 @@ enum asmState {
     ASM_STREAMING_BUF,
     ASM_WAIT_STREAM_EOF,
     ASM_TAKEOVER,
+    ASM_WAIT_REPLICAS,  /* Only sent in ACKs, the source does not pause writes on it. */
 
     /* Migrate state */
     ASM_WAIT_RDBCHANNEL,
@@ -272,6 +268,7 @@ char *asmTaskStateToString(int state) {
         case ASM_STREAMING_BUF: return "streaming-buffer";
         case ASM_WAIT_STREAM_EOF: return "wait-stream-eof";
         case ASM_TAKEOVER: return "takeover";
+        case ASM_WAIT_REPLICAS: return "wait-replicas";
     
         /* Migrate state */
         case ASM_WAIT_RDBCHANNEL: return "wait-rdbchannel";
@@ -1880,7 +1877,7 @@ int asmImportSendACK(asmTask *task) {
     /* The source pauses writes when this ACK shows a small lag. Report the
      * real state only if the replicas acknowledged the offset of the previous
      * ACK, so the handoff does not start while they lag behind. */
-    const char *state = asmTaskStateToString(task->state);
+    int state = task->state;
     if (asmImportRequiredReplicas() > 0) {
         int acked = task->replicas_check_offset >= 0 &&
                     asmImportReplicasAcked(task->replicas_check_offset);
@@ -1896,7 +1893,7 @@ int asmImportSendACK(asmTask *task) {
                 asmTaskSetFailed(task, "Replicas did not catch up within %lld ms", (long long) waited);
                 return C_ERR;
             }
-            state = ASM_ACK_STATE_WAIT_REPLICAS;
+            state = ASM_WAIT_REPLICAS;
         }
     }
 
@@ -1904,7 +1901,7 @@ int asmImportSendACK(asmTask *task) {
     ull2string(offset, sizeof(offset), task->dest_offset);
 
     char *err = sendCommand(task->main_channel_conn, "CLUSTER", "SYNCSLOTS", "ACK",
-                    state, offset, NULL);
+                    asmTaskStateToString(state), offset, NULL);
     if (err) {
         asmTaskSetFailed(task, "Main channel - Failed to send ACK: %s", err);
         sdsfree(err);
@@ -2822,9 +2819,9 @@ static void asmSyncBufferStreamYieldCallback(void *ctx) {
 
     /* The replicas are checked once the buffer is streamed, do not let the
      * source start the handoff before that. */
-    const char *state = asmImportRequiredReplicas() > 0 ? ASM_ACK_STATE_WAIT_REPLICAS :
-                                                          asmTaskStateToString(task->state);
-    char *err = sendCommand(c->conn, "CLUSTER", "SYNCSLOTS", "ACK", state, offset, NULL);
+    int state = asmImportRequiredReplicas() > 0 ? ASM_WAIT_REPLICAS : task->state;
+    char *err = sendCommand(c->conn, "CLUSTER", "SYNCSLOTS", "ACK",
+                    asmTaskStateToString(state), offset, NULL);
     if (err) {
         serverLog(LL_WARNING, "Error sending CLUSTER SYNCSLOTS ACK: %s", err);
         sdsfree(err);
