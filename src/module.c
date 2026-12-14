@@ -10672,7 +10672,7 @@ int moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *client
     if (next_period <= 0) next_period = 1;
     if (next_period > INT_MAX) next_period = INT_MAX;
     if (raxSize(Timers) > 0) {
-        return (int)next_period;
+        return next_period;
     } else {
         aeTimer = -1;
         return AE_NOMORE;
