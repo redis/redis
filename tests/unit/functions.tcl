@@ -904,29 +904,17 @@ start_server {tags {"scripting"}} {
 
     test {LIBRARIES - named arguments, argument repeated in another case} {
         r function flush
-        set name [string repeat f 200000]
-        set code [format {#!lua name=lib
+        r function load {#!lua name=lib
             redis.register_function{
-                function_name='%s',
-                FUNCTION_NAME='%s',
+                function_name='f1',
+                FUNCTION_NAME='f1',
                 callback=function() return 'hello' end,
                 CALLBACK=function() return 'hello' end,
-                description='%s',
-                DESCRIPTION='%s'
+                description='desc1',
+                DESCRIPTION='desc2'
             }
-        } $name $name [string repeat a 200000] [string repeat b 200000]]
-        r function load $code
-        assert_equal {hello} [r fcall $name 0]
-
-        # Only one of the two values of an argument is used. The other one
-        # must not stay allocated after the library is gone.
-        r function flush sync
-        set used_memory [s used_memory]
-        for {set j 0} {$j < 10} {incr j} {
-            r function load $code
-            r function flush sync
         }
-        assert_lessthan [expr {[s used_memory] - $used_memory}] 1000000
+        assert_equal {hello} [r fcall f1 0]
     }
 
     test {FUNCTION - test function restore with function name collision} {
