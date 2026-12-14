@@ -472,8 +472,9 @@ kvobj *dbAddInternal(redisDb *db, robj *key, robj **valref, dictEntryLink *link,
         updateSlotAllocSize(db, slot, kv, -1, kvobjAllocSize(kv));
     signalKeyAsReady(db, key, kv->type);
     notifyKeyspaceEvent(NOTIFY_NEW,"new",key,db->id);
-    /* A notification callback may reallocate the kvobj by attaching metadata. */
-    kv = dbFind(db, key->ptr);
+    /* A module notification callback may reallocate the kvobj by attaching metadata. */
+    if (moduleHasSubscribersForKeyspaceEvent(NOTIFY_NEW))
+        kv = dbFind(db, key->ptr);
     *valref = kv;
     return kv;
 }
