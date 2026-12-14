@@ -119,6 +119,13 @@ NO_SANITIZE_MSAN("memory")
 #if defined(__x86_64__)
 __attribute__((aligned(CACHE_LINE_SIZE)))
 #endif
+/* Performance: the 512 KB hash table of this function is on the stack. With
+ * -fstack-clash-protection (on by default in Ubuntu's GCC), the compiler
+ * touches every page of it on each call, which makes compressing small
+ * inputs up to 4x slower. Disable the protection for this function only. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+__attribute__((optimize("no-stack-clash-protection")))
+#endif
 size_t
 lzf_compress (const void *const in_data, size_t in_len,
 	      void *out_data, size_t out_len
