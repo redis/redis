@@ -18,11 +18,14 @@ To start a temporary Redis Cluster:
    (cluster bus ports 40001-40006).
 2. Run "./create-cluster run".
 
-This starts the Redis instances, waits for them to become ready, and creates
-the cluster automatically without prompting for confirmation.
+This starts the Redis instances, waits for them to respond, and creates the
+cluster without prompting for confirmation. It prints "Redis Cluster is ready"
+only after every node reports cluster_state:ok. If that wait times out, the
+script reports an error and cleans up.
 
 Use "./create-cluster run [--dont-clean] [redis-server options...]" to pass
 options to every node. Put --dont-clean before any Redis options.
+
 By default, the temporary cluster disables AOF and automatic RDB snapshots.
 To enable AOF for one run:
 
@@ -38,18 +41,21 @@ instances and removes that run directory. SIGTERM and startup or cluster
 creation failures also trigger cleanup.
 
 To keep the node logs on exit, run "./create-cluster run --dont-clean".
-Cleanup still stops the instances and removes their data and configuration files.
-The script prints the directory where the logs are kept.
+Cleanup still stops the instances and removes their data and configuration
+files. The script prints the directory where the logs are kept.
 
 Cluster creation has a 60-second deadline.
 Cleanup force-stops unresponsive child processes after a short grace period.
 If cleanup fails, it returns an error and may leave temporary files behind.
 
 ADDITIONAL_OPTIONS in config.sh accepts space-separated Redis options, as with
-the manual commands. Command-line options override these settings and the
-persistence defaults. The script always manages cluster mode, node ports,
-data paths, and foreground process lifetime itself. Options requiring client
-authentication or TLS are not supported by its automatic readiness checks.
+the manual commands. Options passed to run are applied after ADDITIONAL_OPTIONS
+and the persistence defaults. For example, run --appendonly no overrides
+--appendonly yes in ADDITIONAL_OPTIONS.
+
+The script still controls cluster mode, node ports, data paths, and foreground
+operation. Options requiring client authentication or TLS are not supported by
+its automatic readiness checks.
 
 (If you're accessing your setup via a local container, ensure that the
 CLUSTER_HOST value is changed to your local IP.)
