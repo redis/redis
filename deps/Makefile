@@ -157,9 +157,15 @@ ifneq ($(DEB_HOST_GNU_TYPE),)
 JEMALLOC_CONFIGURE_OPTS += --host=$(DEB_HOST_GNU_TYPE)
 endif
 
+# A CFLAGS given on the make command line ("make CFLAGS=...", "make 32bit") is inherited by
+# every sub-make and would replace the CFLAGS that jemalloc's Makefile computes, i.e. the flags
+# chosen by configure (-O3 etc.) plus the ones passed to configure below, leaving jemalloc
+# unoptimized. Hand jemalloc's own definition back to it, to be expanded by its Makefile.
+JEMALLOC_MAKE_CFLAGS='$$(strip $$(CONFIGURE_CFLAGS) $$(SPECIFIED_CFLAGS) $$(EXTRA_CFLAGS))'
+
 jemalloc: .make-prerequisites
 	@printf '%b %b\n' $(MAKECOLOR)MAKE$(ENDCOLOR) $(BINCOLOR)$@$(ENDCOLOR)
 	cd jemalloc && ./configure --disable-cxx --with-version=5.3.0-0-g0 --with-lg-quantum=3 --disable-cache-oblivious --with-jemalloc-prefix=je_ CFLAGS="$(JEMALLOC_CFLAGS)" LDFLAGS="$(JEMALLOC_LDFLAGS)" $(JEMALLOC_CONFIGURE_OPTS)
-	cd jemalloc && $(MAKE) lib/libjemalloc.a
+	cd jemalloc && $(MAKE) lib/libjemalloc.a CFLAGS=$(JEMALLOC_MAKE_CFLAGS)
 
 .PHONY: jemalloc
