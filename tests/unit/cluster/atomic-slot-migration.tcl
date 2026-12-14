@@ -4632,4 +4632,36 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 0 cluster migration import 0 0
         wait_for_asm_done
     }
+
+    test "Replica of the destination has the imported data if the destination fails after the takeover" {
+        populate_slot 100 -idx 0 -slot 0
+        set replica [asm_replica_of 1]
+        set replica_pid [srv -$replica pid]
+        set dest_pid [srv -1 pid]
+        R 0 config set cluster-slot-migration-write-pause-timeout 60000
+        R 1 config set cluster-slot-migration-write-pause-timeout 60000
+
+        set task_id [asm_import_until_takeover_wait $replica_pid]
+
+        # Node 1 stops answering as soon as it takes over the slot.
+        resume_process $replica_pid
+        wait_for_condition 2000 10 {
+            [migration_status 1 $task_id state] eq "completed"
+        } else {
+            fail "import did not complete: [migration_status 1 $task_id state] [migration_status 1 $task_id last_error]"
+        }
+        pause_process $dest_pid
+
+        # The promoted replica owns the slot and has all the keys.
+        R $replica cluster failover takeover
+        wait_for_condition 1000 10 {
+            [lindex [R $replica role] 0] eq "master" &&
+            [node_owns_slots $replica 0 0]
+        } else {
+            fail "replica did not take over slot 0"
+        }
+        assert_equal 100 [R $replica cluster countkeysinslot 0]
+
+        resume_process $dest_pid
+    }
 }
