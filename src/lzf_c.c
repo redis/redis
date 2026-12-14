@@ -182,7 +182,15 @@ lzf_compress (const void *const in_data, size_t in_len,
           && ref < ip /* the next test will actually take care of this, but this is faster */
 #endif
           && (off = ip - ref - 1) < MAX_OFF
-          && ref > (u8 *)in_data
+          /* Performance: the check above is usually false and well predicted,
+           * so we normally exit here without running the check below, which
+           * is unpredictable. Some compilers (GCC 12, 13, clang 17+ on x86)
+           * run the check below first, and compression gets more than 2x
+           * slower. The empty asm statement stops the compiler from
+           * reordering the checks and emits no instruction. expect_true()
+           * keeps the other compilers as fast as before. */
+          && __extension__ ({ __asm__ (""); 1; })
+          && expect_true (ref > (u8 *)in_data)
           && ref[2] == ip[2]
 #if STRICT_ALIGN
           && ((ref[1] << 8) | ref[0]) == ((ip[1] << 8) | ip[0])
