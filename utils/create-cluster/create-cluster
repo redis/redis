@@ -40,13 +40,13 @@ fi
 
 if [ "$1" == "run" ]
 then
+    shift
     keep_logs=no
-    if [ "$#" -eq 2 ] && [ "$2" == "--dont-clean" ]; then
+    if [ "$1" == "--dont-clean" ]; then
         keep_logs=yes
-    elif [ "$#" -ne 1 ]; then
-        echo "Usage: $0 run [--dont-clean]" >&2
-        exit 1
+        shift
     fi
+    server_args=("$@")
 
     # Redis may still bind IPv6 when an IPv4 port is occupied. Check both the
     # client and bus ports before launching any nodes.
@@ -142,12 +142,13 @@ then
         echo "Starting $p"
         "$BIN_PATH/redis-server" \
             --protected-mode "$PROTECTED_MODE" \
-            --cluster-enabled yes \
             --cluster-bus-port-protected-mode "$BUS_PROTECTED_MODE" \
             --cluster-node-timeout "$TIMEOUT" \
             --appendonly no \
             --save "" \
             ${ADDITIONAL_OPTIONS} \
+            "${server_args[@]}" \
+            --cluster-enabled yes \
             --port "$p" --cluster-port "$((p+10000))" \
             --cluster-config-file "nodes-${p}.conf" \
             --appendfilename "appendonly-${p}.aof" \
@@ -182,6 +183,24 @@ then
 
     run_cli 60 --cluster create "${HOSTS[@]}" \
         --cluster-replicas "$REPLICAS" --cluster-yes || exit $?
+
+    # Cluster creation can finish before every node sees the cluster as healthy.
+    ready_deadline=$((SECONDS + 10))
+    for ((p=PORT+1; p<=ENDPORT; p++)); do
+        while true; do
+            if (( SECONDS >= ready_deadline )); then
+                echo "Timed out waiting for cluster_state:ok on port $p." >&2
+                exit 1
+            fi
+            if run_cli 1 -h "$CLUSTER_HOST" -p "$p" CLUSTER INFO > ready &&
+                grep -Eq $'^cluster_state:ok\r?$' ready &&
+                (( SECONDS < ready_deadline )); then
+                break
+            fi
+            sleep 0.1 &
+            wait $!
+        done
+    done
 
     first_port=$((PORT + 1))
     masters=$((NODES / (REPLICAS + 1)))
@@ -319,7 +338,8 @@ fi
 
 echo "Usage: $0 [start|run|create|stop|restart|watch|tail|tailall|clean|clean-logs|call]"
 echo "start       -- Launch Redis Cluster instances."
-echo "run [--dont-clean] -- Run a temporary cluster. Ctrl+C stops it."
+echo "run [--dont-clean] [redis-server options...] -- Run a temporary cluster. Ctrl+C stops it."
+echo "                      Example: $0 run --appendonly yes"
 echo "                      Use --dont-clean to keep the node logs on exit."
 echo "create [-f] -- Create a cluster using redis-cli --cluster create."
 echo "stop        -- Stop Redis Cluster instances."

@@ -21,7 +21,14 @@ To start a temporary Redis Cluster:
 This starts the Redis instances, waits for them to become ready, and creates
 the cluster automatically without prompting for confirmation.
 
-By default, the temporary cluster disables AOF and automatic RDB snapshots. To enable AOF, add this to config.sh:
+Use "./create-cluster run [--dont-clean] [redis-server options...]" to pass
+options to every node. Put --dont-clean before any Redis options.
+By default, the temporary cluster disables AOF and automatic RDB snapshots.
+To enable AOF for one run:
+
+    ./create-cluster run --appendonly yes
+
+To enable AOF by default, add this to config.sh:
 
     ADDITIONAL_OPTIONS="--appendonly yes"
 
@@ -39,7 +46,8 @@ Cleanup force-stops unresponsive child processes after a short grace period.
 If cleanup fails, it returns an error and may leave temporary files behind.
 
 ADDITIONAL_OPTIONS in config.sh accepts space-separated Redis options, as with
-the manual commands. The temporary command always manages the node ports,
+the manual commands. Command-line options override these settings and the
+persistence defaults. The script always manages cluster mode, node ports,
 data paths, and foreground process lifetime itself. Options requiring client
 authentication or TLS are not supported by its automatic readiness checks.
 
