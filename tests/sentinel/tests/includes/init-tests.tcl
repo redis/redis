@@ -58,7 +58,7 @@ test "(init) Sentinels can talk with the master" {
     }
 }
 
-test "(init) Sentinels are able to auto-discover other sentinels" {
+proc verify_sentinel_auto_discovery {} {
     set sentinels [llength $::sentinel_instances]
     foreach_sentinel_id id {
         wait_for_condition 1000 50 {
@@ -67,6 +67,10 @@ test "(init) Sentinels are able to auto-discover other sentinels" {
             fail "At least some sentinel can't detect some other sentinel"
         }
     }
+}
+
+test "(init) Sentinels are able to auto-discover other sentinels" {
+    verify_sentinel_auto_discovery
 }
 
 test "(init) Sentinels are able to auto-discover slaves" {
