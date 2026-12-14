@@ -113,26 +113,27 @@ static int bcastPrefixEntryCompare(const void *a, const void *b) {
  * (a rax whose keys are prefixes that are known not to collide with one
  * another). If so, return 1 and set '*collision' to a new sds with the
  * colliding prefix, otherwise return 0.
- *
- * Since the keys of 'prefixes' do not collide with each other, a collision can
- * only be caused by the smallest key that is >= 'prefix' (if 'prefix' is a
- * prefix of it) or by the biggest key that is <= 'prefix' (if it is a prefix
- * of 'prefix'). Any key sorted between a key K and a string starting with K
- * also starts with K, so no other key can be the one colliding.
- * This takes O(log(N)) rather than a scan of all the keys.
- *
- * The only exception to the keys not colliding is the empty prefix, which
- * enableTracking() registers implicitly when BCAST is enabled without any
- * PREFIX, even if the client already has other prefixes. The empty prefix
- * matches every key, so it collides with every prefix and is checked first. */
+ */
 static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t len, sds *collision) {
     int found = 0;
     void *unused;
     raxIterator ri;
+    /* The empty prefix, is registered implicitly by enableTracking() when BCAST
+    * is enabled without any PREFIX, even if the client already has other prefixes.
+    * It matches every key, so it collides with every prefix and is therefore checked
+    * first.
+    */
     if (raxFind(prefixes,(unsigned char*)"",0,&unused)) {
         *collision = sdsempty();
         return 1;
     }
+    /* Since the keys of 'prefixes' do not collide with each other, a collision can
+    * only be caused by the smallest key that is >= 'prefix' (if 'prefix' is a
+    * prefix of it) or by the biggest key that is <= 'prefix' (if it is a prefix
+    * of 'prefix'). Any key sorted between a key K and a string starting with K
+    * also starts with K, so no other key can be the one colliding.
+    * This takes O(log(N)) rather than a scan of all the keys.
+    */
     raxStart(&ri,prefixes);
     if (raxSeek(&ri,">=",prefix,len) && raxNext(&ri) &&
         stringCheckPrefix(ri.key,ri.key_len,prefix,len))
