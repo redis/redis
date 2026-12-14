@@ -1493,15 +1493,92 @@ start_server {
             assert_equal 2 [llength [r XPENDING mystream mygroup - + 10]]
         }
 
-        test {XNACK FORCE does not propagate skipped IDs to AOF} {
+        test {AOF rewrite restores deleted PEL entries without changing stream metadata} {
+            proc stream_state {key} {
+                set info [r XINFO STREAM $key]
+                set state {}
+                foreach field {length last-generated-id max-deleted-entry-id
+                               entries-added recorded-first-entry-id
+                               first-entry last-entry} {
+                    lappend state $field [dict get $info $field]
+                }
+                lappend state groups [r XINFO GROUPS $key]
+                foreach group [r XINFO GROUPS $key] {
+                    set pel {}
+                    foreach e [r XPENDING $key [dict get $group name] - + 100] {
+                        lappend pel [list [lindex $e 0] [lindex $e 1] [lindex $e 3]]
+                    }
+                    lappend state [dict get $group name] $pel
+                }
+                return $state
+            }
+
+            r DEL trimmed holes empty shrunk lowered
+            # Trimmed while pending: max_deleted_entry_id stays 0-0.
+            foreach id {1-0 2-0 3-0 4-0 5-0} {r XADD trimmed $id f v}
+            r XGROUP CREATE trimmed g1 0
+            r XGROUP CREATE trimmed g2 0
+            r XREADGROUP GROUP g1 c1 COUNT 4 STREAMS trimmed >
+            r XREADGROUP GROUP g2 c2 COUNT 2 STREAMS trimmed >
+            r XNACK trimmed g1 FAIL IDS 1 2-0
+            r XTRIM trimmed MAXLEN 2
+            # Deleted in the middle and at the end of the stream.
+            foreach id {1-0 2-0 3-0 4-0 5-0} {r XADD holes $id f v}
+            r XGROUP CREATE holes g1 0
+            r XREADGROUP GROUP g1 c1 STREAMS holes >
+            r XNACK holes g1 FATAL IDS 1 4-0
+            r XDEL holes 2-0 4-0 5-0
+            # Every entry trimmed away.
+            foreach id {1-0 2-0 3-0} {r XADD empty $id f v}
+            r XGROUP CREATE empty g1 0
+            r XREADGROUP GROUP g1 c1 STREAMS empty >
+            r XTRIM empty MAXLEN 0
+            # entries_added lowered below the length the placeholders give.
+            foreach id {1-0 2-0 3-0} {r XADD shrunk $id f v}
+            r XGROUP CREATE shrunk g1 0
+            r XREADGROUP GROUP g1 c1 STREAMS shrunk >
+            r XDEL shrunk 1-0 2-0
+            r XSETID shrunk 3-0 ENTRIESADDED 1
+            # Pending ID above the last ID, which XSETID moved back: it can't
+            # be added back in order, so it is dropped, but nothing else is.
+            r XADD lowered 5-0 f v
+            r XGROUP CREATE lowered g1 0
+            r XREADGROUP GROUP g1 c1 STREAMS lowered >
+            r XTRIM lowered MAXLEN 0
+            r XSETID lowered 1-0
+
+            set keys {trimmed holes empty shrunk}
+            foreach key $keys {set before($key) [stream_state $key]}
+            assert_equal 0-0 [dict get $before(trimmed) max-deleted-entry-id]
+            assert_equal 0 [dict get $before(empty) length]
+            set lowered [r XINFO STREAM lowered]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            foreach key $keys {assert_equal $before($key) [stream_state $key]}
+            assert_equal 4 [llength [r XPENDING trimmed g1 - + 10]]
+            assert_equal 5 [llength [r XPENDING holes g1 - + 10]]
+            assert_equal 3 [llength [r XPENDING empty g1 - + 10]]
+            assert_equal {} [r XRANGE trimmed - 3-0]
+            assert_equal {{1-0 {f v}} {3-0 {f v}}} [r XRANGE holes - +]
+            assert_equal {} [r XPENDING lowered g1 - + 10]
+            foreach field {length last-generated-id max-deleted-entry-id entries-added} {
+                assert_equal [dict get $lowered $field] [dict get [r XINFO STREAM lowered] $field]
+            }
+        }
+
+        test {XNACK FORCE skipped IDs stay skipped after AOF reload} {
             r DEL mystream
             foreach id {1-0 6-0 7-0} {r XADD mystream $id f v}
             r XGROUP CREATE mystream mygroup 0
 
             # 2-0, 3-0 and 9-0 have no stream entry so the primary skips them.
-            # Replaying the AOF must not turn them into phantom PEL entries.
+            # The command reaches the AOF as received, and replaying it must
+            # skip them again rather than turn them into phantom PEL entries.
             assert_equal [r XNACK mystream mygroup FAIL IDS 3 2-0 1-0 3-0 FORCE] 1
-            # RETRYCOUNT must survive the rewritten command and win over the mode.
+            # RETRYCOUNT must win over the mode.
             assert_equal [r XNACK mystream mygroup SILENT IDS 2 9-0 6-0 FORCE RETRYCOUNT 4] 1
             # Without RETRYCOUNT the mode must survive: FATAL gives LLONG_MAX.
             assert_equal [r XNACK mystream mygroup FATAL IDS 2 7-0 9-0 FORCE] 1
@@ -1971,7 +2048,7 @@ start_server {
             }
         }
 
-        test {XNACK FORCE does not propagate skipped IDs to replicas} {
+        test {XNACK FORCE skipped IDs stay skipped on replicas} {
             $replica replicaof $master_host $master_port
             wait_for_condition 50 100 {[s 0 master_link_status] eq {up}} else {
                 fail "Replication not started."
@@ -1982,8 +2059,8 @@ start_server {
             wait_for_ofs_sync $master $replica
 
             # 2-0, 3-0 and 9-0 have no stream entry, so the master skips them.
-            # The replica must not create PEL entries for them either, and
-            # RETRYCOUNT and the mode must survive the rewritten command.
+            # The commands reach the replica as received, and the replica must
+            # skip them too, while keeping RETRYCOUNT and the mode.
             assert_equal [$master XNACK x grp FAIL IDS 3 2-0 1-0 3-0 FORCE] 1
             assert_equal [$master XNACK x grp SILENT IDS 2 9-0 6-0 FORCE RETRYCOUNT 4] 1
             assert_equal [$master XNACK x grp FATAL IDS 2 7-0 9-0 FORCE] 1
