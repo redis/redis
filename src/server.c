@@ -8403,6 +8403,55 @@ int iAmMaster(void) {
 int __failed_tests = 0;
 int __test_num = 0;
 
+static uint16_t crc16Reference(const unsigned char *p, int len) {
+    uint16_t crc = 0;
+    for (; len > 0; len--) {
+        crc ^= (uint16_t)*p++ << 8;
+        for (int bit = 0; bit < 8; bit++)
+            crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+    return crc;
+}
+
+static int crc16Test(int argc, char *argv[], int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    test_cond("CRC16/XMODEM check value", crc16("123456789", 9) == 0x31c3);
+    test_cond("CRC16 of nonpositive lengths is zero",
+              crc16(NULL, 0) == 0 && crc16(NULL, -1) == 0);
+
+    int slices_match = 1;
+    for (int pos = 0; pos < 8; pos++) {
+        unsigned char block[8] = {0};
+        for (int value = 0; value < 256; value++) {
+            block[pos] = value;
+            if (crc16((const char *)block, sizeof(block)) != crc16Reference(block, sizeof(block)))
+                slices_match = 0;
+        }
+    }
+    test_cond("CRC16 at every slice position matches the bitwise reference", slices_match);
+
+    unsigned char buf[256 + 8];
+    uint32_t rng = 0x12345678;
+    int inputs_match = 1;
+    for (int pattern = 0; pattern < 16; pattern++) {
+        for (size_t i = 0; i < sizeof(buf); i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            buf[i] = pattern == 0 ? 0 : pattern == 1 ? 255 : (unsigned char)rng;
+        }
+        for (int off = 0; off < 8; off++)
+            for (int len = 0; len <= 256; len++)
+                if (crc16((const char *)buf + off, len) != crc16Reference(buf + off, len))
+                    inputs_match = 0;
+    }
+    test_cond("CRC16 inputs at all alignments match the bitwise reference", inputs_match);
+    return 0;
+}
+
 /* The flags are the following:
 * --accurate:     Runs tests with more iterations.
 * --large-memory: Enables tests that consume more than 100mb. */
@@ -8425,6 +8474,7 @@ struct redisTest {
     {"sha1test", sha1Test},
     {"util", utilTest},
     {"endianconv", endianconvTest},
+    {"crc16", crc16Test},
     {"crc64", crc64Test},
     {"zmalloc", zmalloc_test},
     {"sds", sdsTest},
