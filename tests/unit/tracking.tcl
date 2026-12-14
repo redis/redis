@@ -486,6 +486,11 @@ start_server {tags {"tracking network logreqres:skip"}} {
         r CLIENT TRACKING OFF
     }
 
+    # Note: this test depends on the performance of the runner, as it asserts
+    # on wall-clock time. The limit is generous (the time is a few tens of ms
+    # on a release build, and about 1.5 seconds under ASAN, while the previous
+    # quadratic implementation took several seconds even on a release build).
+    # If it becomes flaky, it is fine to drop the time assertion or the test.
     test {BCAST with many prefixes is handled efficiently} {
         r CLIENT TRACKING OFF
         set args {}
@@ -498,7 +503,7 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert_equal 30000 [llength [dict get [r CLIENT TRACKINGINFO] prefixes]]
         # Used to take seconds due to quadratic collision checking.
         if {!$::no_latency} {
-            assert_lessthan $elapsed 500
+            assert_lessthan $elapsed 3000
         }
 
         # A collision at the very end is still found.
