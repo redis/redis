@@ -376,6 +376,47 @@ start_server {tags {"string"}} {
         assert_error {*syntax error*} {r msetex 2 key1{t} val1 key2{t} val2 keepttl px 5000}
     }
 
+    test {MSETEX - repeated EX/PX of the same unit, last wins} {
+        r del dup:key{t}
+        r msetex 1 dup:key{t} val ex 10 ex 100
+        assert_range [r ttl dup:key{t}] 90 100
+
+        r del dup:key{t}
+        r msetex 1 dup:key{t} val px 10000 px 100000
+        assert_range [r ttl dup:key{t}] 90 100
+
+        # Repeated expire options with NX in between
+        r del dup:key{t}
+        r msetex 1 dup:key{t} val ex 10 nx ex 100
+        assert_range [r ttl dup:key{t}] 90 100
+    }
+
+    test {MSETEX - EX/PX are propagated as a single PXAT} {
+        r del repl:nx{t}
+        set repl [attach_to_replication_stream]
+        r msetex 2 repl:key1{t} v1 repl:key2{t} v2 ex 100
+        r msetex 1 repl:key1{t} v3 px 100000 xx
+        r msetex 1 repl:key1{t} v4 ex 10 ex 100
+        r msetex 1 repl:key1{t} v5 px 10000 px 100000
+        r msetex 1 repl:nx{t} v6 ex 10 nx ex 100
+        r msetex 1 repl:key1{t} v7 px 10000 xx px 100000
+        foreach expected {
+            {select *}
+            {msetex 2 repl:key1{t} v1 repl:key2{t} v2 PXAT *}
+            {msetex 1 repl:key1{t} v3 XX PXAT *}
+            {msetex 1 repl:key1{t} v4 PXAT *}
+            {msetex 1 repl:key1{t} v5 PXAT *}
+            {msetex 1 repl:nx{t} v6 NX PXAT *}
+            {msetex 1 repl:key1{t} v7 XX PXAT *}
+        } {
+            set command [read_from_replication_stream $repl]
+            # The timestamp wildcard must not hide extra expiration options.
+            assert_equal [llength $expected] [llength $command]
+            assert_match $expected $command
+        }
+        close_replication_stream $repl
+    } {} {needs:repl}
+
     test "STRLEN against non-existing key" {
         assert_equal 0 [r strlen notakey]
     }
@@ -934,6 +975,12 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         } {} {needs:debug}
     }
 
+    test {DEBUG SDSLEN of a key with an expire} {
+        r set sdslen_ttl_key abcdefghijklmnopqrstuvwxyz
+        r expire sdslen_ttl_key 1000
+        assert_match {key_sds_len:14, *} [r debug sdslen sdslen_ttl_key]
+    } {} {needs:debug}
+
     test {DIGEST basic usage with plain string} {
         r set mykey "hello world"
         set digest [r digest mykey]
@@ -1213,6 +1260,36 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         assert_error "*Invalid condition*" {r delex mykey EQ "hello"}
     }
 
+    test {DELEX frees like DEL under lazyfree-lazy-user-del} {
+        set orig_user [lindex [r config get lazyfree-lazy-user-del] 1]
+        set orig_server [lindex [r config get lazyfree-lazy-server-del] 1]
+
+        # A hashtable-encoded hash is freed in many allocations, so it exceeds
+        # LAZYFREE_THRESHOLD and shows whether the free happened in background.
+        foreach {user_del server_del} {yes no no yes} {
+            r config set lazyfree-lazy-user-del $user_del
+            r config set lazyfree-lazy-server-del $server_del
+            set is_async_user_del [expr {[lindex [r config get lazyfree-lazy-user-del] 1] eq "yes"}]
+
+            foreach cmd {del delex} {
+                r del big
+                for {set i 0} {$i < 1024} {incr i} {
+                    r hset big $i value
+                }
+                assert_encoding hashtable big
+
+                wait_lazyfree_done r
+                set before [s lazyfreed_objects]
+                r $cmd big
+                wait_lazyfree_done r
+                assert_equal [expr {$before + $is_async_user_del}] [s lazyfreed_objects]
+            }
+        }
+
+        r config set lazyfree-lazy-user-del $orig_user
+        r config set lazyfree-lazy-server-del $orig_server
+    }
+
     test {DELEX with special characters and whitespace} {
         r set mykey "  spaces  \t\n\r"
         assert_equal 1 [r delex mykey IFEQ "  spaces  \t\n\r"]
@@ -1285,6 +1362,33 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         r set key2 "123"
         assert_equal 1 [r delex key2 IFEQ "123"]
         assert_equal 0 [r exists key2]
+    }
+
+    test {SET and DELEX with IFEQ/IFNE compare an integer-encoded value as a string} {
+        r set mykey 41
+        assert_encoding int mykey
+        assert_equal {} [r set mykey 42 IFEQ 041]
+        assert_equal {} [r set mykey 42 IFEQ 41.0]
+        assert_equal {} [r set mykey 42 IFNE 41]
+        assert_equal 41 [r get mykey]
+        assert_equal OK [r set mykey 42 IFNE 041]
+        assert_equal OK [r set mykey 43 IFEQ 42]
+        assert_equal 43 [r get mykey]
+
+        # The smallest long, the longest integer-encoded value.
+        set lmin [expr {[s arch_bits] == 32 ? -2147483648 : -9223372036854775808}]
+        r set mykey $lmin
+        assert_encoding int mykey
+        assert_equal 0 [r delex mykey IFEQ -0[string range $lmin 1 end]]
+        assert_equal 0 [r delex mykey IFNE $lmin]
+        assert_equal 1 [r exists mykey]
+        assert_equal 1 [r delex mykey IFNE [string range $lmin 1 end]]
+        assert_equal 0 [r exists mykey]
+
+        r set mykey 12345
+        assert_encoding int mykey
+        assert_equal 1 [r delex mykey IFEQ 12345]
+        assert_equal 0 [r exists mykey]
     }
 
     test {Extended SET with IFEQ - key exists and matches} {
@@ -1641,6 +1745,27 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         assert_equal "00006c38adf31777" [r digest foo]
     }
 
+    test {DIGEST, IFDEQ and IFDNE match known XXH3 digests} {
+        # Strings and integer-encoded values. The digests of v:2976 and 3131
+        # start with zeros, so the padding is checked for both encodings.
+        foreach {value digest} {
+            "hello world" d447b1ea40e6988b
+            "" 2d06800538d394c2
+            11111 95c413b3c927c6f6
+            -999 9d5a3ec4ad3f47e8
+            9223372036854775807 8e412f1dd5b046a3
+            v:2976 000f75ad215994a7
+            3131 0e07e6b343a1ddbd
+        } {
+            r set mykey $value
+            assert_equal $digest [r digest mykey]
+            assert_equal OK [r set mykey $value IFDEQ $digest]
+            assert_equal {} [r set mykey $value IFDNE $digest]
+            assert_equal 0 [r delex mykey IFDNE $digest]
+            assert_equal 1 [r delex mykey IFDEQ [string toupper $digest]]
+        }
+    }
+
     test {IFDEQ/IFDNE reject digest with incorrect format} {
         r set mykey "test"
         set digest [r digest mykey]
@@ -1693,4 +1818,47 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         assert_equal 0 [r delex mykey IFDNE $upper_digest]
         assert_equal 1 [r exists mykey]
     }
+}
+
+start_server {tags {"string" "external:skip"} overrides {appendonly yes auto-aof-rewrite-percentage 0}} {
+    test {MSETEX - repeated EX/PX and NX/XX survive AOF reload} {
+        waitForBgrewriteaof r
+        # Each MSETEX repeats an expire option of the same unit (the last one
+        # wins), with NX or XX before, between or after the two options.
+        set commands {
+            {msetex 2 k1{t} v1 k2{t} v2 nx ex 10 ex 100}
+            {msetex 2 k3{t} v1 k4{t} v2 ex 10 nx ex 100}
+            {msetex 2 k5{t} v1 k6{t} v2 ex 10 ex 100 nx}
+            {msetex 2 k7{t} v1 k8{t} v2 xx ex 10 ex 100}
+            {msetex 2 k9{t} v1 k10{t} v2 ex 10 xx ex 100}
+            {msetex 2 k11{t} v1 k12{t} v2 ex 10 ex 100 xx}
+            {msetex 2 k13{t} v1 k14{t} v2 nx px 10000 px 100000}
+            {msetex 2 k15{t} v1 k16{t} v2 px 10000 nx px 100000}
+            {msetex 2 k17{t} v1 k18{t} v2 px 10000 px 100000 nx}
+            {msetex 2 k19{t} v1 k20{t} v2 xx px 10000 px 100000}
+            {msetex 2 k21{t} v1 k22{t} v2 px 10000 xx px 100000}
+            {msetex 2 k23{t} v1 k24{t} v2 px 10000 px 100000 xx}
+        }
+        set expected {}
+        foreach cmd $commands {
+            set pairs [lrange $cmd 2 5]
+            # XX only sets keys that already exist.
+            if {"xx" in $cmd} {
+                r mset [lindex $pairs 0] old [lindex $pairs 2] old
+            }
+            assert_equal 1 [r {*}$cmd]
+            foreach {key value} $pairs {
+                assert_equal $value [r get $key]
+                assert_range [r ttl $key] 98 100
+                lappend expected $key $value [r pexpiretime $key]
+            }
+        }
+
+        # Every value and absolute expire time must survive an AOF reload.
+        r debug loadaof
+        foreach {key value expire} $expected {
+            assert_equal $value [r get $key]
+            assert_equal $expire [r pexpiretime $key]
+        }
+    } {} {needs:debug}
 }

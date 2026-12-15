@@ -195,10 +195,18 @@ void execCommand(client *c) {
          * its keys and not against the EXEC command we are currently running. */
         int acl_errpos;
         int acl_retval = ACL_OK;
+        int auth_required = 0;
         if (!skip_acl_check) {
-            acl_retval = ACLCheckAllPerm(c,c->mstate.commands[j],&acl_errpos);
+            /* The client may need to AUTH again, e.g. if an earlier command in
+             * this transaction deleted its user. Reply -NOAUTH, as
+             * processCommand() does. */
+            auth_required = authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH);
+            if (!auth_required)
+                acl_retval = ACLCheckAllPerm(c,c->mstate.commands[j],&acl_errpos);
         }
-        if (acl_retval != ACL_OK) {
+        if (auth_required) {
+            addReplyErrorObject(c,shared.noautherr);
+        } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
             case ACL_DENIED_CMD:
@@ -229,6 +237,15 @@ void execCommand(client *c) {
                 call(c,CMD_CALL_FULL);
 
             serverAssert((c->flags & CLIENT_BLOCKED) == 0);
+
+            /* This command may have set CLIENT_CLOSE_AFTER_REPLY (e.g. CLIENT
+             * KILL of itself). That flag discards every later reply, so the
+             * replies of the next queued commands would be missing from the
+             * EXEC reply. Close the client after EXEC instead. */
+            if (c->flags & CLIENT_CLOSE_AFTER_REPLY) {
+                c->flags &= ~CLIENT_CLOSE_AFTER_REPLY;
+                c->flags |= CLIENT_CLOSE_AFTER_COMMAND;
+            }
 
             /* Drain per-key jobs queued by this sub-command so modules observe
              * per-key effects between MULTI/EXEC sub-commands. Done here rather
@@ -317,8 +334,12 @@ void watchForKey(client *c, robj *key) {
             return; /* Key already watched */
     }
     /* This key is not already watched in this DB. Let's add it */
-    clients = dictFetchValue(c->db->watched_keys,key);
-    if (!clients) {
+    dictEntry *de = dictFind(c->db->watched_keys,key);
+    if (de) {
+        clients = dictGetVal(de);
+        key = dictGetKey(de);
+        server.stat_clients_watch_pubsub_shared_overcount += getStringObjectMemory(key);
+    } else {
         clients = listCreate();
         dictAdd(c->db->watched_keys,key,clients);
         incrRefCount(key);
@@ -332,6 +353,7 @@ void watchForKey(client *c, robj *key) {
     incrRefCount(key);
     listAddNodeTail(c->watched_keys, wk);
     watchedKeyLinkToClients(clients, wk);
+    c->watched_keys_mem += getStringObjectMemory(wk->key);
 }
 
 /* Unwatch all the keys watched by this client. To clean the EXEC dirty
@@ -354,12 +376,16 @@ void unwatchAllKeys(client *c) {
         /* Kill the entry at all if this was the only client */
         if (listLength(clients) == 0)
             dictDelete(wk->db->watched_keys, wk->key);
+        else
+            server.stat_clients_watch_pubsub_shared_overcount -= getStringObjectMemory(wk->key);
         /* Remove this watched key from the client->watched list */
         listDelNode(c->watched_keys,ln);
+        c->watched_keys_mem -= getStringObjectMemory(wk->key);
         decrRefCount(wk->key);
         zfree(wk);
     }
     server.watching_clients--;
+    updateClientWatchPubsubMemoryUsage(c);
 }
 
 /* Iterates over the watched_keys list and looks for an expired key. Keys which
@@ -510,8 +536,9 @@ void unwatchCommand(client *c) {
 
 size_t multiStateMemOverhead(client *c) {
     size_t mem = c->mstate.argv_len_sums;
-    /* Add watched keys overhead, Note: this doesn't take into account the watched keys themselves, because they aren't managed per-client. */
+    /* Add watched keys overhead, including the watched key objects. */
     mem += listLength(c->watched_keys) * (sizeof(listNode) + sizeof(watchedKey));
+    mem += c->watched_keys_mem;
     /* Reserved memory for queued multi commands. */
     mem += c->mstate.alloc_count * sizeof(pendingCommand*);
     mem += c->mstate.count * sizeof(pendingCommand);

@@ -35,6 +35,7 @@
  */
 
 #include "lzfP.h"
+#include "config.h"
 
 #define HSIZE (1 << (HLOG))
 
@@ -112,6 +113,19 @@
  */
 NO_SANITIZE("alignment")
 NO_SANITIZE_MSAN("memory")
+/* Benchmarks show that the inner compression loop is sensitive to code
+ * alignment on x86-64, affecting RDB save duration by about 30%.
+ * Align the function to keep its cache-line placement stable. */
+#if defined(__x86_64__)
+__attribute__((aligned(CACHE_LINE_SIZE)))
+#endif
+/* Performance: the 512 KB hash table of this function is on the stack. With
+ * -fstack-clash-protection (on by default in Ubuntu's GCC), the compiler
+ * touches every page of it on each call, which makes compressing small
+ * inputs up to 4x slower. Disable the protection for this function only. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+__attribute__((optimize("no-stack-clash-protection")))
+#endif
 size_t
 lzf_compress (const void *const in_data, size_t in_len,
 	      void *out_data, size_t out_len
@@ -168,7 +182,15 @@ lzf_compress (const void *const in_data, size_t in_len,
           && ref < ip /* the next test will actually take care of this, but this is faster */
 #endif
           && (off = ip - ref - 1) < MAX_OFF
-          && ref > (u8 *)in_data
+          /* Performance: the check above is usually false and well predicted,
+           * so we normally exit here without running the check below, which
+           * is unpredictable. Some compilers (GCC 12, 13, clang 17+ on x86)
+           * run the check below first, and compression gets more than 2x
+           * slower. The empty asm statement stops the compiler from
+           * reordering the checks and emits no instruction. expect_true()
+           * keeps the other compilers as fast as before. */
+          && __extension__ ({ __asm__ (""); 1; })
+          && expect_true (ref > (u8 *)in_data)
           && ref[2] == ip[2]
 #if STRICT_ALIGN
           && ((ref[1] << 8) | ref[0]) == ((ip[1] << 8) | ip[0])

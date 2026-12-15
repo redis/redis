@@ -112,6 +112,20 @@ start_server {tags {"modules external:skip"}} {
         assert_equal [r list.getall k] {y z}
     }
 
+    test {Module list - cached iterator survives key realloc by SetExpire / SetAbsExpire} {
+        foreach mode {REL ABS} {
+            r del k
+            r rpush k a b c
+            set expire [expr {$mode eq "ABS" ? [clock milliseconds] + 100000 : 100000}]
+            # First expire on a key reallocates it to make room for the TTL
+            assert_equal {a b} [r list.getexpire k $mode $expire]
+            assert_range [r pttl k] 90000 100000
+            assert_equal {a b} [r list.getexpire k $mode $expire]
+            assert_equal {a b c} [r lrange k 0 -1]
+        }
+        r del k
+    }
+
     test {Module list - list entry and index should be updated when deletion} {
         set original_config [config_get_set list-max-listpack-size 1]
 
@@ -152,6 +166,35 @@ start_server {tags {"modules external:skip"}} {
         assert_equal [r list.getall l] {z}
 
         config_set list-max-listpack-size $original_config
+    }
+
+    test {Module list push to an existing list wakes BLMOVEM EXACTLY} {
+        r del src dst
+        r rpush src 1
+        set rd [redis_deferring_client]
+        $rd blmovem src dst left right 0 exactly 3 bulk
+        wait_for_blocked_clients_count 1
+        r list.insert src -1 2   ;# RM_ListPush to the tail -> 1 2
+        r list.insert src 0 0    ;# RM_ListPush to the head -> 0 1 2
+        wait_for_blocked_clients_count 0
+        assert_equal {0 1 2} [$rd read]
+        assert_equal {0 1 2} [r lrange dst 0 -1]
+        assert_equal 0 [r exists src]
+        $rd close
+    }
+
+    test {Module list insert in the middle of a list wakes BLMOVEM EXACTLY} {
+        r del src dst
+        r rpush src 1 3
+        set rd [redis_deferring_client]
+        $rd blmovem src dst left right 0 exactly 3 bulk
+        wait_for_blocked_clients_count 1
+        r list.insert src 1 2    ;# listTypeInsert -> 1 2 3
+        wait_for_blocked_clients_count 0
+        assert_equal {1 2 3} [$rd read]
+        assert_equal {1 2 3} [r lrange dst 0 -1]
+        assert_equal 0 [r exists src]
+        $rd close
     }
 
     test {Module list - KEYSIZES is updated as expected} {

@@ -45,10 +45,29 @@
  *
  * 5) KEYMETA.ACTIVE
  *    Return total number of active metadata at the moment.
+ *
+ * 6) KEYMETA.REMOVE <4-char-id> <key> [READONLY]
+ *    Detach the class from the key via RedisModule_RemoveKeyMeta. The attached
+ *    string (if any) is released by the free callback. READONLY opens the key
+ *    without write access (expected to fail).
+ *
+ * 7) KEYMETA.ATTACHED <4-char-id> <key>
+ *    Return 1 if the class is attached to the key (RedisModule_GetKeyMeta
+ *    succeeds), 0 otherwise.
+ *
+ * 8) KEYMETA.FREECALLS
+ *    Return the number of times the free callback was invoked.
+ *
+ * 9) KEYMETA.LISTITER <4-char-id> <list-key> SET|REMOVE
+ *    Read the first list element, attach (SET) or detach (REMOVE) the class,
+ *    then read the second element, all on the same key handle. Verifies that
+ *    the cached list iterator survives reallocation of the key.
+ *    Returns the two elements.
  */
 
 #include "redismodule.h"
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <assert.h>
 
@@ -59,16 +78,17 @@ RedisModuleKeyMetaClassId class_ids[8] = { 0 };
 typedef struct {
     char name[5];  /* 4 chars + null terminator */
     RedisModuleKeyMetaClassId class_id;
+    int callback_ordinal;
 } ClassMapping;
 
 #define MAX_CLASS_MAPPINGS 8
 static ClassMapping class_mappings[MAX_CLASS_MAPPINGS];
 static int num_class_mappings = 0;
 
-/* Reverse lookup: given a class_id, find the 4-char-id name */
-static const char* lookupClassName(RedisModuleKeyMetaClassId class_id) {
+/* Reverse lookup: given an AOF callback ordinal, find the 4-char-id name */
+static const char* lookupClassName(int callback_ordinal) {
     for (int i = 0; i < num_class_mappings; i++) {
-        if (class_mappings[i].class_id == class_id) {
+        if (class_mappings[i].callback_ordinal == callback_ordinal) {
             return class_mappings[i].name;
         }
     }
@@ -78,16 +98,20 @@ static const char* lookupClassName(RedisModuleKeyMetaClassId class_id) {
 /* Track active metadata instances (not yet freed) */
 static long long active_metadata_count = 0;
 
+/* Number of invocations of the free callback */
+static long long free_callback_calls = 0;
+
 /* Helper functions for class mapping */
 
 /* Add a mapping from 4-char-id to class-id */
-static int addClassMapping(const char *name, RedisModuleKeyMetaClassId class_id) {
+static int addClassMapping(const char *name, RedisModuleKeyMetaClassId class_id, int callback_ordinal) {
     if (num_class_mappings >= MAX_CLASS_MAPPINGS) {
         return 0; /* No space */
     }
     strncpy(class_mappings[num_class_mappings].name, name, 4);
     class_mappings[num_class_mappings].name[4] = '\0';
     class_mappings[num_class_mappings].class_id = class_id;
+    class_mappings[num_class_mappings].callback_ordinal = callback_ordinal;
     num_class_mappings++;
     return 1;
 }
@@ -155,6 +179,7 @@ static void KeyMetaUnlinkCallback(RedisModuleKeyOptCtx *ctx, uint64_t *meta) {
 /* Free callback - called when metadata needs to be freed */
 static void KeyMetaFreeCallback(const char *keyname, uint64_t meta) {
     REDISMODULE_NOT_USED(keyname);
+    free_callback_calls++;
     /* Note, condition is redundant since cb only invoked when meta != reset_value */
     if (meta != 0) {
         char *str = (char *)meta;
@@ -255,9 +280,9 @@ static int KeyMetaRDBLoadCallback(RedisModuleIO *rdb, uint64_t *meta, int encver
  *   - aof: RedisModuleIO context for writing to AOF
  *   - reserved: Reserved for future use
  *   - meta: The 8-byte metadata value (pointer to our string)
- *   - class_id: The class ID for this metadata
+ *   - callback_ordinal: The fixed callback wrapper ordinal for this metadata
  */
-static void KeyMetaAOFRewriteCallback_Class(RedisModuleIO *aof, void *reserved, uint64_t meta, RedisModuleKeyMetaClassId class_id) {
+static void KeyMetaAOFRewriteCallback_Class(RedisModuleIO *aof, void *reserved, uint64_t meta, int callback_ordinal) {
     REDISMODULE_NOT_USED(reserved);
 
     /* If metadata is NULL (reset_value), don't emit anything */
@@ -266,8 +291,8 @@ static void KeyMetaAOFRewriteCallback_Class(RedisModuleIO *aof, void *reserved, 
     /* Extract the string from the metadata pointer */
     char *metadata_string = (char *)meta;
 
-    /* Lookup the 9-byte-id name for this class */
-    const char *class_name = lookupClassName(class_id);
+    /* Lookup the 9-byte-id name for this callback wrapper */
+    const char *class_name = lookupClassName(callback_ordinal);
     if (!class_name) {
         /* This shouldn't happen, but handle gracefully */
         return;
@@ -361,7 +386,8 @@ static int KeyMetaRegister_RedisCommand(RedisModuleCtx *ctx, RedisModuleString *
     config.reset_value = (uint64_t)NULL;  /* NULL pointer means no resource to free */
     config.rdb_load = rdb_load ? KeyMetaRDBLoadCallback : NULL;
     config.rdb_save = rdb_save ? KeyMetaRDBSaveCallback : NULL;
-    switch (aof_rewrite ? num_class_mappings + 1 : 0) { /* distinct cb per class */
+    int callback_ordinal = aof_rewrite ? num_class_mappings + 1 : 0;
+    switch (callback_ordinal) { /* distinct cb per class */
         case 1: config.aof_rewrite = KeyMetaAOFRewriteCb1; break;
         case 2: config.aof_rewrite = KeyMetaAOFRewriteCb2; break;
         case 3: config.aof_rewrite = KeyMetaAOFRewriteCb3; break;
@@ -388,7 +414,7 @@ static int KeyMetaRegister_RedisCommand(RedisModuleCtx *ctx, RedisModuleString *
         return REDISMODULE_OK;
     } else {
         /* Store the mapping from 9-byte-id to class-id */
-        if (!addClassMapping(metaname, class_id)) {
+        if (!addClassMapping(metaname, class_id, callback_ordinal)) {
             RedisModule_ReplyWithError(ctx, "ERR failed to store class mapping");
             return REDISMODULE_OK;
         }
@@ -497,6 +523,129 @@ static int KeyMetaGet_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
     return REDISMODULE_OK;
 }
 
+/* KEYMETA.REMOVE <4-char-id> <key> [READONLY] */
+static int KeyMetaRemove_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 3 && argc != 4) {
+        return RedisModule_WrongArity(ctx);
+    }
+
+    /* Parse arguments */
+    const char *metaname = RedisModule_StringPtrLen(argv[1], NULL);
+    RedisModuleString *keyname = argv[2];
+    int mode = REDISMODULE_READ | REDISMODULE_WRITE;
+    if (argc == 4) {
+        if (strcasecmp(RedisModule_StringPtrLen(argv[3], NULL), "READONLY") != 0) {
+            RedisModule_ReplyWithError(ctx, "ERR syntax error");
+            return REDISMODULE_OK;
+        }
+        mode = REDISMODULE_READ;
+    }
+
+    /* Lookup the metadata class by name */
+    RedisModuleKeyMetaClassId class_id = lookupClassId(metaname);
+    if (class_id < 0) {
+        RedisModule_ReplyWithError(ctx, "ERR metadata class not found");
+        return REDISMODULE_OK;
+    }
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, keyname, mode);
+    if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
+        RedisModule_ReplyWithNull(ctx);
+        RedisModule_CloseKey(key);
+        return REDISMODULE_OK;
+    }
+
+    /* Unlike RM_SetKeyMeta(), existing metadata is released by the free callback */
+    int res = RedisModule_RemoveKeyMeta(class_id, key);
+    RedisModule_CloseKey(key);
+
+    if (res == REDISMODULE_OK) {
+        RedisModule_ReplyWithSimpleString(ctx, "OK");
+    } else {
+        RedisModule_ReplyWithError(ctx, "ERR failed to remove metadata");
+    }
+    return REDISMODULE_OK;
+}
+
+/* KEYMETA.ATTACHED <4-char-id> <key> */
+static int KeyMetaAttached_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 3) {
+        return RedisModule_WrongArity(ctx);
+    }
+
+    RedisModuleKeyMetaClassId class_id = lookupClassId(RedisModule_StringPtrLen(argv[1], NULL));
+    if (class_id < 0) {
+        RedisModule_ReplyWithError(ctx, "ERR metadata class not found");
+        return REDISMODULE_OK;
+    }
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[2], REDISMODULE_READ);
+    uint64_t meta = 0;
+    int attached = RedisModule_GetKeyMeta(class_id, key, &meta) == REDISMODULE_OK;
+    RedisModule_CloseKey(key);
+
+    RedisModule_ReplyWithLongLong(ctx, attached);
+    return REDISMODULE_OK;
+}
+
+/* KEYMETA.LISTITER <4-char-id> <list-key> SET|REMOVE */
+static int KeyMetaListIter_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 4) {
+        return RedisModule_WrongArity(ctx);
+    }
+
+    RedisModuleKeyMetaClassId class_id = lookupClassId(RedisModule_StringPtrLen(argv[1], NULL));
+    if (class_id < 0) {
+        RedisModule_ReplyWithError(ctx, "ERR metadata class not found");
+        return REDISMODULE_OK;
+    }
+    int set = !strcasecmp(RedisModule_StringPtrLen(argv[3], NULL), "SET");
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[2], REDISMODULE_READ | REDISMODULE_WRITE);
+    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_LIST) {
+        RedisModule_CloseKey(key);
+        RedisModule_ReplyWithError(ctx, "ERR not a list");
+        return REDISMODULE_OK;
+    }
+
+    /* Caches a list iterator in the key handle */
+    RedisModuleString *first = RedisModule_ListGet(key, 0);
+
+    if (set) {
+        uint64_t meta = 0;
+        if (RedisModule_GetKeyMeta(class_id, key, &meta) == REDISMODULE_OK && meta != 0) {
+            free((char *)meta);
+            active_metadata_count--; /* Old metadata freed */
+        }
+        if (RedisModule_SetKeyMeta(class_id, key, (uint64_t)strdup("listiter")) == REDISMODULE_OK)
+            active_metadata_count++; /* New metadata instance created */
+    } else {
+        RedisModule_RemoveKeyMeta(class_id, key);
+    }
+
+    RedisModuleString *second = RedisModule_ListGet(key, 1);
+    RedisModule_CloseKey(key);
+
+    RedisModule_ReplyWithArray(ctx, 2);
+    if (first) RedisModule_ReplyWithString(ctx, first); else RedisModule_ReplyWithNull(ctx);
+    if (second) RedisModule_ReplyWithString(ctx, second); else RedisModule_ReplyWithNull(ctx);
+    if (first) RedisModule_FreeString(ctx, first);
+    if (second) RedisModule_FreeString(ctx, second);
+    return REDISMODULE_OK;
+}
+
+/* KEYMETA.FREECALLS
+ * Returns the number of times the free callback was invoked. */
+static int KeyMetaFreeCalls_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 1) {
+        return RedisModule_WrongArity(ctx);
+    }
+    REDISMODULE_NOT_USED(argv);
+
+    RedisModule_ReplyWithLongLong(ctx, free_callback_calls);
+    return REDISMODULE_OK;
+}
+
 /* KEYMETA.UNREGISTER <9-byte-id> */
 static int KeyMetaUnregister_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     if (argc != 2) {
@@ -571,6 +720,26 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
 
     if (RedisModule_CreateCommand(ctx, "keymeta.active",
         KeyMetaActive_RedisCommand, "readonly fast", 0, 0, 0) == REDISMODULE_ERR) {
+        return REDISMODULE_ERR;
+    }
+
+    if (RedisModule_CreateCommand(ctx, "keymeta.remove",
+        KeyMetaRemove_RedisCommand, "write", 2, 2, 1) == REDISMODULE_ERR) {
+        return REDISMODULE_ERR;
+    }
+
+    if (RedisModule_CreateCommand(ctx, "keymeta.attached",
+        KeyMetaAttached_RedisCommand, "readonly", 2, 2, 1) == REDISMODULE_ERR) {
+        return REDISMODULE_ERR;
+    }
+
+    if (RedisModule_CreateCommand(ctx, "keymeta.listiter",
+        KeyMetaListIter_RedisCommand, "write deny-oom", 2, 2, 1) == REDISMODULE_ERR) {
+        return REDISMODULE_ERR;
+    }
+
+    if (RedisModule_CreateCommand(ctx, "keymeta.freecalls",
+        KeyMetaFreeCalls_RedisCommand, "readonly fast", 0, 0, 0) == REDISMODULE_ERR) {
         return REDISMODULE_ERR;
     }
 

@@ -15,6 +15,13 @@ typedef struct streamID {
     uint64_t seq;       /* Sequence number. */
 } streamID;
 
+/* Maximum size for a stream ID string. In theory 20*2+1 should be enough,
+ * But to avoid chance for off by one issues and null-term, in case this will
+ * be used as parsing buffer, we use a slightly larger buffer. It also stays
+ * within OBJ_ENCODING_EMBSTR_SIZE_LIMIT, so an ID object is a single
+ * allocation. */
+#define STREAM_ID_STR_LEN 44
+
 /* Structure to hold IID and stream ID for IDMP deduplication */
 typedef struct idmpEntry {
     struct idmpEntry *next;  /* Pointer to next entry in insertion order (linked list) */
@@ -33,6 +40,10 @@ typedef struct idmpProducer {
 /* Dictionary type for IDMP entries - uses IID as key */
 extern dictType idmpDictType;
 
+/* Epoch of a stream or group never counted into the INFO Streams histograms.
+ * A db's epoch starts at 0 and never reaches this value. */
+#define STREAM_DISTRIB_NEVER_COUNTED UINT32_MAX
+
 typedef struct stream {
     rax *rax;               /* The radix tree holding the stream. */
     uint64_t length;        /* Current number of elements inside this stream. */
@@ -45,6 +56,8 @@ typedef struct stream {
     rax *cgroups_ref;       /* Index mapping message IDs to their consumer groups. */
     streamID min_cgroup_last_id;  /* The minimum ID of consume group. */
     unsigned int min_cgroup_last_id_valid: 1;
+    uint8_t distrib_counted; /* INFO Streams: bit per metric with a sample. */
+    uint32_t distrib_epoch;  /* INFO Streams: generation of the bits above. */
     uint64_t idmp_duration; /* IDMP duration in seconds. */
     uint64_t idmp_max_entries; /* Max number of IID for tracking. */
     rax *idmp_producers;   /* IDMP producers radix tree: pid -> idmpProducer */
@@ -177,6 +190,8 @@ typedef struct streamReplyRangeArgs {
                                    MAXSIZE is checked against the absolute
                                    c->net_output_bytes_curr_cmd. */
     size_t emitted_before;      /* Entries already emitted before this call. */
+    size_t *pel_cleanup_budget; /* In/out: command-wide deleted PEL entry budget.
+                                   NULL disables cleanup. */
 } streamReplyRangeArgs;
 
 /* Prototypes of exported APIs. */
@@ -215,15 +230,21 @@ robj *streamDup(robj *o);
 int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep);
 int streamParseID(const robj *o, streamID *id);
 robj *createObjectFromStreamID(streamID *id);
+size_t streamIDToBuffer(char *buf, streamID *id);
 int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_id, streamID *use_id, int seq_given);
 int streamDeleteItem(stream *s, streamID *id);
 void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_id);
 long long streamEstimateDistanceFromFirstEverEntry(stream *s, streamID *id);
-int64_t streamTrimByLength(stream *s, long long maxlen, int approx);
-int64_t streamTrimByID(stream *s, streamID minid, int approx);
+int64_t streamTrimByLength(redisDb *db, stream *s, long long maxlen, int approx);
+int64_t streamTrimByID(redisDb *db, stream *s, streamID minid, int approx);
 int streamEntryExists(stream *s, streamID *id);
 void streamKeyLoaded(redisDb *db, robj *key, robj *val);
 void streamKeyRemoved(redisDb *db, robj *key, robj *val);
+void streamTallyStreamSamples(stream *s, streamStatsHist tally, uint32_t only_epoch);
+extern const char *const streamDistribMetricNames[STREAM_DISTRIB_MAX];
+void streamStatsResetMeta(kvstoreMetadata *meta);
+void streamStatsRebuild(void);
+void dbgAssertStreamStats(redisDb *db);
 
 listNode *streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key);
 

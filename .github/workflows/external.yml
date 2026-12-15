@@ -10,6 +10,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.head_ref || github.ref }}
   cancel-in-progress: true
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
 jobs:
   test-external-standalone:
     runs-on: ubuntu-latest
@@ -17,6 +21,15 @@ jobs:
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: Build
       run: make REDIS_CFLAGS=-Werror
     - name: Start redis-server
@@ -42,11 +55,20 @@ jobs:
     timeout-minutes: 360
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: Build
       run: make REDIS_CFLAGS=-Werror
     - name: Start redis-server
       run: |
-        ./src/redis-server --cluster-enabled yes --daemonize yes --save "" --logfile external-redis-cluster.log \
+        ./src/redis-server --cluster-enabled yes --cluster-bus-port-protected-mode no --daemonize yes --save "" --logfile external-redis-cluster.log \
           --enable-protected-configs yes --enable-debug-command yes --enable-module-command yes
     - name: Create a single node cluster
       run: ./src/redis-cli cluster addslots $(for slot in {0..16383}; do echo $slot; done); sleep 5
@@ -70,6 +92,15 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: Build
         run: make REDIS_CFLAGS=-Werror
       - name: Start redis-server

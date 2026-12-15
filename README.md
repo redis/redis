@@ -1,4 +1,5 @@
 [![codecov](https://codecov.io/github/redis/redis/graph/badge.svg?token=6bVHb5fRuz)](https://codecov.io/github/redis/redis)
+[![Protected by Tracebit Community Edition](.github/assets/tracebit-badge-compact.svg)](https://community.tracebit.com/supplychainattacks)
 
 This document serves as both a quick start guide to Redis and a detailed resource for building it from source.
 
@@ -226,13 +227,19 @@ Either works — the release tarball already bundles the module sources; a git c
 
 ```sh
 # A) Release tarball (recommended for building/running a release).
-#    Replace <version>, e.g. 8.10.0 — extracts into redis-<version>/:
-wget -O redis-<version>.tar.gz https://github.com/redis/redis/releases/download/<version>/redis-full.tar.gz
-tar xvf redis-<version>.tar.gz && cd redis-<version>
+#    Replace <version> with the release tag — extracts into redis-<version>/:
+wget https://github.com/redis/redis/releases/download/<version>/redis-full-<version>.tar.gz
+tar xvf redis-full-<version>.tar.gz && cd redis-<version>
 
 # B) git checkout — clone the bundled modules once:
 git clone https://github.com/redis/redis.git && cd redis
 make modules-update
+```
+
+Check the release page's Assets for the bundle filename. Older releases, including 8.10.0 and 8.10.2, provide `redis-full.tar.gz` instead of the versioned filename. For those releases, replace the `wget` command above with the following; the extraction command stays the same:
+
+```sh
+wget -O redis-full-<version>.tar.gz https://github.com/redis/redis/releases/download/<version>/redis-full.tar.gz
 ```
 
 #### 2. Install the build dependencies
@@ -313,6 +320,25 @@ make -j "$(nproc)"
 > `search-*`, `ts-*`, `bf-*`, `json-*`). Core-only alternative: `./src/redis-server`
 > with no config file, or `make build redis && ./src/redis-server redis.conf`
 > from a git checkout, where `redis.conf` has no module block at all.
+
+#### 4. Install
+
+```sh
+make install PREFIX=/usr/local          # core binaries + every built module
+sudo make install                       # same, into the default /usr/local
+make uninstall PREFIX=/usr/local        # removes exactly what install placed
+```
+
+`install` is an alias for `deploy`: it builds first (nothing already up to date
+is recompiled), copies `redis-server`, `redis-cli` and `redis-benchmark` plus
+the three `redis-server` symlinks to `$PREFIX/bin`, each module's `.so` to
+`$PREFIX/lib/redis/modules`, and rewrites the `loadmodule` paths in the
+generated config to point there. `DESTDIR=<path>` stages the files for
+packaging without changing the paths written to the config, and
+`PROG_SUFFIX=<suffix>` installs suffixed program names (`redis-server-alt`, …).
+
+> To install without building at all, use `SKIP_BUILD=1`:
+> `sudo make install SKIP_BUILD=1`
 
 ### Building Redis - flags and general notes
 

@@ -269,7 +269,8 @@ void restoreCommand(client *c) {
     }
 
     /* Verify RDB version and data checksum. */
-    if (verifyDumpPayload(c->argv[3]->ptr,sdslen(c->argv[3]->ptr),NULL) == C_ERR)
+    uint16_t rdbver;
+    if (verifyDumpPayload(c->argv[3]->ptr,sdslen(c->argv[3]->ptr),&rdbver) == C_ERR)
     {
         addReplyError(c,"DUMP payload version or checksum are wrong");
         return;
@@ -279,26 +280,29 @@ void restoreCommand(client *c) {
     payload.flags |= RIO_FLAG_DUMP_PAYLOAD;
 
     /* Initialize metadata spec to collect metadata+expiry from payload. */
-    KeyMetaSpec keymeta;
-    keyMetaSpecInit(&keymeta);
+    kvSpec spec;
+    kvSpecInit(&spec);
 
     /* Compute TTL early so we can add it to metadata spec in correct order */
     if (ttl) {
-        if (!absttl) ttl+=commandTimeSnapshot();
-        keyMetaSpecAdd(&keymeta, KEY_META_ID_EXPIRE, ttl);
+        if (!absttl && add_overflow_ll(ttl, commandTimeSnapshot(), &ttl)) {
+            addReplyErrorExpireTime(c);
+            return;
+        }
+        kvSpecAddMeta(&spec, KEY_META_ID_EXPIRE, ttl);
     }
 
     /* With metadata, type = RDB_OPCODE_KEY_META. Layout: [<META>,]<TYPE>,<KEY>,<VALUE> */
     type = rdbLoadType(&payload);
-    if (rdbResolveKeyType(&payload, &type, c->db->id, &keymeta) == -1) {
+    if (rdbResolveKeyType(&payload, &type, c->db->id, &spec) == -1) {
         addReplyError(c,"Bad data format");
         return;
     }
 
     /* Load the object */
-    if ((obj = rdbLoadObject(type,&payload,key->ptr,c->db->id,NULL)) == NULL)
+    if ((obj = rdbLoadObject(type,&payload,key->ptr,c->db->id,rdbver,NULL)) == NULL)
     {
-        keyMetaSpecCleanup(&keymeta);
+        kvSpecCleanup(&spec);
         addReplyError(c,"Bad data format");
         return;
     }
@@ -308,6 +312,9 @@ void restoreCommand(client *c) {
     dictEntryLink link = NULL;
     kvobj *oldval = lookupKeyWriteWithLink(c->db, key, &link);
     int oldtype = oldval ? oldval->type : -1;
+
+    /* RESTORE REPLACE keeps the destination's NO-EVICT flag. */
+    spec.no_evict = replace && oldval && blessIsNoEvict(oldval);
 
     /* Call dbDelete() only when a key is actually present:
      *   oldval != NULL -> key exists.
@@ -329,24 +336,24 @@ void restoreCommand(client *c) {
         }
         /* Update the stats, see setGenericCommand for details. */
         server.stat_expiredkeys++;
-        keyMetaSpecCleanup(&keymeta);
+        kvSpecCleanup(&spec);
         decrRefCount(obj);
         addReply(c, shared.ok);
         return;
     }
 
     /* Create the key and set the TTL if any */
-    kvobj *kv = dbAddInternal(c->db, key, &obj, &link, &keymeta);
+    kvobj *kv = dbAddInternal(c->db, key, &obj, &link, &spec);
 
     /* Save type: kv may be reallocated by module callbacks during notifyKeyspaceEvent below. */
     int kvtype = kv->type;
 
-    /* If minExpiredField was set, then the object is hash with expiration
-     * on fields and need to register it in global HFE DS */
-    if (kvtype == OBJ_HASH) {
-        uint64_t minExpiredField = hashTypeGetMinExpire(kv, 1);
-        if (minExpiredField != EB_EXPIRE_TIME_INVALID)
-            estoreAdd(c->db->subexpires, getKeySlot(key->ptr), kv, minExpiredField);
+    /* If the object is a hash or set with expiration on its members or
+     * fields, register it in the global subexpires DS */
+    if (typeMaySubexpire(kvtype)) {
+        uint64_t minSubexpiry = kvobjGetMinSubexpiry(kv);
+        if (minSubexpiry != EB_EXPIRE_TIME_INVALID)
+            estoreAdd(c->db->subexpires, getKeySlot(key->ptr), kv, minSubexpiry);
     }
 
     if (kvtype == OBJ_STREAM)
@@ -857,7 +864,26 @@ int isValidAuxChar(int c) {
 
 int isValidAuxString(char *s, unsigned int length) {
     for (unsigned i = 0; i < length; i++) {
-        if (!isValidAuxChar(s[i])) return 0;
+        /* The ctype functions in isValidAuxChar() are only defined for
+         * values representable as unsigned char (or EOF), and the string may
+         * come from the network, so don't let a high byte sign-extend. */
+        if (!isValidAuxChar((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+/* Returns 1 if the first 'len' bytes of 's' only contain characters allowed in
+ * an announced hostname: ASCII letters, digits, hyphens and dots. This is the
+ * rule cluster-announce-hostname and the hostname form of cluster-announce-ip
+ * are checked against when set, and the rule hostnames received from other
+ * nodes on the cluster bus are checked against, so that whatever a node can be
+ * configured to announce its peers accept. */
+int isValidHostnameString(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '.'))
+            return 0;
     }
     return 1;
 }
@@ -1847,9 +1873,8 @@ int slotRangeArrayNormalizeAndValidate(slotRangeArray *slots, sds *err) {
         return C_ERR;
     }
 
-    /* Sort and merge adjacent slot ranges. */
-    slotRangeArraySortAndMerge(slots);
-
+    /* Validate each range before sorting and merging since merge itself relies
+     * on each range already being well-formed. */
     for (int i = 0; i < slots->num_ranges; i++) {
         if (slots->ranges[i].start >= CLUSTER_SLOTS ||
             slots->ranges[i].end >= CLUSTER_SLOTS)
@@ -1873,6 +1898,9 @@ int slotRangeArrayNormalizeAndValidate(slotRangeArray *slots, sds *err) {
             used_slots[j]++;
         }
     }
+
+    /* Sort and merge adjacent slot ranges. */
+    slotRangeArraySortAndMerge(slots);
     return C_OK;
 }
 
