@@ -3121,9 +3121,9 @@ void sentinelProcessHelloMessage(char *hello, int hello_len) {
                         SENTINEL_OBSERVER,"start",
                         old_addr,master->addr);
                 } else {
-                   /* The new master address may be temporarily unresolvable.
-                    * Restore the old epoch so a later HELLO with the same
-                    * config epoch can retry the address change. */
+                    /* The new master address may be temporarily unresolvable.
+                     * Restore the old epoch so a later HELLO with the same
+                     * config epoch can retry the address change. */
                     master->config_epoch = old_config_epoch;
                 }
                 releaseSentinelAddr(old_addr);
