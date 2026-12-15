@@ -2326,8 +2326,11 @@ void bitexportCommand(client *c) {
         byte_len = raw_len;
     }
 
+    /* A range with both ends negative and reversed is empty even when both
+     * ends would clamp to the first byte or bit. An empty value needs no
+     * special case: normalization leaves it with an empty interval. */
     uint64_t bit_start = 0, bit_end = 0;
-    if (byte_len != 0 && !(start < 0 && end < 0 && start > end))
+    if (!(start < 0 && end < 0 && start > end))
         normalizeBitRange(&start, &end, &bit_start, &bit_end, NULL, NULL, byte_len, isbit);
 
     sds payload = bitroarExportPortable(o, raw, bit_start, bit_end, format32 == 1);
