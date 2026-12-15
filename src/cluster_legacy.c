@@ -4526,9 +4526,9 @@ void clusterFailoverReplaceYourMaster(void) {
      *    accordingly and detect that we switched to master role. */
     clusterDoBeforeSleep(CLUSTER_TODO_BROADCAST_PONG);
 
-    /* 5) The election is over. Clear its timer and any manual failover state. */
-    server.cluster->failover_auth_time = 0;
+    /* 5) If there was a manual failover in progress, clear the state. */
     resetManualFailover();
+    server.cluster->failover_auth_time = 0;
 
     /* 6) Handle the ASM task from previous master. */
     asmFinalizeMasterTask();
