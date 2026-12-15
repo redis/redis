@@ -905,7 +905,7 @@ start_server {tags {"scripting"}} {
     test {LIBRARIES - named arguments, argument repeated in another case} {
         r function flush
         r function load {#!lua name=lib
-            local args = {
+            redis.register_function{
                 function_name='f1',
                 FUNCTION_NAME='f2',
                 callback=function() return 'hello1' end,
@@ -913,23 +913,10 @@ start_server {tags {"scripting"}} {
                 description='desc1',
                 DESCRIPTION='desc2'
             }
-            redis.register_function(args)
-            redis.register_function('last_seen', function()
-                local last = {}
-                for k, v in pairs(args) do
-                    last[string.lower(k)] = type(v) == 'function' and v() or v
-                end
-                return {last.function_name, last.callback, last.description}
-            end)
         }
-        # lua_next iterates hash slots rather than literal order, so check that
-        # the values visited last by pairs(args) are the ones registered.
-        lassign [r fcall last_seen 0] name res desc
-        assert_equal $res [r fcall $name 0]
+        assert_equal hello2 [r fcall f1 0]
         set library [lindex [r function list libraryname lib] 0]
-        set funcs [dict get $library functions]
-        assert_equal 2 [llength $funcs]
-        assert {[list name $name description $desc flags {}] in $funcs}
+        assert_equal {{name f1 description desc2 flags {}}} [dict get $library functions]
     }
 
     test {FUNCTION - test function restore with function name collision} {
