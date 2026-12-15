@@ -426,7 +426,7 @@ jobs:
         make -j"$(nproc)" > /dev/null
         sudo make install_sw install_ssldirs > /dev/null
         sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
-        $OPENSSL_PREFIX/bin/openssl version
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib $OPENSSL_PREFIX/bin/openssl version
     - name: make
       run: |
         make BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX REDIS_CFLAGS='-Werror'
