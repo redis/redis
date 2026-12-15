@@ -306,6 +306,7 @@ static int tlsIsHybridGroupName(const char *name) {
 
 typedef struct tlsStrictCheck {
     SSL_CTX *probe;
+    int entries;        /* Group names seen; a list of separators only has none. */
     const char *bad;    /* Points into bad_buf when a group was refused. */
     const char *why;
     char bad_buf[128];  /* The walker frees its copy of the list, so keep the name. */
@@ -314,6 +315,7 @@ typedef struct tlsStrictCheck {
 static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
     tlsStrictCheck *chk = privdata;
     (void)optional; (void)removal; /* Prefixes were already refused on the raw list. */
+    chk->entries++;
     snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
     chk->bad = chk->bad_buf;
     if (!strcasecmp(name, "DEFAULT")) {
@@ -367,6 +369,13 @@ static int tlsValidateConfig(void *priv) {
     if (chk.bad) {
         serverLog(LL_WARNING, "tls-groups-mode strict refuses group '%s' in tls-groups '%s': %s",
                   chk.bad, ctx_config->groups, chk.why);
+        return C_ERR;
+    }
+    if (!chk.entries) {
+        /* Separators only, such as ":": nothing was checked, and OpenSSL
+         * would be left with no group to negotiate. */
+        serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to name at least one "
+                  "hybrid post-quantum group: '%s' names none", ctx_config->groups);
         return C_ERR;
     }
     return C_OK;
