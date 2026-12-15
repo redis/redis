@@ -361,16 +361,22 @@ start_server {tags {"tls"}} {
             }
         }
 
-        test {TLS: tls-groups-mode strict with a classical list refuses to start in either order} {
-            set tlsdir [file join [pwd] tests tls]
-            foreach args {
-                {--tls-groups-mode strict --tls-groups prime256v1}
-                {--tls-groups prime256v1 --tls-groups-mode strict}
-                {--tls-groups-mode strict}
-            } {
-                # TLS is not even enabled here: strict mode is validated regardless.
-                catch {exec src/redis-server --port 0 --save "" {*}$args} err
-                assert_match {*tls-groups-mode strict requires tls-groups*} $err
+        # With TLS built as a module the TLS connection type is registered only
+        # when the module loads, after the config file has been parsed, so the
+        # startup check has nothing to check against; it runs when TLS is
+        # configured instead. The test needs the built-in TLS type.
+        if {!$::tls_module} {
+            test {TLS: tls-groups-mode strict with a classical list refuses to start in either order} {
+                set tlsdir [file join [pwd] tests tls]
+                foreach args {
+                    {--tls-groups-mode strict --tls-groups prime256v1}
+                    {--tls-groups prime256v1 --tls-groups-mode strict}
+                    {--tls-groups-mode strict}
+                } {
+                    # TLS is not even enabled here: strict mode is validated regardless.
+                    catch {exec src/redis-server --port 0 --save "" {*}$args} err
+                    assert_match {*tls-groups-mode strict requires tls-groups*} $err
+                }
             }
         }
 

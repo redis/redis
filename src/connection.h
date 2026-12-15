@@ -414,7 +414,7 @@ static inline sds connGetPeerCert(connection *conn) {
 /* Key exchange group of the connection ("" for plain TCP, a NULL connection,
  * or a connection type that has no key exchange). See tls-group in CLIENT LIST. */
 static inline const char *connGetKeyExchangeGroup(connection *conn, char *buf, size_t buflen) {
-    if (conn && conn->type->get_key_exchange_group) {
+    if (conn && conn->type && conn->type->get_key_exchange_group) {
         return conn->type->get_key_exchange_group(conn, buf, buflen);
     }
     buf[0] = '\0';
@@ -437,6 +437,7 @@ int connTypeRegister(ConnectionType *ct);
 
 /* Lookup a connection type by type name */
 ConnectionType *connectionByType(const char *typename);
+int connectionTypeIsRegistered(const char *typename);
 
 /* Fast path to get TCP connection type */
 ConnectionType *connectionTypeTcp(void);

@@ -3727,9 +3727,15 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
  * it is configured. */
 static int tlsGroupsModeUnmet(void) {
     if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
-    ConnectionType *ct_tls = connectionTypeTls();
-    if (!ct_tls) return 0;
-    return connTypeValidateConfig(ct_tls, &server.tls_ctx_config) == C_ERR;
+    /* connectionTypeTls() remembers a missing type for good, and at config
+     * load a TLS module (BUILD_TLS=module) is not loaded yet, so ask without
+     * caching. The check then runs when TLS is configured, as noted here. */
+    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
+        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
+                  "so the setting is checked when TLS is configured");
+        return 0;
+    }
+    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
 }
 
 static int applyTlsCfg(const char **err) {
