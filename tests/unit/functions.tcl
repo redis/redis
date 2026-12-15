@@ -914,6 +914,7 @@ start_server {tags {"scripting"}} {
                 DESCRIPTION='desc2'
             }
         }
+        # lua_next visits these keys in hash order.
         assert_equal hello2 [r fcall f1 0]
         set library [lindex [r function list libraryname lib] 0]
         assert_equal {{name f1 description desc2 flags {}}} [dict get $library functions]
