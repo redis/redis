@@ -41,20 +41,28 @@ start_server {tags {"lazyfree"}} {
     }
 
     test "lazy free a stream with all types of metadata" {
-        # make the previous test is really done before doing RESETSTAT
-        wait_for_condition 50 100 {
-            [s lazyfree_pending_objects] == 0
-        } else {
-            fail "lazyfree isn't done"
-        }
+        # Make sure the previous test is really done before doing RESETSTAT.
+        # lazyfree_pending_objects drops before lazyfreed_objects is bumped, so
+        # wait for the worker instead: FLUSHDB SYNC replies only after every
+        # earlier lazyfree job has finished.
+        r flushdb sync
 
         r config resetstat
         r config set stream-node-max-entries 5
+        # Use explicit IDs one millisecond apart. What decides whether UNLINK
+        # frees the stream lazily is lazyfreeGetFreeEffort(), which for a stream
+        # is dominated by the number of nodes in its radix tree, and with
+        # server-generated IDs that is the number of distinct milliseconds these
+        # 1000 XADDs happen to span -- keys sharing a millisecond share a prefix
+        # and collapse into one compressed node. On a machine fast enough to run
+        # the loop in well under 64ms the whole stream fits in a handful of
+        # nodes, the effort falls below LAZYFREE_THRESHOLD, the stream is freed
+        # synchronously and lazyfreed_objects stays 0.
         for {set j 0} {$j < 1000} {incr j} {
             if {rand() < 0.9} {
-                r xadd stream * foo $j
+                r xadd stream $j-1 foo $j
             } else {
-                r xadd stream * bar $j
+                r xadd stream $j-1 bar $j
             }
         }
         r xgroup create stream mygroup 0
@@ -65,11 +73,10 @@ start_server {tags {"lazyfree"}} {
 
         # make sure it was lazy freed
         wait_for_condition 50 100 {
-            [s lazyfree_pending_objects] == 0
+            [s lazyfree_pending_objects] == 0 && [s lazyfreed_objects] == 1
         } else {
-            fail "lazyfree isn't done"
+            fail "lazyfree isn't done: pending=[s lazyfree_pending_objects] freed=[s lazyfreed_objects]"
         }
-        assert_equal [s lazyfreed_objects] 1
     } {} {needs:config-resetstat}
 
     test "lazy free a stream with deleted cgroup" {

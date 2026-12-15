@@ -6,12 +6,25 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.head_ref || github.ref }}
   cancel-in-progress: true
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
 jobs:
 
   test-ubuntu-latest:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       # Fail build if there are warnings
       # build with TLS just for compilation coverage
@@ -31,6 +44,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         # build with TLS module just for compilation coverage
         run: make SANITIZER=address REDIS_CFLAGS='-Werror -DDEBUG_ASSERTIONS -DREDIS_TEST' BUILD_TLS=module
@@ -44,6 +66,15 @@ jobs:
     container: debian:buster
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         sed -i 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' /etc/apt/sources.list
@@ -55,6 +86,15 @@ jobs:
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       # Fail build if there are warnings
       # build with TLS just for compilation coverage
@@ -64,6 +104,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         sudo apt-get update && sudo apt-get install libc6-dev-i386 gcc-multilib
@@ -73,6 +122,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror' MALLOC=libc
 
@@ -81,6 +139,15 @@ jobs:
     container: quay.io/centos/centos:stream9
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         dnf -y install which gcc make
@@ -91,14 +158,20 @@ jobs:
     container: ubuntu:20.04
     steps:
     - uses: actions/checkout@v6
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         apt-get update
-        apt-get install -y gnupg2
-        echo "deb http://archive.ubuntu.com/ubuntu/ xenial main" >> /etc/apt/sources.list
-        echo "deb http://archive.ubuntu.com/ubuntu/ xenial universe" >> /etc/apt/sources.list
-        apt-key adv --keyserver keyserver.ubuntu.com --recv-keys 40976EAF437D05B5
-        apt-key adv --keyserver keyserver.ubuntu.com --recv-keys 3B4FE6ACC0B21F32
+        apt-get install -y ubuntu-keyring
+        echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu/ xenial main universe" > /etc/apt/sources.list.d/xenial.list
         apt-get update
         apt-get install -y make gcc-4.8
         update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-4.8 100

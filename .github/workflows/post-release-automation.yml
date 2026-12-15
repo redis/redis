@@ -4,6 +4,10 @@ on:
   release:
     types: [published]
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
 jobs:
   extract-release-info:
     if: github.repository == 'redis/redis'
@@ -14,6 +18,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
 
       - name: Extract and validate release information
         id: release-info
@@ -52,16 +65,25 @@ jobs:
         with:
           ref: ${{ env.TAG_NAME }}
           fetch-depth: 0
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
 
       - name: Create tarball
         env:
-          OUT_PATH: /tmp/redis-full.tar.gz
+          OUT_PATH: /tmp/redis-full-${{ env.TAG_NAME }}.tar.gz
         run: ./utils/releasetools/01_create_tarball.sh "$TAG_NAME"
 
       - name: Verify tarball size
         id: size
         run: |
-          TARBALL="/tmp/redis-full.tar.gz"
+          TARBALL="/tmp/redis-full-${TAG_NAME}.tar.gz"
           SIZE_MB=$(du -m "$TARBALL" | cut -f1)
           echo "Tarball size: ${SIZE_MB} MB"
           echo "size_mb=${SIZE_MB}" >> $GITHUB_OUTPUT
@@ -79,7 +101,7 @@ jobs:
       - name: Calculate SHA256 checksum
         id: checksum
         run: |
-          TARBALL="/tmp/redis-full.tar.gz"
+          TARBALL="/tmp/redis-full-${TAG_NAME}.tar.gz"
           SHA256=$(shasum -a 256 "$TARBALL" | cut -d' ' -f1)
           echo "SHA256: $SHA256"
           echo "sha256=$SHA256" >> $GITHUB_OUTPUT
@@ -88,7 +110,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: redis-full-tarball
-          path: /tmp/redis-full.tar.gz
+          path: /tmp/redis-full-${{ env.TAG_NAME }}.tar.gz
           compression-level: 0
 
       - name: Upload tarball as release asset
@@ -99,7 +121,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "$TAG_NAME" \
-            /tmp/redis-full.tar.gz \
+            "/tmp/redis-full-${TAG_NAME}.tar.gz" \
             --clobber
 
   # ---------------------------------------------------------------------------
@@ -170,6 +192,15 @@ jobs:
       SIZE_MB: ${{ needs.create-tarball.outputs.size_mb }}
       SIZE_WARNING: ${{ needs.create-tarball.outputs.size_warning }}
     steps:
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: Summary
         run: |
           {

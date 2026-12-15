@@ -553,7 +553,7 @@ start_server {tags {"multi"}} {
         catch { $r2 exec; } e
         assert_match {EXECABORT*previous errors*} $e
         set xx [r get xx]
-        # make sure that either the whole transcation passed or none of it (we actually expect none)
+        # make sure that either the whole transaction passed or none of it (we actually expect none)
         assert { $xx == 1 || $xx == 3}
         # check that the connection is no longer in multi state
         set pong [$r2 ping asdf]
@@ -578,7 +578,7 @@ start_server {tags {"multi"}} {
         r script kill
         after 200 ; # Give some time to Lua to call the hook again...
         set xx [r get xx]
-        # make sure that either the whole transcation passed or none of it (we actually expect none)
+        # make sure that either the whole transaction passed or none of it (we actually expect none)
         assert { $xx == 1 || $xx == 3}
         # check that the connection is no longer in multi state
         set pong [$r2 ping asdf]
@@ -603,7 +603,7 @@ start_server {tags {"multi"}} {
         catch { $r2 exec; } e
         assert_match {EXECABORT*previous errors*} $e
         set xx [r get xx]
-        # make sure that either the whole transcation passed or none of it (we actually expect none)
+        # make sure that either the whole transaction passed or none of it (we actually expect none)
         assert { $xx == 1 || $xx == 3}
         # check that the connection is no longer in multi state
         set pong [$r2 ping asdf]
@@ -847,6 +847,19 @@ start_server {tags {"multi"}} {
         } {}
     }
 
+    test "MULTI with CLIENT REPLY" {
+        r del foo
+        r multi
+        r set foo bar
+        catch {r client reply skip} e
+        assert_match {*Command not allowed inside a transaction*} $e
+        catch {r exec} e
+        assert_match {EXECABORT*} $e
+        # The connection's replies must stay in sync after the aborted transaction.
+        assert_equal {PONG} [r ping]
+        r get foo
+    } {}
+
     test "MULTI with BGREWRITEAOF" {
         set forks [s total_forks]
         r multi
@@ -922,4 +935,27 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
         }
         r get foo
     } {}
+}
+
+start_server {tags {"multi"}} {
+    test {EXEC returns the whole reply when a queued command kills the client} {
+        set rd [redis_deferring_client]
+        $rd client id
+        set id [$rd read]
+        $rd set foo bar
+        assert_equal OK [$rd read]
+        $rd multi
+        assert_equal OK [$rd read]
+        $rd client kill id $id skipme no
+        assert_equal QUEUED [$rd read]
+        $rd get foo
+        assert_equal QUEUED [$rd read]
+        $rd exec
+        # The client is closed after the EXEC reply, not after the reply of
+        # CLIENT KILL inside it.
+        assert_equal {1 bar} [$rd read]
+        catch {$rd read} e
+        assert_match {*I/O error*} $e
+        $rd close
+    }
 }

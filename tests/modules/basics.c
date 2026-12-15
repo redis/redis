@@ -109,6 +109,25 @@ int TestGetResp(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_OK;
 }
 
+int TestGetClusterNodeInfo(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    REDISMODULE_NOT_USED(argv);
+
+    if (argc != 1) return RedisModule_WrongArity(ctx);
+
+    int port, flags;
+    const char *id = RedisModule_GetMyClusterID();
+    if (id == NULL ||
+        RedisModule_GetClusterNodeInfo(ctx, id, NULL, NULL, &port, &flags) == REDISMODULE_ERR)
+    {
+        return RedisModule_ReplyWithError(ctx, "ERR cluster node info unavailable");
+    }
+
+    RedisModule_ReplyWithArray(ctx, 2);
+    RedisModule_ReplyWithLongLong(ctx, port);
+    RedisModule_ReplyWithLongLong(ctx, flags);
+    return REDISMODULE_OK;
+}
+
 int TestCallRespAutoMode(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     REDISMODULE_NOT_USED(argv);
     REDISMODULE_NOT_USED(argc);
@@ -433,6 +452,39 @@ int TestStringPrintf(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
 
     RedisModule_ReplyWithString(ctx,s);
 
+    return REDISMODULE_OK;
+}
+
+/* TEST.DICT.RESEEK -- Test the return value of the dict iterator reseek. */
+int TestDictReseek(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    REDISMODULE_NOT_USED(argv);
+    REDISMODULE_NOT_USED(argc);
+
+    RedisModuleDict *d = RedisModule_CreateDict(NULL);
+    RedisModule_DictSetC(d,"a",1,NULL);
+    RedisModule_DictSetC(d,"c",1,NULL);
+    RedisModuleDictIter *iter = RedisModule_DictIteratorStartC(d,"^",NULL,0);
+
+    int ok = 1;
+    size_t keylen;
+    char *key;
+    if (RedisModule_DictIteratorReseekC(iter,"==","c",1) != REDISMODULE_OK) ok = 0;
+    key = RedisModule_DictNextC(iter,&keylen,NULL);
+    if (!key || keylen != 1 || key[0] != 'c') ok = 0;
+    if (RedisModule_DictIteratorReseekC(iter,"==","b",1) != REDISMODULE_ERR) ok = 0;
+    if (RedisModule_DictIteratorReseekC(iter,">","c",1) != REDISMODULE_ERR) ok = 0;
+    if (RedisModule_DictIteratorReseekC(iter,">=","b",1) != REDISMODULE_OK) ok = 0;
+    key = RedisModule_DictNextC(iter,&keylen,NULL);
+    if (!key || keylen != 1 || key[0] != 'c') ok = 0;
+
+    RedisModule_DictIteratorStop(iter);
+    RedisModule_FreeDict(NULL,d);
+
+    if (ok) {
+        RedisModule_ReplyWithSimpleString(ctx,"OK");
+    } else {
+        RedisModule_ReplyWithError(ctx,"Unexpected dict iterator reseek result");
+    }
     return REDISMODULE_OK;
 }
 
@@ -888,6 +940,9 @@ int TestBasics(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     T("test.notify", "");
     if (!TestAssertStringReply(ctx,reply,"OK",2)) goto fail;
 
+    T("test.dict.reseek", "");
+    if (!TestAssertStringReply(ctx,reply,"OK",2)) goto fail;
+
     T("test.callreplywitharrayreply", "");
     if (RedisModule_CallReplyType(reply) != REDISMODULE_REPLY_ARRAY) goto fail;
     if (RedisModule_CallReplyLength(reply) != 2) goto fail;
@@ -1008,6 +1063,10 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
         TestStringPrintf,"write deny-oom",1,1,1) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
 
+    if (RedisModule_CreateCommand(ctx,"test.dict.reseek",
+        TestDictReseek,"readonly",1,1,1) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+
     if (RedisModule_CreateCommand(ctx,"test.ctxflags",
         TestCtxFlags,"readonly",1,1,1) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
@@ -1035,6 +1094,10 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
 
     if (RedisModule_CreateCommand(ctx,"test.candebug",
         TestCanDebug,"readonly",1,1,1) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+
+    if (RedisModule_CreateCommand(ctx,"test.getclusternodeinfo",
+        TestGetClusterNodeInfo,"readonly",1,1,1) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
 
     RedisModule_SubscribeToKeyspaceEvents(ctx,
