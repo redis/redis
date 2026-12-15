@@ -26,8 +26,7 @@ start_server {tags {"bitmap"}} {
             assert_equal $expiration [r pexpiretime $key]
         }
         assert_equal $raw [r get str]
-        r del str bmp
-    } {undefined} {config:restore}
+    } {} {config:restore}
 
     test {BITEXPORT RANGE clips boundary containers and preserves absolute offsets} {
         r del str bmp
@@ -61,8 +60,7 @@ start_server {tags {"bitmap"}} {
                 [r bitexport $key RANGE 65535 65535 FORMAT ROARING32]
             assert_equal [roaring64_array_payload {70000}] [r bitexport $key RANGE -8 -1]
         }
-        r del str bmp
-    } {undefined} {config:restore}
+    } {} {config:restore}
 
     test {BITEXPORT RANGE clips run and bitset containers} {
         r del run bitset
@@ -79,8 +77,7 @@ start_server {tags {"bitmap"}} {
             [r bitexport run RANGE 5 200 FORMAT ROARING32]
         assert_equal [roaring32_array_payload {0 2}] \
             [r bitexport bitset RANGE 0 3 FORMAT ROARING32]
-        r del run bitset
-    } {undefined} {config:restore}
+    } {} {config:restore}
 
     test {BITEXPORT ROARING32 checks only the selected bits at the 32-bit boundary} {
         r del wide
@@ -94,7 +91,7 @@ start_server {tags {"bitmap"}} {
 
         assert_equal [roaring64_array_payload {4294967295 4294967296}] [r bitexport wide FORMAT ROARING64]
         assert_error {ERR *ROARING32 range} {r bitexport wide FORMAT ROARING32}
-        assert_error {ERR *ROARING32 range} r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32
+        assert_error {ERR *ROARING32 range} {r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32}
         assert_equal [roaring32_array_payload {4294967295}] [r bitexport wide RANGE 0 4294967295 FORMAT ROARING32]
         # Byte 536870911 holds bits 4294967288-4294967295.
         assert_equal [roaring32_array_payload {4294967295}] \
@@ -102,8 +99,7 @@ start_server {tags {"bitmap"}} {
         assert_equal [roaring64_array_payload {4294967296}] [r bitexport wide RANGE 4294967296 4294967296]
         # A range above UINT32_MAX with no set bits still fits ROARING32.
         assert_equal [roaring32_array_payload {}]  [r bitexport wide RANGE 4294967297 4294967303 FORMAT ROARING32]
-        r del wide
-    } {undefined} {config:restore}
+    } {} {config:restore}
 
     test {BITEXPORT exports int-encoded strings without changing encoding} {
         r del num
@@ -118,8 +114,7 @@ start_server {tags {"bitmap"}} {
         assert_equal [roaring32_array_payload {2 3 7}] [r bitexport num range 0 7 format roaring32]
         assert_equal int [r object encoding num]
         assert_equal 12345 [r get num]
-        r del num
-    } {undefined}
+    }
 
     test {BITEXPORT ROARING32 checks the set bits, not the logical length} {
         r del wide
@@ -136,9 +131,7 @@ start_server {tags {"bitmap"}} {
         assert_equal [roaring32_array_payload {}] \
             [r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32]
         assert_equal [roaring64_array_payload {}] [r bitexport wide RANGE -8 -1]
-
-        r del wide
-    } {undefined} {config:restore}
+    } {} {config:restore}
 
     test {BITEXPORT clamps and normalizes edge RANGE bounds on string and bitmap} {
         r del str1 str0 bmp1 bmp0
@@ -171,8 +164,7 @@ start_server {tags {"bitmap"}} {
             assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 0 0]
             assert_equal [roaring32_array_payload {}] [r bitexport $key RANGE 0 0 FORMAT ROARING32]
         }
-        r del str1 str0 bmp1 bmp0
-    } {undefined} {config:restore}
+    } {} {config:restore}
 
     test {BITEXPORT handles empty and missing values and validates arguments} {
         r del empty list
@@ -198,6 +190,5 @@ start_server {tags {"bitmap"}} {
         assert_error {ERR syntax error} {r bitexport missing RANGE 0 1 extra}
         assert_error {ERR value is not an integer or out of range} {r bitexport missing RANGE abc -1}
         assert_equal {{key {RO access}}} [r command getkeysandflags bitexport key FORMAT ROARING32]
-        r del empty list
-    } {undefined}
+    }
 }
