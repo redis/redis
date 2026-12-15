@@ -2308,7 +2308,6 @@ void bitexportCommand(client *c) {
         }
     }
 
-
     kvobj *o = lookupKeyRead(c->db, c->argv[1]);
     if (checkStringOrBitmapType(c, o)) return;
     if (o == NULL) {
