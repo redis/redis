@@ -229,8 +229,8 @@ proc stream_cgroups_hist {node_id metric {dbnum 0}} {
     return ""
 }
 proc stream_pel_hist {node_id {dbnum 0}} { return [stream_cgroups_hist $node_id stream_distrib_cgroups_pel $dbnum] }
-# The per-stream max-lag row, read the same way.
-proc stream_lag_hist {node_id {dbnum 0}} { return [stream_cgroups_hist $node_id stream_distrib_streams_max_entries_behind $dbnum] }
+# The per-stream max-entries-behind row, read the same way.
+proc stream_entries_behind_hist {node_id {dbnum 0}} { return [stream_cgroups_hist $node_id stream_distrib_streams_max_entries_behind $dbnum] }
 # Start a new generation of the INFO streams histograms on a node that owns
 # slot 101. An enable does that only if a stream changed while stats were
 # off, so one is created and deleted there.
@@ -1877,7 +1877,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         for {set i 1} {$i <= 4} {incr i} { R 0 xadd $old $i-1 f v }
         R 0 xgroup create $old g 0 entriesread 1
         assert_equal "1=1" [stream_cgroups_hist 0 stream_distrib_streams_cgroups]
-        assert_equal "2=1" [stream_lag_hist 0]
+        assert_equal "2=1" [stream_entries_behind_hist 0]
         assert_equal "0=1" [stream_pel_hist 0]
         assert_equal "0=1" [stream_cgroups_hist 0 stream_distrib_cgroups_consumers]
 
@@ -1898,12 +1898,13 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         # Two streams of this generation, whose samples are in the rows. One
         # is in slot 1 and leaves with the trim. The other is in slot 101 and
         # stays. Every group reads 'read' entries with a consumer of its own:
-        #   key   groups  entries  read -> PEL  lag
+        #   key   groups  entries  read -> PEL  behind
         #   gone  2       8        2       2    6
         #   kept  3       16       8       8    8
-        # Their bins in the groups, lag, PEL and consumers rows are 2, 4, 2
-        # and 1 for 'gone' and 2, 8, 8 and 1 for 'kept'. The old stream's are
-        # 1, 2, 0 and 0, so in no row does it share a bin with them.
+        # Their bins in the groups, entries-behind, PEL and consumers rows are
+        # 2, 4, 2 and 1 for 'gone' and 2, 8, 8 and 1 for 'kept'. The old
+        # stream's are 1, 2, 0 and 0, so in no row does it share a bin with
+        # them.
         set gone [slot_key 1 strm]
         set kept [slot_key 101 strm]
         foreach {key groups n read} [list $gone 2 8 2 $kept 3 16 8] {
@@ -1914,7 +1915,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
             }
         }
         assert_equal "2=2" [stream_cgroups_hist 0 stream_distrib_streams_cgroups]
-        assert_equal "4=1,8=1" [stream_lag_hist 0]
+        assert_equal "4=1,8=1" [stream_entries_behind_hist 0]
         assert_equal "2=2,8=3" [stream_pel_hist 0]
         assert_equal "1=5" [stream_cgroups_hist 0 stream_distrib_cgroups_consumers]
 
@@ -1925,7 +1926,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_asm_done
         wait_for_condition 1000 50 {
             [stream_cgroups_hist 0 stream_distrib_streams_cgroups] eq "2=1" &&
-            [stream_lag_hist 0] eq "8=1" &&
+            [stream_entries_behind_hist 0] eq "8=1" &&
             [stream_pel_hist 0] eq "8=3" &&
             [stream_cgroups_hist 0 stream_distrib_cgroups_consumers] eq "1=3"
         } else {
@@ -1945,8 +1946,9 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
             # Streams in slots migrated away (0-100) and one that stays (101).
             # Each has a group with a partial read, giving distinct PEL bins.
-            # The group's lag, entries minus read, is the stream's max lag:
-            #   key   entries read -> PEL  lag
+            # The group is behind by entries minus read, which is the stream's
+            # sample:
+            #   key   entries read -> PEL  behind
             #   s0    4       1       1    3
             #   s1    8       4       4    4
             #   s101  2       1       1    1
@@ -1959,27 +1961,27 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
                 R 0 xreadgroup group g c count $r streams $key >
             }
             assert_equal "1=2,4=1" [stream_pel_hist 0]     ;# PEL 1,4,1
-            # A row prints a bin by its lower bound: lag 3 is in bin "2".
-            assert_equal "1=1,2=1,4=1" [stream_lag_hist 0] ;# lag 1,3,4
+            # A row prints a bin by its lower bound: 3 behind is in bin "2".
+            assert_equal "1=1,2=1,4=1" [stream_entries_behind_hist 0] ;# 1,3,4 behind
 
             # Migrate slots 0-100 to R 1; slot 101 stays on R 0.
             R 1 CLUSTER MIGRATION IMPORT 0 100
             wait_for_asm_done
 
-            # Trimming the migrated slots frees their stream keys (and groups) --
-            # with the bg method off-thread, bypassing streamKeyRemoved -- so
-            # R 0's histograms must drop to just the slot-101 group and stream.
-            # The bg method reads each stream's max lag from its lag heap on
-            # the BIO thread.
+            # Trimming the migrated slots frees their stream keys (and groups)
+            # -- with the bg method off-thread, bypassing streamKeyRemoved --
+            # so R 0's histograms must drop to just the slot-101 group and
+            # stream. The bg method reads each stream's sample from its
+            # entries-behind heap on the BIO thread.
             wait_for_condition 1000 50 {
-                [stream_pel_hist 0] eq "1=1" && [stream_lag_hist 0] eq "1=1"
+                [stream_pel_hist 0] eq "1=1" && [stream_entries_behind_hist 0] eq "1=1"
             } else {
-                fail "R0 histograms not trimmed: pel=[stream_pel_hist 0] lag=[stream_lag_hist 0]"
+                fail "R0 histograms not trimmed: pel=[stream_pel_hist 0] behind=[stream_entries_behind_hist 0]"
             }
 
             # The importing node counts the migrated groups as they load.
             assert_equal "1=1,4=1" [stream_pel_hist 1]
-            assert_equal "2=1,4=1" [stream_lag_hist 1]     ;# lag 3,4
+            assert_equal "2=1,4=1" [stream_entries_behind_hist 1]     ;# 3,4 behind
 
             # cleanup: flush and migrate the slots back to R 0.
             R 0 flushall
@@ -2011,13 +2013,14 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
         # Create a group in a slot that will be migrated. Give it one pending entry
         # so its PEL histogram contribution is in bin "1". It has read one of
-        # three entries, so the stream's max-lag sample is in bin "2".
+        # three entries, so the stream's max-entries-behind sample is in
+        # bin "2".
         set mig [slot_key 3 strm]
         for {set i 1} {$i <= 3} {incr i} { R 0 xadd $mig $i-1 f v }
         R 0 xgroup create $mig g 0
         R 0 xreadgroup group g c count 1 streams $mig >
         assert_equal "1=1" [stream_pel_hist 0]
-        assert_equal "2=1" [stream_lag_hist 0]
+        assert_equal "2=1" [stream_entries_behind_hist 0]
 
         # Keep the background trim busy long enough to cross the synchronous
         # FLUSH: one hash with many fields gives the BIO thread a long free
@@ -2060,8 +2063,8 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         # reset and this run would not exercise the bug.
         assert {[getInfoProperty [R 0 info memory] lazyfree_pending_objects] > 0}
 
-        # Add a fresh group in the same PEL bin, on a stream in the same lag
-        # bin, that the stale delta would decrement.
+        # Add a fresh group in the same PEL bin, on a stream in the same
+        # max-entries-behind bin, that the stale delta would decrement.
         set keep [slot_key 101 strm]
         for {set i 1} {$i <= 3} {incr i} {
             R 0 xadd $keep $i-1 f v
@@ -2069,7 +2072,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 0 xgroup create $keep g 0
         R 0 xreadgroup group g c count 1 streams $keep >
         assert_equal "1=1" [stream_pel_hist 0]
-        assert_equal "2=1" [stream_lag_hist 0]
+        assert_equal "2=1" [stream_entries_behind_hist 0]
 
         # Wait for the BIO thread to finish freeing the trimmed slot, then give
         # the main thread time to run the completion callback that performs the
@@ -2083,7 +2086,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         after 100
 
         assert_equal "1=1" [stream_pel_hist 0]
-        assert_equal "2=1" [stream_lag_hist 0]
+        assert_equal "2=1" [stream_entries_behind_hist 0]
         # Same for INFO keysizes: the fresh 3-entry stream is the only key, so the
         # hashes row (the trimmed 400k-field filler) must stay absent and the
         # streams row must still hold the fresh sample, bin "2" for 3 entries.

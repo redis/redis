@@ -856,7 +856,7 @@ run_solo {defrag} {
             }
         }
 
-        test "Active defrag streams with a populated lag heap: $type" {
+        test "Active defrag streams with a populated entries-behind heap: $type" {
             r flushdb
             r config set hz 100
             r config set activedefrag no
@@ -870,11 +870,12 @@ run_solo {defrag} {
             r config set stream-stats yes
 
             # One stream with 20000 groups created at a known position, so
-            # XGROUP CREATE enrols each in the stream's lag heap, which holds
-            # the groups by pointer. Destroying every other group leaves the
-            # survivors interleaved with holes of their own size classes, which
-            # active defrag moves; streamLagGroupMoved() must repoint each
-            # moved group's heap entry.
+            # XGROUP CREATE enrols each in the stream's entries-behind heap,
+            # which holds the groups by pointer. Destroying every other group
+            # leaves the survivors interleaved with holes of their own size
+            # classes, which active defrag moves;
+            # streamEntriesBehindGroupMoved() must repoint each moved group's
+            # heap entry.
             set n 20000
             for {set j 1} {$j <= 100} {incr j} { r xadd st $j-1 f v }
             # Use batching to avoid TCP deadlock

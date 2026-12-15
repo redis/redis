@@ -1106,8 +1106,8 @@ void* defragStreamConsumerGroup(raxIterator *ri, void *privdata) {
     stream *s = privdata;
     streamCG *newcg, *cg = ri->data;
     if ((newcg = activeDefragAlloc(cg))) {
-        /* The stream's lag heap holds the group by pointer. */
-        streamLagGroupMoved(s, cg, newcg);
+        /* The stream's entries-behind heap holds the group by pointer. */
+        streamEntriesBehindGroupMoved(s, cg, newcg);
         cg = newcg;
     }
     if (cg->pel) {
@@ -1187,12 +1187,14 @@ void defragStream(defragKeysCtx *ctx, kvobj *ob) {
         /* Update cgroups back-pointer to new stream */
         s->cgroups->alloc_size = &s->alloc_size;
         defragRadixTree(&s->cgroups, 0, defragStreamConsumerGroup, s);
-        /* The lag heap hangs off the groups rax header, read after the rax
-         * itself may have moved. Same size class, so alloc_size is unchanged. */
-        streamLagState *ls = (streamLagState *) s->cgroups->metadata;
-        if (ls->heap) {
-            iheap *newheap = activeDefragAlloc(ls->heap);
-            if (newheap) ls->heap = newheap;
+        /* The entries-behind heap hangs off the groups rax header, read after
+         * the rax itself may have moved. Same size class, so alloc_size is
+         * unchanged. */
+        streamEntriesBehindState *state =
+            (streamEntriesBehindState *) s->cgroups->metadata;
+        if (state->heap) {
+            iheap *newheap = activeDefragAlloc(state->heap);
+            if (newheap) state->heap = newheap;
         }
     }
 

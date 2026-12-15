@@ -799,13 +799,13 @@ NULL
                (c->argc == 2 || c->argc == 3))
     {
         if (c->argc == 2) {
-            addReplyLongLong(c, dbgStreamLagGroupsLimit());
+            addReplyLongLong(c, dbgStreamEntriesBehindGroupsLimit());
             return;
         }
         long long limit;
         if (getLongLongFromObjectOrReply(c, c->argv[2], &limit, NULL) != C_OK)
             return;
-        if (!dbgStreamLagSetGroupsLimit(limit)) {
+        if (!dbgStreamEntriesBehindSetGroupsLimit(limit)) {
             addReplyError(c, "The limit is out of range");
             return;
         }

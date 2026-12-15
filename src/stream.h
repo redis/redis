@@ -49,27 +49,27 @@ extern dictType idmpDictType;
  * so that streamCG stays one cache line. */
 typedef struct {
     uint32_t epoch;   /* Generation the bits refer to. The counter can wrap:
-                         see "the max-lag row" in t_stream.c. */
+                         see "the max-entries-behind row" in t_stream.c. */
     uint8_t counted;  /* Bit per metric with a sample in its row. A group has
                          no sample in the per-stream rows, so the bit of
                          STREAM_DISTRIB_STREAMS_MAX_ENTRIES_BEHIND says
-                         instead whether the group is in its stream's max-lag
-                         heap (defined as STREAM_CG_IN_LAG_HEAP in
-                         t_stream.c). */
-    uint32_t slot:24; /* The group's index in its stream's max-lag heap
-                         (streamLagState.heap); meaningful only while the
-                         in-heap bit above is set. 24 bits, so that it can
-                         share a 32-bit word with 'counted'. */
+                         instead whether the group is in its stream's
+                         entries-behind heap (defined as
+                         STREAM_CG_IN_ENTRIES_BEHIND_HEAP in t_stream.c). */
+    uint32_t slot:24; /* The group's index in its stream's entries-behind heap
+                         (streamEntriesBehindState.heap); meaningful only
+                         while the in-heap bit above is set. 24 bits, so
+                         that it can share a 32-bit word with 'counted'. */
 } streamDistribStamp;
 
-/* Per-stream state of the max-lag row, kept in the metadata of the groups
- * rax (t_stream.c, "the max-lag row"). */
+/* Per-stream state of the max-entries-behind row, kept in the metadata of the
+ * groups rax (t_stream.c, "the max-entries-behind row"). */
 typedef struct {
     iheap *heap;              /* Member groups keyed by position; NULL until
                                  the first join. */
-    uint64_t xadd_threshold;  /* entries_added at which the worst lag next
+    uint64_t xadd_threshold;  /* entries_added at which the sample next
                                  changes bin; UINT64_MAX while no sample. */
-} streamLagState;
+} streamEntriesBehindState;
 
 typedef struct stream {
     rax *rax;               /* The radix tree holding the stream. */
@@ -272,19 +272,20 @@ void streamStatsSubtractTally(kvstoreMetadata *meta, streamStatsHist tally);
 extern const char *const streamDistribMetricNames[STREAM_DISTRIB_MAX];
 void streamStatsResetMeta(kvstoreMetadata *meta);
 void streamStatsRebuild(void);
-uint32_t dbgStreamLagGroupsLimit(void);
-int dbgStreamLagSetGroupsLimit(long long limit);
+uint32_t dbgStreamEntriesBehindGroupsLimit(void);
+int dbgStreamEntriesBehindSetGroupsLimit(long long limit);
 void dbgAssertStreamStats(redisDb *db);
 
-/* Max-lag row hooks for paths that change entries_added, length or the number
- * of groups. Capture before the change, pass the result to streamLagChanged()
- * after it. While stats are off streamLagChanged() only notes that the rows
- * fell behind. See "WHICH HOOK TO CALL" in t_stream.c. */
-#define STREAM_LAG_OFF INT64_MIN
-int64_t streamLagBeforeAppend(stream *s);
-int64_t streamLagCaptureSample(stream *s);
-void streamLagChanged(redisDb *db, stream *s, int64_t old);
-void streamLagGroupMoved(stream *s, streamCG *from, streamCG *to);
+/* Max-entries-behind row hooks for paths that change entries_added, length or
+ * the number of groups. Capture before the change, pass the result to
+ * streamEntriesBehindChanged() after it. While stats are off
+ * streamEntriesBehindChanged() only notes that the rows fell behind. See
+ * "WHICH HOOK TO CALL" in t_stream.c. */
+#define STREAM_ENTRIES_BEHIND_OFF INT64_MIN
+int64_t streamEntriesBehindBeforeAppend(stream *s);
+int64_t streamEntriesBehindCaptureSample(stream *s);
+void streamEntriesBehindChanged(redisDb *db, stream *s, int64_t old);
+void streamEntriesBehindGroupMoved(stream *s, streamCG *from, streamCG *to);
 
 listNode *streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key);
 
