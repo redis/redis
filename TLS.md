@@ -356,12 +356,29 @@ mode needs a non-empty list, set the list first or in the same command:
 
     CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
 
-A change applies to new handshakes only; established connections stay up.
+A change applies to new handshakes only; established connections stay up. A
+session ticket issued before the change cannot resume a session into strict
+mode either: the TLS contexts are rebuilt, so the ticket is rejected and the
+client does a full, hybrid-only handshake or fails.
+
 Strict mode applies to every TLS connection the server accepts or opens:
 clients, replication and the cluster bus. A replica or cluster peer whose
-OpenSSL has no hybrid groups (before 3.5) cannot connect to a strict server, so
-in a mixed fleet upgrade OpenSSL everywhere first, run permissive with the
-hybrid groups listed, check the readout below, and only then switch to strict.
+OpenSSL has no hybrid groups (before 3.5), or whose `tls-groups` lists none,
+cannot connect to a strict server, and a strict server cannot connect to it. In
+a replicated or clustered deployment switch to strict last, in this order:
+
+1. Upgrade every node to a Redis build with `tls-groups-mode` and an OpenSSL
+   3.5+ runtime. Nothing changes yet: the defaults keep today's behaviour.
+2. On every node set a permissive list with the hybrid groups first, for
+   example `tls-groups X25519MLKEM768:X25519`. Links renegotiate hybrid as
+   they reconnect; peers and clients that cannot do hybrid still connect.
+3. Upgrade the clients (see the version notes below) and check the readout:
+   every entry in `CLUSTER LINKS`, `master_link_tls_group` on every replica
+   and the `tls-group` field of every client should show a hybrid group.
+4. Only then set `tls-groups-mode strict` node by node. Established links stay
+   up, and any link that re-establishes must be hybrid, which by now they all
+   are. A peer still on a classical list fails to link in both directions
+   until it is fixed, so step 3 must be complete before this one.
 
 #### Seeing which group a connection used
 
