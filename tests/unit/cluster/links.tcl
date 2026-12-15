@@ -186,7 +186,8 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         foreach l [R 0 cluster links] {
             set group [dict get $l tls-group]
             if {$::tls} {
-                assert {$group ne "" && $group ne "none" && $group ne "unavailable"}
+                # "unavailable" is what an OpenSSL older than 3.0 reports.
+                assert {$group ne "" && $group ne "none"}
             } else {
                 assert_equal {} $group
             }

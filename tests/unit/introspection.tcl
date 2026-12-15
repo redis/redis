@@ -700,6 +700,22 @@ start_server {tags {"introspection"}} {
         }
     } {} {external:skip}
 
+    test {tls-groups-mode strict is checked at CONFIG SET even while TLS is off} {
+        # With the TLS connection type built in, the empty default list fails
+        # the strict rules and the change is refused. Without it (no TLS in
+        # the build, or TLS as a module not yet loaded) nothing can be
+        # checked yet, the log says so, and the mode is stored.
+        set loglines [count_log_lines 0]
+        if {[catch {r CONFIG SET tls-groups-mode strict} e]} {
+            assert_match {*Invalid tls-groups-mode strict*} $e
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+        } else {
+            verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" $loglines
+            assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+            r CONFIG SET tls-groups-mode permissive
+        }
+    } {} {external:skip}
+
     test {CONFIG sanity} {
         # Do CONFIG GET, CONFIG SET and then CONFIG GET again
         # Skip immutable configs, one with no get, and other complicated configs

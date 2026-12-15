@@ -265,6 +265,7 @@ start_server {tags {"tls"}} {
                 "prime256v1"             "not a hybrid post-quantum group"
                 "MLKEM768"               "not a hybrid post-quantum group"
                 "DEFAULT"                "DEFAULT is not allowed"
+                ":"                      "names none"
             } {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
@@ -390,6 +391,32 @@ start_server {tags {"tls"}} {
             return $group
         }
 
+        # OpenSSL 3.0 added the APIs the readout needs; an older OpenSSL
+        # reports "unavailable" for every TLS connection, and the tests that
+        # look at the group skip in favour of one that checks that value.
+        proc tls_group_readout_available {} {
+            expr {[client_tls_group [r CLIENT INFO]] ne "unavailable"}
+        }
+
+        if {![tls_group_readout_available]} {
+            test {TLS: tls-group is unavailable on an OpenSSL without the readout APIs} {
+                assert_equal unavailable [client_tls_group [r CLIENT INFO]]
+                assert_equal unavailable [client_tls_group [tls_redis_cli [srv 0 host] [srv 0 port] prime256v1 "CLIENT INFO"]]
+                start_server {} {
+                    set replica [srv 0 client]
+                    $replica replicaof [srv -1 host] [srv -1 port]
+                    wait_for_condition 50 100 {
+                        [status $replica master_link_status] eq "up"
+                    } else {
+                        fail "replica did not connect"
+                    }
+                    assert_equal unavailable [status $replica master_link_tls_group]
+                    $replica replicaof no one
+                }
+            }
+        }
+
+        if {[tls_group_readout_available]} {
         test {TLS: CLIENT INFO reports the key exchange group of the connection} {
             set group [client_tls_group [r CLIENT INFO]]
             # The test client negotiates a classical group; which one depends
@@ -466,6 +493,7 @@ start_server {tags {"tls"}} {
                 assert_equal {} [status $replica master_link_tls_group]
             }
         }
+        } ;# tls_group_readout_available
 
         if {[tls_hybrid_supported]} {
             test {TLS: tls-group shows the hybrid group negotiated under strict mode} {
