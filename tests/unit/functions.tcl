@@ -876,6 +876,46 @@ start_server {tags {"scripting"}} {
         set _ $e
     } {*unknown argument given to redis.register_function*}
 
+    foreach {field entries} {
+        function_name {function_name='f1', Function_Name='f2', callback=function() return 1 end}
+        description   {function_name='f', callback=function() return 1 end, description='d1', DESCRIPTION='d2'}
+        callback      {function_name='f', callback=function() return 1 end, Callback=function() return 2 end}
+        flags         {function_name='f', callback=function() return 1 end, flags={'no-writes'}, fLaGs={}}
+    } {
+        test "LIBRARIES - named arguments, duplicate $field with different case is rejected" {
+            r function flush
+            assert_error "*$field argument given to redis.register_function multiple times*" {
+                r function load replace "#!lua name=lib\nredis.register_function{$entries}"
+            }
+            assert_equal {} [r function list libraryname lib]
+        }
+    }
+
+    test {LIBRARIES - named arguments, case-variant duplicates do not leak memory} {
+        set code {#!lua name=lib
+            local s = 'X'
+            for i=1,20 do s = s..s end -- 1MB
+            redis.register_function{
+                function_name = 'bad-name',
+                callback = function() end,
+                description = s,
+                Description = s,
+                dEscription = s,
+                deScription = s
+            }
+        }
+        catch {r function load replace $code}
+        r memory purge
+        set before [s used_memory]
+        for {set i 0} {$i < 10} {incr i} {
+            catch {r function load replace $code}
+        }
+        r memory purge
+        # Without the fix every attempt leaked 3 x 1MB (~30MB in total); allow
+        # some slack for Lua garbage that was not collected yet.
+        assert_lessthan [expr {[s used_memory] - $before}] [expr {10*1024*1024}]
+    }
+
     test {LIBRARIES - named arguments, missing function name} {
         catch {
             r function load replace {#!lua name=lib

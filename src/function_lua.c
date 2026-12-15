@@ -279,6 +279,7 @@ static int luaRegisterFunctionReadNamedArgs(lua_State *lua, registerFunctionArgs
     sds desc = NULL;
     luaFunctionCtx *lua_f_ctx = NULL;
     uint64_t flags = 0;
+    int flags_seen = 0;
     if (!lua_istable(lua, 1)) {
         err = "calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments).";
         goto error;
@@ -293,17 +294,33 @@ static int luaRegisterFunctionReadNamedArgs(lua_State *lua, registerFunctionArgs
             goto error;
         }
         const char *key = lua_tostring(lua, -2);
+        /* Keys are matched case-insensitively, so a table can hold several
+         * distinct Lua keys (e.g. 'description' and 'Description') that refer
+         * to the same argument. Reject duplicates before allocating anything,
+         * otherwise the previously parsed value would be leaked. */
         if (!strcasecmp(key, "function_name")) {
+            if (name) {
+                err = "function_name argument given to redis.register_function multiple times";
+                goto error;
+            }
             if (!(name = luaGetStringSds(lua, -1))) {
                 err = "function_name argument given to redis.register_function must be a string";
                 goto error;
             }
         } else if (!strcasecmp(key, "description")) {
+            if (desc) {
+                err = "description argument given to redis.register_function multiple times";
+                goto error;
+            }
             if (!(desc = luaGetStringSds(lua, -1))) {
                 err = "description argument given to redis.register_function must be a string";
                 goto error;
             }
         } else if (!strcasecmp(key, "callback")) {
+            if (lua_f_ctx) {
+                err = "callback argument given to redis.register_function multiple times";
+                goto error;
+            }
             if (!lua_isfunction(lua, -1)) {
                 err = "callback argument given to redis.register_function must be a function";
                 goto error;
@@ -314,6 +331,11 @@ static int luaRegisterFunctionReadNamedArgs(lua_State *lua, registerFunctionArgs
             lua_f_ctx->lua_function_ref = lua_function_ref;
             continue; /* value was already popped, so no need to pop it out. */
         } else if (!strcasecmp(key, "flags")) {
+            if (flags_seen) {
+                err = "flags argument given to redis.register_function multiple times";
+                goto error;
+            }
+            flags_seen = 1;
             if (!lua_istable(lua, -1)) {
                 err = "flags argument to redis.register_function must be a table representing function flags";
                 goto error;
