@@ -5253,6 +5253,16 @@ int RM_ListInsert(RedisModuleKey *key, long index, RedisModuleString *value) {
                (index == 0 || index == -(long)listTypeLength(key->kv) - 1)) {
         /* Insert before the first element => push head. */
         return RM_ListPush(key, REDISMODULE_LIST_HEAD, value);
+    } else if (key->kv == NULL) {
+        /* An empty key only accepts index 0 and -1, both handled above as
+         * pushes. Any other index cannot exist in an empty list, so report
+         * EDOM instead of using the missing value below. */
+        errno = EDOM;
+        return REDISMODULE_ERR;
+    } else if (key->kv->type != OBJ_LIST) {
+        /* The key holds another type: nothing can be inserted in place. */
+        errno = ENOTSUP;
+        return REDISMODULE_ERR;
     }
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(key->kv);
