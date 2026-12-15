@@ -92,22 +92,16 @@ start_server {tags {"bitmap"}} {
         r setbit wide 4294967295 1
         r setbit wide 4294967296 1
 
-        assert_equal [roaring64_array_payload {4294967295 4294967296}] \
-            [r bitexport wide FORMAT ROARING64]
+        assert_equal [roaring64_array_payload {4294967295 4294967296}] [r bitexport wide FORMAT ROARING64]
         assert_error {ERR *ROARING32 range} {r bitexport wide FORMAT ROARING32}
-        assert_error {ERR *ROARING32 range} {
-            r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32
-        }
-        assert_equal [roaring32_array_payload {4294967295}] \
-            [r bitexport wide RANGE 0 4294967295 FORMAT ROARING32]
+        assert_error {ERR *ROARING32 range} r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32
+        assert_equal [roaring32_array_payload {4294967295}] [r bitexport wide RANGE 0 4294967295 FORMAT ROARING32]
         # Byte 536870911 holds bits 4294967288-4294967295.
         assert_equal [roaring32_array_payload {4294967295}] \
             [r bitexport wide RANGE 536870911 536870911 BYTE FORMAT ROARING32]
-        assert_equal [roaring64_array_payload {4294967296}] \
-            [r bitexport wide RANGE 4294967296 4294967296]
+        assert_equal [roaring64_array_payload {4294967296}] [r bitexport wide RANGE 4294967296 4294967296]
         # A range above UINT32_MAX with no set bits still fits ROARING32.
-        assert_equal [roaring32_array_payload {}] \
-            [r bitexport wide RANGE 4294967297 4294967303 FORMAT ROARING32]
+        assert_equal [roaring32_array_payload {}]  [r bitexport wide RANGE 4294967297 4294967303 FORMAT ROARING32]
         r del wide
     } {undefined} {config:restore}
 
@@ -121,8 +115,7 @@ start_server {tags {"bitmap"}} {
         set expected64 [roaring64_wrap $expected32]
         assert_equal $expected64 [r bitexport num]
         assert_equal $expected32 [r bitexport num FORMAT ROARING32]
-        assert_equal [roaring32_array_payload {2 3 7}] \
-            [r bitexport num range 0 7 format roaring32]
+        assert_equal [roaring32_array_payload {2 3 7}] [r bitexport num range 0 7 format roaring32]
         assert_equal int [r object encoding num]
         assert_equal 12345 [r get num]
         r del num
