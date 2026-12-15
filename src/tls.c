@@ -1686,9 +1686,6 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
     return processed;
 }
 
-/* Fetch the peer certificate used for authentication on the specified
- * connection and return it as a PEM-encoded sds.
- */
 /* The key exchange group of a TLS connection, as shown in the tls-group field
  * of CLIENT LIST. This is how an operator checks that a connection really
  * used a hybrid post-quantum key exchange. Values:
@@ -1739,6 +1736,9 @@ static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size
     return buf;
 }
 
+/* Fetch the peer certificate used for authentication on the specified
+ * connection and return it as a PEM-encoded sds.
+ */
 static sds connTLSGetPeerCert(connection *conn_) {
     tls_connection *conn = (tls_connection *) conn_;
     if ((conn_->type != connectionTypeTls()) || !conn->ssl) return NULL;
