@@ -712,7 +712,7 @@ start_server {tags {"introspection"}} {
         } else {
             verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" $loglines
             assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
-            r CONFIG SET tls-groups-mode permissive
+            assert_equal {OK} [r CONFIG SET tls-groups-mode permissive]
         }
     } {} {external:skip}
 
