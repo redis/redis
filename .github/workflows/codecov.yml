@@ -15,15 +15,58 @@ jobs:
   code-coverage:
     if: ${{ github.repository == 'redis/redis' }}
     runs-on: ubuntu-latest
+    # The TLS code is built in and measured against OpenSSL 3.5, the first
+    # version with hybrid post-quantum key exchange, so that the group
+    # negotiation and readout paths count. The build is cached between runs.
+    env:
+      OPENSSL_VERSION: 3.5.0
+      OPENSSL_SHA256: 344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
+      OPENSSL_PREFIX: /opt/openssl-3.5.0
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v6
 
+    - name: OpenSSL install dir
+      # /opt is root-owned on the runner image; the cache restores as the
+      # runner user, so the directory must exist and be writable first.
+      run: |
+        sudo mkdir -p $OPENSSL_PREFIX
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
+
+    - name: Cache OpenSSL
+      id: openssl-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.OPENSSL_PREFIX }}
+        key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build OpenSSL
+      if: steps.openssl-cache.outputs.cache-hit != 'true'
+      run: |
+        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+        echo "$OPENSSL_SHA256  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        cd openssl-$OPENSSL_VERSION
+        ./Configure --prefix=$OPENSSL_PREFIX --openssldir=$OPENSSL_PREFIX/ssl --libdir=lib no-docs no-tests > /dev/null
+        make -j"$(nproc)" > /dev/null
+        sudo make install_sw install_ssldirs > /dev/null
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib $OPENSSL_PREFIX/bin/openssl version
+
     - name: Install lcov and run test
       run: |
-        sudo apt-get install lcov
-        make lcov
+        sudo apt-get install lcov tcl-tls
+        ./utils/gen-test-certs.sh
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib make lcov BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX
+
+    # The TLS code only runs under --tls. The counters of the build above
+    # accumulate across runs, so run the TLS suites that exercise it and
+    # regenerate the report over both runs.
+    - name: Run the TLS tests and refresh the report
+      run: |
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --tls --single unit/tls --single unit/introspection --single unit/cluster/links
+        cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o redis.info .
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
