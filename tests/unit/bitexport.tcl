@@ -7,7 +7,7 @@ start_server {tags {"bitmap"}} {
         set expected32 [roaring32_array_payload {0 15}]
         set expected64 [roaring64_wrap $expected32]
 
-        r del str bmp
+        foreach key {str bmp} {r del $key}
         r set str $raw PX 60000
         r config set bitmap-default-roaring yes
         r setbit bmp 0 1
@@ -29,7 +29,7 @@ start_server {tags {"bitmap"}} {
     } {} {config:restore}
 
     test {BITEXPORT RANGE clips boundary containers and preserves absolute offsets} {
-        r del str bmp
+        foreach key {str bmp} {r del $key}
         # Container 0 holds bits 0-65535 and container 1 starts at 65536, so
         # these offsets straddle the first container boundary.
         set offsets {65534 65535 65536 65537 70000}
@@ -63,7 +63,7 @@ start_server {tags {"bitmap"}} {
     } {} {config:restore}
 
     test {BITEXPORT RANGE clips run and bitset containers} {
-        r del run bitset
+        foreach key {run bitset} {r del $key}
         # 8192 bytes fill one container: all ones becomes a run container,
         # alternating bits (0xaa) a bitset container.
         r set run [string repeat [binary format H* ff] 8192]
@@ -134,7 +134,7 @@ start_server {tags {"bitmap"}} {
     } {} {config:restore}
 
     test {BITEXPORT clamps and normalizes edge RANGE bounds on string and bitmap} {
-        r del str1 str0 bmp1 bmp0
+        foreach key {str1 str0 bmp1 bmp0} {r del $key}
         # One-byte values: bit 0 set (str1, bmp1) and all clear (str0, bmp0).
         r set str1 [binary format H* 80]
         r set str0 [binary format H* 00]
@@ -167,7 +167,7 @@ start_server {tags {"bitmap"}} {
     } {} {config:restore}
 
     test {BITEXPORT handles empty and missing values and validates arguments} {
-        r del empty list
+        foreach key {empty list} {r del $key}
         r set empty ""
         r lpush list item
         # A missing key replies nil; an empty value replies an empty bitmap.
