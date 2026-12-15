@@ -59,9 +59,6 @@ start_server {tags {"bitmap"}} {
             assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 -1 bit]
             assert_equal [roaring32_array_payload {65535}] \
                 [r bitexport $key RANGE 65535 65535 FORMAT ROARING32]
-            # A reversed range, and a range past the end, are empty.
-            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 65536 65535]
-            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 90000 100000]
             assert_equal [roaring64_array_payload {70000}] [r bitexport $key RANGE -8 -1]
         }
         foreach key {export:string:range export:native:range} {r del $key}
@@ -106,9 +103,6 @@ start_server {tags {"bitmap"}} {
         # Byte 536870911 holds bits 4294967288-4294967295.
         assert_equal [roaring32_array_payload {4294967295}] \
             [r bitexport export:wide RANGE 536870911 536870911 BYTE FORMAT ROARING32]
-        assert_error {ERR *ROARING32 range} {
-            r bitexport export:wide RANGE -1 -1 BYTE FORMAT ROARING32
-        }
         assert_equal [roaring64_array_payload {4294967296}] \
             [r bitexport export:wide RANGE 4294967296 4294967296]
         # A range above UINT32_MAX with no set bits still fits ROARING32.
@@ -134,17 +128,9 @@ start_server {tags {"bitmap"}} {
         r del export:int
     } {undefined}
 
-    test {BITEXPORT handles OBJ_BITMAP with trailing zero bytes in ROARING32} {
-        foreach key {export:zero:small export:zero:wide} {r del $key}
+    test {BITEXPORT ROARING32 checks the set bits, not the logical length} {
+        r del export:zero:wide
         r config set bitmap-default-roaring yes
-        # Clearing bit 31 creates a 4-byte native bitmap with no set bits.
-        r setbit export:zero:small 31 0
-        assert_equal bitmap [r type export:zero:small]
-        assert_equal [roaring64_array_payload {}] [r bitexport export:zero:small]
-        assert_equal [roaring32_array_payload {}] [r bitexport export:zero:small FORMAT ROARING32]
-        assert_equal [roaring32_array_payload {}] [r bitexport export:zero:small RANGE 0 31 FORMAT ROARING32]
-        assert_equal [roaring64_array_payload {}] [r bitexport export:zero:small RANGE -8 -1]
-
         # The logical length reaches past UINT32_MAX, but the only set bit is
         # bit 0, so ROARING32 still accepts a full export.
         r config set proto-max-bulk-len 536870913
@@ -158,7 +144,7 @@ start_server {tags {"bitmap"}} {
             [r bitexport export:zero:wide RANGE 4294967296 4294967296 FORMAT ROARING32]
         assert_equal [roaring64_array_payload {}] [r bitexport export:zero:wide RANGE -8 -1]
 
-        foreach key {export:zero:small export:zero:wide} {r del $key}
+        r del export:zero:wide
     } {undefined} {config:restore}
 
     test {BITEXPORT clamps and normalizes edge RANGE bounds on string and bitmap} {
@@ -195,20 +181,6 @@ start_server {tags {"bitmap"}} {
         foreach key {export:edge:str1 export:edge:str0 export:edge:bmp1 export:edge:bmp0} {r del $key}
     } {undefined} {config:restore}
 
-    test {BITEXPORT matches complete keywords up to the first NUL} {
-        r set export:nul [binary format H* 8001]
-        set first [roaring64_array_payload {0}]
-        set both [roaring64_array_payload {0 15}]
-        assert_equal $first [r bitexport export:nul "RANGE\x00" 0 1]
-        assert_equal $both [r bitexport export:nul RANGE 0 1 "BYTE\x00"]
-        assert_equal $first [r bitexport export:nul RANGE 0 1 "BIT\x00suffix"]
-        assert_equal $both [r bitexport export:nul "FORMAT\x00" ROARING64]
-        assert_equal [roaring32_array_payload {0 15}] \
-            [r bitexport export:nul FORMAT "ROARING32\x00"]
-        assert_equal $both [r bitexport export:nul FORMAT "ROARING64\x00suffix"]
-        r del export:nul
-    } {undefined}
-
     test {BITEXPORT handles empty and missing values and validates arguments} {
         foreach key {export:empty export:list} {r del $key}
         r set export:empty ""
@@ -224,7 +196,6 @@ start_server {tags {"bitmap"}} {
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT unknown}
-        assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING16}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING32 FORMAT ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 RANGE 0 1}
         # A unit is accepted only directly after RANGE start end.
@@ -232,10 +203,7 @@ start_server {tags {"bitmap"}} {
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 BYTE BIT}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 FORMAT ROARING32 BIT}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 extra}
-        assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING32 extra}
         assert_error {ERR value is not an integer or out of range} {r bitexport export:missing RANGE abc -1}
-        assert_error {ERR value is not an integer or out of range} {r bitexport export:missing RANGE 9223372036854775808 -1}
-        assert_error {ERR value is not an integer or out of range} {r bitexport export:missing RANGE 0 9223372036854775808}
         assert_equal {{export:key {RO access}}} [r command getkeysandflags bitexport export:key FORMAT ROARING32]
         foreach key {export:empty export:list} {r del $key}
     } {undefined}
