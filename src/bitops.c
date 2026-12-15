@@ -50,23 +50,6 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
                               uint64_t *bit_end, unsigned char *first_byte_neg_mask,
                               unsigned char *last_byte_neg_mask, long long strlen, int isbit);
 
-/* Check only after strcasecmp matches, so the search stops at the end of
- * the keyword even when an embedded NUL hides a long suffix. */
-static int hasEmbeddedNul(sds arg) {
-    return memchr(arg, '\0', sdslen(arg)) != NULL;
-}
-
-static int parseRoaringFormat(client *c, int index, int *format32) {
-    sds value = c->argv[index]->ptr;
-    if (!strcasecmp(value, "roaring32") && !hasEmbeddedNul(value)) {
-        *format32 = 1;
-    } else if (!strcasecmp(value, "roaring64") && !hasEmbeddedNul(value)) {
-        *format32 = 0;
-    } else {
-        addReplyErrorObject(c, shared.syntaxerr);
-        return C_ERR;
-    }
-    return C_OK;
 static int parseRoaringFormat(client *c, int index, int *format32) {
     sds value = c->argv[index]->ptr;
     if (!strcasecmp(value, "roaring32")) {
@@ -2303,23 +2286,21 @@ void bitexportCommand(client *c) {
     for (int j = 2; j < c->argc; j++) {
         sds option = c->argv[j]->ptr;
         int remaining = c->argc - j - 1;
-        if (!range_given && remaining >= 2 &&
-            !strcasecmp(option, "range") && !hasEmbeddedNul(option)) {
+        if (!range_given && remaining >= 2 && !strcasecmp(option, "range")) {
             if (getLongLongFromObjectOrReply(c, c->argv[++j], &start, NULL) != C_OK ||
                 getLongLongFromObjectOrReply(c, c->argv[++j], &end, NULL) != C_OK)
                 return;
             range_given = 1;
             if (remaining > 2) {
                 sds unit = c->argv[j + 1]->ptr;
-                if (!strcasecmp(unit, "byte") && !hasEmbeddedNul(unit)) {
+                if (!strcasecmp(unit, "byte")) {
                     isbit = 0;
                     j++;
-                } else if (!strcasecmp(unit, "bit") && !hasEmbeddedNul(unit)) {
+                } else if (!strcasecmp(unit, "bit")) {
                     j++;
                 }
             }
-        } else if (format32 == -1 && remaining >= 1 &&
-                   !strcasecmp(option, "format") && !hasEmbeddedNul(option)) {
+        } else if (format32 == -1 && remaining >= 1 && !strcasecmp(option, "format")) {
             if (parseRoaringFormat(c, ++j, &format32) != C_OK) return;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);
