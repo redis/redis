@@ -468,6 +468,55 @@ start_server {tags {"tls"}} {
                 assert_equal X25519MLKEM768 $g
                 r CONFIG SET tls-groups-mode permissive tls-groups ""
             }
+
+            test {TLS: strict mode accepts every hybrid group the linked OpenSSL knows} {
+                # The three hybrid groups of OpenSSL 3.5. Each is accepted by
+                # the strict rules and negotiated when the client asks for it.
+                set host [srv 0 host]; set port [srv 0 port]
+                set hybrids {X25519MLKEM768 SecP256r1MLKEM768 SecP384r1MLKEM1024}
+                r CONFIG SET tls-groups [join $hybrids :] tls-groups-mode strict
+                foreach g $hybrids {
+                    assert_equal $g [client_tls_group [tls_redis_cli $host $port $g "CLIENT INFO"]]
+                }
+                # A pure ML-KEM group has no classical part and is not hybrid.
+                catch {r CONFIG SET tls-groups MLKEM1024} e
+                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_equal [join $hybrids :] [lindex [r CONFIG GET tls-groups] 1]
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
+
+            test {TLS: a session ticket from before strict mode cannot resume into it} {
+                # A classical session, with its ticket saved, while permissive.
+                set sess [file join [pwd] tests/tmp tls-strict-resume.[pid].pem]
+                set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+                file delete $sess
+                set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -groups X25519 -sess_out $sess]
+                assert_match {*New, TLSv1.3*} $out
+                assert {[file exists $sess]}
+
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+
+                # The ticket does not resume a classical session: a client that
+                # can only do classical key exchange fails outright ...
+                set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -groups X25519 -sess_in $sess]
+                assert_no_match {*Reused, TLSv1*} $out
+                assert_match {*alert*} $out
+                # ... and one that can do hybrid gets a full hybrid handshake,
+                # not a resumption of the classical one.
+                set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -groups X25519MLKEM768 -sess_in $sess]
+                wait_for_condition 50 100 {
+                    [string match {*tls-group=X25519MLKEM768*} [r CLIENT LIST]]
+                } else {
+                    openssl_s_client_close $h
+                    fail "no client with a hybrid tls-group in: [r CLIENT LIST]"
+                }
+                assert_no_match {*tls-group=resumed:*} [r CLIENT LIST]
+                set out [openssl_s_client_close $h]
+                assert_match {*New, TLSv1.3*} $out
+
+                file delete $sess
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
         }
 
         test {TLS: Verify tls-groups with a common group} {

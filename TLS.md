@@ -317,13 +317,17 @@ succeed.
 
 #### Quantum-resistant (hybrid post-quantum) key exchange
 
-OpenSSL 3.5 and later provide the hybrid groups `X25519MLKEM768` and
-`SecP256r1MLKEM768`, which combine a classical key exchange with ML-KEM so that
-the session keys stay secret even against an attacker who records the traffic
-now and breaks the classical part with a quantum computer later. They are plain
-group names, so an OpenSSL 3.5+ build accepts them in `tls-groups` with no Redis
-change. OpenSSL 3.5+ also negotiates `X25519MLKEM768` by default when both ends
-offer it, which a 3.5+ `redis-cli` and a 3.5+ server do.
+OpenSSL 3.5 and later provide the hybrid groups `X25519MLKEM768`,
+`SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, which combine a classical key
+exchange with ML-KEM so that the session keys stay secret even against an
+attacker who records the traffic now and breaks the classical part with a
+quantum computer later. They are plain group names, so an OpenSSL 3.5+ build
+accepts them in `tls-groups` with no Redis change. OpenSSL 3.5+ also negotiates
+`X25519MLKEM768` by default when both ends offer it, which a 3.5+ `redis-cli`
+and a 3.5+ server do. Redis treats as hybrid every group the linked OpenSSL
+knows whose name is a classical group followed by `MLKEM`, so a future hybrid
+group is accepted as soon as OpenSSL ships it; the pure `MLKEM512`, `MLKEM768`
+and `MLKEM1024` groups, with no classical part, are not hybrid.
 
 To prefer the hybrid groups while still accepting classical clients:
 
