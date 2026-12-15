@@ -4501,7 +4501,8 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set replica [asm_replica_of 1]
         set replica_pid [srv -$replica pid]
         set drain_timeout [lindex [R 1 config get cluster-slot-migration-sync-buffer-drain-timeout] 1]
-        R 1 config set cluster-slot-migration-sync-buffer-drain-timeout 3000
+        # Node 1 holds the handoff for half of this timeout.
+        R 1 config set cluster-slot-migration-sync-buffer-drain-timeout 6000
 
         set loglines [count_log_lines -1]
         pause_process $replica_pid
