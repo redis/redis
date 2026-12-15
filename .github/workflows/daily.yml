@@ -403,6 +403,12 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: openssl install dir
+      # /opt is root-owned on the runner image; the cache restores as the
+      # runner user, so the directory must exist and be writable first.
+      run: |
+        sudo mkdir -p $OPENSSL_PREFIX
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
     - name: cache openssl
       id: openssl-cache
       uses: actions/cache@v4
