@@ -67,6 +67,17 @@ static int parseRoaringFormat(client *c, int index, int *format32) {
         return C_ERR;
     }
     return C_OK;
+static int parseRoaringFormat(client *c, int index, int *format32) {
+    sds value = c->argv[index]->ptr;
+    if (!strcasecmp(value, "roaring32")) {
+        *format32 = 1;
+    } else if (!strcasecmp(value, "roaring64")) {
+        *format32 = 0;
+    } else {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return C_ERR;
+    }
+    return C_OK;
 }
 
 /* -----------------------------------------------------------------------------
