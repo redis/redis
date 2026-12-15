@@ -46,6 +46,12 @@ start_server {tags {"bitmap"}} {
         foreach key {export:string:range export:native:range} {
             assert_equal $expected32 [r bitexport $key RANGE 65535 65536 FORMAT ROARING32]
             assert_equal $expected64 [r bitexport $key FORMAT ROARING64 RANGE 65535 65536]
+            assert_equal $expected64 [r bitexport $key RANGE 65535 65536 BIT]
+            assert_equal [roaring32_array_payload {65534 65535 65536 65537}] \
+                [r bitexport $key RANGE 8191 8192 BYTE FORMAT ROARING32]
+            assert_equal [roaring64_array_payload {70000}] \
+                [r bitexport $key FORMAT ROARING64 RANGE -1 -1 byte]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 -1 bit]
             assert_equal [roaring32_array_payload {65535}] \
                 [r bitexport $key RANGE 65535 65535 FORMAT ROARING32]
             assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 65536 65535]
@@ -85,6 +91,11 @@ start_server {tags {"bitmap"}} {
         }
         assert_equal [roaring32_array_payload {4294967295}] \
             [r bitexport export:wide RANGE 0 4294967295 FORMAT ROARING32]
+        assert_equal [roaring32_array_payload {4294967295}] \
+            [r bitexport export:wide RANGE 536870911 536870911 BYTE FORMAT ROARING32]
+        assert_error {ERR *ROARING32 range} {
+            r bitexport export:wide RANGE -1 -1 BYTE FORMAT ROARING32
+        }
         assert_equal [roaring64_array_payload {4294967296}] \
             [r bitexport export:wide RANGE 4294967296 4294967296]
         assert_equal [roaring32_array_payload {}] \
@@ -222,11 +233,16 @@ start_server {tags {"bitmap"}} {
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT unknown}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING16}
         assert_error {ERR syntax error} {r bitexport export:missing "RANGE\x00" 0 1}
+        assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 "BYTE\x00"}
+        assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 "BIT\x00suffix"}
         assert_error {ERR syntax error} {r bitexport export:missing "FORMAT\x00" ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT "ROARING32\x00"}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT "ROARING64\x00suffix"}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING32 FORMAT ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 RANGE 0 1}
+        assert_error {ERR syntax error} {r bitexport export:missing BYTE}
+        assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 BYTE BIT}
+        assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 FORMAT ROARING32 BIT}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 extra}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING32 extra}
         assert_error {ERR value is not an integer or out of range} {r bitexport export:missing RANGE abc -1}

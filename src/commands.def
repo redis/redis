@@ -646,10 +646,17 @@ keySpec BITEXPORT_Keyspecs[1] = {
 };
 #endif
 
+/* BITEXPORT range unit argument table */
+struct COMMAND_ARG BITEXPORT_range_unit_Subargs[] = {
+{MAKE_ARG("byte",ARG_TYPE_PURE_TOKEN,-1,"BYTE",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("bit",ARG_TYPE_PURE_TOKEN,-1,"BIT",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
 /* BITEXPORT range argument table */
 struct COMMAND_ARG BITEXPORT_range_Subargs[] = {
 {MAKE_ARG("start",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
 {MAKE_ARG("end",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("unit",ARG_TYPE_ONEOF,-1,NULL,NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=BITEXPORT_range_unit_Subargs},
 };
 
 /* BITEXPORT format argument table */
@@ -661,7 +668,7 @@ struct COMMAND_ARG BITEXPORT_format_Subargs[] = {
 /* BITEXPORT argument table */
 struct COMMAND_ARG BITEXPORT_Args[] = {
 {MAKE_ARG("key",ARG_TYPE_KEY,0,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
-{MAKE_ARG("range",ARG_TYPE_BLOCK,-1,"RANGE",NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=BITEXPORT_range_Subargs},
+{MAKE_ARG("range",ARG_TYPE_BLOCK,-1,"RANGE",NULL,NULL,CMD_ARG_OPTIONAL,3,NULL),.subargs=BITEXPORT_range_Subargs},
 {MAKE_ARG("format",ARG_TYPE_ONEOF,-1,"FORMAT",NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=BITEXPORT_format_Subargs},
 };
 

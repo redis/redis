@@ -51,6 +51,23 @@
                     {
                         "name": "end",
                         "type": "integer"
+                    },
+                    {
+                        "name": "unit",
+                        "type": "oneof",
+                        "optional": true,
+                        "arguments": [
+                            {
+                                "name": "byte",
+                                "type": "pure-token",
+                                "token": "BYTE"
+                            },
+                            {
+                                "name": "bit",
+                                "type": "pure-token",
+                                "token": "BIT"
+                            }
+                        ]
                     }
                 ]
             },
@@ -76,7 +93,7 @@
         "reply_schema": {
             "oneOf": [
                 {
-                    "description": "The set bits in the inclusive bit range with their original offsets, serialized in the requested portable format (ROARING64 by default). Negative indexes count from the end of the bitmap. An empty value or range returns a serialized empty bitmap.",
+                    "description": "The set bits in the inclusive range with their original bit offsets, serialized in the requested portable format (ROARING64 by default). RANGE indexes are in bits by default or bytes with BYTE. Negative indexes count from the end of the bitmap. An empty value or range returns a serialized empty bitmap.",
                     "type": "string"
                 },
                 {

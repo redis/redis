@@ -2283,9 +2283,10 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
     }
 }
 
-/* BITEXPORT key [RANGE start end] [FORMAT ROARING64|ROARING32] */
+/* BITEXPORT key [RANGE start end [BYTE|BIT]] [FORMAT ROARING64|ROARING32]
+ * Range endpoints default to bits. Exported offsets are always in bits. */
 void bitexportCommand(client *c) {
-    int range_given = 0, format32 = -1;
+    int range_given = 0, isbit = 1, format32 = -1;
     long long start = 0, end = -1;
 
     for (int j = 2; j < c->argc; j++) {
@@ -2297,6 +2298,15 @@ void bitexportCommand(client *c) {
                 getLongLongFromObjectOrReply(c, c->argv[++j], &end, NULL) != C_OK)
                 return;
             range_given = 1;
+            if (remaining > 2) {
+                sds unit = c->argv[j + 1]->ptr;
+                if (!strcasecmp(unit, "byte") && !hasEmbeddedNul(unit)) {
+                    isbit = 0;
+                    j++;
+                } else if (!strcasecmp(unit, "bit") && !hasEmbeddedNul(unit)) {
+                    j++;
+                }
+            }
         } else if (format32 == -1 && remaining >= 1 &&
                    !strcasecmp(option, "format") && !hasEmbeddedNul(option)) {
             if (parseRoaringFormat(c, ++j, &format32) != C_OK) return;
@@ -2326,7 +2336,7 @@ void bitexportCommand(client *c) {
 
     uint64_t bit_start = 0, bit_end = 0;
     if (byte_len != 0 && !(start < 0 && end < 0 && start > end))
-        normalizeBitRange(&start, &end, &bit_start, &bit_end, NULL, NULL, byte_len, 1);
+        normalizeBitRange(&start, &end, &bit_start, &bit_end, NULL, NULL, byte_len, isbit);
 
     sds payload = bitroarExportPortable(o, raw, bit_start, bit_end, format32 == 1);
     if (payload == NULL) {
