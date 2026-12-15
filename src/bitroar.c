@@ -204,7 +204,8 @@ static void bitroarAppendRawBitsetContainer(roaring64_bitmap_t *roaring,
  * (run_optimize/shrink_to_fit walk every container); BITOP operand temporaries
  * are freed within the command, so their callers pass optimize=0. */
 static roaring64_bitmap_t *bitroarFromRawWithOffset(const unsigned char *buf, size_t len,
-                                                  uint64_t first_high48, int optimize) {
+                                                    uint64_t first_high48, int optimize)
+{
     roaring64_bitmap_t *roaring = roaring64_bitmap_create();
 
     const size_t container_bytes = BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
@@ -1469,6 +1470,7 @@ sds bitroarExportPortable(const robj *o, const unsigned char *raw,
     if (o->type == OBJ_BITMAP) {
         bitroar *bitmap = bitroarGet(o);
         source = bitmap->roaring;
+        /* Partial range: export a clipped copy. */
         if (start != 0 || end != bitmap->byte_len * 8) {
             tmp = bitroarCopyExportRange(source, start, end);
             source = tmp;
