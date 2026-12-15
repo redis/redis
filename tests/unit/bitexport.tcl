@@ -80,6 +80,9 @@ start_server {tags {"bitmap"}} {
         r setbit export:wide 4294967296 1
 
         assert_error {ERR *ROARING32 range} {r bitexport export:wide FORMAT ROARING32}
+        assert_error {ERR *ROARING32 range} {
+            r bitexport export:wide RANGE 4294967296 4294967296 FORMAT ROARING32
+        }
         assert_equal [roaring32_array_payload {4294967295}] \
             [r bitexport export:wide RANGE 0 4294967295 FORMAT ROARING32]
         assert_equal [roaring64_array_payload {4294967296}] \
@@ -217,6 +220,7 @@ start_server {tags {"bitmap"}} {
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT unknown}
+        assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING16}
         assert_error {ERR syntax error} {r bitexport export:missing "RANGE\x00" 0 1}
         assert_error {ERR syntax error} {r bitexport export:missing "FORMAT\x00" ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT "ROARING32\x00"}

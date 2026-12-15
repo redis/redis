@@ -1381,9 +1381,6 @@ sds bitroarSerializePortable(const robj *o) {
 /* ROARING32 uses the same containers as the low bucket of a 64-bit bitmap.
  * Borrow those containers while serializing, as the 64-bit serializer does. */
 static sds bitroarSerializePortable32(const roaring64_bitmap_t *roaring) {
-    if (!roaring64_bitmap_is_empty(roaring) && roaring64_bitmap_maximum(roaring) > UINT32_MAX)
-        return NULL;
-
     roaring_bitmap_t r32;
     ra_init(&r32.high_low_container);
     art_iterator_t it = art_init_iterator((art_t *)&roaring->art, 1);
@@ -1481,7 +1478,14 @@ sds bitroarExportPortable(const robj *o, const unsigned char *raw,
         source = tmp;
     }
 
-    sds payload = format32 ? bitroarSerializePortable32(source) : bitroarSerializePortable64(source);
+    /* Only selected set bits need to fit in ROARING32, regardless of the
+     * logical length of the key or the requested end offset. */
+    sds payload = NULL;
+    if (!format32) {
+        payload = bitroarSerializePortable64(source);
+    } else if (roaring64_bitmap_is_empty(source) || roaring64_bitmap_maximum(source) <= UINT32_MAX) {
+        payload = bitroarSerializePortable32(source);
+    }
     if (tmp) roaring64_bitmap_free(tmp);
     return payload;
 }
