@@ -8,6 +8,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+/* assert() from redisassert.h ends in redis_unreachable(), which config.h maps to
+ * abort() unless the compiler reports GCC >= 4.5 (clang reports 4.2). */
+#include <stdlib.h>
 #include <string.h>
 
 #include "vector.h"
@@ -61,6 +64,12 @@ void vecClear(vec *v) {
             v->free(v->data[i]);
     }
     v->size = 0;
+}
+
+/* Get element at index. index must be < vecSize(v). */
+void *vecGet(const vec *v, size_t index) {
+    assert(index < v->size);
+    return v->data[index];
 }
 
 /* Ensure capacity is at least mincap. */
