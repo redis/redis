@@ -28,6 +28,9 @@ on:
         description: 'git branch or sha to use'
         default: 'unstable'
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
 
 jobs:
 
@@ -51,6 +54,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror -DREDIS_TEST -DDEBUG_ASSERTIONS'
     - name: testprep
@@ -85,6 +97,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         run: make REDIS_CFLAGS='-Werror -DREDIS_TEST'
       - name: testprep
@@ -121,6 +142,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         run: make MALLOC=libc REDIS_CFLAGS='-Werror -DREDIS_TEST'
       - name: testprep
@@ -154,6 +184,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         run: make BUILD_TLS=yes REDIS_CFLAGS='-Werror -DREDIS_TEST'
       - name: testprep
@@ -193,6 +232,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror -DREDIS_TEST -DDEBUG_ASSERT_KEYSPACE -DDEBUG_ASSERTIONS'
     - name: testprep
@@ -223,6 +271,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         apt-get update && apt-get install -y make gcc
@@ -260,6 +317,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make MALLOC=libc REDIS_CFLAGS='-Werror'
     - name: testprep
@@ -291,6 +357,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make MALLOC=libc CFLAGS=-DNO_MALLOC_USABLE_SIZE REDIS_CFLAGS='-Werror'
     - name: testprep
@@ -322,6 +397,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         sudo apt-get update && sudo apt-get install libc6-dev-i386 gcc-multilib
@@ -359,6 +443,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         make BUILD_TLS=yes REDIS_CFLAGS='-Werror'
@@ -464,6 +557,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         make BUILD_TLS=yes REDIS_CFLAGS='-Werror'
@@ -500,6 +602,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         make REDIS_CFLAGS='-Werror'
@@ -529,6 +640,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         sudo apt-get install -y libzstd-dev
@@ -563,6 +683,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         make REDIS_CFLAGS='-Werror'
@@ -682,6 +811,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make valgrind REDIS_CFLAGS='-Werror -DREDIS_TEST'
     - name: testprep
@@ -715,6 +853,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make valgrind REDIS_CFLAGS='-Werror -DREDIS_TEST'
     - name: testprep
@@ -747,6 +894,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make valgrind CFLAGS="-DNO_MALLOC_USABLE_SIZE -DREDIS_TEST" REDIS_CFLAGS='-Werror'
     - name: testprep
@@ -777,6 +933,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make valgrind CFLAGS="-DNO_MALLOC_USABLE_SIZE -DREDIS_TEST" REDIS_CFLAGS='-Werror'
     - name: testprep
@@ -814,6 +979,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         run: make SANITIZER=address REDIS_CFLAGS='-DREDIS_TEST -Werror -DDEBUG_ASSERTIONS'
       - name: testprep
@@ -852,6 +1026,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         run: make SANITIZER=memory REDIS_CFLAGS='-DREDIS_TEST -Werror -DDEBUG_ASSERTIONS'
       - name: testprep
@@ -893,6 +1076,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         run: make SANITIZER=undefined REDIS_CFLAGS='-DREDIS_TEST -Werror' SKIP_VEC_SETS=yes LUA_DEBUG=yes # we (ab)use this flow to also check Lua C API violations
       - name: testprep
@@ -935,6 +1127,15 @@ jobs:
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: ${{ vars.TRACEBIT_PROFILE }}
+          profile-region: ${{ vars.TRACEBIT_REGION }}
+          async: true
       - name: make
         # TODO Investigate why jemalloc with clang TSan crash on start;
         # with gcc TSan, jemalloc works modulo sentinel tests hanging.
@@ -971,6 +1172,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         dnf -y install which gcc make
@@ -1007,6 +1217,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         dnf -y install which gcc make openssl-devel openssl
@@ -1046,6 +1265,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         dnf -y install which gcc make openssl-devel openssl
@@ -1084,6 +1312,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror'
     - name: test
@@ -1110,6 +1347,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror'
     - name: sentinel tests
@@ -1142,6 +1388,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror -DREDIS_TEST'
 
@@ -1161,6 +1416,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: Start FreeBSD VM
       uses: cross-platform-actions/action@v1.6.0
       with:
@@ -1209,6 +1473,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
           apk add build-base
@@ -1242,6 +1515,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
           apk add build-base
@@ -1275,6 +1557,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror -DLOG_REQ_RES'
     - name: testprep
@@ -1317,6 +1608,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         apt-get update
@@ -1359,6 +1659,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         apt-get update
@@ -1405,6 +1714,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: |
         apt-get update
@@ -1450,6 +1768,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make SANITIZER=address DEBUG_DEFRAG=force REDIS_CFLAGS='-Werror'
     - name: testprep
@@ -1478,6 +1805,15 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
     - name: make
       run: make REDIS_CFLAGS='-Werror -DREDIS_TEST'
     - name: testprep
