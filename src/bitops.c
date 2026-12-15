@@ -2308,6 +2308,16 @@ void bitexportCommand(client *c) {
         }
     }
 
+    /* strcasecmp stops at the first NUL. Check only parsed arguments so
+     * even a long suffix hidden after a keyword never needs scanning. */
+    for (int j = 2; j < c->argc; j++) {
+        robj *arg = c->argv[j];
+        if (sdsEncodedObject(arg) && memchr(arg->ptr, '\0', sdslen(arg->ptr))) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
     kvobj *o = lookupKeyRead(c->db, c->argv[1]);
     if (checkStringOrBitmapType(c, o)) return;
     if (o == NULL) {
