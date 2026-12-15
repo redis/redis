@@ -307,7 +307,7 @@ one that names a group the linked OpenSSL does not know (`unknown group
 '<name>'`; an optional name, `?<name>`, is allowed next to a known one), and one
 that leaves no usable group at all, such as `?bogus` alone, which some OpenSSL
 versions accept although every handshake would then fail. A list using a
-modifier the linked OpenSSL does not have (`?` and `*` need 3.3, `/` tuples
+modifier the linked OpenSSL does not have (`?` needs 3.3, `*` and `/` tuples
 need 3.5) is refused as unsupported syntax.
 
 The setting applies to both the server context and Redis' client context used
@@ -407,12 +407,12 @@ name there (`X25519`, `prime256v1`).
 
 #### OpenSSL version matrix
 
-| OpenSSL | Hybrid groups | `?`/`*` list modifiers | Group name readout |
-|---|---|---|---|
-| 3.0, 3.1 | no | no (list refused) | NID short name |
-| 3.2 | no | no | yes |
-| 3.3, 3.4 | no | yes | yes |
-| 3.5+ | yes, default when both ends have it | yes (`/` tuples too) | yes |
+| OpenSSL | Hybrid groups | `?` modifier | `*` and `/` modifiers | Group name readout |
+|---|---|---|---|---|
+| 3.0, 3.1 | no | no (list refused) | no (list refused) | NID short name |
+| 3.2 | no | no | no | yes |
+| 3.3, 3.4 | no | yes | no | yes |
+| 3.5+ | yes, default when both ends have it | yes | yes | yes |
 
 Redis itself needs no newer OpenSSL than before. Strict mode on a server whose
 OpenSSL has no hybrid groups is refused at startup and on `CONFIG SET`, with the

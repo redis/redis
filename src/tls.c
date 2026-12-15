@@ -463,8 +463,8 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
                           ctx_config->groups);
             } else {
                 /* Every name is known, so the list syntax itself was refused:
-                 * OpenSSL 3.0 to 3.2 know neither '?' nor '*', and '/' (tuples)
-                 * needs 3.5. */
+                 * '?' needs OpenSSL 3.3, '*' (key share) and '/' (tuples)
+                 * need 3.5. */
                 serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list syntax is not "
                           "supported by the linked OpenSSL (the '?', '*' and '/' modifiers need "
                           "a newer OpenSSL)", ctx_config->groups);
