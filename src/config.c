@@ -1077,7 +1077,6 @@ void configSetCommand(client *c) {
             }
         }
         set_configs[i] = config;
-        config_names[i] = config->name;
         new_values[i] = c->argv[2+i*2+1]->ptr;
     }
     
@@ -1100,8 +1099,10 @@ void configSetCommand(client *c) {
     }
 
     /* Apply all configs that need it */
+    int num_changes = 0;
     for (i = 0; i < config_count; i++) {
         if (!config_changed[i]) continue;
+        config_names[num_changes++] = set_configs[i]->name;
 
         /* A new value was set, if this config has an apply function try to apply
          * it and restore if apply fails. */
@@ -1120,8 +1121,10 @@ void configSetCommand(client *c) {
         }
     }
 
-    RedisModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
-    moduleFireServerEvent(REDISMODULE_EVENT_CONFIG, REDISMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
+    if (num_changes) {
+        RedisModuleConfigChangeV1 cc = {.num_changes = num_changes, .config_names = config_names};
+        moduleFireServerEvent(REDISMODULE_EVENT_CONFIG, REDISMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
+    }
     addReply(c,shared.ok);
     goto end;
 
@@ -4133,6 +4136,12 @@ void rewriteConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *con
     rewriteConfigRewriteLine(state,name,line,1);
 }
 
+static int applyMaxmemoryEvalScripts(const char **err) {
+    UNUSED(err);
+    luaScriptsLRUEvict(NULL, 0);
+    return 1;
+}
+
 static int applyClientMaxMemoryUsage(const char **err) {
     UNUSED(err);
     listIter li;
@@ -4391,6 +4400,7 @@ standardConfig static_configs[] = {
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
+    createULongLongConfig("maxmemory-eval-scripts", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory_eval_scripts, 0, MEMORY_CONFIG, NULL, applyMaxmemoryEvalScripts),
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */

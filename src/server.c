@@ -131,6 +131,12 @@ static inline int shouldShutdownAsap(void) {
     return shutdown_asap;
 }
 
+/* Keep server.masterhost read noinline as race_top so tsan.sup suppresses only
+ * this access and not other reads in serverLogRaw(). */
+__attribute__((noinline)) static int getLogReplicationRole(void) {
+    return server.masterhost ? 'S' : 'M';
+}
+
 /* Low level logging. To use only for very big messages, otherwise
  * serverLog() is to prefer. */
 void serverLogRaw(int level, const char *msg) {
@@ -167,7 +173,7 @@ void serverLogRaw(int level, const char *msg) {
         } else if (pid != server.pid) {
             role_char = 'C'; /* RDB / AOF writing child. */
         } else {
-            role_char = (server.masterhost ? 'S':'M'); /* Slave or Master. */
+            role_char = getLogReplicationRole();
         }
         fprintf(fp,"%d:%c %s %c %s\n",
             (int)getpid(),role_char, buf,c[level],msg);
@@ -442,9 +448,11 @@ uint64_t dictCStrCaseHash(const void *key) {
     return dictGenCaseHashFunction((unsigned char*)key, strlen((char*)key));
 }
 
-/* Dict hash function for client */
+/* Dict hash function for client. The id is mixed, as client ids are small
+ * sequential integers and the dict takes the hash tag of an entry from the
+ * top byte of the hash. */
 uint64_t dictClientHash(const void *key) {
-    return ((client *)key)->id;
+    return dictIdHash(((client *)key)->id);
 }
 
 /* Dict compare function for client */
@@ -574,18 +582,12 @@ int dictResizeAllowed(size_t moreMem, double usedRatio) {
     }
 }
 
-/* dbDictType prefetch callbacks.
- * The main keyspace stores a kvobj as the entry's "stored key" (no_value=1).
- * The state machine in memory_prefetch.c calls these hooks to:
- *  - Bring the kvobj head into L1 before keyCompare runs (only useful when
- *    the entry holds an out-of-line pointer; embedded kvobjs are already
- *    in cache from the entry prefetch).
- *  - Bring kv->ptr into L1 when the value lives in its own allocation
- *    (RAW strings, listpacks, ...), since the caller reads it next. */
-static void *dbDictPrefetchEntryKey(const dictEntry *de) {
-    return dictEntryIsKey(de) ? NULL : dictGetKey(de);
-}
-
+/* dbDictType prefetch callback.
+ * The main keyspace stores a kvobj as the entry's "stored key" (no_value=1),
+ * so the bucket slots hold the kvobj pointers, and the entry prefetch of the
+ * prefetch state machine (dictPrefetchNext() in dict.c) already brings the
+ * kvobj head in. This hook brings kv->ptr into L1 when the value lives in its
+ * own allocation (RAW strings, listpacks, ...), since the caller reads it next. */
 static void *dbDictPrefetchEntryValue(const dictEntry *de) {
     kvobj *kv = dictGetKey(de);
     if (inlineEncodedObject(kv)) return NULL;
@@ -641,7 +643,6 @@ dictType dbDictType = {
     .no_value = 1,          /* keys and values are unified (kvobj) */
     .keys_are_odd = 0,      /* simple kvobj (robj) struct */
     .keyFromStoredKey = kvGetKey,    /* get key from stored-key */
-    .prefetchEntryKey = dbDictPrefetchEntryKey,
     .prefetchEntryValue = dbDictPrefetchEntryValue,
 };
 
@@ -1256,8 +1257,10 @@ int clientsCronRunClient(client *c) {
 /* Periodic maintenance for the pending command pool.
  * This function should be called from serverCron to manage pool size based on utilization patterns. */
 void pendingCommandPoolCron(void) {
-    /* Only shrink pool when IO threads are not active */
-    if (server.io_threads_active) return;
+    /* Only shrink pool when there are clients processed by main thread.
+     * NOTE: some of the clients may be processed by IO threads but they do not
+     * use the shared pool. */
+    if (!pendingCommandPoolEnabled()) return;
 
     /* Calculate utilization rate based on minimum pool size reached */
     if (server.cmd_pool.capacity > PENDING_COMMAND_POOL_SIZE) {
@@ -1611,6 +1614,9 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     /* Software watchdog: deliver the SIGALRM that will reach the signal
      * handler if we don't return here fast enough. */
     if (server.watchdog_period) watchdogScheduleSignal(server.watchdog_period);
+
+    /* Update the time cache, primarily to update daylight info. */
+    updateCachedTime(1);
 
     server.hz = server.config_hz;
     /* Adapt the server.hz value to the number of configured clients. If we have
@@ -2250,7 +2256,7 @@ void afterSleep(struct aeEventLoop *eventLoop) {
     if (server.io_threads_num > 1) atomicSetWithSync(server.running, 1);
 
     /* Update the time cache. */
-    updateCachedTime(1);
+    updateCachedTime(0);
 
     /* Update command time snapshot in case it'll be required without a command
      * e.g. somehow used by module timers. Don't update it while yielding to a
@@ -4982,7 +4988,9 @@ int processCommand(client *c) {
     if (deny_write_type != DISK_ERROR_TYPE_NONE &&
         (is_write_command || c->cmd->proc == pingCommand))
     {
-        if (obey_client) {
+        /* The ASM import client is a master client, but this node is not a
+         * replica. Reject the command, the import task fails instead. */
+        if (obey_client && !(c->flags & CLIENT_ASM_IMPORTING)) {
             if (!server.repl_ignore_disk_write_error && c->cmd->proc != pingCommand) {
                 serverPanic("Replica was unable to write command to disk.");
             } else {
@@ -5514,7 +5522,7 @@ int finishShutdown(void) {
 
     /* Best effort flush of slave output buffers, so that we hopefully
      * send them pending writes. */
-    flushSlavesOutputBuffers();
+    flushSlavesOutputBuffers(0);
 
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);
@@ -6937,6 +6945,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "used_memory_vm_eval:%lld\r\n", memory_lua,
             "used_memory_lua_human:%s\r\n", used_memory_lua_hmem, /* deprecated */
             "used_memory_scripts_eval:%lld\r\n", (long long)mh->eval_caches,
+            "used_memory_scripts_eval_lru:%llu\r\n", evalLRUScriptsMemory(),
             "number_of_cached_scripts:%lu\r\n", dictSize(evalScriptsDict()),
             "number_of_functions:%lu\r\n", functionsNum(),
             "number_of_libraries:%lu\r\n", functionsLibNum(),
@@ -8035,8 +8044,8 @@ void dismissClientMemory(client *c) {
 /* Dismiss the hash table bucket arrays of a dict. */
 void dismissDictBucketsMemory(dict *d) {
     if (!d) return;
-    dismissMemory(d->ht_table[0], DICTHT_SIZE(d->ht_size_exp[0]) * sizeof(dictEntry*));
-    dismissMemory(d->ht_table[1], DICTHT_SIZE(d->ht_size_exp[1]) * sizeof(dictEntry*));
+    dismissMemory(d->ht_table[0], DICTHT_SIZE(d->ht_size_exp[0]) * DICT_BUCKET_BYTES);
+    dismissMemory(d->ht_table[1], DICTHT_SIZE(d->ht_size_exp[1]) * DICT_BUCKET_BYTES);
 }
 
 /* Dismiss the hash table bucket arrays for all dicts in the given kvstore. */
@@ -8207,6 +8216,15 @@ void loadDataFromDisk(void) {
                      * with masters. */
                     replicationCacheMasterUsingMyself();
                     selectDb(server.cached_master,rsi.repl_stream_db);
+                    /* Our dataset is this history up to this offset, so start with an
+                     * (empty) backlog at it. A replica otherwise gets one only when it
+                     * reaches its master; promoted before that, a peer 0 bytes behind
+                     * (e.g. the old master rejoining us) would be refused "for lack of
+                     * backlog", and the first replica to attach would make
+                     * createReplicationBacklogIfNeeded() mint a new replid and clear the
+                     * ID2: a full sync for every peer. A full sync frees the backlog
+                     * before flushing the data (replicationAttachToNewMaster). */
+                    if (server.repl_backlog == NULL) createReplicationBacklog();
                 } else {
                     /* If this is a master, we can save the replication info
                      * as secondary ID and offset, in order to allow replicas
@@ -8412,6 +8430,7 @@ int zsetTest(int argc, char **argv, int flags);
 int zsetBtreeTest(int argc, char **argv, int flags);
 int vectorTest(int argc, char **argv, int flags);
 int lzfTest(int argc, char **argv, int flags);
+int aeTest(int argc, char **argv, int flags);
 int crc16Test(int argc, char **argv, int flags);
 struct redisTest {
     char *name;
@@ -8446,6 +8465,7 @@ struct redisTest {
     {"fastfloat", fastFloatTest},
     {"lzf", lzfTest},
     {"setentry", sEntryTest},
+    {"ae", aeTest},
 };
 redisTestProc *getTestProcByName(const char *name) {
     int numtests = sizeof(redisTests)/sizeof(struct redisTest);

@@ -101,6 +101,17 @@ start_server {} {
 }}
 
 
+start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes} appendfsync {no} auto-aof-rewrite-percentage {0}}} {
+    test {WAITAOF acknowledges the old AOF after a rewrite with appendfsync no} {
+        waitForBgrewriteaof r
+        r set rotated-aof value
+        assert_equal {0 0} [r waitaof 1 0 50]
+
+        assert_equal {Background append only file rewriting started} [r bgrewriteaof]
+        assert_equal {1 0} [r waitaof 1 0 10000]
+    }
+}
+
 tags {"wait aof network external:skip"} {
     start_server {overrides {appendonly {yes} auto-aof-rewrite-percentage {0}}} {
         set master [srv 0 client]

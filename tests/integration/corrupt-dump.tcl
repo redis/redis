@@ -1221,16 +1221,25 @@ test {corrupt payload: stream length inconsistent with live entries} {
     }
 }
 
-test {corrupt payload: stream all-tombstone listpack with zero length} {
+test {corrupt payload: stream all-tombstone listpack is discarded on load} {
     start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
-        r debug set-skip-checksum-validation 1
-        # Payload: listpack has lp_live = 0 (only a tombstone entry) and
-        # s->length = 0. With lp_live rejected only on < 0 this would load
-        # silently into an inconsistent state (raxSize > 0, length = 0);
-        # the <= 0 check rejects it at the listpack header.
-        catch {r RESTORE mystream 0 "\x1A\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x00\x01\x01\x01\x01\x01\x81\x6B\x02\x00\x01\x03\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x00\x01\x00\x01\x00\x00\x00\x01\x00\x40\x64\x40\x64\x00\x00\x00\x0D\x00\xBD\x89\x4D\xF3\x41\xC5\xE0\x8E" REPLACE} err
-        catch {r XREAD COUNT 1 STREAMS mystream $} _
-        assert_match "*Bad data format*" $err
+        # Payload: 7.2.17 DUMP after XADD 1-0 2-0 3-0 (2 entries per node),
+        # XREADGROUP of 1-0, XDEL 2-0 and XTRIM MINID 2-0. The first listpack
+        # has lp_live = 0 and the PEL still holds 1-0. XTRIM before 8.12
+        # (#15815) left such nodes behind, so the loader discards the node.
+        foreach sanitize {no yes} {
+            r config set sanitize-dump-payload $sanitize
+            r RESTORE mystream 0 "\x15\x02\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x28\x28\x00\x00\x00\x0F\x00\x00\x01\x02\x01\x01\x01\x81\x66\x02\x00\x01\x03\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\x03\x01\x01\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x10\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x1D\x1D\x00\x00\x00\x0A\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xFF\x01\x03\x00\x03\x00\x02\x00\x03\x01\x07\x6D\x79\x67\x72\x6F\x75\x70\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x44\xE8\xC5\x30\xA2\x01\x00\x00\x01\x01\x05\x61\x6C\x69\x63\x65\x44\xE8\xC5\x30\xA2\x01\x00\x00\x44\xE8\xC5\x30\xA2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x0B\x00\xD5\x8B\x64\x33\x26\x3B\x77\x82" REPLACE
+            assert_equal 1 [r XLEN mystream]
+            assert_equal 1 [dict get [r XINFO STREAM mystream] radix-tree-keys]
+            assert_equal {{3-0 {f v}}} [r XRANGE mystream - +]
+            assert_equal {1 1-0 1-0 {{alice 1}}} [r XPENDING mystream mygroup]
+            assert_equal 2-0 [dict get [r XINFO STREAM mystream] max-deleted-entry-id]
+
+            r debug reload
+            assert_equal {{3-0 {f v}}} [r XRANGE mystream - +]
+            assert_equal 1 [dict get [r XINFO STREAM mystream] radix-tree-keys]
+        }
         r ping
     }
 }
@@ -1375,6 +1384,34 @@ test {corrupt payload: stream XTRIM with non-minimally encoded flags} {
         assert_equal 6 [r xlen key]
         r xtrim key maxlen 1
         assert_equal 1 [r xlen key]
+        r ping
+    }
+}
+
+test {corrupt payload: hash with field TTLs rejects invalid minExpire and TTLs} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        # RDB_TYPE_HASH_METADATA (24): [minExpire (8 bytes LE)][len=1][ttl]["f"]["v"],
+        # followed by a footer with RDB version 9 and a dummy CRC.
+        # Each case is {name payload expected-log-message}.
+        foreach {name payload msg} {
+            min_expire_above_invalid 18010000000000010001010166017609000000000000000000 "*Hash read invalid minExpire value*"
+            min_expire_wraparound    1818fcffffffffffff0147d00166017609000000000000000000 "*Hash read invalid minExpire value*"
+            ttl_above_max            180000000000000000018100010000000000000166017609000000000000000000 "*invalid TTL value*"
+            expire_at_above_max      18ffffffffffff000001020166017609000000000000000000 "*invalid expireAt time*"
+        } {
+            r del key
+            catch {r restore key 0 [binary format H* $payload]} err
+            assert_match "*Bad data format*" $err
+            assert_equal 0 [r exists key]
+            verify_log_message 0 $msg 0
+        }
+        # Control: the largest valid expireAt (min + ttl - 1 == EB_EXPIRE_TIME_MAX)
+        # is accepted, so the payload layout above is otherwise well formed.
+        r del key
+        assert_equal OK [r restore key 0 [binary format H* 18ffffffffffff000001010166017609000000000000000000]]
+        assert_equal 281474976710655 [r hpexpiretime key fields 1 f]
         r ping
     }
 }

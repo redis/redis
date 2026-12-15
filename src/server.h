@@ -528,6 +528,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #define CLIENT_READ_COMMAND_NOT_FOUND 14
 #define CLIENT_READ_BAD_ARITY 15
 #define CLIENT_READ_CROSS_SLOT 16
+#define CLIENT_READ_NUL_IN_INLINE_REQUEST 17
 
 /* Client block type (btype field in client structure)
  * if CLIENT_BLOCKED flag is set. */
@@ -1437,6 +1438,14 @@ typedef struct pendingCommandPool {
     int capacity;           /* Current capacity of the pool array */
     int min_size;           /* Minimum size since last check (indicates peak usage) */
 } pendingCommandPool;
+
+/* The pending command pool is not thread safe, so only main thread clients
+ * may use it. It stays enabled with IO threads active as long as
+ * io-threads-client-types is not 'all', since some client types (e.g. normal
+ * clients) are then still handled by the main thread. */
+#define pendingCommandPoolEnabled() \
+    (!server.io_threads_active || \
+     server.io_threads_client_types != IO_THREADS_CLIENT_TYPE_ALL)
 
 typedef enum {
     CONFIG_SOURCE_DEFAULT, /* No explicit source has been recorded. */
@@ -2656,6 +2665,7 @@ struct redisServer {
     unsigned int maxclients;            /* Max number of simultaneous clients */
     unsigned long long maxmemory;   /* Max number of memory bytes to use */
     ssize_t maxmemory_clients;       /* Memory limit for total client buffers */
+    unsigned long long maxmemory_eval_scripts; /* Memory limit for cached EVAL scripts */
     int maxmemory_policy;           /* Policy for key eviction */
     int maxmemory_samples;          /* Precision of random sampling */
     int maxmemory_eviction_tenacity;/* Aggressiveness of eviction processing */
@@ -3580,7 +3590,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int class);
-void flushSlavesOutputBuffers(void);
+void flushSlavesOutputBuffers(int skip_iothread_clients);
 void flushSlavesOutputBuffersIfNeeded(void);
 void disconnectSlaves(void);
 void evictClients(void);
@@ -3994,6 +4004,8 @@ int zzlLexValueGteMin(unsigned char *p, zlexrangespec *spec);
 int zzlLexValueLteMax(unsigned char *p, zlexrangespec *spec);
 int zslLexValueGteMin(sds value, zlexrangespec *spec);
 int zslLexValueLteMax(sds value, zlexrangespec *spec);
+int zsetLexValueGteMin(const unsigned char *value, size_t len, zlexrangespec *spec);
+int zsetLexValueLteMax(const unsigned char *value, size_t len, zlexrangespec *spec);
 
 /* gcra related */
 robj *gcraDup(robj *o);
@@ -4689,6 +4701,8 @@ void sha1hex(char *digest, char *script, size_t len);
 unsigned long evalScriptsMemoryVM(void);
 dict* evalScriptsDict(void);
 unsigned long evalScriptsMemoryEngine(void);
+void luaScriptsLRUEvict(client *c, size_t incoming);
+unsigned long long evalLRUScriptsMemory(void);
 uint64_t evalGetCommandFlags(client *c, uint64_t orig_flags);
 uint64_t fcallGetCommandFlags(client *c, uint64_t orig_flags);
 int isInsideYieldingLongCommand(void);
@@ -4778,8 +4792,11 @@ uint64_t redisBuildId(void);
 const char *redisBuildIdRaw(void);
 char *redisBuildIdString(void);
 
-/* XXH3 hash of a string as hex string */
-sds stringDigest(robj *o);
+/* XXH3 hash of a string as hex string: 16 hex characters, and a buffer that
+ * holds them with the null term. */
+#define DIGEST_HEX_LENGTH 16
+#define DIGEST_BUF_SIZE (DIGEST_HEX_LENGTH+1)
+void stringDigest(robj *o, char *hexbuf);
 int validateHexDigest(client *c, const sds digest);
 
 /* Hotkey tracking */

@@ -383,6 +383,17 @@ unsigned long bioPendingJobsOfType(int type) {
     return val;
 }
 
+/* Count both job types under the AOF worker's lock. A closing fsync
+ * belongs to an older descriptor but still publishes a replication offset. */
+int bioHasPendingAofFsyncJobs(void) {
+    unsigned int worker = bio_job_to_worker[BIO_AOF_FSYNC];
+
+    pthread_mutex_lock(&bio_mutex[worker]);
+    int pending = bio_jobs_counter[BIO_AOF_FSYNC] || bio_jobs_counter[BIO_CLOSE_AOF];
+    pthread_mutex_unlock(&bio_mutex[worker]);
+    return pending;
+}
+
 /* Wait for the job queue of the worker for jobs of specified type to become empty. */
 void bioDrainWorker(int job_type) {
     unsigned long worker = bio_job_to_worker[job_type];
