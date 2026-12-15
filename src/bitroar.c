@@ -1480,12 +1480,13 @@ sds bitroarExportPortable(const robj *o, const unsigned char *raw,
         source = tmp;
     }
 
-    /* Only selected set bits need to fit in ROARING32, regardless of the
-     * logical length of the key or the requested end offset. */
+    /* ROARING64 stores the upper 32 bits of each offset in a bucket key.
+     * ROARING32 has no bucket key, so every selected set bit must fit in
+     * 32 bits. CRoaring returns a maximum of zero for an empty bitmap. */
     sds payload = NULL;
     if (!format32) {
         payload = bitroarSerializePortable64(source);
-    } else if (roaring64_bitmap_is_empty(source) || roaring64_bitmap_maximum(source) <= UINT32_MAX) {
+    } else if (roaring64_bitmap_maximum(source) <= UINT32_MAX) {
         payload = bitroarSerializePortable32(source);
     }
     if (tmp) roaring64_bitmap_free(tmp);

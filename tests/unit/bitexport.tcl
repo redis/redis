@@ -85,6 +85,8 @@ start_server {tags {"bitmap"}} {
         r setbit export:wide 4294967295 1
         r setbit export:wide 4294967296 1
 
+        assert_equal [roaring64_array_payload {4294967295 4294967296}] \
+            [r bitexport export:wide FORMAT ROARING64]
         assert_error {ERR *ROARING32 range} {r bitexport export:wide FORMAT ROARING32}
         assert_error {ERR *ROARING32 range} {
             r bitexport export:wide RANGE 4294967296 4294967296 FORMAT ROARING32
