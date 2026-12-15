@@ -298,9 +298,17 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_error {ERR *out of range} {r bitimport bitmap:import $payload}
         assert_equal 0 [r exists bitmap:import]
 
+        # A rejected offset must also leave a convertible string untouched.
+        r config set bitmap-default-roaring yes
+        r set bitmap:import [binary format H* 80]
+        assert_error {ERR *out of range} {r bitimport bitmap:import $payload}
+        assert_equal string [r type bitmap:import]
+        assert_equal [binary format H* 80] [r get bitmap:import]
+
         r config set proto-max-bulk-len 536870913
         assert_equal OK [r bitimport bitmap:import $payload]
-        assert_equal {4294967296} [r bitrangeintarray bitmap:import 0 -1]
+        assert_equal bitmap [r type bitmap:import]
+        assert_equal {0 4294967296} [r bitrangeintarray bitmap:import 0 -1]
         assert_lessthan [r memory usage bitmap:import] 65536
         r del bitmap:import
     } {undefined} {config:restore}
