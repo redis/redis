@@ -1359,6 +1359,8 @@ jobs:
     # Workaround for cross-platform-actions/action writing StrictHostKeyChecking
     # before "Host cross_platform_actions_host", which gets scoped into any
     # preceding Host block in ~/.ssh/config (such as the one written by Tracebit).
+    # Fixed upstream in https://github.com/cross-platform-actions/action/pull/175;
+    # remove this step once we upgrade to a release that includes that fix.
     - name: Workaround SSH host key config for FreeBSD VM
       run: |
         mkdir -p ~/.ssh
