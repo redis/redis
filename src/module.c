@@ -10615,6 +10615,10 @@ long long aeTimer = -1; /* Main event loop (ae.c) timer identifier. */
 
 typedef void (*RedisModuleTimerProc)(RedisModuleCtx *ctx, void *data);
 
+/* A timer period is converted to microseconds, so cap it where that conversion
+ * still fits in a long long. That is about 292,000 years. */
+#define MODULE_TIMER_MAX_PERIOD_MS (LLONG_MAX / 1000)
+
 /* The timer descriptor, stored as value in the radix tree. */
 typedef struct RedisModuleTimer {
     RedisModule *module;                /* Module reference. */
@@ -10661,8 +10665,12 @@ int moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *client
     }
     raxStop(&ri);
 
-    /* Reschedule the next timer or cancel it. */
+    /* Reschedule the next timer or cancel it. An aeTimeProc returns an int, so
+     * a delay above INT_MAX would wrap to a negative value, which fires again
+     * at once and spins the event loop. Return at most INT_MAX instead. Firing
+     * early is harmless: no timer is due yet, so we come back here and re-arm. */
     if (next_period <= 0) next_period = 1;
+    if (next_period > INT_MAX) next_period = INT_MAX;
     if (raxSize(Timers) > 0) {
         return next_period;
     } else {
@@ -10689,6 +10697,10 @@ RedisModuleTimerID RM_CreateTimer(RedisModuleCtx *ctx, mstime_t period, RedisMod
     timer->callback = callback;
     timer->data = data;
     timer->dbid = ctx->client ? ctx->client->db->id : 0;
+    /* A negative period would wrap the unsigned expiry time, so treat it as 0:
+     * the timer fires at once. */
+    if (period < 0) period = 0;
+    if (period > MODULE_TIMER_MAX_PERIOD_MS) period = MODULE_TIMER_MAX_PERIOD_MS;
     uint64_t expiretime = getMonotonicUs() + period * 1000;
     uint64_t key;
 
