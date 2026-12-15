@@ -1,8 +1,10 @@
+source tests/support/roaring.tcl
+
 start_server {tags {"bitmap"}} {
     test {BITEXPORT returns both portable formats without changing the source} {
         set raw [binary format H* 80010000]
-        set expected32 3a30000001000000000001001000000000000f00
-        set expected64 010000000000000000000000$expected32
+        set expected32 [roaring32_array_payload {0 15}]
+        set expected64 [roaring64_wrap $expected32]
 
         foreach key {export:string export:native} {r del $key}
         r config set bitmap-default-roaring no
@@ -15,9 +17,9 @@ start_server {tags {"bitmap"}} {
 
         foreach key {export:string export:native} type {string bitmap} {
             set expiration [r pexpiretime $key]
-            assert_equal $expected64 [binary encode hex [r bitexport $key]]
-            assert_equal $expected64 [binary encode hex [r bitexport $key FORMAT ROARING64]]
-            assert_equal $expected32 [binary encode hex [r bitexport $key format roaring32]]
+            assert_equal $expected64 [r bitexport $key]
+            assert_equal $expected64 [r bitexport $key FORMAT ROARING64]
+            assert_equal $expected32 [r bitexport $key format roaring32]
             assert_equal $type [r type $key]
             assert_equal $expiration [r pexpiretime $key]
         }
@@ -39,17 +41,16 @@ start_server {tags {"bitmap"}} {
 
         # Two array containers contain the last bit of chunk 0 and the first
         # bit of chunk 1, each at its original offset.
-        set expected32 3a300000020000000000000001000000180000001a000000ffff0000
-        set expected64 010000000000000000000000$expected32
+        set expected32 [roaring32_array_payload {65535 65536}]
+        set expected64 [roaring64_wrap $expected32]
         foreach key {export:string:range export:native:range} {
-            assert_equal $expected32 [binary encode hex [r bitexport $key RANGE 65535 65536 FORMAT ROARING32]]
-            assert_equal $expected64 [binary encode hex [r bitexport $key FORMAT ROARING64 RANGE 65535 65536]]
-            assert_equal 3a300000010000000000000010000000ffff \
-                [binary encode hex [r bitexport $key RANGE 65535 65535 FORMAT ROARING32]]
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE 65536 65535]]
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE 90000 100000]]
-            set tail 0100000000000000000000003a3000000100000001000000100000007011
-            assert_equal $tail [binary encode hex [r bitexport $key RANGE -8 -1]]
+            assert_equal $expected32 [r bitexport $key RANGE 65535 65536 FORMAT ROARING32]
+            assert_equal $expected64 [r bitexport $key FORMAT ROARING64 RANGE 65535 65536]
+            assert_equal [roaring32_array_payload {65535}] \
+                [r bitexport $key RANGE 65535 65535 FORMAT ROARING32]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 65536 65535]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 90000 100000]
+            assert_equal [roaring64_array_payload {70000}] [r bitexport $key RANGE -8 -1]
         }
         r config set bitmap-default-roaring no
         foreach key {export:string:range export:native:range} {r del $key}
@@ -63,10 +64,10 @@ start_server {tags {"bitmap"}} {
         r setbit export:run 0 1
         r setbit export:bitset 0 1
 
-        assert_equal 3b300000010000c30001000500c300 \
-            [binary encode hex [r bitexport export:run RANGE 5 200 FORMAT ROARING32]]
-        assert_equal 3a30000001000000000001001000000000000200 \
-            [binary encode hex [r bitexport export:bitset RANGE 0 3 FORMAT ROARING32]]
+        assert_equal [roaring32_run_payload {{5 200}}] \
+            [r bitexport export:run RANGE 5 200 FORMAT ROARING32]
+        assert_equal [roaring32_array_payload {0 2}] \
+            [r bitexport export:bitset RANGE 0 3 FORMAT ROARING32]
         r config set bitmap-default-roaring no
         foreach key {export:run export:bitset} {r del $key}
     } {undefined} {config:restore}
@@ -79,12 +80,12 @@ start_server {tags {"bitmap"}} {
         r setbit export:wide 4294967296 1
 
         assert_error {ERR *ROARING32 range} {r bitexport export:wide FORMAT ROARING32}
-        assert_equal 3a30000001000000ffff000010000000ffff \
-            [binary encode hex [r bitexport export:wide RANGE 0 4294967295 FORMAT ROARING32]]
-        assert_equal 0100000000000000010000003a3000000100000000000000100000000000 \
-            [binary encode hex [r bitexport export:wide RANGE 4294967296 4294967296]]
-        assert_equal 3a30000000000000 \
-            [binary encode hex [r bitexport export:wide RANGE 4294967297 4294967303 FORMAT ROARING32]]
+        assert_equal [roaring32_array_payload {4294967295}] \
+            [r bitexport export:wide RANGE 0 4294967295 FORMAT ROARING32]
+        assert_equal [roaring64_array_payload {4294967296}] \
+            [r bitexport export:wide RANGE 4294967296 4294967296]
+        assert_equal [roaring32_array_payload {}] \
+            [r bitexport export:wide RANGE 4294967297 4294967303 FORMAT ROARING32]
         r config set bitmap-default-roaring no
         r config set proto-max-bulk-len $limit
         r del export:wide
@@ -95,12 +96,12 @@ start_server {tags {"bitmap"}} {
         r set export:int 12345
         assert_equal int [r object encoding export:int]
 
-        set expected32 3a3000000100000000001000100000000200030007000a000b000e0012001300160017001a001b001d002200230025002700
-        set expected64 010000000000000000000000$expected32
-        assert_equal $expected64 [binary encode hex [r bitexport export:int]]
-        assert_equal $expected32 [binary encode hex [r bitexport export:int FORMAT ROARING32]]
-        assert_equal 3a300000010000000000020010000000020003000700 \
-            [binary encode hex [r bitexport export:int range 0 7 format roaring32]]
+        set expected32 [roaring32_array_payload {2 3 7 10 11 14 18 19 22 23 26 27 29 34 35 37 39}]
+        set expected64 [roaring64_wrap $expected32]
+        assert_equal $expected64 [r bitexport export:int]
+        assert_equal $expected32 [r bitexport export:int FORMAT ROARING32]
+        assert_equal [roaring32_array_payload {2 3 7}] \
+            [r bitexport export:int range 0 7 format roaring32]
         assert_equal int [r object encoding export:int]
         assert_equal 12345 [r get export:int]
         r del export:int
@@ -115,13 +116,13 @@ start_server {tags {"bitmap"}} {
         r setbit export:ro:bmp 15 1
         r config set bitmap-default-roaring no
 
-        set expected64 0100000000000000000000003a30000001000000000001001000000000000f00
+        set expected64 [roaring64_array_payload {0 15}]
         foreach key {export:ro:str export:ro:bmp export:ro:missing} {
             r watch $key
             if {$key eq "export:ro:missing"} {
                 assert_equal {} [r bitexport $key]
             } else {
-                assert_equal $expected64 [binary encode hex [r bitexport $key]]
+                assert_equal $expected64 [r bitexport $key]
             }
             r multi
             r ping
@@ -129,15 +130,15 @@ start_server {tags {"bitmap"}} {
         }
 
         set dirty [s rdb_changes_since_last_save]
-        assert_equal $expected64 [binary encode hex [r bitexport export:ro:str]]
-        assert_equal $expected64 [binary encode hex [r bitexport export:ro:bmp]]
+        assert_equal $expected64 [r bitexport export:ro:str]
+        assert_equal $expected64 [r bitexport export:ro:bmp]
         assert_equal {} [r bitexport export:ro:missing]
         assert_equal $dirty [s rdb_changes_since_last_save]
 
         r client no-touch on
         set code [catch {
-            assert_equal $expected64 [binary encode hex [r bitexport export:ro:str]]
-            assert_equal $expected64 [binary encode hex [r bitexport export:ro:bmp]]
+            assert_equal $expected64 [r bitexport export:ro:str]
+            assert_equal $expected64 [r bitexport export:ro:bmp]
             assert_equal {} [r bitexport export:ro:missing]
         } err opts]
         r client no-touch off
@@ -152,20 +153,21 @@ start_server {tags {"bitmap"}} {
         r config set bitmap-default-roaring yes
         r setbit export:zero:small 31 0
         assert_equal bitmap [r type export:zero:small]
-        assert_equal 0000000000000000 [binary encode hex [r bitexport export:zero:small]]
-        assert_equal 3a30000000000000 [binary encode hex [r bitexport export:zero:small FORMAT ROARING32]]
-        assert_equal 3a30000000000000 [binary encode hex [r bitexport export:zero:small RANGE 0 31 FORMAT ROARING32]]
-        assert_equal 0000000000000000 [binary encode hex [r bitexport export:zero:small RANGE -8 -1]]
+        assert_equal [roaring64_array_payload {}] [r bitexport export:zero:small]
+        assert_equal [roaring32_array_payload {}] [r bitexport export:zero:small FORMAT ROARING32]
+        assert_equal [roaring32_array_payload {}] [r bitexport export:zero:small RANGE 0 31 FORMAT ROARING32]
+        assert_equal [roaring64_array_payload {}] [r bitexport export:zero:small RANGE -8 -1]
 
         set limit [config_get_set proto-max-bulk-len 536870913]
         r setbit export:zero:wide 0 1
         r setbit export:zero:wide 4294967296 0
-        set expected32_bit0 3a3000000100000000000000100000000000
-        set expected64_bit0 010000000000000000000000$expected32_bit0
-        assert_equal $expected32_bit0 [binary encode hex [r bitexport export:zero:wide FORMAT ROARING32]]
-        assert_equal $expected64_bit0 [binary encode hex [r bitexport export:zero:wide]]
-        assert_equal 3a30000000000000 [binary encode hex [r bitexport export:zero:wide RANGE 4294967296 4294967296 FORMAT ROARING32]]
-        assert_equal 0000000000000000 [binary encode hex [r bitexport export:zero:wide RANGE -8 -1]]
+        set expected32_bit0 [roaring32_array_payload {0}]
+        set expected64_bit0 [roaring64_array_payload {0}]
+        assert_equal $expected32_bit0 [r bitexport export:zero:wide FORMAT ROARING32]
+        assert_equal $expected64_bit0 [r bitexport export:zero:wide]
+        assert_equal [roaring32_array_payload {}] \
+            [r bitexport export:zero:wide RANGE 4294967296 4294967296 FORMAT ROARING32]
+        assert_equal [roaring64_array_payload {}] [r bitexport export:zero:wide RANGE -8 -1]
 
         r config set bitmap-default-roaring no
         r config set proto-max-bulk-len $limit
@@ -182,23 +184,23 @@ start_server {tags {"bitmap"}} {
         r setbit export:edge:bmp0 7 0
         r config set bitmap-default-roaring no
 
-        set expected32_bit0 3a3000000100000000000000100000000000
-        set expected64_bit0 010000000000000000000000$expected32_bit0
+        set expected32_bit0 [roaring32_array_payload {0}]
+        set expected64_bit0 [roaring64_array_payload {0}]
         foreach key {export:edge:str1 export:edge:bmp1} {
-            assert_equal $expected64_bit0 [binary encode hex [r bitexport $key RANGE -100 -50]]
-            assert_equal $expected32_bit0 [binary encode hex [r bitexport $key range -100 -50 format roaring32]]
-            assert_equal $expected64_bit0 [binary encode hex [r bitexport $key RANGE 0 0]]
-            assert_equal $expected32_bit0 [binary encode hex [r bitexport $key RANGE 0 0 FORMAT ROARING32]]
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE -1 -2]]
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE -1 2]]
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE 100 200]]
+            assert_equal $expected64_bit0 [r bitexport $key RANGE -100 -50]
+            assert_equal $expected32_bit0 [r bitexport $key range -100 -50 format roaring32]
+            assert_equal $expected64_bit0 [r bitexport $key RANGE 0 0]
+            assert_equal $expected32_bit0 [r bitexport $key RANGE 0 0 FORMAT ROARING32]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 -2]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 2]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 100 200]
         }
 
         foreach key {export:edge:str0 export:edge:bmp0} {
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE -100 -50]]
-            assert_equal 3a30000000000000 [binary encode hex [r bitexport $key RANGE -100 -50 FORMAT ROARING32]]
-            assert_equal 0000000000000000 [binary encode hex [r bitexport $key RANGE 0 0]]
-            assert_equal 3a30000000000000 [binary encode hex [r bitexport $key RANGE 0 0 FORMAT ROARING32]]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -100 -50]
+            assert_equal [roaring32_array_payload {}] [r bitexport $key RANGE -100 -50 FORMAT ROARING32]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 0 0]
+            assert_equal [roaring32_array_payload {}] [r bitexport $key RANGE 0 0 FORMAT ROARING32]
         }
         foreach key {export:edge:str1 export:edge:str0 export:edge:bmp1 export:edge:bmp0} {r del $key}
     } {undefined} {config:restore}
@@ -208,15 +210,17 @@ start_server {tags {"bitmap"}} {
         r set export:empty ""
         r lpush export:list item
         assert_equal {} [r bitexport export:missing]
-        assert_equal 0000000000000000 [binary encode hex [r bitexport export:empty]]
-        assert_equal 3a30000000000000 [binary encode hex [r bitexport export:empty FORMAT ROARING32]]
-        assert_equal 0000000000000000 [binary encode hex [r bitexport export:empty range 0 0]]
+        assert_equal [roaring64_array_payload {}] [r bitexport export:empty]
+        assert_equal [roaring32_array_payload {}] [r bitexport export:empty FORMAT ROARING32]
+        assert_equal [roaring64_array_payload {}] [r bitexport export:empty range 0 0]
         assert_error {WRONGTYPE*} {r bitexport export:list}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT unknown}
         assert_error {ERR syntax error} {r bitexport export:missing "RANGE\x00" 0 1}
+        assert_error {ERR syntax error} {r bitexport export:missing "FORMAT\x00" ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT "ROARING32\x00"}
+        assert_error {ERR syntax error} {r bitexport export:missing FORMAT "ROARING64\x00suffix"}
         assert_error {ERR syntax error} {r bitexport export:missing FORMAT ROARING32 FORMAT ROARING64}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 RANGE 0 1}
         assert_error {ERR syntax error} {r bitexport export:missing RANGE 0 1 extra}

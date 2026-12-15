@@ -1444,8 +1444,8 @@ static roaring64_bitmap_t *bitroarCopyExportRange(const roaring64_bitmap_t *sour
     return result;
 }
 
-static roaring64_bitmap_t *bitroarExportRangeFromRaw(const unsigned char *raw,
-                                                    uint64_t start, uint64_t end)
+static roaring64_bitmap_t *bitroarFromRawRange(const unsigned char *raw,
+                                              uint64_t start, uint64_t end)
 {
     if (start >= end) return roaring64_bitmap_create();
 
@@ -1477,7 +1477,7 @@ sds bitroarExportPortable(const robj *o, const unsigned char *raw,
             source = tmp;
         }
     } else {
-        tmp = bitroarExportRangeFromRaw(raw, start, end);
+        tmp = bitroarFromRawRange(raw, start, end);
         source = tmp;
     }
 
