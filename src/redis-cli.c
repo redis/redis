@@ -3828,9 +3828,11 @@ static int noninteractive(int argc, char **argv) {
         argc++;
     } else if (config.stdin_tag_arg) {
         int i = 0, tag_match = 0;
+        size_t tag_len = strlen(config.stdin_tag_name);
 
         for (; i < argc; i++) {
-            if (strcmp(config.stdin_tag_name, sds_args[i]) != 0) continue;
+            if (sdslen(sds_args[i]) != tag_len ||
+                memcmp(config.stdin_tag_name, sds_args[i], tag_len) != 0) continue;
 
             tag_match = 1;
             sdsfree(sds_args[i]);
