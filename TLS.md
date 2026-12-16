@@ -333,6 +333,29 @@ To prefer the hybrid groups while still accepting classical clients:
 
     tls-groups X25519MLKEM768:SecP256r1MLKEM768:X25519:prime256v1
 
+Redis versions without `tls-groups` leave the choice of groups to OpenSSL, and
+OpenSSL takes it from its configuration file: Redis initializes OpenSSL with
+`OPENSSL_INIT_LOAD_CONFIG`, so a `Groups` setting there applies to every TLS
+connection of the process, clients, replication and the cluster bus alike. To
+prefer or require a hybrid group on such a version, write a file with
+
+    openssl_conf = openssl_init
+
+    [openssl_init]
+    ssl_conf = ssl_module
+
+    [ssl_module]
+    system_default = tls_defaults
+
+    [tls_defaults]
+    Groups = X25519MLKEM768:X25519
+
+and start the server with `OPENSSL_CONF=/path/to/that/file`. The file replaces
+the system OpenSSL configuration, so copy over anything else that was needed
+from it. Listing only hybrid groups there requires them, but only for TLSv1.3
+handshakes, so also set `tls-protocols TLSv1.3`; `tls-groups-mode strict`
+below does both and validates the list.
+
 To require them, use `tls-groups-mode`:
 
     tls-groups X25519MLKEM768:SecP256r1MLKEM768
@@ -404,6 +427,21 @@ Values:
 OpenSSL 3.2 and later report TLS group names (`x25519`, `secp256r1`); 3.0 and
 3.1 have no name API, so Redis maps the negotiated group's NID to its short
 name there (`X25519`, `prime256v1`).
+
+The group is read once, when the handshake completes, and kept with the
+connection, so the readout never touches the TLS state of a connection that an
+IO thread may be serving.
+
+From outside the server, `openssl s_client` shows the group of its own
+handshake:
+
+    openssl s_client -connect host:port -tls1_3 -groups X25519MLKEM768 \
+        -cert redis.crt -key redis.key -CAfile ca.crt </dev/null 2>&1 \
+        | grep -i negotiated
+
+prints `Negotiated TLS1.3 group: X25519MLKEM768`, and a server in strict mode
+refuses a client that offers only classical groups with `no suitable key
+share` in both the client output and the server log.
 
 #### OpenSSL version matrix
 
