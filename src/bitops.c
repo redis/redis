@@ -2278,9 +2278,9 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
 }
 
 /* BITEXPORT key [RANGE start end [BYTE|BIT]] [FORMAT ROARING64|ROARING32]
- * Range endpoints default to bits. Exported offsets are always in bits. */
+ * Range endpoints default to bytes. Exported offsets are always in bits. */
 void bitexportCommand(client *c) {
-    int range_given = 0, isbit = 1, format32 = -1;
+    int range_given = 0, isbit = 0, format32 = -1;
     long long start = 0, end = -1;
 
     for (int j = 2; j < c->argc; j++) {
@@ -2294,9 +2294,9 @@ void bitexportCommand(client *c) {
             if (remaining > 2) {
                 sds unit = c->argv[j + 1]->ptr;
                 if (!strcasecmp(unit, "byte")) {
-                    isbit = 0;
                     j++;
                 } else if (!strcasecmp(unit, "bit")) {
+                    isbit = 1;
                     j++;
                 }
             }

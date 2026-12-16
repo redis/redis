@@ -45,20 +45,22 @@ start_server {tags {"bitmap"}} {
         # bit of chunk 1, each at its original offset.
         set expected32 [roaring32_array_payload {65535 65536}]
         set expected64 [roaring64_wrap $expected32]
+        # RANGE 8191 8192 defaults to bytes, covering bits 65528-65543.
+        set expected32_bytes [roaring32_array_payload {65534 65535 65536 65537}]
         foreach key {str bmp} {
-            assert_equal $expected32 [r bitexport $key RANGE 65535 65536 FORMAT ROARING32]
-            assert_equal $expected64 [r bitexport $key FORMAT ROARING64 RANGE 65535 65536]
+            assert_equal $expected32 [r bitexport $key RANGE 65535 65536 BIT FORMAT ROARING32]
+            assert_equal $expected64 [r bitexport $key FORMAT ROARING64 RANGE 65535 65536 BIT]
             assert_equal $expected64 [r bitexport $key RANGE 65535 65536 BIT]
-            # Bytes 8191-8192 are bits 65528-65543.
-            assert_equal [roaring32_array_payload {65534 65535 65536 65537}] \
-                [r bitexport $key RANGE 8191 8192 BYTE FORMAT ROARING32]
+            assert_equal $expected32_bytes [r bitexport $key RANGE 8191 8192 FORMAT ROARING32]
+            assert_equal $expected32_bytes [r bitexport $key RANGE 8191 8192 BYTE FORMAT ROARING32]
             # The last byte (8750) holds bit 70000; the last bit (70007) is clear.
+            assert_equal [roaring64_array_payload {70000}] [r bitexport $key FORMAT ROARING64 RANGE -1 -1]
             assert_equal [roaring64_array_payload {70000}] \
                 [r bitexport $key FORMAT ROARING64 RANGE -1 -1 byte]
             assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 -1 bit]
             assert_equal [roaring32_array_payload {65535}] \
-                [r bitexport $key RANGE 65535 65535 FORMAT ROARING32]
-            assert_equal [roaring64_array_payload {70000}] [r bitexport $key RANGE -8 -1]
+                [r bitexport $key RANGE 65535 65535 BIT FORMAT ROARING32]
+            assert_equal [roaring64_array_payload {70000}] [r bitexport $key RANGE -8 -1 BIT]
         }
     } {} {config:restore}
 
@@ -74,9 +76,9 @@ start_server {tags {"bitmap"}} {
         r setbit bitset 0 1
 
         assert_equal [roaring32_run_payload {{5 200}}] \
-            [r bitexport run RANGE 5 200 FORMAT ROARING32]
+            [r bitexport run RANGE 5 200 BIT FORMAT ROARING32]
         assert_equal [roaring32_array_payload {0 2}] \
-            [r bitexport bitset RANGE 0 3 FORMAT ROARING32]
+            [r bitexport bitset RANGE 0 3 BIT FORMAT ROARING32]
     } {} {config:restore}
 
     test {BITEXPORT ROARING32 checks only the selected bits at the 32-bit boundary} {
@@ -91,14 +93,14 @@ start_server {tags {"bitmap"}} {
 
         assert_equal [roaring64_array_payload {4294967295 4294967296}] [r bitexport wide FORMAT ROARING64]
         assert_error {ERR *ROARING32 range} {r bitexport wide FORMAT ROARING32}
-        assert_error {ERR *ROARING32 range} {r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32}
-        assert_equal [roaring32_array_payload {4294967295}] [r bitexport wide RANGE 0 4294967295 FORMAT ROARING32]
+        assert_error {ERR *ROARING32 range} {r bitexport wide RANGE 4294967296 4294967296 BIT FORMAT ROARING32}
+        assert_equal [roaring32_array_payload {4294967295}] [r bitexport wide RANGE 0 4294967295 BIT FORMAT ROARING32]
         # Byte 536870911 holds bits 4294967288-4294967295.
         assert_equal [roaring32_array_payload {4294967295}] \
             [r bitexport wide RANGE 536870911 536870911 BYTE FORMAT ROARING32]
-        assert_equal [roaring64_array_payload {4294967296}] [r bitexport wide RANGE 4294967296 4294967296]
+        assert_equal [roaring64_array_payload {4294967296}] [r bitexport wide RANGE 4294967296 4294967296 BIT]
         # A range above UINT32_MAX with no set bits still fits ROARING32.
-        assert_equal [roaring32_array_payload {}]  [r bitexport wide RANGE 4294967297 4294967303 FORMAT ROARING32]
+        assert_equal [roaring32_array_payload {}]  [r bitexport wide RANGE 4294967297 4294967303 BIT FORMAT ROARING32]
     } {} {config:restore}
 
     test {BITEXPORT exports int-encoded strings without changing encoding} {
@@ -111,7 +113,7 @@ start_server {tags {"bitmap"}} {
         set expected64 [roaring64_wrap $expected32]
         assert_equal $expected64 [r bitexport num]
         assert_equal $expected32 [r bitexport num FORMAT ROARING32]
-        assert_equal [roaring32_array_payload {2 3 7}] [r bitexport num range 0 7 format roaring32]
+        assert_equal [roaring32_array_payload {2 3 7}] [r bitexport num range 0 7 bit format roaring32]
         assert_equal int [r object encoding num]
         assert_equal 12345 [r get num]
     }
@@ -129,8 +131,8 @@ start_server {tags {"bitmap"}} {
         assert_equal $expected32_bit0 [r bitexport wide FORMAT ROARING32]
         assert_equal $expected64_bit0 [r bitexport wide]
         assert_equal [roaring32_array_payload {}] \
-            [r bitexport wide RANGE 4294967296 4294967296 FORMAT ROARING32]
-        assert_equal [roaring64_array_payload {}] [r bitexport wide RANGE -8 -1]
+            [r bitexport wide RANGE 4294967296 4294967296 BIT FORMAT ROARING32]
+        assert_equal [roaring64_array_payload {}] [r bitexport wide RANGE -8 -1 BIT]
     } {} {config:restore}
 
     test {BITEXPORT clamps and normalizes edge RANGE bounds on string and bitmap} {
@@ -145,7 +147,7 @@ start_server {tags {"bitmap"}} {
         set expected32_bit0 [roaring32_array_payload {0}]
         set expected64_bit0 [roaring64_array_payload {0}]
         foreach key {str1 bmp1} {
-            # Both ends of -100 -50 clamp to bit 0. The range is not reversed,
+            # Both ends of -100 -50 clamp to byte 0. The range is not reversed,
             # so it selects bit 0, as in BITCOUNT.
             assert_equal $expected64_bit0 [r bitexport $key RANGE -100 -50]
             assert_equal $expected32_bit0 [r bitexport $key range -100 -50 format roaring32]
@@ -154,7 +156,7 @@ start_server {tags {"bitmap"}} {
             # Reversed ranges, after resolving negative ends, and ranges past
             # the end are empty.
             assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 -2]
-            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 2]
+            assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE -1 2 BIT]
             assert_equal [roaring64_array_payload {}] [r bitexport $key RANGE 100 200]
         }
 

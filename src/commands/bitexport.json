@@ -93,7 +93,7 @@
         "reply_schema": {
             "oneOf": [
                 {
-                    "description": "The set bits in the inclusive range with their original bit offsets, serialized in the requested portable format (ROARING64 by default). RANGE indexes are in bits by default or bytes with BYTE. Negative indexes count from the end of the bitmap. An empty value or range returns a serialized empty bitmap.",
+                    "description": "The set bits in the inclusive range with their original bit offsets, serialized in the requested portable format (ROARING64 by default). RANGE indexes are in bytes by default or bits with BIT. Negative indexes count from the end of the bitmap. An empty value or range returns a serialized empty bitmap.",
                     "type": "string"
                 },
                 {
