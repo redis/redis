@@ -217,35 +217,30 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 typedef int (*tlsGroupEntryCb)(const char *name, int optional, int removal, void *privdata);
 
 static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
-    char *copy = zstrdup(list);
-    char *p = copy, *end;
-    int ret = 0;
-
-    while (*p) {
-        int optional = 0, removal = 0;
-        end = p;
-        while (*end && *end != ':' && *end != '/') end++;
-        char saved = *end;
-        *end = '\0';
-
-        const char *name = p;
-        while (*name == '?' || *name == '*' || *name == '-') {
-            if (*name == '?') optional = 1;
-            if (*name == '-') removal = 1;
-            name++;
+    int count, ret = 0;
+    sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);
+    for (int i = 0; i < count && ret == 0; i++) {
+        int tcount;
+        sds *tuple = sdssplitlen(entries[i], sdslen(entries[i]), "/", 1, &tcount);
+        for (int j = 0; j < tcount && ret == 0; j++) {
+            const char *name = tuple[j];
+            int optional = 0, removal = 0;
+            while (*name == '?' || *name == '*' || *name == '-') {
+                if (*name == '?') optional = 1;
+                if (*name == '-') removal = 1;
+                name++;
+            }
+            if (*name) ret = cb(name, optional, removal, privdata);
         }
-        if (*name && (ret = cb(name, optional, removal, privdata)) != 0) break;
-
-        if (!saved) break;
-        p = end + 1;
+        sdsfreesplitres(tuple, tcount);
     }
-    zfree(copy);
+    sdsfreesplitres(entries, count);
     return ret;
 }
 
-/* True if OpenSSL knows the group name (DEFAULT counts: it is a list keyword). */
+/* True if the linked OpenSSL accepts the name in a groups list. The DEFAULT
+ * keyword is checked the same way: 3.5 accepts it, earlier versions do not. */
 static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
-    if (!strcasecmp(name, "DEFAULT")) return 1;
     int ok = redisTlsCtxSetGroupsList(probe, name);
     ERR_clear_error();
     return ok;
