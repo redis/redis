@@ -4408,9 +4408,16 @@ int clusterGetSlaveRank(void) {
     return rank;
 }
 
-/* Rank this node's primary by shard ID among failed primaries that can be
- * replaced. Staggering their replicas' elections reduces competition for votes
- * in the same epoch. */
+/* This function returns the "rank" of this instance's primary, in the context
+ * of all failed primary list. The primary node will be ignored if failed time
+ * exceeds cluster-node-timeout * cluster-replica-validity-factor.
+ *
+ * If multiple primary nodes go down at the same time, there is a certain
+ * probability that their replicas will initiate the elections at the same time,
+ * and lead to insufficient votes.
+ *
+ * The failed primary rank is used to add a delay to start an election in order
+ * to avoid simultaneous elections of replicas. */
 static int clusterGetFailedPrimaryRank(void) {
     serverAssert(nodeIsSlave(myself));
     serverAssert(myself->slaveof);
@@ -4424,9 +4431,13 @@ static int clusterGetFailedPrimaryRank(void) {
     dictInitIterator(&di, server.cluster->nodes);
     while ((de = dictNext(&di)) != NULL) {
         clusterNode *node = dictGetVal(de);
+        /* Skip nodes that do not need to participate in the rank. */
         if (!nodeFailed(node) || !clusterNodeIsMaster(node) ||
             node->numslots == 0 || node->numslaves == 0) continue;
+
+        /* If cluster-replica-validity-factor is enabled, skip the invalid nodes. */
         if (server.cluster_slave_validity_factor && now - node->fail_time > validity) continue;
+
         if (memcmp(node->shard_id, myself->shard_id, CLUSTER_NAMELEN) < 0) rank++;
     }
     dictResetIterator(&di);
@@ -4635,8 +4646,9 @@ void clusterHandleSlaveFailover(void) {
          * less updated replication offset, are penalized. */
         server.cluster->failover_auth_time +=
             server.cluster->failover_auth_rank * 1000;
-        /* Allow earlier-ranked failed shards to start their elections first.
-         * Each rank adds another 500 milliseconds to the delay. */
+        /* We add another delay that is proportional to the failed primary rank.
+         * Specifically 0.5 second * rank. This way those failed primaries will be
+         * elected in rank to avoid the vote conflicts. */
         server.cluster->failover_failed_primary_rank = clusterGetFailedPrimaryRank();
         server.cluster->failover_auth_time += server.cluster->failover_failed_primary_rank * 500LL;
         /* However if this is a manual failover, no delay is needed. */
@@ -4663,7 +4675,9 @@ void clusterHandleSlaveFailover(void) {
     /* It is possible that we received more updated offsets from other
      * slaves for the same master since we computed our election delay.
      * Update the delay if our rank changed.
-     * The failed primary rank can also change as other shards go down or recover.
+     *
+     * It is also possible that we received the message that telling a
+     * shard is up. Update the delay if our failed_primary_rank changed.
      *
      * Not performed if this is a manual failover. */
     if (server.cluster->failover_auth_sent == 0 &&
