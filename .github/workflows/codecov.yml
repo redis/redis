@@ -71,13 +71,22 @@ jobs:
         make lcov
         cp src/redis.info coverage-notls.info
 
-    # A second report from a TLS build against OpenSSL 3.5, the first version
-    # with hybrid post-quantum key exchange, so that the TLS code counts too
-    # without changing what the plain build above measures. Codecov merges
-    # the two uploads of the same commit.
-    - name: Run the TLS tests on a TLS build
+    # Two more reports from TLS builds, so that the TLS code counts too without
+    # changing what the plain build above measures. Codecov merges the uploads
+    # of the same commit. The first is against the runner's own OpenSSL (3.0 on
+    # ubuntu-latest), which takes the paths for an OpenSSL without the newer
+    # groups-list syntax; the second is against OpenSSL 3.5, the first version
+    # with hybrid post-quantum key exchange.
+    - name: Run the TLS tests on a TLS build against the system OpenSSL
       run: |
         ./utils/gen-test-certs.sh
+        make distclean
+        make gcov BUILD_TLS=yes
+        ./runtest --tls --single unit/tls
+        cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o ../coverage-tls-system.info .
+
+    - name: Run the TLS tests on a TLS build against OpenSSL 3.5
+      run: |
         make distclean
         LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib make gcov BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX
         LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --tls --single unit/tls --single unit/introspection --single unit/cluster/links
@@ -88,7 +97,7 @@ jobs:
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
       with:
-        files: ./coverage-notls.info,./coverage-tls.info
+        files: ./coverage-notls.info,./coverage-tls-system.info,./coverage-tls.info
         disable_search: true
         fail_ci_if_error: true
 
