@@ -286,12 +286,25 @@ start_server {tags {"tls"}} {
             }
         }
 
-        test {TLS: tls-groups-mode strict refuses a hybrid group unknown to this OpenSSL} {
+        test {TLS: tls-groups-mode strict accepts only the hybrid groups it knows by name} {
+            # Strict mode has an explicit list of hybrid groups; a made-up
+            # name is refused as not hybrid, whatever OpenSSL thinks of it.
             set loglines [count_log_lines 0]
             catch {r CONFIG SET tls-groups X25519MLKEM9999 tls-groups-mode strict} e
             assert_match {*Invalid tls-groups-mode strict*} $e
-            verify_log_message 0 "*X25519MLKEM9999*not supported by the linked OpenSSL*" $loglines
+            verify_log_message 0 "*X25519MLKEM9999*not a hybrid post-quantum group*" $loglines
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+        }
+
+        if {![tls_hybrid_supported]} {
+            test {TLS: tls-groups-mode strict names a hybrid group this OpenSSL lacks} {
+                # A real hybrid group on an OpenSSL before 3.5.
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict} e
+                assert_match {*Invalid tls-groups-mode strict*} $e
+                verify_log_message 0 "*X25519MLKEM768*not supported by the linked OpenSSL*" $loglines
+                assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+            }
         }
 
         if {[tls_hybrid_supported]} {

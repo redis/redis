@@ -291,16 +291,21 @@ static int tlsGroupsListUsable(const char *list, char *unknown_name, size_t unkn
     return chk.usable;
 }
 
-/* A hybrid post-quantum group combines a classical key exchange with ML-KEM;
- * OpenSSL names them <classical>MLKEM<n>, such as X25519MLKEM768 and
- * SecP256r1MLKEM768. A name that starts with MLKEM is a pure post-quantum
- * group, which is not what strict mode promises. */
+/* The hybrid post-quantum groups strict mode accepts, by their OpenSSL names:
+ * each combines a classical key exchange with ML-KEM. The pure MLKEM512,
+ * MLKEM768 and MLKEM1024 groups have no classical part and are left out on
+ * purpose. A hybrid group that a later OpenSSL ships is added here once it is
+ * released, so that strict mode never accepts a name it was not reviewed for. */
+static const char *tls_hybrid_groups[] = {
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024",
+    NULL
+};
+
 static int tlsIsHybridGroupName(const char *name) {
-    const char *p = name;
-    while (*p) {
-        if (!strncasecmp(p, "MLKEM", 5)) return p != name;
-        p++;
-    }
+    for (int i = 0; tls_hybrid_groups[i]; i++)
+        if (!strcasecmp(name, tls_hybrid_groups[i])) return 1;
     return 0;
 }
 

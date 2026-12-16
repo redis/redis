@@ -324,10 +324,10 @@ attacker who records the traffic now and breaks the classical part with a
 quantum computer later. They are plain group names, so an OpenSSL 3.5+ build
 accepts them in `tls-groups` with no Redis change. OpenSSL 3.5+ also negotiates
 `X25519MLKEM768` by default when both ends offer it, which a 3.5+ `redis-cli`
-and a 3.5+ server do. Redis treats as hybrid every group the linked OpenSSL
-knows whose name is a classical group followed by `MLKEM`, so a future hybrid
-group is accepted as soon as OpenSSL ships it; the pure `MLKEM512`, `MLKEM768`
-and `MLKEM1024` groups, with no classical part, are not hybrid.
+and a 3.5+ server do. Strict mode, below, accepts exactly these three groups
+by name; the pure `MLKEM512`, `MLKEM768` and `MLKEM1024` groups, with no
+classical part, are not hybrid and are refused. A hybrid group that a later
+OpenSSL ships is added to that list in a Redis release.
 
 To prefer the hybrid groups while still accepting classical clients:
 
