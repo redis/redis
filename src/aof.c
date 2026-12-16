@@ -1527,7 +1527,7 @@ void flushAppendOnlyFile(int force) {
         usleep(server.aof_flush_sleep);
     }
 
-    /* Test-only: DEBUG AOF-FLUSH-FORCE SHORT-WRITE. */
+    /* Test-only: DEBUG AOF-FLUSH-FORCE SHORT-WRITE, done here since it needs the real write. */
     size_t towrite = sdslen(server.aof_buf);
     if (server.aof_flush_force_short_write && towrite > 1) towrite /= 2;
 
