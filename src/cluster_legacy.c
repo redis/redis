@@ -3090,9 +3090,11 @@ int clusterProcessPacket(clusterLink *link) {
 
             /* A master has claimed our election epoch or a later one. Retry
              * promptly, but leave elections still waiting to request votes
-             * on their original schedule. Replicas report their master's epoch. */
+             * on their original schedule. Replicas report their master's epoch.
+             * Don't reset a manual failover. Votes may still be in flight and
+             * voters may not vote again before the manual failover times out. */
             if (sender_claims_to_be_master && server.cluster->failover_auth_time &&
-                server.cluster->failover_auth_sent &&
+                server.cluster->failover_auth_sent && server.cluster->mf_end == 0 &&
                 senderConfigEpoch >= server.cluster->failover_auth_epoch)
             {
                 server.cluster->failover_auth_time = 0;
