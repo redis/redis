@@ -5216,6 +5216,10 @@ static int rdbLoadRioWithLoadingCtxInternal(rio *rdb, int rdbflags, rdbSaveInfo 
             rdbReportCorruptRDB("Pre-release function format not supported.");
             exit(1);
         } else if (type == RDB_OPCODE_FUNCTION2) {
+            if (!server.lua_enabled && rdb_loading_ctx->functions_lib_ctx) {
+                serverLog(LL_WARNING, "Cannot load RDB function libraries: " LUA_SCRIPTING_DISABLED_ERR);
+                return C_ERR;
+            }
             sds err = NULL;
             if (rdbFunctionLoad(rdb, rdbver, rdb_loading_ctx->functions_lib_ctx, rdbflags, &err) != C_OK) {
                 serverLog(LL_WARNING,"Failed loading library, %s", err);

@@ -4851,6 +4851,15 @@ int processCommand(client *c) {
         }
     }
 
+    if (!server.lua_enabled && c == server.master && scriptCommandRequiresLua(c->cmd)) {
+        serverLog(LL_WARNING, "Cannot apply %s from primary: " LUA_SCRIPTING_DISABLED_ERR,
+                  c->cmd->fullname);
+        /* Discard the cached connection so the next attempt uses a full sync. */
+        c->flags |= CLIENT_PROTOCOL_ERROR;
+        freeClientAsync(c);
+        return C_ERR;
+    }
+
     const uint64_t cmd_flags = getCommandFlags(c);
 
     int is_read_command = (cmd_flags & CMD_READONLY) ||

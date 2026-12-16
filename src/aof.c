@@ -2035,6 +2035,14 @@ int loadSingleAppendOnlyFile(char *filename) {
             goto cleanup;
         }
 
+        if (!server.lua_enabled && scriptCommandRequiresLua(cmd)) {
+            serverLog(LL_WARNING, "Cannot replay %s in AOF file %s: " LUA_SCRIPTING_DISABLED_ERR,
+                      cmd->fullname, filename);
+            freeClientArgv(fakeClient);
+            ret = AOF_FAILED;
+            goto cleanup;
+        }
+
         if (cmd->proc == multiCommand) valid_before_multi = valid_up_to;
 
         /* Run the command in the context of a fake client */
