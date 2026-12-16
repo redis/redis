@@ -356,6 +356,15 @@ from it. Listing only hybrid groups there requires them, but only for TLSv1.3
 handshakes, so also set `tls-protocols TLSv1.3`; `tls-groups-mode strict`
 below does both and validates the list.
 
+OpenSSL does not validate that file: a misspelled group name is ignored with
+no error and no log line, the default list applies and classical clients are
+accepted again. After enabling it, confirm from outside that a classical-only
+client is refused, with `openssl s_client -tls1_3 -groups X25519` as shown
+under "Seeing which group a connection used". The file covers the outgoing
+side too, so every node needs OpenSSL 3.5 or newer before any node lists only
+hybrid groups; an older node's replication and cluster bus connections are
+refused, as described for `tls-groups-mode strict` below.
+
 To require them, use `tls-groups-mode`:
 
     tls-groups X25519MLKEM768:SecP256r1MLKEM768
