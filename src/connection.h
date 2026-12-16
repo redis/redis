@@ -476,7 +476,7 @@ static inline int connTypeConfigure(ConnectionType *ct, void *priv, int reconfig
 /* Validate a configuration without applying it. Types without a validator
  * accept everything. */
 static inline int connTypeValidateConfig(ConnectionType *ct, void *priv) {
-    if (!ct->validate_config) return 0; /* C_OK; server.h is not visible here. */
+    if (!ct->validate_config) return 0;
     return ct->validate_config(priv);
 }
 
