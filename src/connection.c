@@ -104,14 +104,14 @@ ConnectionType *connectionTypeTcp(void) {
     return ct_tcp;
 }
 
-/* Cache TLS connection type, query it by string once.
- * Whether a connection type is registered right now. Unlike connectionByType
+/* Whether a connection type is registered right now. Unlike connectionByType
  * this neither logs nor caches, so it can be asked before every type has been
  * registered, as at config load time, when a TLS module is not loaded yet. */
 int connectionTypeIsRegistered(const char *typename) {
     return connTypeLookup(typename) != NULL;
 }
 
+/* Cache TLS connection type, query it by string once */
 ConnectionType *connectionTypeTls(void) {
     static ConnectionType *ct_tls = NULL;
     static int cached = 0;

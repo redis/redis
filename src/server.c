@@ -7256,7 +7256,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             /* Key exchange group of the link to the master (see tls-group in
              * CLIENT LIST); empty while the link is down or not TLS. */
             char master_tls_group[64] = "";
-            if (server.repl_state == REPL_STATE_CONNECTED && server.master)
+            if (server.master)
                 connGetKeyExchangeGroup(server.master->conn, master_tls_group, sizeof(master_tls_group));
 
             info = sdscatprintf(info, FMTARGS(
