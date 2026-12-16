@@ -104,10 +104,8 @@ typedef struct ConnectionType {
      * (TLS only; may be NULL for connection types without certificate identity). */
     int (*set_verify_name)(struct connection *conn, const char *name);
 
-    /* Describe the key exchange group negotiated on the connection, for the
-     * tls-group field of CLIENT LIST. Writes into buf and returns it; an empty
-     * string means there is nothing to report yet. May be NULL for connection
-     * types without a key exchange. */
+    /* Get the key exchange group negotiated on the connection.
+     * (TLS only; may be NULL for connection types without key exchange). */
     const char *(*get_key_exchange_group)(struct connection *conn, char *buf, size_t buflen);
 } ConnectionType;
 

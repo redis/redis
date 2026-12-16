@@ -741,7 +741,12 @@ typedef struct tls_connection {
     SSL *ssl;
     char *ssl_error;
     listNode *pending_list_node;
+    /* Key exchange group of the handshake, recorded when it completes (see
+     * tlsRecordKeyExchangeGroup); empty until then. */
+    char kx_group[64];
 } tls_connection;
+
+static void tlsRecordKeyExchangeGroup(tls_connection *conn);
 
 static connection *createTLSConnection(struct aeEventLoop *el, int client_side, SSL_CTX *accept_ctx) {
     SSL_CTX *ctx = accept_ctx ? accept_ctx : redis_tls_ctx;
@@ -1114,6 +1119,7 @@ static void tlsHandleEvent(tls_connection *conn, int mask) {
                     conn->c.state = CONN_STATE_ERROR;
                 } else {
                     conn->c.state = CONN_STATE_CONNECTED;
+                    tlsRecordKeyExchangeGroup(conn);
                 }
             }
 
@@ -1138,6 +1144,7 @@ static void tlsHandleEvent(tls_connection *conn, int mask) {
                 conn->c.state = CONN_STATE_ERROR;
             } else {
                 conn->c.state = CONN_STATE_CONNECTED;
+                tlsRecordKeyExchangeGroup(conn);
             }
 
             if (!callHandler((connection *) conn, conn->c.conn_handler)) return;
@@ -1308,6 +1315,7 @@ static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handle
     }
 
     conn->c.state = CONN_STATE_CONNECTED;
+    tlsRecordKeyExchangeGroup(conn);
     if (!callHandler((connection *) conn, conn->c.conn_handler)) return C_OK;
     conn->c.conn_handler = NULL;
 
@@ -1606,6 +1614,7 @@ static int connTLSBlockingConnect(connection *conn_, const char *addr, int port,
     unsetBlockingTimeout(conn);
 
     conn->c.state = CONN_STATE_CONNECTED;
+    tlsRecordKeyExchangeGroup(conn);
     return C_OK;
 }
 
@@ -1708,13 +1717,19 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
  *   unavailable      the linked OpenSSL predates the readout APIs (3.0)
  *   (empty)          the handshake has not completed yet
  *
+ * The value is read from the SSL object once, by the thread that completed
+ * the handshake, and kept in the connection: a client may later be served by
+ * an IO thread while the main thread answers CLIENT LIST or INFO, and an SSL
+ * object must not be touched by two threads at once. The stored string is
+ * fixed before the connection is handed over, so reading it needs no lock.
+ *
  * SSL_get0_group_name needs OpenSSL 3.2; before it, SSL_get_negotiated_group
  * (3.0) gives a NID, which is mapped to its short name. */
-static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
-    tls_connection *conn = (tls_connection *) conn_;
+static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
+    char *buf = conn->kx_group;
+    size_t buflen = sizeof(conn->kx_group);
     buf[0] = '\0';
-    if (conn_->type != connectionTypeTls() || !conn->ssl || !SSL_is_init_finished(conn->ssl))
-        return buf;
+    if (!conn->ssl || !SSL_is_init_finished(conn->ssl)) return;
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
     const char *prefix = SSL_session_reused(conn->ssl) ? "resumed:" : "";
     const char *name = NULL;
@@ -1742,6 +1757,15 @@ static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size
 #else
     snprintf(buf, buflen, "unavailable");
 #endif
+}
+
+static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
+    tls_connection *conn = (tls_connection *) conn_;
+    if (conn_->type != connectionTypeTls()) {
+        buf[0] = '\0';
+        return buf;
+    }
+    snprintf(buf, buflen, "%s", conn->kx_group);
     return buf;
 }
 
