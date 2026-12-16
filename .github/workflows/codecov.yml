@@ -19,9 +19,7 @@ jobs:
   code-coverage:
     if: ${{ github.repository == 'redis/redis' }}
     runs-on: ubuntu-latest
-    # The TLS code is built in and measured against OpenSSL 3.5, the first
-    # version with hybrid post-quantum key exchange, so that the group
-    # negotiation and readout paths count. The build is cached between runs.
+    # OpenSSL 3.5 is built for the TLS report below; the build is cached.
     env:
       OPENSSL_VERSION: 3.5.0
       OPENSSL_SHA256: 344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
@@ -70,23 +68,27 @@ jobs:
     - name: Install lcov and run test
       run: |
         sudo apt-get install lcov tcl-tls
-        ./utils/gen-test-certs.sh
-        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib make lcov BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX
+        make lcov
+        cp src/redis.info coverage-notls.info
 
-    # The TLS code only runs under --tls. The counters of the build above
-    # accumulate across runs, so run the TLS suites that exercise it and
-    # regenerate the report over both runs.
-    - name: Run the TLS tests and refresh the report
+    # A second report from a TLS build against OpenSSL 3.5, the first version
+    # with hybrid post-quantum key exchange, so that the TLS code counts too
+    # without changing what the plain build above measures. Codecov merges
+    # the two uploads of the same commit.
+    - name: Run the TLS tests on a TLS build
       run: |
+        ./utils/gen-test-certs.sh
+        make distclean
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib make gcov BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX
         LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --tls --single unit/tls --single unit/introspection --single unit/cluster/links
-        cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o redis.info .
+        cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o ../coverage-tls.info .
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
       with:
-        files: ./src/redis.info
+        files: ./coverage-notls.info,./coverage-tls.info
         disable_search: true
         fail_ci_if_error: true
 
