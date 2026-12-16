@@ -248,16 +248,33 @@ static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
 
 typedef struct tlsGroupsCheck {
     SSL_CTX *probe;
-    int usable;         /* An entry that adds a group the linked OpenSSL knows. */
+    sds *added;          /* Known groups the list adds, minus the ones it removes. */
+    int nadded;
     const char *unknown; /* First unprefixed entry OpenSSL does not know. */
     char unknown_buf[128];
 } tlsGroupsCheck;
 
 static int tlsGroupEntryCheck(const char *name, int optional, int removal, void *privdata) {
     tlsGroupsCheck *chk = privdata;
-    if (removal) return 0;
-    if (tlsGroupNameKnown(chk->probe, name)) {
-        chk->usable = 1;
+    if (removal) {
+        /* "-name" takes the group out again. Names are matched as written, so
+         * removing an alias ("-P-256" after "prime256v1") is not seen; OpenSSL
+         * still applies it, this check only errs on the side of accepting. */
+        for (int i = 0; i < chk->nadded; i++) {
+            if (!strcasecmp(chk->added[i], name)) {
+                sdsfree(chk->added[i]);
+                chk->added[i] = chk->added[--chk->nadded];
+                break;
+            }
+        }
+    } else if (tlsGroupNameKnown(chk->probe, name)) {
+        int i;
+        for (i = 0; i < chk->nadded; i++)
+            if (!strcasecmp(chk->added[i], name)) break;
+        if (i == chk->nadded) {
+            chk->added = zrealloc(chk->added, sizeof(sds) * (chk->nadded + 1));
+            chk->added[chk->nadded++] = sdsnew(name);
+        }
     } else if (!optional && !chk->unknown) {
         snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
         chk->unknown = chk->unknown_buf;
@@ -268,12 +285,12 @@ static int tlsGroupEntryCheck(const char *name, int optional, int removal, void 
 /* Inspect a tls-groups list, using a throwaway context so the real one is not
  * touched. On return, *unknown_name (if not NULL) holds the first group name
  * without the optional '?' prefix that the linked OpenSSL does not know, and
- * the return value is 1 if at least one entry adds a group OpenSSL knows. A list
- * made only of optional unknown names, such as "?bogus", is accepted by OpenSSL
- * but leaves no group to negotiate, so every handshake would fail.
- *
- * Entries that remove groups ('-') are not simulated: the check does not catch a
- * list that removes everything it adds. */
+ * the return value is 1 if at least one group OpenSSL knows is left once the
+ * '-' removals are applied. OpenSSL accepts a list that resolves to nothing,
+ * such as "?bogus" (only optional unknown names, 3.5 and later) or
+ * "X25519:-X25519" (every group added is removed again), and then no handshake
+ * can succeed. The DEFAULT keyword counts as one added group: the groups it
+ * stands for cannot all be removed by name in practice. */
 static int tlsGroupsListUsable(const char *list, char *unknown_name, size_t unknown_len) {
     tlsGroupsCheck chk = {0};
     chk.probe = SSL_CTX_new(SSLv23_method());
@@ -283,7 +300,10 @@ static int tlsGroupsListUsable(const char *list, char *unknown_name, size_t unkn
     if (unknown_name && unknown_len) {
         snprintf(unknown_name, unknown_len, "%s", chk.unknown ? chk.unknown : "");
     }
-    return chk.usable;
+    int usable = chk.nadded > 0;
+    for (int i = 0; i < chk.nadded; i++) sdsfree(chk.added[i]);
+    zfree(chk.added);
+    return usable;
 }
 
 /* The hybrid post-quantum groups strict mode accepts, by their OpenSSL names:
@@ -467,9 +487,8 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
             } else if (!usable) {
                 /* Some OpenSSL versions refuse a list that leaves no group
                  * (for example "?bogus" on 3.3 and 3.4) instead of accepting it. */
-                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list is "
-                          "supported by this OpenSSL, so no TLS handshake could succeed",
-                          ctx_config->groups);
+                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list leaves no group to "
+                          "negotiate, so no TLS handshake could succeed", ctx_config->groups);
             } else {
                 /* Every name is known, so the list syntax itself was refused:
                  * '?' needs OpenSSL 3.3, '*' (key share), '-' (removal) and
@@ -480,12 +499,13 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
             }
             goto error;
         }
-        /* OpenSSL accepts a list made only of optional unknown names, such as
-         * "?bogus". No group would be left to negotiate, so refuse it. */
+        /* OpenSSL accepts a list that resolves to no group at all, such as
+         * "?bogus" (only optional unknown names) or "X25519:-X25519" (every
+         * group added is removed again). No TLS handshake could succeed, so
+         * refuse it rather than start a server nobody can connect to. */
         if (!tlsGroupsListUsable(ctx_config->groups, NULL, 0)) {
-            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list is "
-                      "supported by this OpenSSL, so no TLS handshake could succeed",
-                      ctx_config->groups);
+            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list leaves no group to "
+                      "negotiate, so no TLS handshake could succeed", ctx_config->groups);
             goto error;
         }
 #else
