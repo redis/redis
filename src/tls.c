@@ -461,8 +461,9 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
             ERR_clear_error();
             int usable = tlsGroupsListUsable(ctx_config->groups, unknown, sizeof(unknown));
             if (unknown[0]) {
-                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: unknown group '%s'",
-                          ctx_config->groups, unknown);
+                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: unknown group '%s'%s",
+                          ctx_config->groups, unknown,
+                          !strcasecmp(unknown, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
             } else if (!usable) {
                 /* Some OpenSSL versions refuse a list that leaves no group
                  * (for example "?bogus" on 3.3 and 3.4) instead of accepting it. */
@@ -471,10 +472,10 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
                           ctx_config->groups);
             } else {
                 /* Every name is known, so the list syntax itself was refused:
-                 * '?' needs OpenSSL 3.3, '*' (key share) and '/' (tuples)
-                 * need 3.5. */
+                 * '?' needs OpenSSL 3.3, '*' (key share), '-' (removal) and
+                 * '/' (tuples) need 3.5. */
                 serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list syntax is not "
-                          "supported by the linked OpenSSL (the '?', '*' and '/' modifiers need "
+                          "supported by the linked OpenSSL (the '?', '*', '-' and '/' modifiers need "
                           "a newer OpenSSL)", ctx_config->groups);
             }
             goto error;

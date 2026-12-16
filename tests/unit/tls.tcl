@@ -237,6 +237,25 @@ start_server {tags {"tls"}} {
             }
         }
 
+        # The DEFAULT keyword and the '-' removal prefix are OpenSSL 3.5 list
+        # syntax, like '*' and '/'. The hybrid group probe below tells 3.5
+        # apart from earlier versions.
+        test {TLS: tls-groups DEFAULT and removal are accepted on OpenSSL 3.5 only} {
+            set loglines [count_log_lines 0]
+            if {![catch {r CONFIG SET tls-groups X25519MLKEM768}]} {
+                assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT"]
+                assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT:-prime256v1"]
+            } else {
+                catch {r CONFIG SET tls-groups "DEFAULT:prime256v1"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*unknown group 'DEFAULT' (the DEFAULT keyword needs OpenSSL 3.5)*" $loglines
+                catch {r CONFIG SET tls-groups "prime256v1:-prime256v1"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*list syntax is not supported*" $loglines
+            }
+            r CONFIG SET tls-groups ""
+        } {OK}
+
         # Whether the linked OpenSSL knows the X25519+ML-KEM hybrid group
         # (OpenSSL 3.5 and later). Tests that need it skip otherwise.
         proc tls_hybrid_supported {} {
