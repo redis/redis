@@ -16,6 +16,18 @@ tags "modules external:skip" {
         }
     }
 
+    test {modules are able to persist NaN and infinite long doubles} {
+        start_server [list overrides [list loadmodule "$testmodule"]] {
+            r testrdb.set.ld ld1 nan
+            r testrdb.set.ld ld2 inf
+            r testrdb.set.ld ld3 -inf
+            r debug reload
+            assert_equal "nan" [r testrdb.get.ld ld1]
+            assert_equal "inf" [r testrdb.get.ld ld2]
+            assert_equal "-inf" [r testrdb.get.ld ld3]
+        }
+    }
+
     test {modules global are lost without aux} {
         set server_path [tmpdir "server.module-testrdb"]
         start_server [list overrides [list loadmodule "$testmodule" "dir" $server_path] keep_persistence true] {

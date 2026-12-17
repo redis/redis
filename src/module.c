@@ -52,6 +52,7 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <string.h>
+#include <math.h>
 
 /* --------------------------------------------------------------------------
  * Private data structures used by the modules system. Those are data
@@ -8230,7 +8231,16 @@ long double RM_LoadLongDouble(RedisModuleIO *io) {
     size_t len;
     char* str = RM_LoadStringBuffer(io,&len);
     if (!str) return 0;
-    string2ld(str,len,&value);
+    if (!string2ld(str,len,&value)) {
+        /* SaveLongDouble() stores NaN via ld2string(), which string2ld() rejects. */
+        if (len == 3 && memcmp(str,"nan",3) == 0) {
+            value = NAN;
+        } else {
+            RM_Free(str);
+            moduleRDBLoadError(io);
+            return 0;
+        }
+    }
     RM_Free(str);
     return value;
 }
