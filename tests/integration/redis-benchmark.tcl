@@ -148,6 +148,13 @@ tags {"benchmark network external:skip logreqres:skip"} {
             }
         }
 
+        test {benchmark: invalid request counts are rejected} {
+            foreach count {0 -1 12oops 999999999999999999999} {
+                set cmd [redisbenchmark $master_host $master_port "--threads 1 -c 1 -n $count -t ping"]
+                assert_error {*Invalid request count for -n*} {exec {*}$cmd}
+            }
+        }
+
         # tls specific tests
         if {$::tls} {
             test {benchmark: specific tls-ciphers} {
