@@ -4383,9 +4383,9 @@ void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request) {
  * other slaves for the same master that have a better replication offset
  * compared to the local one (better means, greater, so they claim more data).
  *
- * A slave with rank 0 is the one with the greatest (most up to date)
- * replication offset, and so forth. Note that because how the rank is computed
- * multiple slaves may have the same rank, in case they have the same offset.
+ * A slave with rank 0 has the greatest (most up to date) replication offset.
+ * If the replication offsets are the same, the slave with the lexicographically
+ * smaller node ID has a lower rank to avoid simultaneous elections.
  *
  * The slave rank is used to add a delay to start an election in order to
  * get voted and replace a failing master. Slaves with better replication
@@ -4400,10 +4400,17 @@ int clusterGetSlaveRank(void) {
     if (master == NULL) return 0; /* Never called by slaves without master. */
 
     myoffset = replicationGetSlaveOffset();
-    for (j = 0; j < master->numslaves; j++)
-        if (master->slaves[j] != myself &&
-            !nodeCantFailover(master->slaves[j]) &&
-            master->slaves[j]->repl_offset > myoffset) rank++;
+    for (j = 0; j < master->numslaves; j++) {
+        clusterNode *slave = master->slaves[j];
+        if (slave == myself || nodeCantFailover(slave)) continue;
+
+        if (slave->repl_offset > myoffset ||
+            (slave->repl_offset == myoffset &&
+             memcmp(slave->name, myself->name, CLUSTER_NAMELEN) < 0))
+        {
+            rank++;
+        }
+    }
     return rank;
 }
 
@@ -4637,7 +4644,7 @@ void clusterHandleSlaveFailover(void) {
         server.cluster->mf_end == 0)
     {
         int newrank = clusterGetSlaveRank();
-        if (newrank > server.cluster->failover_auth_rank) {
+        if (newrank != server.cluster->failover_auth_rank) {
             long long added_delay =
                 (newrank - server.cluster->failover_auth_rank) * 1000;
             server.cluster->failover_auth_time += added_delay;
