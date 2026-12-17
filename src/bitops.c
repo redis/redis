@@ -433,8 +433,7 @@ static unsigned long redisBitposScanAVX2(unsigned char *p, unsigned long count, 
 
     while (count >= 32) {
         __m256i data = _mm256_loadu_si256((__m256i *)p);
-        int eq = _mm256_movemask_pd(_mm256_castsi256_pd(
-                     _mm256_cmpeq_epi64(data, skip)));
+        int eq = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(data, skip)));
         if (eq != 0xF) break;
         p += 32;
         count -= 32;
