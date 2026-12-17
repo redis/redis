@@ -293,12 +293,17 @@ static int luaRegisterFunctionReadNamedArgs(lua_State *lua, registerFunctionArgs
             goto error;
         }
         const char *key = lua_tostring(lua, -2);
+        /* The keys are matched without regard to case, so the table can give
+         * the same argument more than once ('description' and 'Description').
+         * The value read last is used; release the one read before it. */
         if (!strcasecmp(key, "function_name")) {
+            if (name) sdsfree(name);
             if (!(name = luaGetStringSds(lua, -1))) {
                 err = "function_name argument given to redis.register_function must be a string";
                 goto error;
             }
         } else if (!strcasecmp(key, "description")) {
+            if (desc) sdsfree(desc);
             if (!(desc = luaGetStringSds(lua, -1))) {
                 err = "description argument given to redis.register_function must be a string";
                 goto error;
@@ -310,6 +315,10 @@ static int luaRegisterFunctionReadNamedArgs(lua_State *lua, registerFunctionArgs
             }
             int lua_function_ref = luaL_ref(lua, LUA_REGISTRYINDEX);
 
+            if (lua_f_ctx) {
+                lua_unref(lua, lua_f_ctx->lua_function_ref);
+                zfree(lua_f_ctx);
+            }
             lua_f_ctx = zmalloc(sizeof(*lua_f_ctx));
             lua_f_ctx->lua_function_ref = lua_function_ref;
             continue; /* value was already popped, so no need to pop it out. */

@@ -1,3 +1,13 @@
+/* vector.h - Simple append-only vector interface
+ *
+ * Copyright (c) 2026-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of (a) the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+
 #ifndef REDIS_VECTOR_H
 #define REDIS_VECTOR_H
 
@@ -15,20 +25,22 @@
  *
  * Memory:
  * -------
+ * - Allocation goes through the Redis allocator (zmalloc / zrealloc / zfree).
  * - vecRelease() frees heap memory if used.
  * - Stack buffer is never freed.
- * - Stored elements are never freed.
+ * - Stored elements are not freed unless a free method is set via
+ *   vecSetFreeMethod().
  *
  * Modes:
- * ------- 
+ * -------
  * 1. Start On Stack (grow to heap): vec v;
  *                                   void *vstack[8];
  *                                   ...
  *                                   vecInit(&v, vstack, 8);
  *
- *   Start Embedded (grow to heap):  typedef struct { 
- *                                     vec v; 
- *                                     void *vembedded[8]; 
+ *   Start Embedded (grow to heap):  typedef struct {
+ *                                     vec v;
+ *                                     void *vembedded[8];
  *                                   } obj;
  *                                   ...
  *                                   vecInit(&obj->v, obj->vembedded, 8);
@@ -51,17 +63,19 @@
  * - Not thread-safe.
  * - If stack == NULL and initcap > 0, initcap is treated as an initial
  *   heap-capacity hint.
- * - When used in Redis core, the implementation should use the Redis allocator
- *   wrappers (zmalloc / zrealloc / zfree) rather than libc allocation APIs.
  */
+
+#include "config.h"
+
+#define VEC_DEFAULT_INITCAP 8
 
 typedef struct vec {
     size_t size;       /* Number of elements in the vector. */
     size_t cap;        /* Capacity of the vector. */
     void **data;       /* Heap-allocated storage or refers to stack. */
     void **stack;      /* Optional stack buffer. */
-    void (*free)(void *ptr); /* Optional free method, applied to each
-                              * element on vecRelease. NULL = no-op. */
+    void (*free)(void *ptr); /* Optional free method, applied to each element
+                              * on vecRelease/vecClear. NULL = no-op. */
 } vec;
 
 /* Return the contiguous backing array. */
@@ -73,7 +87,7 @@ static inline size_t vecSize(const vec *v) { return v->size; }
 /* Initialize a vector */
 void vecInit(vec *v, void **stack, size_t initcap);
 
-/* Set a free method applied to every element on vecRelease.
+/* Set a free method applied to every element on vecRelease and vecClear.
  * Symmetric to listSetFreeMethod for adlist. */
 static inline void vecSetFreeMethod(vec *v, void (*freefn)(void *ptr)) {
     v->free = freefn;
@@ -94,7 +108,13 @@ void *vecGet(const vec *v, size_t index);
 void vecReserve(vec *v, size_t mincap);
 
 /* Append one element, growing storage as needed. */
-void vecPush(vec *v, void *value);
+static inline void vecPush(vec *v, void *value) {
+    if (unlikely(v->size == v->cap)) {
+        size_t newcap = (v->cap > 0) ? v->cap * 2 : VEC_DEFAULT_INITCAP;
+        vecReserve(v, newcap);
+    }
+    v->data[v->size++] = value;
+}
 
 #ifdef REDIS_TEST
 int vectorTest(int argc, char **argv, int flags);
