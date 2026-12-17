@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <time.h>
 #include "redisassert.h"
+#include "atomicvar.h"
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
@@ -77,8 +78,43 @@ static void (*monotonic_logger)(const char *fmt, ...) __attribute__((format(prin
 
 static long mono_ticksPerMicrosecond = 0;
 
+/* Some machines reset the TSC across S3 suspend/resume, which makes the raw
+ * counter go backwards even though the kernel compensates for it in
+ * CLOCK_MONOTONIC. Keep the TSC-based clock monotonic by adding an offset
+ * whenever a rewind is detected.
+ *
+ * The offset is shared because a rewind affects the whole process, while the
+ * last observed value is per-thread so the common path stays read-only on the
+ * shared cache line. */
+static redisAtomic uint64_t mono_x86_offsetTicks = 0;
+static __thread uint64_t mono_x86_threadLastTicks = 0;
+
+static uint64_t monotonicTicksX86(uint64_t raw, uint64_t offset) {
+    uint64_t ticks = raw + offset;
+    if (unlikely(ticks < mono_x86_threadLastTicks)) {
+        for (;;) {
+            atomicGet(mono_x86_offsetTicks, offset);
+            ticks = raw + offset;
+            if (ticks >= mono_x86_threadLastTicks) break;
+            uint64_t desired = mono_x86_threadLastTicks - raw;
+            uint64_t expected = offset;
+            if (atomicCompareExchange(uint64_t, mono_x86_offsetTicks, expected, desired)) {
+                ticks = raw + desired;
+                break;
+            }
+        }
+    }
+    mono_x86_threadLastTicks = ticks;
+    return ticks;
+}
+
 static monotime getMonotonicUs_x86(void) {
-    return __rdtsc() / mono_ticksPerMicrosecond;
+    uint64_t offset;
+    /* Read the offset before the TSC so a suspend between the two reads
+     * cannot pair a pre-suspend TSC with a post-resume offset. */
+    atomicGet(mono_x86_offsetTicks, offset);
+    uint64_t raw = __rdtsc();
+    return monotonicTicksX86(raw, offset) / mono_ticksPerMicrosecond;
 }
 
 /* One calibration measurement: RDTSC ticks across a ~10ms nanosleep, bounded
@@ -256,6 +292,17 @@ static void monotonicInit_x86linux(void) {
             "X86 TSC @ %ld ticks/us", mono_ticksPerMicrosecond);
     getMonotonicUs = getMonotonicUs_x86;
 }
+
+#ifdef REDIS_TEST
+uint64_t monotonicTicksX86Test(uint64_t raw, uint64_t offset) {
+    return monotonicTicksX86(raw, offset);
+}
+
+void monotonicResetX86Test(void) {
+    atomicSet(mono_x86_offsetTicks, 0);
+    mono_x86_threadLastTicks = 0;
+}
+#endif
 #endif
 
 #if defined(__aarch64__)
