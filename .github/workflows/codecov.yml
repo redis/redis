@@ -78,10 +78,13 @@ jobs:
     # groups-list syntax; the second is against OpenSSL 3.5, the first version
     # with hybrid post-quantum key exchange.
     - name: Run the TLS tests on a TLS build against the system OpenSSL
+      # The Makefile reads OPENSSL_PREFIX from the environment, so the job-level
+      # variable is unset here or this build would link OpenSSL 3.5 as well.
       run: |
         ./utils/gen-test-certs.sh
         make distclean
-        make gcov BUILD_TLS=yes
+        env -u OPENSSL_PREFIX make gcov BUILD_TLS=yes
+        src/redis-server --version
         ./runtest --tls --single unit/tls
         cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o ../coverage-tls-system.info .
 
