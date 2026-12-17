@@ -602,6 +602,14 @@ start_server {tags {"dump"}} {
         lrange [lsort -unique $fields] 0 [expr {$n - 1}]
     }
 
+    # HGETALL as a list of {field value} pairs sorted by field, so replies can be
+    # compared regardless of order (lsort -stride needs Tcl 8.6).
+    proc hash_sorted_pairs {reply} {
+        set pairs {}
+        foreach {f v} $reply {lappend pairs [list $f $v]}
+        lsort -index 0 $pairs
+    }
+
     foreach {name nfields longvals} {midload 10 one firstfield 10 all htstart 300 one} {
         foreach sanitize {no yes} {
             test "DUMP / RESTORE / DEBUG RELOAD of a hashtable hash ($name, sanitize-dump-payload $sanitize)" {
@@ -620,7 +628,7 @@ start_server {tags {"dump"}} {
                     incr i
                 }
                 assert_encoding hashtable h
-                set expected [lsort -stride 2 -index 0 [r hgetall h]]
+                set expected [hash_sorted_pairs [r hgetall h]]
                 set len [r hlen h]
 
                 set dump [r dump h]
@@ -628,12 +636,12 @@ start_server {tags {"dump"}} {
                 r restore h 0 $dump
                 assert_encoding hashtable h
                 assert_equal $len [r hlen h]
-                assert_equal $expected [lsort -stride 2 -index 0 [r hgetall h]]
+                assert_equal $expected [hash_sorted_pairs [r hgetall h]]
 
                 r debug reload
                 assert_encoding hashtable h
                 assert_equal $len [r hlen h]
-                assert_equal $expected [lsort -stride 2 -index 0 [r hgetall h]]
+                assert_equal $expected [hash_sorted_pairs [r hgetall h]]
             } {} {needs:debug}
         }
     }

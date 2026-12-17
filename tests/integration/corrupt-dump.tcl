@@ -1388,4 +1388,88 @@ test {corrupt payload: stream XTRIM with non-minimally encoded flags} {
     }
 }
 
+# RDB_TYPE_HASH payloads built by hand: type 04, a hash length, then
+# field/value strings. "01 61" is the 6-bit-length string "a", "40 41" + 65
+# bytes is a 65-byte value (longer than hash-max-listpack-value, so the hash
+# converts to a hashtable when it is loaded), "81" + 8 bytes is a 64-bit
+# length. The footer is RDB version 9 and a dummy CRC.
+proc hash_rdb_payload {hex} {
+    binary format H* "04${hex}09000000000000000000"
+}
+set ::hash_long_value "4041[string repeat 76 65]"
+
+test {corrupt payload: hashtable hash with a duplicate field found on conversion} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        # 2 fields: "a" -> "x" goes into the listpack, then "a" again with a
+        # long value converts the hash and the dict rejects the duplicate.
+        # 600 fields (more than hash-max-listpack-entries): a hashtable from
+        # the start, and the second "a" is rejected in the hashtable loop.
+        foreach payload [list [hash_rdb_payload "02016101780161${::hash_long_value}"] \
+                              [hash_rdb_payload "4258016101780161017a"]] {
+            assert_error {*Bad data format*} {r restore key 0 $payload}
+            assert_equal 0 [r exists key]
+        }
+        verify_log_message 0 "*Duplicate hash fields detected*" 0
+        assert_equal PONG [r ping]
+    }
+}
+
+test {corrupt payload: truncated hash field while loading into the listpack or the hashtable} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        # The second field claims 63 bytes but the payload ends first. With 2
+        # fields it fails while still loading into the listpack; with 600
+        # (more than hash-max-listpack-entries) the hash is a hashtable from the
+        # start and it fails in the hashtable loop.
+        foreach len {02 4258} {
+            set payload [hash_rdb_payload "${len}016101783f6161"]
+            assert_error {*Bad data format*} {r restore key 0 $payload}
+            assert_equal 0 [r exists key]
+        }
+        assert_equal PONG [r ping]
+    }
+}
+
+if {$run_oom_tests} {
+
+test {corrupt payload: hash field with a huge length fails to allocate} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        set payload [hash_rdb_payload "01811000000000000000"]
+        assert_error {*Bad data format*} {r restore key 0 $payload}
+        assert_equal 0 [r exists key]
+        verify_log_message 0 "*failed allocating*" 0
+        assert_equal PONG [r ping]
+    }
+}
+
+test {corrupt payload: hash with a huge length fails to presize its dict} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        # 2^48 fields: a hashtable from the start, presized before any field.
+        # The bucket array (about 4 PB) cannot be allocated. A much larger
+        # length would overflow the size computation instead, which
+        # dictTryExpand() does not report as an allocation failure.
+        set payload [hash_rdb_payload "810001000000000000"]
+        assert_error {*Bad data format*} {r restore key 0 $payload}
+        assert_equal 0 [r exists key]
+        # The same length with hash-max-listpack-entries raised above it: the
+        # hash starts as a listpack and fails to presize when the first, long
+        # value converts it.
+        r config set hash-max-listpack-entries 281474976710656
+        set payload [hash_rdb_payload "8100010000000000000161${::hash_long_value}"]
+        assert_error {*Bad data format*} {r restore key 0 $payload}
+        assert_equal 0 [r exists key]
+        verify_log_message 0 "*OOM in dictTryExpand*" 0
+        assert_equal PONG [r ping]
+    }
+}
+
+} ;# run_oom_tests
+
 } ;# tags
