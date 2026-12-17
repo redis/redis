@@ -410,8 +410,7 @@ static inline long long redisPopcountAuto(const unsigned char *p, long count) {
 ATTRIBUTE_TARGET_AVX512
 static unsigned long redisBitposScanAVX512(unsigned char *p, unsigned long count, int bit) {
     unsigned long scanned = 0;
-    __m512i skip = bit ? _mm512_setzero_si512()
-                       : _mm512_set1_epi64(-1LL);
+    __m512i skip = bit ? _mm512_setzero_si512() : _mm512_set1_epi64(-1LL);
 
     while (count >= 64) {
         __m512i data = _mm512_loadu_si512(p);
