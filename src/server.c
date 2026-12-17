@@ -1257,8 +1257,10 @@ int clientsCronRunClient(client *c) {
 /* Periodic maintenance for the pending command pool.
  * This function should be called from serverCron to manage pool size based on utilization patterns. */
 void pendingCommandPoolCron(void) {
-    /* Only shrink pool when IO threads are not active */
-    if (server.io_threads_active) return;
+    /* Only shrink pool when there are clients processed by main thread.
+     * NOTE: some of the clients may be processed by IO threads but they do not
+     * use the shared pool. */
+    if (!pendingCommandPoolEnabled()) return;
 
     /* Calculate utilization rate based on minimum pool size reached */
     if (server.cmd_pool.capacity > PENDING_COMMAND_POOL_SIZE) {
@@ -1612,6 +1614,9 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     /* Software watchdog: deliver the SIGALRM that will reach the signal
      * handler if we don't return here fast enough. */
     if (server.watchdog_period) watchdogScheduleSignal(server.watchdog_period);
+
+    /* Update the time cache, primarily to update daylight info. */
+    updateCachedTime(1);
 
     server.hz = server.config_hz;
     /* Adapt the server.hz value to the number of configured clients. If we have
@@ -2251,7 +2256,7 @@ void afterSleep(struct aeEventLoop *eventLoop) {
     if (server.io_threads_num > 1) atomicSetWithSync(server.running, 1);
 
     /* Update the time cache. */
-    updateCachedTime(1);
+    updateCachedTime(0);
 
     /* Update command time snapshot in case it'll be required without a command
      * e.g. somehow used by module timers. Don't update it while yielding to a
@@ -5517,7 +5522,7 @@ int finishShutdown(void) {
 
     /* Best effort flush of slave output buffers, so that we hopefully
      * send them pending writes. */
-    flushSlavesOutputBuffers();
+    flushSlavesOutputBuffers(0);
 
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);

@@ -55,6 +55,22 @@ start_server {tags {"protocol network"}} {
         assert_error "*expected '$', got 'f'*" {r read}
     }
 
+    test "NUL byte in multibulk length" {
+        reconnect
+        r write "*1\x00\r\n"
+        r flush
+        assert_error "*invalid multibulk length*" {r read}
+    }
+
+    test "NUL byte in inline command" {
+        reconnect
+        r write "SET k v\x00 EX 100\r\n"
+        r flush
+        assert_error "*NUL byte in inline request*" {r read}
+        reconnect
+        assert_equal 0 [r exists k]
+    }
+
     # The parser keeps a partially parsed command around between reads. A
     # protocol error detected on a later read used to be recorded on that
     # carried over command but never reported, leaving the client hanging

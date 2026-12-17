@@ -1388,4 +1388,32 @@ test {corrupt payload: stream XTRIM with non-minimally encoded flags} {
     }
 }
 
+test {corrupt payload: hash with field TTLs rejects invalid minExpire and TTLs} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload no
+        r debug set-skip-checksum-validation 1
+        # RDB_TYPE_HASH_METADATA (24): [minExpire (8 bytes LE)][len=1][ttl]["f"]["v"],
+        # followed by a footer with RDB version 9 and a dummy CRC.
+        # Each case is {name payload expected-log-message}.
+        foreach {name payload msg} {
+            min_expire_above_invalid 18010000000000010001010166017609000000000000000000 "*Hash read invalid minExpire value*"
+            min_expire_wraparound    1818fcffffffffffff0147d00166017609000000000000000000 "*Hash read invalid minExpire value*"
+            ttl_above_max            180000000000000000018100010000000000000166017609000000000000000000 "*invalid TTL value*"
+            expire_at_above_max      18ffffffffffff000001020166017609000000000000000000 "*invalid expireAt time*"
+        } {
+            r del key
+            catch {r restore key 0 [binary format H* $payload]} err
+            assert_match "*Bad data format*" $err
+            assert_equal 0 [r exists key]
+            verify_log_message 0 $msg 0
+        }
+        # Control: the largest valid expireAt (min + ttl - 1 == EB_EXPIRE_TIME_MAX)
+        # is accepted, so the payload layout above is otherwise well formed.
+        r del key
+        assert_equal OK [r restore key 0 [binary format H* 18ffffffffffff000001010166017609000000000000000000]]
+        assert_equal 281474976710655 [r hpexpiretime key fields 1 f]
+        r ping
+    }
+}
+
 } ;# tags

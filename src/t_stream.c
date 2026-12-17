@@ -37,7 +37,7 @@
 
 void streamFreeCGGeneric(void *cg, void *s);
 void streamFreeNACK(stream *s, streamNACK *na);
-size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start, streamID *end, size_t count, streamCG *group, streamConsumer *consumer, long long maxsize, size_t emitted_before);
+size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, const streamReplyRangeArgs *args, robj *consumername, robj *delivery_time, robj *group_last_id);
 int streamParseStrictIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq, int *seq_given);
 int streamParseIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq);
 
@@ -2475,14 +2475,14 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
      * the history of messages delivered to it and not yet confirmed
      * as delivered. */
     if (group && (flags & STREAM_RWR_HISTORY)) {
+        size_t emitted = streamReplyWithRangeFromConsumerPEL(c,s,args,consumername,
+                                                             delivery_time,group_last_id);
         if (spi && consumer) {
             decrRefCount(delivery_time);
             decrRefCount(consumername);
             decrRefCount(group_last_id);
         }
-        return streamReplyWithRangeFromConsumerPEL(c,s,start,end,count,
-                                                   group, consumer,
-                                                   maxsize, emitted_before);
+        return emitted;
     }
 
     /* Stop here if client only wants claimed entries or count is satisfied. */
@@ -2644,8 +2644,25 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
  * This function is more expensive because it needs to inspect the PEL and then
  * seek into the radix tree of the messages in order to emit the full message
  * to the client. However clients only reach this code path when they are
- * fetching the history of already retrieved messages, which is rare. */
-size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start, streamID *end, size_t count, streamCG *group, streamConsumer *consumer, long long maxsize, size_t emitted_before) {
+ * fetching the history of already retrieved messages, which is rare.
+ *
+ * 'args' are the arguments streamReplyWithRange() was called with.
+ *
+ * Every entry served whose message still exists gets a new delivery count and
+ * time, which are propagated as XCLAIM when 'args->spi' is set, counting them
+ * in 'args->propCount'. All the entries share the same 'consumername',
+ * 'delivery_time' and 'group_last_id' XCLAIM arguments, which the caller
+ * creates and frees. */
+size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, const streamReplyRangeArgs *args, robj *consumername, robj *delivery_time, robj *group_last_id) {
+    streamID *start = args->start;
+    streamID *end = args->end;
+    size_t count = args->count;
+    streamCG *group = args->group;
+    streamConsumer *consumer = args->consumer;
+    streamPropInfo *spi = args->spi;
+    unsigned long *propCount = args->propCount;
+    long long maxsize = args->maxsize;
+    size_t emitted_before = args->emitted_before;
     raxIterator ri;
     unsigned char startkey[sizeof(streamID)];
     unsigned char endkey[sizeof(streamID)];
@@ -2679,6 +2696,16 @@ size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start
             streamNACK *nack = ri.data;
             nack->delivery_count += nack->delivery_count == LLONG_MAX ? 0 : 1;
             pelListUpdate(group, nack, commandTimeSnapshot());
+
+            /* Propagate as XCLAIM. */
+            if (spi) {
+                robj *idarg = createObjectFromStreamID(&thisid);
+                robj *delivery_count = createStringObjectFromLongLong(nack->delivery_count);
+                streamPropagateXCLAIMCopyFree(c->db->id,spi->keyname,group_last_id,spi->groupname,idarg,consumername,delivery_time,delivery_count);
+                decrRefCount(delivery_count);
+                decrRefCount(idarg);
+                if (propCount) (*propCount)++;
+            }
         }
         arraylen++;
     }
