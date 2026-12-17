@@ -426,8 +426,7 @@ static unsigned long redisBitposScanAVX512(unsigned char *p, unsigned long count
 
 #ifdef HAVE_AVX2
 ATTRIBUTE_TARGET_AVX2
-static unsigned long redisBitposScanAVX2(unsigned char *p,
-                                         unsigned long count, int bit) {
+static unsigned long redisBitposScanAVX2(unsigned char *p, unsigned long count, int bit) {
     unsigned long scanned = 0;
     __m256i skip = bit ? _mm256_setzero_si256()
                        : _mm256_set1_epi64x(-1LL);
