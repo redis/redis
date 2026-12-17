@@ -20,10 +20,11 @@ tags "modules external:skip" {
         start_server [list overrides [list loadmodule "$testmodule"]] {
             r testrdb.set.ld ld1 nan
             r testrdb.set.ld ld2 inf
+            r testrdb.set.ld ld2 -inf
             r testrdb.set.ld ld3 -inf
             r debug reload
             assert_equal "nan" [r testrdb.get.ld ld1]
-            assert_equal "inf" [r testrdb.get.ld ld2]
+            assert_equal "-inf" [r testrdb.get.ld ld2]
             assert_equal "-inf" [r testrdb.get.ld ld3]
         }
     }

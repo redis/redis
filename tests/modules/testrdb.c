@@ -211,9 +211,6 @@ int testrdb_set_ld(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     }
 
     RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_WRITE);
-    long double *old = RedisModule_ModuleTypeGetValue(key);
-    if (old)
-        RedisModule_Free(old);
     long double *value = RedisModule_Alloc(sizeof(*value));
     *value = ld;
     RedisModule_ModuleTypeSetValue(key, testrdb_ld_type, value);
