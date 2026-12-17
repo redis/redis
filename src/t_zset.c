@@ -2988,18 +2988,6 @@ int zuiFind(zsetopsrc *op, zsetopval *val, double *score, int reuse_hash) {
     }
 }
 
-/* Add a member that is present in every input to the intersection. */
-static inline void zinterAddResult(zset *dstzset, zsetopval *val, double score,
-                                   size_t *totelelen, size_t *maxelelen)
-{
-    sds tmp = zuiNewSdsFromValue(val);
-    zskiplistNode *znode = zslInsert(dstzset->zsl, score, tmp);
-    dictAdd(dstzset->dict, znode, NULL);
-    *totelelen += sdslen(tmp);
-    if (sdslen(tmp) > *maxelelen) *maxelelen = sdslen(tmp);
-    sdsfree(tmp); /* zslInsert copied it, we can free our copy */
-}
-
 /* Members looked up together when intersecting B+ tree inputs. */
 #define ZINTER_BATCH 8
 static_assert(ZINTER_BATCH <= ZBT_SCORE_BATCH_SIZE, "Batch too large");
@@ -3027,25 +3015,84 @@ int zuiCompareByCardinality(const void *s1, const void *s2) {
     return 0;
 }
 
-/* An unlinked zskiplistNode plus the member hash ZUNIONSTORE's UNION path
- * already computed for its dict lookup -- carried through to a direct-to-
- * B+tree bulk build so zbtreeInsertNewAppendWithHash() doesn't need to
- * recompute it. */
+/* Temporary result entry collected by ZUNION/ZINTER/ZDIFF before sorting and
+ * replying or materializing into a listpack/B+tree. */
 typedef struct {
-    zskiplistNode *node;
-    uint32_t hash;
+    sds ele;
+    double score;
 } zsetUnionMember;
 
-/* Orders zsetUnionMembers the same way zslInsert() and the B+tree both order
- * entries: by score, then by member (sdscmp, matching zbtCompareElements()
- * in zset_btree.c byte-for-byte). Used to bulk-sort ZUNIONSTORE's result
- * dict before a direct-to-B+tree build. */
+typedef struct {
+    zsetUnionMember *members;
+    size_t nmembers;
+    size_t memberscap;
+} zsetOpResult;
+
+static inline void zsetOpResultAppend(zsetOpResult *res, sds ele, double score,
+                                      size_t *totelelen, size_t *maxelelen)
+{
+    if (res->nmembers == res->memberscap) {
+        serverAssert(res->memberscap <= SIZE_MAX / sizeof(*res->members) / 2);
+        res->memberscap = res->memberscap ? res->memberscap * 2 : 16;
+        res->members = zrealloc(res->members, res->memberscap * sizeof(*res->members));
+    }
+    res->members[res->nmembers].ele = ele;
+    res->members[res->nmembers].score = score;
+    res->nmembers++;
+    size_t elelen = sdslen(ele);
+    *totelelen += elelen;
+    if (elelen > *maxelelen) *maxelelen = elelen;
+}
+
+void zsetUnionMembersFree(void *members, size_t nmembers) {
+    zsetUnionMember *arr = members;
+    for (size_t i = 0; i < nmembers; i++) sdsfree(arr[i].ele);
+    zfree(arr);
+}
+
+/* Orders zsetUnionMembers by score, then by member (sdscmp, matching
+ * zbtCompareElements() in zset_btree.c byte-for-byte). */
 static int zsetUnionMemberScoreCompare(const void *a, const void *b) {
-    const zskiplistNode *na = ((const zsetUnionMember *)a)->node;
-    const zskiplistNode *nb = ((const zsetUnionMember *)b)->node;
-    if (na->score < nb->score) return -1;
-    if (na->score > nb->score) return 1;
-    return sdscmp(zslGetNodeElement(na), zslGetNodeElement(nb));
+    const zsetUnionMember *ea = a;
+    const zsetUnionMember *eb = b;
+    if (ea->score < eb->score) return -1;
+    if (ea->score > eb->score) return 1;
+    return sdscmp(ea->ele, eb->ele);
+}
+
+/* Build a listpack or B+tree sorted set from sorted distinct members, freeing
+ * every member sds and 'members'. */
+static robj *zsetCreateObjectFromMembers(zsetUnionMember *members, size_t nmembers,
+                                         size_t maxelelen, size_t totelelen)
+{
+    robj *zobj;
+    if (nmembers <= server.zset_max_listpack_entries &&
+        maxelelen <= server.zset_max_listpack_value &&
+        lpSafeToAdd(NULL, totelelen))
+    {
+        unsigned char *lp = lpNew(0);
+        for (size_t i = 0; i < nmembers; i++) {
+            lp = zzlInsertAt(lp, NULL, members[i].ele, members[i].score);
+            sdsfree(members[i].ele);
+        }
+        zobj = createObject(OBJ_ZSET, lp);
+        zobj->encoding = OBJ_ENCODING_LISTPACK;
+    } else {
+        zbtreeSet *bt = zbtreeCreate();
+        zbtreeReserve(bt, nmembers);
+        zbtreeAppendBatch *batch = zbtreeAppendBatchCreate(bt);
+        for (size_t i = 0; i < nmembers; i++) {
+            sds ele = members[i].ele;
+            zbtreeAppendBatchAdd(batch, members[i].score,
+                                 (unsigned char *)ele, sdslen(ele));
+            sdsfree(ele);
+        }
+        zbtreeAppendBatchFinish(batch);
+        zobj = createObject(OBJ_ZSET, bt);
+        zobj->encoding = OBJ_ENCODING_BTREE;
+    }
+    zfree(members);
+    return zobj;
 }
 
 static int zuiCompareByRevCardinality(const void *s1, const void *s2) {
@@ -3087,28 +3134,7 @@ inline static void zunionInterAggregate(double *target, double val, int aggregat
     }
 }
 
-static size_t zsetDictGetMaxElementLength(dict *d, size_t *totallen) {
-    dictIterator di;
-    dictEntry *de;
-    size_t maxelelen = 0;
-
-    dictInitIterator(&di, d);
-
-    while((de = dictNext(&di)) != NULL) {
-        /* Extract sds from the node (key is zskiplistNode*) */
-        zskiplistNode *znode = dictGetKey(de);
-        sds ele = zslGetNodeElement(znode);
-        if (sdslen(ele) > maxelelen) maxelelen = sdslen(ele);
-        if (totallen)
-            (*totallen) += sdslen(ele);
-    }
-
-    dictResetIterator(&di);
-
-    return maxelelen;
-}
-
-static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *maxelelen, size_t *totelelen) {
+static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetOpResult *res, size_t *maxelelen, size_t *totelelen) {
     /* DIFF Algorithm 1:
      *
      * We perform the diff by iterating all the elements of the first set,
@@ -3118,14 +3144,11 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
      * This way we perform at max N*M operations, where N is the size of
      * the first set, and M the number of sets.
      *
-     * There is also a O(K*log(K)) cost for adding the resulting elements
-     * to the target set, where K is the final size of the target set.
+     * Sorting the surviving K elements (when needed) costs O(K*log(K)).
      *
      * The final complexity of this algorithm is O(N*M + K*log(K)). */
     int j;
     zsetopval zval;
-    zskiplistNode *znode;
-    sds tmp;
 
     /* With algorithm 1 it is better to order the sets to subtract
      * by decreasing size, so that we are more likely to find
@@ -3152,59 +3175,70 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         }
 
         if (!exists) {
-            tmp = zuiNewSdsFromValue(&zval);
-            znode = zslInsert(dstzset->zsl,zval.score,tmp);
-            dictAdd(dstzset->dict, znode, NULL);
-            if (sdslen(tmp) > *maxelelen) *maxelelen = sdslen(tmp);
-            (*totelelen) += sdslen(tmp);
-            sdsfree(tmp); /* zslInsert copied it, we can free our copy */
+            zsetOpResultAppend(res, zuiNewSdsFromValue(&zval), zval.score,
+                               totelelen, maxelelen);
         }
     }
     zuiClearIterator(&src[0]);
 }
 
 
-static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *maxelelen, size_t *totelelen) {
+static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpResult *res,
+                            size_t *maxelelen, size_t *totelelen)
+{
     /* DIFF Algorithm 2:
      *
-     * Add all the elements of the first set to the auxiliary set.
-     * Then remove all the elements of all the next sets from it.
+     * Add all the elements of the first set to the result array and auxiliary
+     * dict (member -> index), then remove all elements present in subsequent
+     * sets in O(1) via tombstone marking, and compact surviving entries in
+     * their original relative order.
      *
-
-     * This is O(L + (N-K)log(N)) where L is the sum of all the elements in every
-     * set, N is the size of the first set, and K is the size of the result set.
-     *
-     * Note that from the (L-N) dict searches, (N-K) got to the zsetRemoveFromSkiplist
-     * which costs log(N)
-     *
-     * There is also a O(K) cost at the end for finding the largest element
-     * size, but this doesn't change the algorithm complexity since K < L, and
-     * O(2L) is the same as O(L). */
-    int j;
-    int cardinality = 0;
+     * This is O(L) for the diff itself (plus O(K*log(K)) if sorting is needed),
+     * where L is the sum of all the elements in every set and K is the size of
+     * the result set. */
+    int j, paused = 0;
+    size_t cardinality = 0;
     zsetopval zval;
-    zskiplistNode *znode;
-    sds tmp;
+    unsigned long initlen = zuiLength(&src[0]);
+    dict *d = dictCreate(&sdsReplyDictType);
+    *dstdict = d;
+    dictExpand(d, initlen);
+    res->members = zmalloc(initlen * sizeof(*res->members));
+    res->memberscap = initlen;
 
     for (j = 0; j < setnum; j++) {
         if (zuiLength(&src[j]) == 0) continue;
+
+        if (j > 0 && !paused) {
+            dictPauseAutoResize(d);
+            paused = 1;
+        }
 
         memset(&zval, 0, sizeof(zval));
         zuiInitIterator(&src[j]);
         while (zuiNext(&src[j],&zval)) {
             if (j == 0) {
-                tmp = zuiNewSdsFromValue(&zval);
-                znode = zslInsert(dstzset->zsl,zval.score,tmp);
-                dictAdd(dstzset->dict, znode, NULL);
-                cardinality++;
-                sdsfree(tmp); /* zslInsert copied it, we can free our copy */
+                sds ele = zuiNewSdsFromValue(&zval);
+                dictEntry *de = dictAddRaw(d, ele, NULL);
+                if (de != NULL) {
+                    dictSetUnsignedIntegerVal(de, res->nmembers);
+                    res->members[res->nmembers].ele = ele;
+                    res->members[res->nmembers].score = zval.score;
+                    res->nmembers++;
+                    cardinality++;
+                } else {
+                    sdsfree(ele);
+                }
             } else {
-                dictPauseAutoResize(dstzset->dict);
-                tmp = zuiSdsFromValue(&zval);
-                if (zsetRemoveFromSkiplist(dstzset, tmp)) {
+                sds tmp = zuiSdsFromValue(&zval);
+                dictEntry *de = dictUnlink(d, tmp);
+                if (de != NULL) {
+                    size_t idx = dictGetUnsignedIntegerVal(de);
+                    dictFreeUnlinkedEntry(d, de);
+                    sdsfree(res->members[idx].ele);
+                    res->members[idx].ele = NULL;
                     cardinality--;
                 }
-                dictResumeAutoResize(dstzset->dict);
             }
 
             /* Exit if result set is empty as any additional removal
@@ -3219,12 +3253,20 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         if (cardinality == 0) break;
     }
 
-    /* Resize dict if needed after removing multiple elements */
-    dictShrinkIfNeeded(dstzset->dict);
+    if (paused) dictResumeAutoResize(d);
 
-    /* Using this algorithm, we can't calculate the max element as we go,
-     * we have to iterate through all elements to find the max one after. */
-    *maxelelen = zsetDictGetMaxElementLength(dstzset->dict, totelelen);
+    /* Compact surviving members in order and compute element length stats. */
+    size_t out = 0;
+    for (size_t i = 0; i < res->nmembers; i++) {
+        sds ele = res->members[i].ele;
+        if (ele == NULL) continue;
+        size_t elelen = sdslen(ele);
+        if (elelen > *maxelelen) *maxelelen = elelen;
+        *totelelen += elelen;
+        if (out != i) res->members[out] = res->members[i];
+        out++;
+    }
+    res->nmembers = out;
 }
 
 static int zsetChooseDiffAlgorithm(zsetopsrc *src, long setnum) {
@@ -3261,14 +3303,16 @@ static int zsetChooseDiffAlgorithm(zsetopsrc *src, long setnum) {
     return (algo_one_work <= algo_two_work) ? 1 : 2;
 }
 
-static void zdiff(zsetopsrc *src, long setnum, zset *dstzset, size_t *maxelelen, size_t *totelelen) {
+static void zdiff(zsetopsrc *src, long setnum, dict **dstdict, zsetOpResult *res,
+                  size_t *maxelelen, size_t *totelelen)
+{
     /* Skip everything if the smallest input is empty. */
     if (zuiLength(&src[0]) > 0) {
         int diff_algo = zsetChooseDiffAlgorithm(src, setnum);
         if (diff_algo == 1) {
-            zdiffAlgorithm1(src, setnum, dstzset, maxelelen, totelelen);
+            zdiffAlgorithm1(src, setnum, res, maxelelen, totelelen);
         } else if (diff_algo == 2) {
-            zdiffAlgorithm2(src, setnum, dstzset, maxelelen, totelelen);
+            zdiffAlgorithm2(src, setnum, dstdict, res, maxelelen, totelelen);
         } else if (diff_algo != 0) {
             serverPanic("Unknown algorithm");
         }
@@ -3294,17 +3338,14 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     int aggregate = REDIS_AGGR_SUM;
     zsetopsrc *src;
     zsetopval zval;
-    sds tmp;
     size_t maxelelen = 0, totelelen = 0;
     robj *dstobj = NULL;
-    zset *dstzset = NULL;
-    zskiplistNode *znode;
+    dict *dstdict = NULL;
+    zsetOpResult res = {0};
+    int reverse_sorted = 0;
     int withscores = 0;
     unsigned long cardinality = 0;
     long limit = 0; /* Stop searching after reaching the limit. 0 means unlimited. */
-    int union_built_as_btree = 0; /* SET_OP_UNION only: result already converted
-                                    * to OBJ_ENCODING_BTREE in-line, skip the
-                                    * generic post-build conversion below. */
 
     /* expect setnum input keys to be given */
     if ((getLongFromObjectOrReply(c, c->argv[numkeysIndex], &setnum, NULL) != C_OK))
@@ -3427,15 +3468,6 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         qsort(src,setnum,sizeof(zsetopsrc),zuiCompareByCardinality);
     }
 
-    /* We need a temp zset object to store our union/inter/diff. If the dstkey
-     * is not NULL (that is, we are inside an ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE operation) then
-     * this zset object will be the resulting object to zset into the target key.
-     * In SINTERCARD case, we don't need the temp obj, so we can avoid creating it. */
-    if (!cardinality_only) {
-        dstobj = createZsetObject();
-        dstzset = dstobj->ptr;
-    }
-
     if (op == SET_OP_INTER) {
         /* Counting with a single distinct input: no need to iterate. */
         int single_input = cardinality_only;
@@ -3507,8 +3539,8 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 } else {
                     for (unsigned int k = 0; k < n; k++) {
                         if (!(alive & (1U << k))) continue;
-                        zinterAddResult(dstzset, &batch[k], scores[k],
-                                        &totelelen, &maxelelen);
+                        zsetOpResultAppend(&res, zuiNewSdsFromValue(&batch[k]),
+                                           scores[k], &totelelen, &maxelelen);
                     }
                 }
             }
@@ -3555,34 +3587,33 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     /* Stop searching after reaching the limit. */
                     if (limit && cardinality >= (unsigned long)limit) break;
                 } else if (j == setnum) {
-                    zinterAddResult(dstzset, &zval, score, &totelelen,
-                                    &maxelelen);
+                    zsetOpResultAppend(&res, zuiNewSdsFromValue(&zval), score,
+                                       &totelelen, &maxelelen);
                 }
             }
             zuiDiscardDirtyValue(&zval);
             zuiClearIterator(&src[0]);
         }
     } else if (op == SET_OP_UNION) {
-        dictIterator di;
         dictEntry *de;
         double score;
 
         memset(&zval, 0, sizeof(zval));
+        dstdict = dictCreate(&sdsReplyDictType);
 
         if (setnum) {
             /* Our union is at least as large as the largest set.
-             * Resize the dictionary ASAP to avoid useless rehashing. */
-            dictExpand(dstzset->dict,zuiLength(&src[setnum-1]));
+             * Resize the dictionary and result array ASAP. */
+            unsigned long minlen = zuiLength(&src[setnum-1]);
+            dictExpand(dstdict, minlen);
+            if (minlen) {
+                res.members = zmalloc(minlen * sizeof(*res.members));
+                res.memberscap = minlen;
+            }
         }
 
-        /* Only STORE needs the node/hash array for the B+tree bulk build.
-         * Grow it with distinct members: repeated or overlapping inputs must
-         * not allocate space proportional to the sum of their lengths. */
-        zsetUnionMember *members = NULL;
-        size_t nmembers = 0, memberscap = 0;
-
-        /* Step 1: Iterate all sorted sets and aggregate scores.
-         * For each element, either insert into skiplist (new) or update score (existing). */
+        /* Iterate all input sets, deduplicating via dstdict (member -> index)
+         * and aggregating scores directly in res.members. */
         for (i = 0; i < setnum; i++) {
             if (zuiLength(&src[i]) == 0) continue;
 
@@ -3592,109 +3623,32 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 score = zuiWeightedScore(zval.score, src[i].weight, aggregate);
                 if (isnan(score)) score = 0;
 
-                /* Search for this element in the dict (which stores node pointers). */
+                /* Search for this element in the dict (member -> result index). */
                 sds elesds = zuiSdsFromValue(&zval);
-                uint64_t hash = dictGetHash(dstzset->dict, elesds);
-                dictEntryLink bucket, link;
-                link = dictFindLinkWithHash(dstzset->dict, elesds, hash, &bucket);
+                dictEntry *existing = NULL;
+                de = dictAddRaw(dstdict, elesds, &existing);
 
-                if (link == NULL) {  /* if not exists */
-                    /* New element: create node and insert into dict */
-                    tmp = zuiNewSdsFromValue(&zval);
-                    /* Remember the longest single element encountered,
-                     * to understand if it's possible to convert to listpack
-                     * at the end. */
-                     totelelen += sdslen(tmp);
-                     if (sdslen(tmp) > maxelelen) maxelelen = sdslen(tmp);
-
-                    /* Create node with embedded sds and score */
-                    znode = zslCreateNode(dstzset->zsl, zslRandomLevel(), score, tmp);
-                    /* Add node pointer to dict using the bucket we already found */
-                    dictSetKeyAtLink(dstzset->dict, znode, &bucket, 1);
-                    if (dstkey) {
-                        if (nmembers == memberscap) {
-                            serverAssert(memberscap <= SIZE_MAX / sizeof(*members) / 2);
-                            memberscap = memberscap ? memberscap * 2 : 16;
-                            members = zrealloc(members, memberscap * sizeof(*members));
-                        }
-                        members[nmembers].node = znode;
-                        members[nmembers].hash = (uint32_t)hash;
-                        nmembers++;
-                    }
-                    sdsfree(tmp); /* zslCreateNode copied it, we can free our copy */
+                if (de) {  /* if not exists */
+                    sds ele = zuiNewSdsFromValue(&zval);
+                    dictSetKey(dstdict, de, ele);
+                    dictSetUnsignedIntegerVal(de, res.nmembers);
+                    zsetOpResultAppend(&res, ele, score, &totelelen, &maxelelen);
                 } else {
-                    /* Existing element: aggregate score */
-                    de = *link;
-                    znode = dictGetKey(de);
-                    double newscore = znode->score;
-                    zunionInterAggregate(&newscore, score, aggregate);
-                    znode->score = newscore;
+                    /* Existing element: aggregate score in place */
+                    size_t idx = dictGetUnsignedIntegerVal(existing);
+                    zunionInterAggregate(&res.members[idx].score, score, aggregate);
                 }
             }
             zuiClearIterator(&src[i]);
         }
-
-        /* Step 2: dict is fully filled and scores are final, so length,
-         * maxelelen and totelelen already reflect the final result -- decide
-         * the encoding now, before paying for a skiplist link pass.
-         *
-         * If the result won't fit a listpack, it is going to end up
-         * BTREE-encoded either way (zsetConvertAfterBulkInsert() always
-         * converts a non-listpack-eligible SKIPLIST result to BTREE). The
-         * normal route gets there via zslInsertNode() here (a real
-         * search-and-link skiplist build, one O(log n) descent per node in
-         * dict hash order) followed by zsetConvertAndExpand()'s SKIPLIST->
-         * BTREE branch re-walking that skiplist to bulk-append it into a
-         * B+tree, then tearing the skiplist down again. Skip both passes:
-         * sort the members captured above once (matches zslInsert()'s own
-         * order -- score, then sdscmp(member)), and bulk-append directly
-         * into a fresh B+tree, reusing each member's already-known hash.
-         *
-         * Only safe when dstkey is set (ZUNIONSTORE): the STORE-less ZUNION
-         * variant reuses this exact accumulation code but replies straight
-         * off dstzset->zsl's linked list a few lines below, so it must keep
-         * getting a real, linked skiplist. */
-        unsigned long unioncount = dictSize(dstzset->dict);
-        if (dstkey && !(unioncount <= server.zset_max_listpack_entries &&
-              maxelelen <= server.zset_max_listpack_value &&
-              lpSafeToAdd(NULL, totelelen)))
-        {
-            qsort(members, unioncount, sizeof(zsetUnionMember), zsetUnionMemberScoreCompare);
-
-            zbtreeSet *bt = zbtreeCreate();
-            zbtreeReserve(bt, unioncount);
-            zbtreeAppendBatch *batch = zbtreeAppendBatchCreate(bt);
-            for (unsigned long n = 0; n < unioncount; n++) {
-                zskiplistNode *node = members[n].node;
-                sds ele = zslGetNodeElement(node);
-                zbtreeAppendBatchAddWithHash(batch, node->score,
-                                             (unsigned char *)ele, sdslen(ele),
-                                             members[n].hash);
-                zslFreeNode(dstzset->zsl, node);
-            }
-            zbtreeAppendBatchFinish(batch);
-            dictRelease(dstzset->dict);
-            zfree(dstzset->zsl->header);
-            zfree(dstzset->zsl);
-            zfree(dstzset);
-            dstzset = NULL;
-            dstobj->ptr = bt;
-            dstobj->encoding = OBJ_ENCODING_BTREE;
-            union_built_as_btree = 1;
-        } else {
-            /* Small result: still listpack-eligible, keep the normal
-             * skiplist-link path -- zsetConvertAfterBulkInsert() below will
-             * convert it to a listpack, never touching the B+tree side. */
-            dictInitIterator(&di, dstzset->dict);
-            while((de = dictNext(&di)) != NULL) {
-                zskiplistNode *znode = dictGetKey(de);
-                zslInsertNode(dstzset->zsl, znode);
-            }
-            dictResetIterator(&di);
-        }
-        zfree(members);
     } else if (op == SET_OP_DIFF) {
-        zdiff(src, setnum, dstzset, &maxelelen, &totelelen);
+        zdiff(src, setnum, &dstdict, &res, &maxelelen, &totelelen);
+        /* ZDIFF has no weights or aggregate. zuiNext() traverses a B+tree in
+         * strictly descending (score, member) order and both diff algorithms
+         * preserve that order, so reversing res.members avoids qsort(). */
+        reverse_sorted = (src[0].subject != NULL &&
+                          src[0].type == OBJ_ZSET &&
+                          src[0].encoding == OBJ_ENCODING_BTREE);
     } else {
         serverPanic("Unknown operator");
     }
@@ -3707,13 +3661,25 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         }
     }
 
+    if (!cardinality_only && res.nmembers > 1) {
+        if (reverse_sorted) {
+            for (size_t l = 0, r = res.nmembers - 1; l < r; l++, r--) {
+                zsetUnionMember tmp = res.members[l];
+                res.members[l] = res.members[r];
+                res.members[r] = tmp;
+            }
+        } else {
+            qsort(res.members, res.nmembers, sizeof(*res.members), zsetUnionMemberScoreCompare);
+        }
+    }
+
     if (dstkey) {
-        if (zsetLength(dstobj)) {
-            /* Already BTREE-encoded via the ZUNIONSTORE fast path above --
-             * dstzset (and its zsl) were freed there, nothing left to
-             * convert. */
-            if (!union_built_as_btree)
-                zsetConvertAfterBulkInsert(dstobj, maxelelen, totelelen);
+        if (dstdict) {
+            dictRelease(dstdict);
+            dstdict = NULL;
+        }
+        if (res.nmembers) {
+            dstobj = zsetCreateObjectFromMembers(res.members, res.nmembers, maxelelen, totelelen);
             setKey(c, c->db, dstkey, &dstobj, 0);
             addReplyLongLong(c, zsetLength(dstobj));
             notifyKeyspaceEvent(NOTIFY_ZSET,
@@ -3728,14 +3694,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 notifyKeyspaceEvent(NOTIFY_GENERIC, "del", dstkey, c->db->id);
                 server.dirty++;
             }
-            decrRefCount(dstobj);
+            zfree(res.members);
         }
     } else if (cardinality_only) {
         addReplyLongLong(c, cardinality);
     } else {
-        unsigned long length = dstzset->zsl->length;
-        zskiplist *zsl = dstzset->zsl;
-        zskiplistNode *zn = zsl->header->level[0].forward;
+        unsigned long length = res.nmembers;
         /* In case of WITHSCORES, respond with a single array in RESP2, and
          * nested arrays in RESP3. We can't use a map response type since the
          * client library needs to know to respect the order. */
@@ -3744,14 +3708,18 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         else
             addReplyArrayLen(c, length);
 
-        while (zn != NULL) {
-            if (withscores && c->resp > 2) addReplyArrayLen(c,2);
-            sds ele = zslGetNodeElement(zn); addReplyBulkCBuffer(c,ele,sdslen(ele));
-            if (withscores) addReplyDouble(c,zn->score);
-            zn = zn->level[0].forward;
+        for (size_t k = 0; k < res.nmembers; k++) {
+            if (withscores && c->resp > 2) addReplyArrayLen(c, 2);
+            sds ele = res.members[k].ele;
+            addReplyBulkCBuffer(c, ele, sdslen(ele));
+            if (withscores) addReplyDouble(c, res.members[k].score);
         }
-        server.lazyfree_lazy_server_del ? freeObjAsync(NULL, dstobj, -1) :
-                                          decrRefCount(dstobj);
+        if (server.lazyfree_lazy_server_del) {
+            freeZsetOpResultAsync(dstdict, res.members, res.nmembers);
+        } else {
+            if (dstdict) dictRelease(dstdict);
+            zsetUnionMembersFree(res.members, res.nmembers);
+        }
     }
     zfree(src);
 }
