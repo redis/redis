@@ -72,21 +72,23 @@ int connTypeInitialize(void) {
     return C_OK;
 }
 
-ConnectionType *connectionByType(const char *typename) {
-    ConnectionType *ct;
-
+static ConnectionType *connTypeLookup(const char *typename) {
     for (int type = 0; type < CONN_TYPE_MAX; type++) {
-        ct = connTypes[type];
+        ConnectionType *ct = connTypes[type];
         if (!ct)
             break;
 
         if (!strcasecmp(typename, ct->get_type(NULL)))
             return ct;
     }
-
-    serverLog(LL_WARNING, "Missing implement of connection type %s", typename);
-
     return NULL;
+}
+
+ConnectionType *connectionByType(const char *typename) {
+    ConnectionType *ct = connTypeLookup(typename);
+    if (!ct)
+        serverLog(LL_WARNING, "Missing implement of connection type %s", typename);
+    return ct;
 }
 
 /* Cache TCP connection type, query it by string once */
@@ -100,6 +102,13 @@ ConnectionType *connectionTypeTcp(void) {
     serverAssert(ct_tcp != NULL);
 
     return ct_tcp;
+}
+
+/* Whether a connection type is registered right now. Unlike connectionByType
+ * this neither logs nor caches, so it can be asked before every type has been
+ * registered, as at config load time, when a TLS module is not loaded yet. */
+int connectionTypeIsRegistered(const char *typename) {
+    return connTypeLookup(typename) != NULL;
 }
 
 /* Cache TLS connection type, query it by string once */

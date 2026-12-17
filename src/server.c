@@ -7258,10 +7258,17 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
                 slave_read_repl_offset = server.cached_master->read_reploff;
             }
 
+            /* Key exchange group of the link to the master (see tls-group in
+             * CLIENT LIST); empty while the link is down or not TLS. */
+            char master_tls_group[64] = "";
+            if (server.master)
+                connGetKeyExchangeGroup(server.master->conn, master_tls_group, sizeof(master_tls_group));
+
             info = sdscatprintf(info, FMTARGS(
                 "master_host:%s\r\n", server.masterhost,
                 "master_port:%d\r\n", server.masterport,
                 "master_link_status:%s\r\n", (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down",
+                "master_link_tls_group:%s\r\n", master_tls_group,
                 "master_last_io_seconds_ago:%d\r\n", server.master ? ((int)(server.unixtime-server.master->lastinteraction)) : -1,
                 "master_sync_in_progress:%d\r\n", server.repl_state == REPL_STATE_TRANSFER,
                 "slave_read_repl_offset:%lld\r\n", slave_read_repl_offset,

@@ -52,6 +52,10 @@ typedef struct ConnectionType {
     void (*init)(void); /* auto-call during register */
     void (*cleanup)(void);
     int (*configure)(void *priv, int reconfigure);
+    /* Check a configuration without applying it, so that settings which must
+     * hold even while the type is not in use (tls-groups-mode strict with TLS
+     * disabled) are refused at config load and CONFIG SET. Optional. */
+    int (*validate_config)(void *priv);
 
     /* ae & accept & listen & error & address handler */
     void (*ae_handler)(struct aeEventLoop *el, int fd, void *clientData, int mask);
@@ -99,6 +103,10 @@ typedef struct ConnectionType {
     /* Set the expected peer certificate name(s) to verify during the handshake
      * (TLS only; may be NULL for connection types without certificate identity). */
     int (*set_verify_name)(struct connection *conn, const char *name);
+
+    /* Get the key exchange group negotiated on the connection.
+     * (TLS only; may be NULL for connection types without key exchange). */
+    const char *(*get_key_exchange_group)(struct connection *conn, char *buf, size_t buflen);
 } ConnectionType;
 
 struct connection {
@@ -401,6 +409,16 @@ static inline sds connGetPeerCert(connection *conn) {
     return NULL;
 }
 
+/* Key exchange group of the connection ("" for plain TCP, a NULL connection,
+ * or a connection type that has no key exchange). See tls-group in CLIENT LIST. */
+static inline const char *connGetKeyExchangeGroup(connection *conn, char *buf, size_t buflen) {
+    if (conn && conn->type && conn->type->get_key_exchange_group) {
+        return conn->type->get_key_exchange_group(conn, buf, buflen);
+    }
+    buf[0] = '\0';
+    return buf;
+}
+
 /* Get Peer username based on connection type */
 static inline sds connGetPeerUsername(connection *conn) {
     if (conn->type && conn->type->get_peer_username) {
@@ -417,6 +435,7 @@ int connTypeRegister(ConnectionType *ct);
 
 /* Lookup a connection type by type name */
 ConnectionType *connectionByType(const char *typename);
+int connectionTypeIsRegistered(const char *typename);
 
 /* Fast path to get TCP connection type */
 ConnectionType *connectionTypeTcp(void);
@@ -452,6 +471,13 @@ static inline connection *connCreateAccepted(struct aeEventLoop *el, ConnectionT
  * reconfigure is boolean type to specify if overwrite the original config */
 static inline int connTypeConfigure(ConnectionType *ct, void *priv, int reconfigure) {
     return ct->configure(priv, reconfigure);
+}
+
+/* Validate a configuration without applying it. Types without a validator
+ * accept everything. */
+static inline int connTypeValidateConfig(ConnectionType *ct, void *priv) {
+    if (!ct->validate_config) return 0;
+    return ct->validate_config(priv);
 }
 
 /* Walk all the connection types and cleanup them all if possible */

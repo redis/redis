@@ -1611,8 +1611,10 @@ usage:
 "                    and specifically for TLSv1.3 ciphersuites.\n"
 #endif
 #if CLI_TLS_SUPPORTS_GROUPS
-" --tls-groups <list> Sets the list of preferred TLS groups\n"
+" --tls-groups <list> Sets the list of preferred TLS key exchange groups\n"
 "                    in order of preference from highest to lowest separated by colon (\":\").\n"
+"                    Hybrid post-quantum groups such as X25519MLKEM768 need OpenSSL 3.5+;\n"
+"                    combine with -k 0 to measure a handshake per request.\n"
 #endif
 #endif
 "";

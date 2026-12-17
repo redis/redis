@@ -4291,7 +4291,7 @@ static inline int isCrashing(void) {
 /* Concatenate a string representing the state of a client in a human
  * readable format, into the sds string 's'. */
 sds catClientInfoString(sds s, client *client) {
-    char flags[17], events[3], conninfo[CONN_INFO_LEN], *p;
+    char flags[17], events[3], conninfo[CONN_INFO_LEN], tlsgroup[64], *p;
 
     /* Pause IO thread to access data of the client safely. */
     int paused = 0;
@@ -4395,7 +4395,8 @@ sds catClientInfoString(sds s, client *client) {
         " tot-cmds=%U", client->commands_processed,
         " read-events=%U", (unsigned long long)client->stat_total_read_events,
         " avg-pipeline-len-sum=%U", (unsigned long long)client->stat_avg_pipeline_length_sum,
-        " avg-pipeline-len-cnt=%U", (unsigned long long)client->stat_avg_pipeline_length_cnt));
+        " avg-pipeline-len-cnt=%U", (unsigned long long)client->stat_avg_pipeline_length_cnt,
+        " tls-group=%s", connGetKeyExchangeGroup(client->conn, tlsgroup, sizeof(tlsgroup))));
 
     if (paused) resumeIOThread(client->running_tid);
     return ret;

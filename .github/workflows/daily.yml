@@ -468,6 +468,75 @@ jobs:
       run: |
         ./runtest-sentinel --tls ${{github.event.inputs.cluster_test_args}}
 
+  # Like test-ubuntu-tls, but against an OpenSSL built from source so the
+  # hybrid post-quantum key exchange tests (tls-groups-mode strict, the
+  # X25519MLKEM768 family) run instead of skipping: Ubuntu's own OpenSSL 3.0
+  # has no hybrid groups. The build is cached; a cache miss adds a few minutes.
+  test-ubuntu-tls-openssl-3-5:
+    runs-on: ubuntu-latest
+    if: |
+      (github.event_name == 'workflow_dispatch' || (github.event_name != 'workflow_dispatch' && github.repository == 'redis/redis')) &&
+      !contains(github.event.inputs.skipjobs, 'tls')
+    timeout-minutes: 360
+    env:
+      OPENSSL_VERSION: 3.5.0
+      OPENSSL_SHA256: 344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
+      OPENSSL_PREFIX: /opt/openssl-3.5.0
+    steps:
+    - name: prep
+      if: github.event_name == 'workflow_dispatch'
+      run: |
+        echo "GITHUB_REPOSITORY=${{github.event.inputs.use_repo}}" >> $GITHUB_ENV
+        echo "GITHUB_HEAD_REF=${{github.event.inputs.use_git_ref}}" >> $GITHUB_ENV
+        echo "skipjobs: ${{github.event.inputs.skipjobs}}"
+        echo "skiptests: ${{github.event.inputs.skiptests}}"
+        echo "test_args: ${{github.event.inputs.test_args}}"
+        echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
+    - uses: actions/checkout@v6
+      with:
+        repository: ${{ env.GITHUB_REPOSITORY }}
+        ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: openssl install dir
+      # /opt is root-owned on the runner image; the cache restores as the
+      # runner user, so the directory must exist and be writable first.
+      run: |
+        sudo mkdir -p $OPENSSL_PREFIX
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
+    - name: cache openssl
+      id: openssl-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.OPENSSL_PREFIX }}
+        key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+    - name: build openssl
+      if: steps.openssl-cache.outputs.cache-hit != 'true'
+      run: |
+        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+        echo "$OPENSSL_SHA256  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        cd openssl-$OPENSSL_VERSION
+        ./Configure --prefix=$OPENSSL_PREFIX --openssldir=$OPENSSL_PREFIX/ssl --libdir=lib no-docs no-tests > /dev/null
+        make -j"$(nproc)" > /dev/null
+        sudo make install_sw install_ssldirs > /dev/null
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib $OPENSSL_PREFIX/bin/openssl version
+    - name: make
+      run: |
+        make BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX REDIS_CFLAGS='-Werror'
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ldd src/redis-server | grep -E 'libssl|libcrypto'
+    - name: testprep
+      run: |
+        sudo apt-get install tcl8.6 tclx tcl-tls
+        ./utils/gen-test-certs.sh
+    - name: test
+      if: true && !contains(github.event.inputs.skiptests, 'redis')
+      run: |
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --accurate --verbose --dump-logs --tls ${{github.event.inputs.test_args}}
+    - name: sentinel tests
+      if: true && !contains(github.event.inputs.skiptests, 'sentinel')
+      run: |
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest-sentinel --tls ${{github.event.inputs.cluster_test_args}}
+
   test-ubuntu-tls-no-tls:
     runs-on: ubuntu-latest
     if: |

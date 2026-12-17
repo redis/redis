@@ -138,6 +138,14 @@ configEnum tls_client_auth_user_enum[] = {
     {NULL, 0}
 };
 
+configEnum tls_groups_mode_enum[] = {
+    {"permissive", TLS_GROUPS_MODE_PERMISSIVE},
+    {"strict", TLS_GROUPS_MODE_STRICT},
+    {NULL, 0}
+};
+
+static int tlsGroupsModeUnmet(void);
+
 configEnum oom_score_adj_enum[] = {
     {"no", OOM_SCORE_ADJ_NO},
     {"yes", OOM_SCORE_RELATIVE},
@@ -754,6 +762,15 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
                   "'cluster-bus-port-protected-mode no' to acknowledge that the "
                   "cluster bus port is reachable by trusted hosts only, for instance "
                   "because a firewall blocks it.";
+            goto loaderr;
+        }
+
+        /* Checked here rather than per directive so that the order of
+         * tls-groups-mode and tls-groups in the file does not matter. */
+        if (tlsGroupsModeUnmet()) {
+            err = "tls-groups-mode strict requires tls-groups to list supported "
+                  "hybrid post-quantum groups only, such as X25519MLKEM768. "
+                  "See the log line above for the group that was refused.";
             goto loaderr;
         }
 
@@ -3703,7 +3720,33 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
     return 1;
 }
 
+/* tls-groups-mode strict has rules that span two settings (the mode and the
+ * group list), so they are checked once both are set: here for CONFIG SET,
+ * where every parameter of the call is applied before the apply callbacks
+ * run, and in the post-load block of loadServerConfigFromString for startup,
+ * after every file and include has been parsed. The check runs even while
+ * TLS is disabled, so that enabling TLS later cannot fail on it. Without TLS
+ * support there is nothing to check against; the TLS type checks again when
+ * it is configured. */
+static int tlsGroupsModeUnmet(void) {
+    if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
+    /* connectionTypeTls() remembers a missing type for good, and at config
+     * load a TLS module (BUILD_TLS=module) is not loaded yet, so ask without
+     * caching. The check then runs when TLS is configured, as noted here. */
+    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
+        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
+                  "so the setting is checked when TLS is configured");
+        return 0;
+    }
+    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
+}
+
 static int applyTlsCfg(const char **err) {
+    if (tlsGroupsModeUnmet()) {
+        *err = "Invalid tls-groups-mode strict configuration: tls-groups must list "
+               "supported hybrid post-quantum groups. Check server logs.";
+        return 0;
+    }
     /* If TLS is enabled, try to configure OpenSSL. */
     if (server.tls_port || server.tls_replication || server.tls_cluster) {
         ConnectionType *ct_tls = connectionTypeTls();
@@ -4453,6 +4496,7 @@ standardConfig static_configs[] = {
     createStringConfig("tls-ciphers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphers, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-ciphersuites", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphersuites, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-groups", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.groups, NULL, NULL, applyTlsCfg),
+    createEnumConfig("tls-groups-mode", NULL, MODIFIABLE_CONFIG, tls_groups_mode_enum, server.tls_ctx_config.groups_mode, TLS_GROUPS_MODE_PERMISSIVE, NULL, applyTlsCfg),
     createStringConfig("tls-expected-peer-name", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.expected_peer_name, NULL, isValidTlsExpectedPeerName, applyTlsExpectedPeerName),
 
     /* Special configs */

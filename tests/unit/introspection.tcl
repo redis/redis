@@ -21,9 +21,16 @@ start_server {tags {"introspection"}} {
     test {CLIENT LIST} {
         set client_list [r client list]
         if {[lindex [r config get io-threads] 1] == 1} {
-            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=26 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=*} $client_list
+            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=26 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=* tls-group=*} $client_list
         } else {
-            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=*} $client_list
+            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|list user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=* tls-group=*} $client_list
+        }
+        # tls-group is the key exchange group of a TLS connection and empty
+        # for plain TCP.
+        if {$::tls} {
+            assert_match {* tls-group=?*} $client_list
+        } else {
+            assert_match {* tls-group=} [string trimright $client_list]
         }
     }
 
@@ -36,9 +43,9 @@ start_server {tags {"introspection"}} {
     test {CLIENT INFO} {
         set client [r client info]
         if {[lindex [r config get io-threads] 1] == 1} {
-            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=26 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=*} $client
+            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=26 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=* tls-group=*} $client
         } else {
-            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=*} $client
+            assert_match {id=* addr=*:* laddr=*:* fd=* name=* age=* idle=* flags=N db=* sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=* argv-mem=* multi-mem=0 rbs=* rbp=* obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=* events=r cmd=client|info user=* redir=-1 resp=* lib-name=* lib-ver=* io-thread=* tot-net-in=* tot-net-out=* tot-cmds=* read-events=* avg-pipeline-len-sum=* avg-pipeline-len-cnt=* tls-group=*} $client
         }
     }
 
@@ -693,6 +700,39 @@ start_server {tags {"introspection"}} {
         }
     } {} {external:skip}
 
+    test {tls-groups-mode strict is checked at CONFIG SET even while TLS is off} {
+        # With the TLS connection type built in, the empty default list fails
+        # the strict rules and the change is refused. Without it (no TLS in
+        # the build, or TLS as a module not yet loaded) nothing can be
+        # checked yet, the log says so, and the mode is stored.
+        set loglines [count_log_lines 0]
+        if {[catch {r CONFIG SET tls-groups-mode strict} e]} {
+            assert_match {*Invalid tls-groups-mode strict*} $e
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+        } else {
+            verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" $loglines
+            assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+            assert_equal {OK} [r CONFIG SET tls-groups-mode permissive]
+        }
+    } {} {external:skip}
+
+    test {tls-groups-mode strict in the config file is checked at startup even while TLS is off} {
+        # Same two cases at startup: the post-load check refuses the empty
+        # default list when the TLS connection type is built in, and logs
+        # that nothing can be checked yet when it is not. A failed CONFIG SET
+        # of the mode on the running server tells which build this is.
+        if {[catch {r CONFIG SET tls-groups-mode strict}]} {
+            catch {exec src/redis-server --port 0 --save "" --tls-groups-mode strict} err
+            assert_match {*tls-groups-mode strict requires tls-groups*} $err
+        } else {
+            assert_equal {OK} [r CONFIG SET tls-groups-mode permissive]
+            start_server {overrides {tls-groups-mode strict}} {
+                verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" 0
+                assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+            }
+        }
+    } {} {external:skip}
+
     test {CONFIG sanity} {
         # Do CONFIG GET, CONFIG SET and then CONFIG GET again
         # Skip immutable configs, one with no get, and other complicated configs
@@ -766,6 +806,7 @@ start_server {tags {"introspection"}} {
                 tls-ciphers
                 tls-ciphersuites
                 tls-groups
+                tls-groups-mode
                 tls-port
             }
         }

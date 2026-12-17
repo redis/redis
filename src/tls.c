@@ -207,6 +207,180 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
     return (int) pass_len;
 }
 
+#if CONN_TLS_SUPPORTS_GROUPS
+/* Walk the entries of a tls-groups list in OpenSSL's syntax. Entries are
+ * separated by ':' (and '/' between group tuples). Each entry may carry the
+ * prefixes '?' (optional: ignore it when the group is unknown), '*' (send a key
+ * share) and '-' (remove the group). The callback gets the bare group name and
+ * whether the entry was optional or a removal; a non-zero return stops the walk
+ * and is returned. The list itself is never rewritten: this only reads it. */
+typedef int (*tlsGroupEntryCb)(const char *name, int optional, int removal, void *privdata);
+
+static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
+    int count, ret = 0;
+    sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);
+    for (int i = 0; i < count && ret == 0; i++) {
+        int tcount;
+        sds *tuple = sdssplitlen(entries[i], sdslen(entries[i]), "/", 1, &tcount);
+        for (int j = 0; j < tcount && ret == 0; j++) {
+            const char *name = tuple[j];
+            int optional = 0, removal = 0;
+            while (*name == '?' || *name == '*' || *name == '-') {
+                if (*name == '?') optional = 1;
+                if (*name == '-') removal = 1;
+                name++;
+            }
+            if (*name) ret = cb(name, optional, removal, privdata);
+        }
+        sdsfreesplitres(tuple, tcount);
+    }
+    sdsfreesplitres(entries, count);
+    return ret;
+}
+
+/* True if the linked OpenSSL accepts the name in a groups list. The DEFAULT
+ * keyword is checked the same way: 3.5 accepts it, earlier versions do not. */
+static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
+    int ok = redisTlsCtxSetGroupsList(probe, name);
+    ERR_clear_error();
+    return ok;
+}
+
+typedef struct tlsGroupsCheck {
+    SSL_CTX *probe;
+    int usable;         /* An entry that adds a group the linked OpenSSL knows. */
+    const char *unknown; /* First unprefixed entry OpenSSL does not know. */
+    char unknown_buf[128];
+} tlsGroupsCheck;
+
+static int tlsGroupEntryCheck(const char *name, int optional, int removal, void *privdata) {
+    tlsGroupsCheck *chk = privdata;
+    if (removal) return 0;
+    if (tlsGroupNameKnown(chk->probe, name)) {
+        chk->usable = 1;
+    } else if (!optional && !chk->unknown) {
+        snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
+        chk->unknown = chk->unknown_buf;
+    }
+    return 0;
+}
+
+/* Inspect a tls-groups list, using a throwaway context so the real one is not
+ * touched. On return, *unknown_name (if not NULL) holds the first group name
+ * without the optional '?' prefix that the linked OpenSSL does not know, and
+ * the return value is 1 if at least one entry adds a group OpenSSL knows. A list
+ * made only of optional unknown names, such as "?bogus", is accepted by OpenSSL
+ * but leaves no group to negotiate, so every handshake would fail.
+ *
+ * Entries that remove groups ('-') are not simulated: the check does not catch a
+ * list that removes everything it adds. */
+static int tlsGroupsListUsable(const char *list, char *unknown_name, size_t unknown_len) {
+    tlsGroupsCheck chk = {0};
+    chk.probe = SSL_CTX_new(SSLv23_method());
+    if (!chk.probe) return 0;
+    tlsForEachGroupEntry(list, tlsGroupEntryCheck, &chk);
+    SSL_CTX_free(chk.probe);
+    if (unknown_name && unknown_len) {
+        snprintf(unknown_name, unknown_len, "%s", chk.unknown ? chk.unknown : "");
+    }
+    return chk.usable;
+}
+
+/* The hybrid post-quantum groups strict mode accepts, by their OpenSSL names:
+ * each combines a classical key exchange with ML-KEM. The pure MLKEM512,
+ * MLKEM768 and MLKEM1024 groups have no classical part and are left out on
+ * purpose. A hybrid group that a later OpenSSL ships is added here once it is
+ * released, so that strict mode never accepts a name it was not reviewed for. */
+static const char *tls_hybrid_groups[] = {
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024",
+    NULL
+};
+
+static int tlsIsHybridGroupName(const char *name) {
+    for (int i = 0; tls_hybrid_groups[i]; i++)
+        if (!strcasecmp(name, tls_hybrid_groups[i])) return 1;
+    return 0;
+}
+
+typedef struct tlsStrictCheck {
+    SSL_CTX *probe;
+    int entries;        /* Group names seen; a list of separators only has none. */
+    const char *bad;    /* Points into bad_buf when a group was refused. */
+    const char *why;
+    char bad_buf[128];  /* The walker frees its copy of the list, so keep the name. */
+} tlsStrictCheck;
+
+static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
+    tlsStrictCheck *chk = privdata;
+    (void)optional; (void)removal; /* Prefixes were already refused on the raw list. */
+    chk->entries++;
+    snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
+    chk->bad = chk->bad_buf;
+    if (!strcasecmp(name, "DEFAULT")) {
+        chk->why = "DEFAULT is not allowed, list the hybrid groups explicitly";
+    } else if (!tlsIsHybridGroupName(name)) {
+        chk->why = "not a hybrid post-quantum group";
+    } else if (!tlsGroupNameKnown(chk->probe, name)) {
+        chk->why = "not supported by the linked OpenSSL";
+    } else {
+        chk->bad = NULL;
+        return 0;
+    }
+    return 1;
+}
+#endif
+
+/* Check the tls-groups settings without touching the live contexts. Only
+ * strict mode has rules of its own: the list must be non-empty, made of plain
+ * names (no '?', '*', '-', '/' or DEFAULT, so nothing can be silently dropped),
+ * every name must be a hybrid post-quantum group the linked OpenSSL knows, and
+ * TLS 1.3 must be available, since hybrid key exchange only exists there.
+ * Permissive mode is checked when the contexts are built, exactly as before.
+ * Logs the reason and returns C_ERR on failure. */
+static int tlsValidateConfig(void *priv) {
+    redisTLSContextConfig *ctx_config = priv;
+    if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) return C_OK;
+
+#if !defined(TLS1_3_VERSION)
+    serverLog(LL_WARNING, "tls-groups-mode strict requires TLS 1.3, which this OpenSSL does not support");
+    return C_ERR;
+#elif !CONN_TLS_SUPPORTS_GROUPS
+    serverLog(LL_WARNING, "tls-groups-mode strict requires TLS groups support, which this build lacks");
+    return C_ERR;
+#else
+    if (!ctx_config->groups || !ctx_config->groups[0]) {
+        serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to list the allowed hybrid "
+                  "post-quantum groups, for example X25519MLKEM768:SecP256r1MLKEM768");
+        return C_ERR;
+    }
+    if (strpbrk(ctx_config->groups, "?*-/")) {
+        serverLog(LL_WARNING, "tls-groups-mode strict accepts plain group names only: '%s' uses a "
+                  "'?', '*', '-' or '/' modifier", ctx_config->groups);
+        return C_ERR;
+    }
+    tlsStrictCheck chk = {0};
+    chk.probe = SSL_CTX_new(SSLv23_method());
+    if (!chk.probe) return C_ERR;
+    tlsForEachGroupEntry(ctx_config->groups, tlsStrictEntryCheck, &chk);
+    SSL_CTX_free(chk.probe);
+    if (chk.bad) {
+        serverLog(LL_WARNING, "tls-groups-mode strict refuses group '%s' in tls-groups '%s': %s",
+                  chk.bad, ctx_config->groups, chk.why);
+        return C_ERR;
+    }
+    if (!chk.entries) {
+        /* Separators only, such as ":": nothing was checked, and OpenSSL
+         * would be left with no group to negotiate. */
+        serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to name at least one "
+                  "hybrid post-quantum group: '%s' names none", ctx_config->groups);
+        return C_ERR;
+    }
+    return C_OK;
+#endif
+}
+
 /* Create a *base* SSL_CTX using the SSL configuration provided. The base context
  * includes everything that's common for both client-side and server-side connections.
  */
@@ -282,8 +456,36 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
 
     if (ctx_config->groups) {
 #if CONN_TLS_SUPPORTS_GROUPS
+        char unknown[128];
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
-            serverLog(LL_WARNING, "Failed to configure TLS groups: %s", ctx_config->groups);
+            ERR_clear_error();
+            int usable = tlsGroupsListUsable(ctx_config->groups, unknown, sizeof(unknown));
+            if (unknown[0]) {
+                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: unknown group '%s'%s",
+                          ctx_config->groups, unknown,
+                          !strcasecmp(unknown, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
+            } else if (!usable) {
+                /* Some OpenSSL versions refuse a list that leaves no group
+                 * (for example "?bogus" on 3.3 and 3.4) instead of accepting it. */
+                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list is "
+                          "supported by this OpenSSL, so no TLS handshake could succeed",
+                          ctx_config->groups);
+            } else {
+                /* Every name is known, so the list syntax itself was refused:
+                 * '?' needs OpenSSL 3.3, '*' (key share), '-' (removal) and
+                 * '/' (tuples) need 3.5. */
+                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list syntax is not "
+                          "supported by the linked OpenSSL (the '?', '*', '-' and '/' modifiers need "
+                          "a newer OpenSSL)", ctx_config->groups);
+            }
+            goto error;
+        }
+        /* OpenSSL accepts a list made only of optional unknown names, such as
+         * "?bogus". No group would be left to negotiate, so refuse it. */
+        if (!tlsGroupsListUsable(ctx_config->groups, NULL, 0)) {
+            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list is "
+                      "supported by this OpenSSL, so no TLS handshake could succeed",
+                      ctx_config->groups);
             goto error;
         }
 #else
@@ -336,8 +538,22 @@ static int tlsConfigure(void *priv, int reconfigure) {
         goto error;
     }
 
+    if (tlsValidateConfig(ctx_config) == C_ERR) goto error;
+
     int protocols = parseProtocolsConfig(ctx_config->protocols);
     if (protocols == -1) goto error;
+
+#ifdef TLS1_3_VERSION
+    /* Hybrid key exchange exists only in TLS 1.3. A TLS 1.2 peer would
+     * otherwise still connect, with a classical or even static-RSA key
+     * exchange, which is exactly what strict mode promises cannot happen. */
+    if (ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT) {
+        if (protocols != REDIS_TLS_PROTO_TLSv1_3)
+            serverLog(LL_NOTICE, "tls-groups-mode strict: only TLSv1.3 is enabled; "
+                      "tls-protocols is overridden");
+        protocols = REDIS_TLS_PROTO_TLSv1_3;
+    }
+#endif
 
     /* Create server-side contexts with identical TLS settings but distinct
      * session namespaces. */
@@ -369,6 +585,19 @@ static int tlsConfigure(void *priv, int reconfigure) {
     redis_tls_ctx = ctx;
     redis_tls_client_ctx = client_ctx;
     redis_tls_cluster_ctx = cluster_ctx;
+
+    /* One line an operator can check: which OpenSSL the server actually
+     * runs with (hybrid groups need 3.5+) and what it was told about groups. */
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+    const char *openssl_version = OpenSSL_version(OPENSSL_VERSION);
+#else
+    const char *openssl_version = SSLeay_version(SSLEAY_VERSION);
+#endif
+    serverLog(LL_NOTICE, "TLS configured: %s; tls-groups: %s; tls-groups-mode: %s; tls-protocols: %s",
+              openssl_version,
+              ctx_config->groups ? ctx_config->groups : "(OpenSSL default)",
+              ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT ? "strict" : "permissive",
+              ctx_config->protocols ? ctx_config->protocols : "(default)");
 
     return C_OK;
 
@@ -505,6 +734,7 @@ typedef enum {
 #define TLS_CONN_FLAG_READ_WANT_WRITE   (1<<0)
 #define TLS_CONN_FLAG_WRITE_WANT_READ   (1<<1)
 #define TLS_CONN_FLAG_FD_SET            (1<<2)
+#define TLS_CONN_FLAG_RESUMED           (1<<3)
 
 typedef struct tls_connection {
     connection c;
@@ -512,7 +742,70 @@ typedef struct tls_connection {
     SSL *ssl;
     char *ssl_error;
     listNode *pending_list_node;
+    /* Key exchange group of the handshake, set by tlsHandshakeCompleted and
+     * formatted by connTLSGetKeyExchangeGroup. kx_group points at a string
+     * owned by OpenSSL, valid as long as the SSL object, or at a literal; it
+     * is NULL until the handshake completes, or when OpenSSL knows the group
+     * by its TLS group id only, kept in kx_group_id. */
+    const char *kx_group;
+    int kx_group_id;
 } tls_connection;
+
+/* The key exchange group of a TLS connection, as shown in the tls-group field
+ * of CLIENT LIST. This is how an operator checks that a connection really
+ * used a hybrid post-quantum key exchange. Values:
+ *
+ *   <group>          the group OpenSSL reports for the handshake, in OpenSSL's
+ *                    own spelling (x25519, secp256r1, X25519MLKEM768, ...)
+ *   resumed:<group>  the same, for a resumed session
+ *   none             the handshake had no key exchange group, as with a
+ *                    TLSv1.2 static RSA cipher (or resumed:none)
+ *   id:0x<hex>       a group OpenSSL knows by its TLS group id only
+ *   unavailable      the linked OpenSSL predates the readout APIs (3.0)
+ *   (empty)          the handshake has not completed yet
+ *
+ * The group is read from the SSL object once, by the thread that completed
+ * the handshake, and kept in the connection: a client may later be served by
+ * an IO thread while the main thread answers CLIENT LIST or INFO, and an SSL
+ * object must not be touched by two threads at once. The fields are fixed
+ * before the connection is handed over, so reading them needs no lock.
+ *
+ * SSL_get0_group_name needs OpenSSL 3.2; before it, SSL_get_negotiated_group
+ * (3.0) gives a NID, which is mapped to its short name. */
+static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
+    conn->kx_group = NULL;
+    conn->kx_group_id = 0;
+    conn->flags &= ~TLS_CONN_FLAG_RESUMED;
+    if (!conn->ssl || !SSL_is_init_finished(conn->ssl)) return;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+    if (SSL_session_reused(conn->ssl)) conn->flags |= TLS_CONN_FLAG_RESUMED;
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+    conn->kx_group = SSL_get0_group_name(conn->ssl);
+#endif
+    if (!conn->kx_group) {
+        int nid = SSL_get_negotiated_group(conn->ssl);
+        if (nid == NID_undef) {
+            conn->kx_group = "none";
+        } else if (nid & TLSEXT_nid_unknown) {
+            /* Not an OpenSSL built-in group: the TLS group id is all we have. */
+            conn->kx_group_id = nid & 0xffff;
+        } else {
+            conn->kx_group = OBJ_nid2sn(nid);
+            if (!conn->kx_group) conn->kx_group_id = nid;
+        }
+    }
+#else
+    conn->kx_group = "unavailable";
+#endif
+}
+
+/* The handshake is done: the connection is usable, and its key exchange group
+ * is recorded now, while this thread still owns the SSL object. Every path
+ * that completes a handshake ends here. */
+static void tlsHandshakeCompleted(tls_connection *conn) {
+    conn->c.state = CONN_STATE_CONNECTED;
+    tlsRecordKeyExchangeGroup(conn);
+}
 
 static connection *createTLSConnection(struct aeEventLoop *el, int client_side, SSL_CTX *accept_ctx) {
     SSL_CTX *ctx = accept_ctx ? accept_ctx : redis_tls_ctx;
@@ -884,7 +1177,7 @@ static void tlsHandleEvent(tls_connection *conn, int mask) {
                     /* If not handled, it's an error */
                     conn->c.state = CONN_STATE_ERROR;
                 } else {
-                    conn->c.state = CONN_STATE_CONNECTED;
+                    tlsHandshakeCompleted(conn);
                 }
             }
 
@@ -908,7 +1201,7 @@ static void tlsHandleEvent(tls_connection *conn, int mask) {
                 /* If not handled, it's an error */
                 conn->c.state = CONN_STATE_ERROR;
             } else {
-                conn->c.state = CONN_STATE_CONNECTED;
+                tlsHandshakeCompleted(conn);
             }
 
             if (!callHandler((connection *) conn, conn->c.conn_handler)) return;
@@ -1078,7 +1371,7 @@ static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handle
         }
     }
 
-    conn->c.state = CONN_STATE_CONNECTED;
+    tlsHandshakeCompleted(conn);
     if (!callHandler((connection *) conn, conn->c.conn_handler)) return C_OK;
     conn->c.conn_handler = NULL;
 
@@ -1376,7 +1669,7 @@ static int connTLSBlockingConnect(connection *conn_, const char *addr, int port,
     }
     unsetBlockingTimeout(conn);
 
-    conn->c.state = CONN_STATE_CONNECTED;
+    tlsHandshakeCompleted(conn);
     return C_OK;
 }
 
@@ -1466,6 +1759,21 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
     return processed;
 }
 
+/* Format the key exchange group recorded by tlsHandshakeCompleted. Only the
+ * connection's own fields are read, never the SSL object, so this is safe from
+ * the main thread while an IO thread serves the connection. */
+static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
+    tls_connection *conn = (tls_connection *) conn_;
+    buf[0] = '\0';
+    if (conn_->type != connectionTypeTls()) return buf;
+    const char *prefix = (conn->flags & TLS_CONN_FLAG_RESUMED) ? "resumed:" : "";
+    if (conn->kx_group)
+        snprintf(buf, buflen, "%s%s", prefix, conn->kx_group);
+    else if (conn->kx_group_id)
+        snprintf(buf, buflen, "%sid:0x%x", prefix, conn->kx_group_id);
+    return buf;
+}
+
 /* Fetch the peer certificate used for authentication on the specified
  * connection and return it as a PEM-encoded sds.
  */
@@ -1500,6 +1808,7 @@ static ConnectionType CT_TLS = {
     .init = tlsInit,
     .cleanup = tlsCleanup,
     .configure = tlsConfigure,
+    .validate_config = tlsValidateConfig,
 
     /* ae & accept & listen & error & address handler */
     .ae_handler = tlsEventHandler,
@@ -1542,6 +1851,7 @@ static ConnectionType CT_TLS = {
     .get_peer_cert = connTLSGetPeerCert,
     .get_peer_username = tlsGetPeerUsername,
     .set_verify_name = connTLSSetVerifyName,
+    .get_key_exchange_group = connTLSGetKeyExchangeGroup,
 };
 
 int RedisRegisterConnectionTypeTLS(void) {

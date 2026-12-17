@@ -19,6 +19,11 @@ jobs:
   code-coverage:
     if: ${{ github.repository == 'redis/redis' }}
     runs-on: ubuntu-latest
+    # OpenSSL 3.5 is built for the TLS report below; the build is cached.
+    env:
+      OPENSSL_VERSION: 3.5.0
+      OPENSSL_SHA256: 344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
+      OPENSSL_PREFIX: /opt/openssl-3.5.0
 
     steps:
     - name: Checkout repository
@@ -33,17 +38,69 @@ jobs:
         profile-region: ${{ vars.TRACEBIT_REGION }}
         async: true
 
+    - name: OpenSSL install dir
+      # /opt is root-owned on the runner image; the cache restores as the
+      # runner user, so the directory must exist and be writable first.
+      run: |
+        sudo mkdir -p $OPENSSL_PREFIX
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
+
+    - name: Cache OpenSSL
+      id: openssl-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.OPENSSL_PREFIX }}
+        key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build OpenSSL
+      if: steps.openssl-cache.outputs.cache-hit != 'true'
+      run: |
+        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+        echo "$OPENSSL_SHA256  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        cd openssl-$OPENSSL_VERSION
+        ./Configure --prefix=$OPENSSL_PREFIX --openssldir=$OPENSSL_PREFIX/ssl --libdir=lib no-docs no-tests > /dev/null
+        make -j"$(nproc)" > /dev/null
+        sudo make install_sw install_ssldirs > /dev/null
+        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib $OPENSSL_PREFIX/bin/openssl version
+
     - name: Install lcov and run test
       run: |
-        sudo apt-get install lcov
+        sudo apt-get install lcov tcl-tls
         make lcov
+        cp src/redis.info coverage-notls.info
+
+    # Two more reports from TLS builds, so that the TLS code counts too without
+    # changing what the plain build above measures. Codecov merges the uploads
+    # of the same commit. The first is against the runner's own OpenSSL (3.0 on
+    # ubuntu-latest), which takes the paths for an OpenSSL without the newer
+    # groups-list syntax; the second is against OpenSSL 3.5, the first version
+    # with hybrid post-quantum key exchange.
+    - name: Run the TLS tests on a TLS build against the system OpenSSL
+      # The Makefile reads OPENSSL_PREFIX from the environment, so the job-level
+      # variable is unset here or this build would link OpenSSL 3.5 as well.
+      run: |
+        ./utils/gen-test-certs.sh
+        make distclean
+        env -u OPENSSL_PREFIX make gcov BUILD_TLS=yes
+        src/redis-server --version
+        ./runtest --tls --single unit/tls
+        cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o ../coverage-tls-system.info .
+
+    - name: Run the TLS tests on a TLS build against OpenSSL 3.5
+      run: |
+        make distclean
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib make gcov BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --tls --single unit/tls --single unit/introspection --single unit/cluster/links
+        cd src && geninfo --rc geninfo_unexecuted_blocks=1 -o ../coverage-tls.info .
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
       with:
-        files: ./src/redis.info
+        files: ./coverage-notls.info,./coverage-tls-system.info,./coverage-tls.info
         disable_search: true
         fail_ci_if_error: true
 
