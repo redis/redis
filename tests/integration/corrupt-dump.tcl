@@ -484,6 +484,35 @@ test {corrupt payload: stream entry with invalid numfields causing infinite loop
     }
 }
 
+test {corrupt payload: stream listpack with negative master fields count} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+        # Stream listpack whose master entry declares -1 fields and whose
+        # single entry uses STREAM_ITEM_FLAG_SAMEFIELDS. The lp-count is
+        # crafted to be consistent with the negative count, so only an explicit
+        # non-negative check rejects it. Without that check, XRANGE iterates it
+        # with a negative field count and asserts.
+        r config set sanitize-dump-payload yes
+        r debug set-skip-checksum-validation 1
+        catch {r RESTORE mystream 0 "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x18\x18\x00\x00\x00\x08\x00\x01\x01\x00\x01\xDF\xFF\x02\x00\x01\x02\x01\x00\x01\x00\x01\x02\x01\xFF\x01\x01\x01\x00\x00\x01\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE} err
+        assert_match "*Bad data format*" $err
+        verify_log_message 0 "*Stream listpack integrity check failed*" 0
+        r ping
+    }
+}
+
+test {corrupt payload: stream listpack entry with negative num-of-fields} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no]] {
+        # Same as above, but the master entry has no fields and the entry
+        # itself (without SAMEFIELDS) declares -1 num-of-fields.
+        r config set sanitize-dump-payload yes
+        r debug set-skip-checksum-validation 1
+        catch {r RESTORE mystream 0 "\x1B\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x1A\x1A\x00\x00\x00\x09\x00\x01\x01\x00\x01\x00\x01\x00\x01\x00\x01\x00\x01\x00\x01\xDF\xFF\x02\x02\x01\xFF\x01\x01\x01\x00\x00\x01\x00\x40\x64\x40\x64\x00\x00\x00\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE} err
+        assert_match "*Bad data format*" $err
+        verify_log_message 0 "*Stream listpack integrity check failed*" 0
+        r ping
+    }
+}
+
 test {corrupt payload: stream with duplicate consumers} {
     start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
         catch {
