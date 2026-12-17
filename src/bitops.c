@@ -442,6 +442,23 @@ static unsigned long redisBitposScanAVX2(unsigned char *p, unsigned long count, 
 }
 #endif
 
+/* Pick the widest SIMD scan the CPU supports; return bytes skipped.
+ * Returns 0 when no SIMD path applies, leaving all work to the scalar loop. */
+static inline unsigned long redisBitposScanAuto(unsigned char *p, unsigned long count, int bit) {
+#ifdef HAVE_AVX512
+    if (BITOP_USE_AVX512 && count >= 64)
+        return redisBitposScanAVX512(p, count, bit);
+#endif
+#ifdef HAVE_AVX2
+    if (BITOP_USE_AVX2 && count >= 32)
+        return redisBitposScanAVX2(p, count, bit);
+#endif
+    UNUSED(p);
+    UNUSED(count);
+    UNUSED(bit);
+    return 0;
+}
+
 /* Return the position of the first bit set to one (if 'bit' is 1) or
  * zero (if 'bit' is 0) in the bitmap starting at 's' and long 'count' bytes.
  *
@@ -485,28 +502,10 @@ long long redisBitpos(void *s, unsigned long count, int bit) {
     if (!found) {
         skipval = bit ? 0 : ULONG_MAX;
 
-#if defined(HAVE_AVX512) || defined(HAVE_AVX2)
-        int useAVX = 0;
-#endif
-
-#if defined(HAVE_AVX512)
-        if (BITOP_USE_AVX512 && count >= 64) {
-            unsigned long advanced = redisBitposScanAVX512(c, count, bit);
-            c += advanced;
-            count -= advanced;
-            pos += advanced * 8;
-            useAVX = 1;
-        }
-#endif
-
-#if defined(HAVE_AVX2)
-        if (!useAVX && BITOP_USE_AVX2 && count >= 32) {
-            unsigned long advanced = redisBitposScanAVX2(c, count, bit);
-            c += advanced;
-            count -= advanced;
-            pos += advanced * 8;
-        }
-#endif
+        unsigned long advanced = redisBitposScanAuto(c, count, bit);
+        c += advanced;
+        count -= advanced;
+        pos += advanced * 8;
 
         /* Scalar word-at-a-time scan handles the tail after SIMD and
          * serves as the sole scan path when SIMD is unavailable. */
