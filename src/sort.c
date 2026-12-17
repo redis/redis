@@ -47,7 +47,7 @@ robj *lookupKeyByPattern(redisDb *db, robj *pattern, robj *subst) {
     sds spat;
     robj *keyobj, *fieldobj = NULL, *val;
 
-    int prefixlen, sublen, postfixlen, fieldlen;
+    size_t prefixlen, sublen, postfixlen, fieldlen;
 
     /* If the pattern is "#" return the substitution object itself in order
      * to implement the "SORT ... GET #" feature. */

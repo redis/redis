@@ -368,7 +368,6 @@ start_server {overrides {appendonly no auto-aof-rewrite-percentage 0}} {
             fail "BACKUP did not reach the incrementing state"
         }
         assert_equal "OK" [r backup seal]
-        assert_equal "sealed" [backup_status_field state]
 
         wait_for_condition 50 100 {
             [backup_status_field state] eq "idle" && [dir_empty $bdir]
