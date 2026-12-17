@@ -1060,6 +1060,34 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     } ;# foreach functions_only
 
+    test "Dumping an RDB to stdout" {
+        set dir [lindex [r config get dir] 1]
+        foreach diskless {no yes} {
+            r flushdb
+            r function flush
+            assert_match "OK" [r config set repl-diskless-sync $diskless]
+            if {$diskless eq "yes"} {
+                assert_match "OK" [r config set repl-diskless-sync-delay 0]
+            }
+            assert_equal "OK" [r debug populate 1000 key 100]
+
+            file delete "$dir/cli.rdb"
+            set fd [open "|[rediscli [srv host] [srv port] [list -n $::dbnum --rdb -]] 2>/dev/null" rb]
+            set out [open "$dir/cli.rdb" wb]
+            fcopy $fd $out
+            close $out
+            close $fd
+
+            file delete "$dir/dump.rdb"
+            file rename "$dir/cli.rdb" "$dir/dump.rdb"
+
+            assert_equal "OK" [r set should-not-exist 1]
+            assert_equal "OK" [r debug reload nosave]
+            assert_equal {} [r get should-not-exist]
+            assert_equal 1000 [r dbsize]
+        }
+    } {} {needs:repl needs:debug}
+
     test "Scan mode" {
         r flushdb
         populate 1000 key: 1
