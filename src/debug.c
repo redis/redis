@@ -2603,11 +2603,135 @@ void logCurrentClient(client *cc, const char *title) {
 }
 
 #if defined(HAVE_PROC_MAPS)
+#include <sys/prctl.h>
+
+/* Linux UAPI value, also needed when building with older libc headers. */
+#ifndef MADV_GUARD_INSTALL
+#define MADV_GUARD_INSTALL 102
+#endif
 
 #define MEMTEST_MAX_REGIONS 128
+#define MEMTEST_PAGEMAP_BATCH 512 /* Pagemap entries read per pread(). */
+#define MEMTEST_PM_PRESENT (1ULL << 63)
+#define MEMTEST_PM_GUARD (1ULL << 58) /* Exported since Linux 6.15. */
 
-/* A non destructive memory test executed during segfault. */
-int memtest_test_linux_anonymous_maps(void) {
+/* How the crash memory test selects pages inside each candidate mapping.
+ * Lightweight guard pages (MADV_GUARD_INSTALL, Linux 6.13+) stay inside
+ * rw-p mappings, so touching a whole mapping may fault again. */
+typedef enum {
+    /* The kernel cannot install lightweight guards: test whole mappings. */
+    MEMTEST_PAGES_WHOLE_REGION,
+    /* Guards may exist but pagemap cannot identify them: test present pages. */
+    MEMTEST_PAGES_PRESENT_ONLY,
+    /* Pagemap reports guard pages: test every page except guards. */
+    MEMTEST_PAGES_SKIP_GUARDS,
+} memtestPageMode;
+
+static const char *memtestPageModeName(memtestPageMode mode) {
+    switch (mode) {
+    case MEMTEST_PAGES_WHOLE_REGION: return "whole-region";
+    case MEMTEST_PAGES_PRESENT_ONLY: return "present-only";
+    case MEMTEST_PAGES_SKIP_GUARDS: return "skip-guards";
+    }
+    return "unknown";
+}
+
+typedef struct {
+    memtestPageMode mode;
+    size_t page_size;
+    int pagemap_fd;
+    int incomplete;
+} memtestPageFilter;
+
+/* Probe the page selection mode after candidate mappings were collected, so
+ * the temporary probe page is never part of the collected list. Any probe
+ * failure falls back to MEMTEST_PAGES_PRESENT_ONLY. */
+static int memtestPageFilterInit(memtestPageFilter *filter, int log_fd) {
+    char logbuf[128];
+    long ps = sysconf(_SC_PAGESIZE);
+
+    *filter = (memtestPageFilter){
+        .mode = MEMTEST_PAGES_PRESENT_ONLY,
+        .page_size = ps > 0 ? (size_t)ps : 4096,
+        .pagemap_fd = -1,
+    };
+
+    /* In a container/sandbox, a seccomp filter may reject MADV_GUARD_INSTALL
+     * with EINVAL even on newer kernels, so only trust EINVAL when seccomp is off. */
+    if (madvise(NULL, 0, MADV_GUARD_INSTALL) == -1 &&
+        errno == EINVAL && prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 0)
+    {
+        filter->mode = MEMTEST_PAGES_WHOLE_REGION;
+    } else {
+        filter->pagemap_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+        if (filter->pagemap_fd == -1) {
+            const char *msg = "*** Cannot open /proc/self/pagemap\n";
+            if (write(log_fd, msg, strlen(msg)) == -1) { /* Nothing to do. */ }
+            return C_ERR;
+        }
+        void *page = mmap(NULL, filter->page_size, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page != MAP_FAILED) {
+            if (madvise(page, filter->page_size, MADV_GUARD_INSTALL) == 0) {
+                uint64_t entry;
+                off_t off = (off_t)((uintptr_t)page / filter->page_size) * (off_t)sizeof(entry);
+                if (pread(filter->pagemap_fd, &entry, sizeof(entry), off) == (ssize_t)sizeof(entry) &&
+                    (entry & MEMTEST_PM_GUARD))
+                {
+                    filter->mode = MEMTEST_PAGES_SKIP_GUARDS;
+                }
+            }
+            munmap(page, filter->page_size);
+        }
+    }
+
+    snprintf(logbuf, sizeof(logbuf), "*** Memory test page selection: %s\n",
+             memtestPageModeName(filter->mode));
+    if (write(log_fd, logbuf, strlen(logbuf)) == -1) { /* Nothing to do. */ }
+    return C_OK;
+}
+
+/* Walk one candidate mapping in pagemap batches, test each contiguous run of
+ * selected pages, and return the number of detected memory errors. */
+static int memtestTestLinuxRegion(memtestPageFilter *filter, size_t start, size_t size) {
+    if (filter->mode == MEMTEST_PAGES_WHOLE_REGION)
+        return memtest_preserving_test((void *)start, size, 1);
+
+    uint64_t entries[MEMTEST_PAGEMAP_BATCH];
+    uintptr_t cur = (uintptr_t)start, end = cur + size, run_start = cur;
+    int errors = 0;
+
+    while (cur < end) {
+        size_t pages = (end - cur) / filter->page_size;
+        if (pages > MEMTEST_PAGEMAP_BATCH) pages = MEMTEST_PAGEMAP_BATCH;
+        off_t off = (off_t)(cur / filter->page_size) * (off_t)sizeof(uint64_t);
+        ssize_t n = pread(filter->pagemap_fd, entries, pages * sizeof(uint64_t), off);
+        if (n < (ssize_t)sizeof(uint64_t)) {
+            filter->incomplete = 1;
+            break;
+        }
+
+        size_t count = (size_t)n / sizeof(uint64_t);
+        for (size_t i = 0; i < count; i++, cur += filter->page_size) {
+            int selected = (filter->mode == MEMTEST_PAGES_SKIP_GUARDS) ?
+                           !(entries[i] & MEMTEST_PM_GUARD) :
+                           (entries[i] & MEMTEST_PM_PRESENT) != 0;
+            if (!selected) {
+                if (cur > run_start)
+                    errors += memtest_preserving_test((void *)run_start, cur - run_start, 1);
+                run_start = cur + filter->page_size;
+            }
+        }
+    }
+    if (cur > run_start)
+        errors += memtest_preserving_test((void *)run_start, cur - run_start, 1);
+    return errors;
+}
+
+/* A non destructive memory test executed during segfault. Returns > 0 if memory
+ * errors were detected, 0 if the selected ranges passed, or -1 if the test
+ * could not complete or tested no ranges. */
+static int memtest_test_linux_anonymous_maps(void) {
     FILE *fp;
     char line[1024];
     char logbuf[1024];
@@ -2615,14 +2739,15 @@ int memtest_test_linux_anonymous_maps(void) {
     size_t start_vect[MEMTEST_MAX_REGIONS];
     size_t size_vect[MEMTEST_MAX_REGIONS];
     int regions = 0, j;
+    memtestPageFilter filter;
 
     int fd = openDirectLogFiledes();
-    if (fd == -1) return 0;
+    if (fd == -1) return -1;
 
     fp = fopen("/proc/self/maps","r");
     if (!fp) {
         closeDirectLogFiledes(fd);
-        return 0;
+        return -1;
     }
     while(fgets(line,sizeof(line),fp) != NULL) {
         char *start, *end, *p = line;
@@ -2655,6 +2780,12 @@ int memtest_test_linux_anonymous_maps(void) {
         regions++;
     }
 
+    if (memtestPageFilterInit(&filter, fd) == C_ERR) {
+        fclose(fp);
+        closeDirectLogFiledes(fd);
+        return -1;
+    }
+
     /* This loop's time grows with memory size, but it takes no locks (the
      * memtest functions print only in --test-memory mode), so it can be slow
      * without being stuck. Pause the crash watchdog for it only, so the
@@ -2664,18 +2795,22 @@ int memtest_test_linux_anonymous_maps(void) {
     int errors = 0;
     for (j = 0; j < regions; j++) {
         if (write(fd,".",1) == -1) { /* Nothing to do. */ }
-        errors += memtest_preserving_test((void*)start_vect[j],size_vect[j],1);
+        errors += memtestTestLinuxRegion(&filter,start_vect[j],size_vect[j]);
         if (write(fd, errors ? "E" : "O",1) == -1) { /* Nothing to do. */ }
     }
     crashWatchdogSet(crash_watchdog_timeout);
     if (write(fd,"\n",1) == -1) { /* Nothing to do. */ }
+
+    if (filter.pagemap_fd != -1) close(filter.pagemap_fd);
 
     /* NOTE: It is very important to close the file descriptor only now
      * because closing it before may result into unmapping of some memory
      * region that we are testing. */
     fclose(fp);
     closeDirectLogFiledes(fd);
-    return errors;
+
+    if (errors) return errors;
+    return (filter.incomplete || regions == 0) ? -1 : 0;
 }
 #endif /* HAVE_PROC_MAPS */
 
@@ -2706,9 +2841,13 @@ void doFastMemoryTest(void) {
         /* Test memory */
         serverLogRaw(LL_WARNING|LL_RAW, "\n------ FAST MEMORY TEST ------\n");
         killThreads();
-        if (memtest_test_linux_anonymous_maps()) {
+        int res = memtest_test_linux_anonymous_maps();
+        if (res > 0) {
             serverLogRaw(LL_WARNING|LL_RAW,
                 "!!! MEMORY ERROR DETECTED! Check your memory ASAP !!!\n");
+        } else if (res < 0) {
+            serverLogRaw(LL_WARNING|LL_RAW,
+                "Fast memory test INCOMPLETE. Please run a memory test for several hours if possible.\n");
         } else {
             serverLogRaw(LL_WARNING|LL_RAW,
                 "Fast memory test PASSED, however your memory can still be broken. Please run a memory test for several hours if possible.\n");
