@@ -8455,6 +8455,18 @@ int monotonicTest(int argc, char **argv, int flags) {
     test_cond("x86 TSC uses rebased offset", monotonicTicksX86Test(10, 0) == 1005);
 
     monotonicResetX86Test();
+    test_cond("x86 TSC rewind before fork", monotonicTicksX86Test(500, 0) == 500);
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(monotonicTicksX86Test(10, 0) == 500 ? 0 : 1);
+    }
+    int status = -1;
+    if (pid > 0) waitpid(pid, &status, 0);
+    test_cond("x86 TSC rewind in forked child",
+              pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    test_cond("x86 TSC parent shares child rebase", monotonicTicksX86Test(20, 0) == 510);
+
+    monotonicResetX86Test();
     return 0;
 }
 #endif

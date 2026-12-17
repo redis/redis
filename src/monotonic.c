@@ -74,6 +74,7 @@ static void (*monotonic_logger)(const char *fmt, ...) __attribute__((format(prin
 
 #if defined(__x86_64__) && defined(__linux__)
 #include <regex.h>
+#include <sys/mman.h>
 #include <x86intrin.h>
 
 static long mono_ticksPerMicrosecond = 0;
@@ -85,20 +86,31 @@ static long mono_ticksPerMicrosecond = 0;
  *
  * The offset is shared because a rewind affects the whole process, while the
  * last observed value is per-thread so the common path stays read-only on the
- * shared cache line. */
-static redisAtomic uint64_t mono_x86_offsetTicks = 0;
+ * shared cache line. It is also shared across fork() so persistence children
+ * and their parent stay on the same clock epoch even if the TSC resets while
+ * they run concurrently. */
+static redisAtomic uint64_t mono_x86_offsetTicksStorage = 0;
+static redisAtomic uint64_t *mono_x86_offsetTicks = &mono_x86_offsetTicksStorage;
 static __thread uint64_t mono_x86_threadLastTicks = 0;
+
+static void monotonicInitSharedOffsetX86(void) {
+    void *shared = mmap(NULL, sizeof(uint64_t), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) return;
+    mono_x86_offsetTicks = (redisAtomic uint64_t *)shared;
+    atomicSet(*mono_x86_offsetTicks, 0);
+}
 
 static uint64_t monotonicTicksX86(uint64_t raw, uint64_t offset) {
     uint64_t ticks = raw + offset;
     if (unlikely(ticks < mono_x86_threadLastTicks)) {
         for (;;) {
-            atomicGet(mono_x86_offsetTicks, offset);
+            atomicGet(*mono_x86_offsetTicks, offset);
             ticks = raw + offset;
             if (ticks >= mono_x86_threadLastTicks) break;
             uint64_t desired = mono_x86_threadLastTicks - raw;
             uint64_t expected = offset;
-            if (atomicCompareExchange(uint64_t, mono_x86_offsetTicks, expected, desired)) {
+            if (atomicCompareExchange(uint64_t, *mono_x86_offsetTicks, expected, desired)) {
                 ticks = raw + desired;
                 break;
             }
@@ -112,7 +124,7 @@ static monotime getMonotonicUs_x86(void) {
     uint64_t offset;
     /* Read the offset before the TSC so a suspend between the two reads
      * cannot pair a pre-suspend TSC with a post-resume offset. */
-    atomicGet(mono_x86_offsetTicks, offset);
+    atomicGet(*mono_x86_offsetTicks, offset);
     uint64_t raw = __rdtsc();
     return monotonicTicksX86(raw, offset) / mono_ticksPerMicrosecond;
 }
@@ -169,6 +181,8 @@ static void monotonicInit_x86linux(void) {
     int constantTsc = 0;
     long nominal_model = 0;
     int rc;
+
+    monotonicInitSharedOffsetX86();
 
     /* Only use the TSC directly when the kernel itself trusts it: the active
      * clocksource is "tsc" exactly when Linux has verified the TSC is stable
@@ -299,7 +313,7 @@ uint64_t monotonicTicksX86Test(uint64_t raw, uint64_t offset) {
 }
 
 void monotonicResetX86Test(void) {
-    atomicSet(mono_x86_offsetTicks, 0);
+    atomicSet(*mono_x86_offsetTicks, 0);
     mono_x86_threadLastTicks = 0;
 }
 #endif
