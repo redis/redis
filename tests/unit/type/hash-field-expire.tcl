@@ -2784,3 +2784,21 @@ start_server {tags {"hash"}} {
         }
     }
 }
+
+start_cluster 1 0 {tags {external:skip cluster}} {
+    test "Active expire skips slots emptied by active expire" {
+        R 0 config set hz 100
+        for {set i 0} {$i < 300} {incr i} {
+            R 0 hsetex "{s$i}h" PX 20 FIELDS 1 f v
+        }
+        wait_for_condition 200 50 {[R 0 dbsize] == 0} else {fail "not all expired"}
+
+        # If emptied slots are not skipped, each costs a cron tick, and coming
+        # back to the same slot takes a full round of them (~30s here).
+        R 0 config set hz 10
+        for {set j 0} {$j < 2} {incr j} {
+            R 0 hsetex "{probe}h" PX 50 FIELDS 1 f v
+            wait_for_condition 50 100 {[R 0 dbsize] == 0} else {fail "emptied slots not skipped"}
+        }
+    }
+}
