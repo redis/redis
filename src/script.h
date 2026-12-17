@@ -37,6 +37,8 @@
 #define SCRIPT_KILL 1
 #define SCRIPT_CONTINUE 2
 
+#define LUA_SCRIPTING_DISABLED_ERR "Lua scripting is disabled (lua-enabled no)"
+
 /* runCtx flags */
 #define SCRIPT_WRITE_DIRTY            (1ULL<<0) /* indicate that the current script already performed a write command */
 #define SCRIPT_TIMEDOUT               (1ULL<<3) /* indicate that the current script timedout */
@@ -76,6 +78,7 @@ extern scriptFlag scripts_flags_def[];
 
 void luaEnvInit(void);
 lua_State *createLuaState(void);
+int scriptCommandRequiresLua(const struct redisCommand *cmd);
 uint64_t scriptFlagsToCmdFlags(uint64_t cmd_flags, uint64_t script_flags);
 int scriptPrepareForRun(scriptRunCtx *r_ctx, client *engine_client, client *caller, const char *funcname, uint64_t script_flags, int ro);
 void scriptResetRun(scriptRunCtx *r_ctx);
