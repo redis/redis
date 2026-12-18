@@ -2361,16 +2361,20 @@ void smoveCommand(client *c) {
         addReply(c,shared.czero);
         return;
     }
-    notifyKeyspaceEvent(NOTIFY_SET,"srem",c->argv[1],c->db->id);
+
+    /* The keyspace notifications are generated at the end of the command: a
+     * synchronous module notification callback can access or change the keys,
+     * so it must see them consistent (not an empty source set), and the set
+     * objects must not be used after it runs. */
 
     /* Update keysizes histogram */
     int64_t srcNewLen = setTypeSize(srcset), srcOldLen = srcNewLen + 1;
 
     /* Remove the src set from the database when empty */
-    if (srcNewLen == 0) {
+    const int srcDeleted = (srcNewLen == 0);
+    if (srcDeleted) {
         dbDeleteSkipKeysizesUpdate(c->db,c->argv[1]);
         srcNewLen = -1; /* removed */
-        notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
     }
     updateKeysizesHist(c->db, OBJ_SET, srcOldLen, srcNewLen);
 
@@ -2416,16 +2420,22 @@ void smoveCommand(client *c) {
         if (expireChanged || persisted) setTypeUpdateSubexpiry(c->db, dstset);
         server.dirty++;
         keyModified(c,c->db,c->argv[2],dstset,1);
-        if (added)
-            notifyKeyspaceEvent(NOTIFY_SET,"sadd",c->argv[2],c->db->id);
-        if (expireChanged)
-            notifyKeyspaceEvent(NOTIFY_SET,"sexpire",c->argv[2],c->db->id);
-        if (persisted)
-            notifyKeyspaceEvent(NOTIFY_SET,"spersist",c->argv[2],c->db->id);
     }
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(c->argv[2]->ptr), dstset, oldDstAllocSize, kvobjAllocSize(dstset));
     addReply(c,shared.cone);
+
+    /* Notify now that the keyspace is consistent. The set objects are not used
+     * from here on. */
+    notifyKeyspaceEvent(NOTIFY_SET,"srem",c->argv[1],c->db->id);
+    if (srcDeleted)
+        notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
+    if (added)
+        notifyKeyspaceEvent(NOTIFY_SET,"sadd",c->argv[2],c->db->id);
+    if (expireChanged)
+        notifyKeyspaceEvent(NOTIFY_SET,"sexpire",c->argv[2],c->db->id);
+    if (persisted)
+        notifyKeyspaceEvent(NOTIFY_SET,"spersist",c->argv[2],c->db->id);
 }
 
 void sismemberCommand(client *c) {
@@ -2507,11 +2517,18 @@ void spopWithCountCommand(client *c) {
         return;
     }
 
+    /* A set is never empty while it is in the keyspace, except for a command that
+     * is running inside a keyspace notification of another one, which deletes
+     * the key. Do not touch it. */
     size = setTypeSize(set);
+    if (size == 0) {
+        addReply(c,shared.emptyset[c->resp]);
+        return;
+    }
     toRemove = (count >= size) ? size : count;
 
-    /* Generate an SPOP keyspace notification */
-    notifyKeyspaceEvent(NOTIFY_SET,"spop",c->argv[1],c->db->id);
+    /* The SPOP keyspace notification is generated at the end of the command,
+     * since a synchronous module notification callback can change the set. */
     server.dirty += toRemove;
 
     /* CASE 1:
@@ -2532,14 +2549,13 @@ void spopWithCountCommand(client *c) {
 
         /* Delete the set as it is now empty */
         dbDelete(c->db,c->argv[1]);
-        notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
-
-        /* todo: Move the spop notification to be executed after the command logic. */
 
         /* Propagate this command as a DEL or UNLINK operation */
         robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
         rewriteClientCommandVector(c, 2, aux, c->argv[1]);
         keyModified(c,c->db,c->argv[1],NULL,1);
+        notifyKeyspaceEvent(NOTIFY_SET,"spop",c->argv[1],c->db->id);
+        notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
         return;
     }
 
@@ -2728,6 +2744,7 @@ void spopWithCountCommand(client *c) {
      * the alsoPropagate() API. */
     preventCommandPropagation(c);
     keyModified(c,c->db,c->argv[1],set,1);
+    notifyKeyspaceEvent(NOTIFY_SET,"spop",c->argv[1],c->db->id);
 }
 
 void spopCommand(client *c) {
@@ -2755,7 +2772,14 @@ void spopCommand(client *c) {
         return;
     }
 
+    /* A set is never empty while it is in the keyspace, except for a command that
+     * is running inside a keyspace notification of another one. Do not touch it:
+     * the command that emptied the set deletes the key. */
     size = setTypeSize(kv);
+    if (size == 0) {
+        addReplyNull(c);
+        return;
+    }
     updateKeysizesHist(c->db, OBJ_SET, size, size-1);
 
     if (server.memory_tracking_enabled)
@@ -2766,8 +2790,6 @@ void spopCommand(client *c) {
 
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), kv, oldsize, kvobjAllocSize(kv));
-
-    notifyKeyspaceEvent(NOTIFY_SET,"spop",c->argv[1],c->db->id);
 
     /* Replicate/AOF this command as an SREM operation */
     rewriteClientCommandVector(c,3,shared.srem,c->argv[1],ele);
@@ -2781,12 +2803,18 @@ void spopCommand(client *c) {
     if (setTypeSize(kv) == 0) {
         deleted = 1;
         dbDelete(c->db,c->argv[1]);
-        notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
     }
 
     /* Set has been modified */
     keyModified(c, c->db, c->argv[1], deleted ? NULL : kv, 1);
     server.dirty++;
+
+    /* Notify only after the keyspace is consistent and 'kv' is not used any
+     * more: the notification can run module code that accesses or changes the
+     * key (a synchronous module notification callback). */
+    notifyKeyspaceEvent(NOTIFY_SET,"spop",c->argv[1],c->db->id);
+    if (deleted)
+        notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
 }
 
 /* handle the "SRANDMEMBER key <count>" variant. The normal version of the
@@ -2834,8 +2862,10 @@ void srandmemberWithCountCommand(client *c) {
     }
     size = setTypeSize(set);
 
-    /* If count is zero, serve it ASAP to avoid special cases later. */
-    if (count == 0) {
+    /* If count is zero, serve it ASAP to avoid special cases later. An empty set
+     * is visible only to a command that runs inside a keyspace notification,
+     * and there is nothing to sample from it. */
+    if (count == 0 || size == 0) {
         addReply(c,shared.emptyarray);
         return;
     }
@@ -3049,6 +3079,13 @@ void srandmemberCommand(client *c) {
 
     /* Same as for the variant with a count. */
     if (setTypeExpireIfNeeded(c->db, set)) {
+        addReplyNull(c);
+        return;
+    }
+
+    /* An empty set is visible only to a command that runs inside a keyspace
+     * notification, and there is nothing to sample from it. */
+    if (setTypeSize(set) == 0) {
         addReplyNull(c);
         return;
     }
