@@ -4700,37 +4700,34 @@ void clusterHandleSlaveFailover(void) {
         return;
     }
 
-    /* It is possible that we received more updated offsets from other
-     * slaves for the same master since we computed our election delay.
-     * Update the delay if our rank changed.
-     *
-     * It is also possible that we received the message that telling a
-     * shard is up. Update the delay if our failed_primary_rank changed.
-     *
-     * Not performed if this is a manual failover. */
+    /* Only adjust a pending automatic election before requesting votes. */
     if (server.cluster->failover_auth_sent == 0 &&
         server.cluster->mf_end == 0)
     {
+        /* We may move ahead or fall behind as replica offsets change or
+         * other primaries fail or recover. Start sooner when we move ahead
+         * to avoid needless waiting, or later when we fall behind to reduce
+         * vote conflicts. Combine both changes before clamping the start
+         * time so opposite changes can offset each other. */
         int newrank = clusterGetSlaveRank();
-        if (newrank != server.cluster->failover_auth_rank) {
-            long long added_delay =
-                (newrank - server.cluster->failover_auth_rank) * 1000;
-            server.cluster->failover_auth_time += added_delay;
-            server.cluster->failover_auth_rank = newrank;
-            serverLog(LL_NOTICE,
-                "Replica rank updated to #%d, added %lld milliseconds of delay.",
-                newrank, added_delay);
-        }
-
         int new_failed_primary_rank = clusterGetFailedPrimaryRank();
-        if (new_failed_primary_rank != server.cluster->failover_failed_primary_rank) {
+        if (newrank != server.cluster->failover_auth_rank ||
+            new_failed_primary_rank != server.cluster->failover_failed_primary_rank)
+        {
+            mstime_t old_time = server.cluster->failover_auth_time;
+            mstime_t now = mstime();
             long long added_delay =
+                (newrank - server.cluster->failover_auth_rank) * 1000LL +
                 (new_failed_primary_rank - server.cluster->failover_failed_primary_rank) * 500LL;
-            server.cluster->failover_auth_time += added_delay;
+            /* Don't backdate the start and shorten the voting window. */
+            server.cluster->failover_auth_time = max(old_time + added_delay, now);
+            /* Use the new start time for the expiry check below. */
+            auth_age = now - server.cluster->failover_auth_time;
+            server.cluster->failover_auth_rank = newrank;
             server.cluster->failover_failed_primary_rank = new_failed_primary_rank;
             serverLog(LL_NOTICE,
-                "Failed primary rank updated to #%d, added %lld milliseconds of delay.",
-                new_failed_primary_rank, added_delay);
+                "Election delay adjusted by %lld milliseconds (rank #%d, primary rank #%d).",
+                server.cluster->failover_auth_time - old_time, newrank, new_failed_primary_rank);
         }
     }
 
@@ -6668,6 +6665,9 @@ int clusterCommandSpecial(client *c) {
             return 1;
         }
         resetManualFailover();
+        /* Skip the automatic election delay if no vote request has been sent yet. */
+        if (server.cluster->failover_auth_time && !server.cluster->failover_auth_sent)
+            server.cluster->failover_auth_time = 0;
         server.cluster->mf_end = mstime() + CLUSTER_MF_TIMEOUT;
 
         if (takeover) {
