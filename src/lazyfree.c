@@ -219,8 +219,7 @@ static void lazyfreeFreeZsetOpResult(void *args[]) {
     atomicIncr(lazyfreed_objects, 1);
 }
 
-/* Free a temporary sorted set operation result (and optional dict), in the
- * background if it is large, like freeObjAsync() does for objects. */
+/* Free a temporary zset op result (and optional dict), asynchronously if large. */
 void freeZsetOpResultAsync(dict *d, void *members, size_t nmembers) {
     if (nmembers > LAZYFREE_THRESHOLD) {
         atomicIncr(lazyfree_objects, 1);
