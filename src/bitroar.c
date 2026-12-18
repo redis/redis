@@ -344,28 +344,43 @@ robj *bitroarCreateFromString(const unsigned char *buf, size_t len) {
     return o;
 }
 
-/* Rebuild a bitmap from the RoaringFormatSpec 64-bit portable format. The
- * serialized containers do not encode Redis' logical byte length because
- * trailing zero bytes contain no set bits, so the RDB payload stores it
- * separately. The portable format is little-endian on every architecture. */
-robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t byte_len) {
+/* RDB carries a separate logical byte length, including trailing zeros.
+ * BITIMPORT infers the length from the highest set bit and uses byte_limit
+ * only as an upper bound. Both layouts are little endian. */
+static robj *bitroarLoadPortable(const char *buf, size_t len, uint64_t byte_limit,
+                                 int roaring32, int is_import)
+{
     roaring64_bitmap_t *roaring;
-
-    if (byte_len > BITROAR_MAX_BYTES) return NULL;
-#if SIZE_MAX < UINT64_MAX
-    if (byte_len > (uint64_t)SIZE_MAX) return NULL;
-#endif
-    if (roaring64_bitmap_portable_deserialize_size((const char *)buf, len) != len)
-        return NULL;
-
-    roaring = roaring64_bitmap_portable_deserialize_safe((const char *)buf, len);
-    if (roaring == NULL) return NULL;
-
     const char *reason = NULL;
-    if (!roaring64_bitmap_internal_validate(roaring, &reason) ||
-        (!roaring64_bitmap_is_empty(roaring) &&
-         (roaring64_bitmap_maximum(roaring) >> 3) >= byte_len))
-    {
+
+    if (!len || byte_limit > BITROAR_MAX_BYTES) return NULL;
+#if SIZE_MAX < UINT64_MAX
+    if (byte_limit > (uint64_t)SIZE_MAX) return NULL;
+#endif
+    if (roaring32) {
+        if (ra_portable_deserialize_size_checked(buf, len, is_import) != len) return NULL;
+        roaring_bitmap_t *r32 = roaring_bitmap_portable_deserialize_safe(buf, len);
+        if (!r32) return NULL;
+        /* Moving containers into the 64-bit index requires unique keys. */
+        if (!roaring_bitmap_internal_validate(r32, &reason)) {
+            roaring_bitmap_free(r32);
+            return NULL;
+        }
+        roaring = roaring64_bitmap_move_from_roaring32(r32);
+        roaring_bitmap_free(r32);
+    } else {
+        if (roaring64_bitmap_portable_deserialize_size_checked(buf, len, is_import) != len) return NULL;
+        roaring = roaring64_bitmap_portable_deserialize_safe(buf, len);
+        if (!roaring) return NULL;
+        if (!roaring64_bitmap_internal_validate(roaring, &reason)) {
+            roaring64_bitmap_free(roaring);
+            return NULL;
+        }
+    }
+
+    uint64_t minlen = roaring64_bitmap_is_empty(roaring) ? 0 :
+                      (roaring64_bitmap_maximum(roaring) >> 3) + 1;
+    if (minlen > byte_limit) {
         roaring64_bitmap_free(roaring);
         return NULL;
     }
@@ -380,13 +395,38 @@ robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t b
     roaring64_bitmap_shrink_to_fit(roaring);
 
     bitroar *bitmap = zmalloc(sizeof(*bitmap));
-    bitmap->byte_len = byte_len;
+    bitmap->byte_len = is_import ? minlen : byte_limit;
     bitmap->roaring = roaring;
     bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
 
     robj *o = createObject(OBJ_BITMAP, bitmap);
     o->encoding = OBJ_ENCODING_BITMAP_ROARING;
     return o;
+}
+
+robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t byte_len) {
+    return bitroarLoadPortable((const char *)buf, len, byte_len, 0, 0);
+}
+
+robj *bitroarCreateFromImport(const char *buf, size_t len, uint64_t limit, int roaring32) {
+    limit = min(limit, BITROAR_MAX_BYTES);
+#if SIZE_MAX < UINT64_MAX
+    limit = min(limit, (uint64_t)SIZE_MAX);
+#endif
+    return bitroarLoadPortable(buf, len, limit, roaring32, 1);
+}
+
+/* An imported chunk has the shortest logical length that covers its members.
+ * A subset therefore cannot extend the destination or change its contents. */
+int bitroarMergeImport(robj *dest, const robj *chunk) {
+    bitroar *target = bitroarGet(dest);
+    const bitroar *source = bitroarGet(chunk);
+    if (roaring64_bitmap_is_subset(source->roaring, target->roaring)) return 0;
+
+    roaring64_bitmap_or_inplace(target->roaring, source->roaring);
+    target->byte_len = max(target->byte_len, source->byte_len);
+    target->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
+    return 1;
 }
 
 robj *bitroarDup(const robj *o) {

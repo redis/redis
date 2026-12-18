@@ -861,6 +861,10 @@ tags "modules external:skip" {
                 set list_bitfield bitmap:transition:replace-type-list:repl-bitfield
                 set bitop_dest bitmap:transition:replace-replay-string:repl-bitop
                 set bitop_source bitmap:transition:repl-bitop-source
+                set import_type_del bitmap:transition:delete-type-zero:repl-import
+                set import_bitmap_del bitmap:transition:delete-bitmap:repl-import
+                set import_list bitmap:transition:replace-type-list:repl-import
+                set import_payload [roaring32_array_payload {0}]
 
                 $master config set bitmap-default-roaring no
                 $master del $type_setbit $type_bitfield \
@@ -880,6 +884,9 @@ tags "modules external:skip" {
                 $master set $list_setbit [binary format H* 80]
                 $master set $list_bitfield [binary format H* 80]
                 $master set $bitop_source [binary format H* f0]
+                foreach key [list $import_type_del $import_bitmap_del $import_list] {
+                    $master set $key [binary format H* 40]
+                }
                 wait_for_ofs_sync $master $replica
 
                 # Put the shared base state in the replica's rewritten AOF;
@@ -908,6 +915,12 @@ tags "modules external:skip" {
                 assert_error {WRONGTYPE*} {$master setbit $list_setbit 0 1}
                 assert_error {WRONGTYPE*} {$master bitfield $list_bitfield SET u8 0 255}
                 assert_equal 1 [$master bitop or $bitop_dest $bitop_source]
+                # A conversion callback sees bit 0 clear and deletes the key.
+                # BITIMPORT then creates it with just the incoming bit. A DEL
+                # from the bitmap event must run after import.
+                assert_equal OK [$master bitimport $import_type_del $import_payload FORMAT ROARING32]
+                assert_equal OK [$master bitimport $import_bitmap_del $import_payload FORMAT ROARING32]
+                assert_error {WRONGTYPE*} {$master bitimport $import_list $import_payload FORMAT ROARING32}
                 wait_for_ofs_sync $master $replica
 
                 foreach client [list $master $replica] {
@@ -918,14 +931,15 @@ tags "modules external:skip" {
                         assert_equal string [$client type $key]
                         assert_equal [binary format H* $raw] [$client get $key]
                     }
-                    foreach key [list $list_setbit $list_bitfield] {
+                    foreach key [list $list_setbit $list_bitfield $import_list] {
                         assert_equal list [$client type $key]
                         assert_equal replacement [$client lindex $key 0]
                     }
                     assert_equal bitmap [$client type $bitop_dest]
                     assert_equal [binary format H* f0] \
                         [$client debug bitmap-raw $bitop_dest]
-                    assert_equal 0 [$client exists $bitmap_setbit $bitmap_bitfield]
+                    assert_equal [binary format H* 80] [$client debug bitmap-raw $import_type_del]
+                    assert_equal 0 [$client exists $bitmap_setbit $bitmap_bitfield $import_bitmap_del]
                 }
                 set replica_digest [$replica debug digest]
 
@@ -942,14 +956,15 @@ tags "modules external:skip" {
                     assert_equal string [$replica type $key]
                     assert_equal [binary format H* $raw] [$replica get $key]
                 }
-                foreach key [list $list_setbit $list_bitfield] {
+                foreach key [list $list_setbit $list_bitfield $import_list] {
                     assert_equal list [$replica type $key]
                     assert_equal replacement [$replica lindex $key 0]
                 }
                 assert_equal bitmap [$replica type $bitop_dest]
                 assert_equal [binary format H* f0] \
                     [$replica debug bitmap-raw $bitop_dest]
-                assert_equal 0 [$replica exists $bitmap_setbit $bitmap_bitfield]
+                assert_equal [binary format H* 80] [$replica debug bitmap-raw $import_type_del]
+                assert_equal 0 [$replica exists $bitmap_setbit $bitmap_bitfield $import_bitmap_del]
             }
         }
     }

@@ -538,6 +538,13 @@ size_t ra_portable_serialize(const roaring_array_t *ra, char *buf) {
 // Otherwise, it returns how many bytes are occupied.
 //
 size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
+    return ra_portable_deserialize_size_checked(buf, maxbytes, false);
+}
+
+// Local Redis patch: BITIMPORT also checks redundant wire metadata
+// before deserialization discards it.
+size_t ra_portable_deserialize_size_checked(const char *buf, size_t maxbytes,
+                                            bool check_metadata) {
     size_t bytestotal = sizeof(int32_t);  // for cookie
     if (bytestotal > maxbytes) return 0;
     uint32_t cookie;
@@ -576,14 +583,20 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
     if (bytestotal > maxbytes) return 0;
     const char *keyscards = buf;
     buf += size * 2 * sizeof(uint16_t);
+    const char *offsets = NULL;
     if ((!hasrun) || (size >= NO_OFFSET_THRESHOLD)) {
-        // skipping the offsets
+        offsets = buf;
         bytestotal += size * 4;
         if (bytestotal > maxbytes) return 0;
         buf += size * 4;
     }
     // Reading the containers
     for (int32_t k = 0; k < size; ++k) {
+        if (check_metadata && offsets) {
+            uint32_t offset;
+            memcpy(&offset, offsets + sizeof(offset) * k, sizeof(offset));
+            if (croaring_letoh32(offset) != bytestotal) return 0;
+        }
         uint16_t tmp;
         memcpy(&tmp, keyscards + 4 * k + 2, sizeof(tmp));
         tmp = croaring_letoh16(tmp);
@@ -599,24 +612,35 @@ size_t ra_portable_deserialize_size(const char *buf, const size_t maxbytes) {
         if (isbitmap) {
             size_t containersize =
                 BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
+            if (containersize > maxbytes - bytestotal) return 0;
             bytestotal += containersize;
-            if (bytestotal > maxbytes) return 0;
             buf += containersize;
         } else if (isrun) {
+            if (sizeof(uint16_t) > maxbytes - bytestotal) return 0;
             bytestotal += sizeof(uint16_t);
-            if (bytestotal > maxbytes) return 0;
             uint16_t n_runs;
             memcpy(&n_runs, buf, sizeof(uint16_t));
             n_runs = croaring_letoh16(n_runs);
             buf += sizeof(uint16_t);
             size_t containersize = n_runs * sizeof(rle16_t);
+            if (containersize > maxbytes - bytestotal) return 0;
+            if (check_metadata) {
+                uint32_t card = 0;
+                for (uint32_t run = 0; run < n_runs; ++run) {
+                    uint16_t length;
+                    memcpy(&length, buf + run * sizeof(rle16_t) + sizeof(uint16_t),
+                           sizeof(length));
+                    card += 1u + croaring_letoh16(length);
+                    if (card > thiscard) return 0;
+                }
+                if (card != thiscard) return 0;
+            }
             bytestotal += containersize;
-            if (bytestotal > maxbytes) return 0;
             buf += containersize;
         } else {
             size_t containersize = thiscard * sizeof(uint16_t);
+            if (containersize > maxbytes - bytestotal) return 0;
             bytestotal += containersize;
-            if (bytestotal > maxbytes) return 0;
             buf += containersize;
         }
     }
