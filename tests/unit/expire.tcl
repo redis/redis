@@ -590,6 +590,51 @@ start_server {tags {"expire"}} {
                 assert_equal {} [$replica get foo]
             }
         }
+
+        test {write queued before replica-read-only is toggled inside MULTI is rejected at EXEC} {
+            $primary flushall
+            $replica config set replica-read-only no
+            $replica debug set-active-expire 0
+            $replica set ro:expired v px 100
+            after 200
+            set dbsize_before [$replica dbsize]
+            $replica multi
+            $replica config set replica-read-only yes
+            $replica append ro:expired new
+            catch {$replica exec} res
+            assert_match {*READONLY*} $res
+            assert_equal {yes} [lindex [$replica config get replica-read-only] 1]
+            # The expired key must not be duplicated by the rejected write.
+            assert_equal $dbsize_before [$replica dbsize]
+            assert_equal {} [$replica get ro:expired]
+            $replica config set replica-read-only no
+            $replica debug set-active-expire 1
+            $replica del ro:expired
+        }
+
+        test {write to an expired key on a paused primary replaces it and the replica converges} {
+            $primary flushall
+            $primary debug set-active-expire 0
+            $primary set pause:k v px 100
+            after 200
+            $primary multi
+            $primary client pause 1000 write
+            $primary append pause:k new
+            $primary exec
+            $primary client unpause
+            # The primary replaced the expired value instead of duplicating it.
+            assert_equal {new} [$primary get pause:k]
+            assert_equal 1 [$primary dbsize]
+            # The DEL for the expired key must reach the replica before the
+            # APPEND, so the replica converges to the same value.
+            wait_for_condition 50 100 {
+                [$replica get pause:k] eq {new}
+            } else {
+                fail "replica did not converge: value=[$replica get pause:k] dbsize=[$replica dbsize]"
+            }
+            assert_equal 1 [$replica dbsize]
+            $primary debug set-active-expire 1
+        }
     }
 
     test {SET command will remove expire} {

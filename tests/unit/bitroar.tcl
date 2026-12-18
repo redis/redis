@@ -2700,6 +2700,24 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         }
     }
 
+    test {Roaring bitmap BITPOS bit=0 with start past the end uses zero padding} {
+        r del str
+        r setbit str 0 1
+        assert_equal 1 [r bitpos str 0]
+        assert_equal 8 [r bitpos str 0 1]
+        assert_equal 16 [r bitpos str 0 2]
+        r setbit str 0 0
+        assert_equal 0 [r bitpos str 0]
+        assert_equal 8 [r bitpos str 0 1]
+        r del str
+        r setbit str 7 1
+        assert_equal 0 [r bitpos str 0]
+        assert_equal 8 [r bitpos str 0 1]
+        # No padding when an explicit end is given, nor when looking for 1.
+        assert_equal -1 [r bitpos str 0 1 1]
+        assert_equal -1 [r bitpos str 1 1]
+    }
+
     test {Roaring bitmap BITCOUNT and BITPOS handle container edges} {
         # Bits in distinct 2^16 containers, plus dense runs, exercise the
         # container-walking BITPOS code where uint32 and uint64 arithmetic mix.
