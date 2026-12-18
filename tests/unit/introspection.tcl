@@ -843,6 +843,33 @@ start_server {tags {"introspection"}} {
             assert_equal [r config get save] {save {}}
         }
     } {} {external:skip}
+
+    test {CONFIG SET save validates integer bounds} {
+        set orig_save [lindex [r config get save] 1]
+
+        # Valid boundaries: minimum changes (0) and INT_MAX (2147483647)
+        assert_equal [r config set save "60 0"] "OK"
+        assert_equal [r config get save] {save {60 0}}
+        assert_equal [r config set save "60 2147483647"] "OK"
+        assert_equal [r config get save] {save {60 2147483647}}
+
+        # Invalid values must be rejected and preserve previous config
+        assert_equal [r config set save "60 100"] "OK"
+        foreach bad_val {
+            "60 2147483648"
+            "60 4294967297"
+            "60 99999999999999999999999999"
+            "99999999999999999999999999 1"
+            "60 -1"
+            "0 1"
+            "60 "
+        } {
+            assert_error {*Invalid save parameters*} {r config set save $bad_val}
+            assert_equal [r config get save] {save {60 100}}
+        }
+
+        assert_equal [r config set save $orig_save] "OK"
+    }
     
     test {CONFIG SET with multiple args} {
         set some_configs {maxmemory 10000001 repl-backlog-size 10000002 save {3000 5} backup-sealed-ttl 10000003}
@@ -1027,6 +1054,9 @@ start_server {tags {"introspection"}} {
         assert_match {*'replicaof "--127.0.0.1" "abc"'*Invalid master port*} $err
         catch {exec src/redis-server --replicaof --127.0.0.1 --abc} err
         assert_match {*'replicaof "--127.0.0.1"'*wrong number of arguments*} $err
+
+        catch {exec src/redis-server --port 0 --save 60 2147483648} err
+        assert_match {*'save "60" "2147483648"'*Invalid save parameters*} $err
     } {} {external:skip}
 
     test {redis-server command line arguments - allow passing option name and option value in the same arg} {

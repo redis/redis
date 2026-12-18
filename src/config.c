@@ -3831,19 +3831,20 @@ static int setConfigSaveOption(standardConfig *config, sds *argv, int argc, cons
 
     /* Perform sanity check before setting the new config:
     * - Even number of args
-    * - Seconds >= 1, changes >= 0 */
+    * - Seconds >= 1 (fitting time_t and long), 0 <= changes <= INT_MAX */
     if (argc & 1) {
         *err = "Invalid save parameters";
         return 0;
     }
     for (j = 0; j < argc; j++) {
         char *eptr;
-        long val;
+        long long val;
 
+        errno = 0;
         val = strtoll(argv[j], &eptr, 10);
-        if (eptr[0] != '\0' ||
-            ((j & 1) == 0 && val < 1) ||
-            ((j & 1) == 1 && val < 0)) {
+        if (eptr == argv[j] || eptr[0] != '\0' || errno == ERANGE ||
+            ((j & 1) == 0 && (val < 1 || (time_t)val != val || (long)val != val)) ||
+            ((j & 1) == 1 && (val < 0 || val > INT_MAX))) {
             *err = "Invalid save parameters";
             return 0;
         }
