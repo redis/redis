@@ -3838,7 +3838,7 @@ static int setConfigSaveOption(standardConfig *config, sds *argv, int argc, cons
     }
     for (j = 0; j < argc; j++) {
         char *eptr;
-        long val;
+        long long val;
 
         val = strtoll(argv[j], &eptr, 10);
         if (eptr[0] != '\0' ||
@@ -3862,12 +3862,15 @@ static int setConfigSaveOption(standardConfig *config, sds *argv, int argc, cons
         }
     }
 
-    for (j = 0; j < argc; j += 2) {
-        time_t seconds;
-        int changes;
+    const long long max_seconds = sizeof(time_t) < sizeof(long long) ?
+        (long long)((1ULL << (sizeof(time_t) * CHAR_BIT - 1)) - 1) : LLONG_MAX;
 
-        seconds = strtoll(argv[j],NULL,10);
-        changes = strtoll(argv[j+1],NULL,10);
+    for (j = 0; j < argc; j += 2) {
+        long long sec_val = strtoll(argv[j],NULL,10);
+        long long chg_val = strtoll(argv[j+1],NULL,10);
+        time_t seconds = sec_val > max_seconds ? (time_t)max_seconds : (time_t)sec_val;
+        int changes = chg_val > INT_MAX ? INT_MAX : (int)chg_val;
+
         appendServerSaveParams(seconds, changes);
     }
 
