@@ -478,6 +478,50 @@ start_server {tags {"scripting"}} {
         assert_match {*pattern too complex*} $e
     } {}
 
+    test {EVAL - string.rep returns the repeated string} {
+        assert_equal {ababab} [run_script {return string.rep("ab", 3)} 0]
+        assert_equal {x} [run_script {return string.rep("x", 1)} 0]
+        # A number is accepted as the string argument.
+        assert_equal {1212} [run_script {return string.rep(12, 2)} 0]
+        # The method call syntax uses the same function.
+        assert_equal {xyxy} [run_script {return ("xy"):rep(2)} 0]
+        # Compare longer results with strings built by concatenation. The input
+        # has a zero byte, and the counts are not powers of two.
+        assert_equal 1 [run_script {
+            for _, count in ipairs({2, 3, 7, 100, 1000}) do
+                local parts = {}
+                for i = 1, count do parts[i] = "abc\0d" end
+                if string.rep("abc\0d", count) ~= table.concat(parts) then return 0 end
+            end
+            return 1
+        } 0]
+    }
+
+    test {EVAL - string.rep returns an empty string for a count below one or an empty input} {
+        assert_equal {} [run_script {return string.rep("ab", 0)} 0]
+        assert_equal {} [run_script {return string.rep("ab", -5)} 0]
+        # An empty input needs no memory, so a large count is permitted.
+        assert_equal {} [run_script {return string.rep("", 2000000000)} 0]
+    }
+
+    test {EVAL - string.rep rejects a result larger than maxmemory} {
+        r config set maxmemory 100mb
+        catch {run_script {return string.rep("x", 200 * 1024 * 1024)} 0} e
+        assert_match {*resulting string exceeds maxmemory*} $e
+        # A result below maxmemory is permitted.
+        assert_equal 1048576 [run_script {return #string.rep("x", 1024 * 1024)} 0]
+        r config set maxmemory 0
+    } {OK} {needs:config-maxmemory}
+
+    test {EVAL - string.rep reports wrong arguments} {
+        catch {run_script {return string.rep()} 0} e
+        assert_match {*bad argument #1 to 'rep'*} $e
+        catch {run_script {return string.rep("x")} 0} e
+        assert_match {*bad argument #2 to 'rep'*} $e
+        catch {run_script {return string.rep("x", "y")} 0} e
+        assert_match {*bad argument #2 to 'rep'*} $e
+    }
+
     test {EVAL - JSON string encoding a string larger than 2GB} {
         run_script {
             local s = string.rep("a", 1024 * 1024 * 1024)
