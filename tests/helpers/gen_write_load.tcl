@@ -20,9 +20,9 @@ set ::tlsdir "tests/tls"
 # is used for every SET command. The value is always random.
 # ignore_error_reply (default 0): when non-zero, MOVED/ASK replies are tolerated
 # while draining pipelined responses (periodic 500-reply batches and final drain).
-proc gen_write_load {host port seconds tls {key ""} {size 0} {sleep 0} {ignore_error_reply 0}} {
+proc gen_write_load {host port seconds tls {key ""} {size 0} {sleep 0} {ignore_error_reply 0} {auth {}}} {
     set start_time [clock seconds]
-    set r [redis $host $port 1 $tls]
+    set r [redis $host $port 1 $tls {} 0 [binary format H* $auth]]
     $r client setname LOAD_HANDLER
     $r read
     catch {
@@ -81,4 +81,4 @@ proc gen_write_load {host port seconds tls {key ""} {size 0} {sleep 0} {ignore_e
     exit 0
 }
 
-gen_write_load [lindex $argv 0] [lindex $argv 1] [lindex $argv 2] [lindex $argv 3] [lindex $argv 4] [lindex $argv 5] [lindex $argv 6] [lindex $argv 7]
+gen_write_load [lindex $argv 0] [lindex $argv 1] [lindex $argv 2] [lindex $argv 3] [lindex $argv 4] [lindex $argv 5] [lindex $argv 6] [lindex $argv 7] [lindex $argv 8]
