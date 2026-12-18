@@ -467,11 +467,15 @@ kvobj *dbAddInternal(redisDb *db, robj *key, robj **valref, dictEntryLink *link,
 
     if (spec->no_evict) blessSetNoEvict(db, kv, 1);
 
-    signalKeyAsReady(db, key, kv->type);
-    notifyKeyspaceEvent(NOTIFY_NEW,"new",key,db->id);
+    /* Account for the initial allocation before callbacks apply metadata deltas. */
     updateKeysizesHist(db, kv->type, -1, getObjectLength(kv)); /* add hist */
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(db, slot, kv, -1, kvobjAllocSize(kv));
+    signalKeyAsReady(db, key, kv->type);
+    notifyKeyspaceEvent(NOTIFY_NEW,"new",key,db->id);
+    /* A module notification callback may reallocate the kvobj by attaching metadata. */
+    if (moduleHasSubscribersForKeyspaceEvent(NOTIFY_NEW))
+        kv = dbFind(db, key->ptr);
     *valref = kv;
     return kv;
 }
