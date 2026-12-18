@@ -2046,6 +2046,19 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
     return NULL;
 }
 
+/* Append the address this Sentinel announces for 'a' to dest, as a single
+ * config file argument. When hostnames are announced the address is the string
+ * the instance was created from, kept verbatim even if it does not resolve.
+ * Remote instances provide that string, in a hello message and in the replicas
+ * a master lists in INFO, so it can contain anything. */
+static sds sentinelSdscatConfigAddr(sds dest, const sentinelAddr *a) {
+    sds addr = sdsnew(announceSentinelAddr(a));
+
+    dest = sentinelSdscatConfigArg(dest, addr);
+    sdsfree(addr);
+    return dest;
+}
+
 /* Implements CONFIG REWRITE for "sentinel" option.
  * This is used not just to rewrite the configuration given by the user
  * (the configured masters) but also in order to retain the state of
@@ -2056,8 +2069,11 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
     dictEntry *de;
     sds line;
 
-    /* sentinel unique ID. */
-    line = sdscatprintf(sdsempty(), "sentinel myid %s", sentinel.myid);
+    /* sentinel unique ID. The "myid" option takes any string of
+     * CONFIG_RUN_ID_SIZE characters, so an ID set by hand can need quoting. */
+    sds myid = sdsnew(sentinel.myid);
+    line = sentinelSdscatConfigArg(sdsnew("sentinel myid "), myid);
+    sdsfree(myid);
     rewriteConfigRewriteLine(state,"sentinel myid",line,1);
 
     /* sentinel deny-scripts-reconfig. */
@@ -2101,9 +2117,9 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
          * Only quoted if it contains characters requiring escaping. */
         sds qname = sentinelSdscatConfigArg(sdsempty(), master->name);
 
-        line = sdscatprintf(sdsempty(),"sentinel monitor %s %s %d %d",
-            qname, announceSentinelAddr(master_addr), master_addr->port,
-            master->quorum);
+        line = sdscatprintf(sdsempty(),"sentinel monitor %s ", qname);
+        line = sentinelSdscatConfigAddr(line, master_addr);
+        line = sdscatprintf(line," %d %d", master_addr->port, master->quorum);
         rewriteConfigRewriteLine(state,"sentinel monitor",line,1);
         /* rewriteConfigMarkAsProcessed is handled after the loop */
 
@@ -2205,9 +2221,9 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
              * we use the old master address instead. */
             if (sentinelAddrOrHostnameEqual(slave_addr,master_addr))
                 slave_addr = master->addr;
-            line = sdscatprintf(sdsempty(),
-                "sentinel known-replica %s %s %d",
-                qname, announceSentinelAddr(slave_addr), slave_addr->port);
+            line = sdscatprintf(sdsempty(),"sentinel known-replica %s ", qname);
+            line = sentinelSdscatConfigAddr(line, slave_addr);
+            line = sdscatprintf(line," %d", slave_addr->port);
             /* try to replace any known-slave option first if found */
             if (rewriteConfigRewriteLine(state, "sentinel known-slave", sdsdup(line), 0) == 0) {
                 rewriteConfigRewriteLine(state, "sentinel known-replica", line, 1);
@@ -2223,9 +2239,12 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         while((de = dictNext(&di2)) != NULL) {
             ri = dictGetVal(de);
             if (ri->runid == NULL) continue;
-            line = sdscatprintf(sdsempty(),
-                "sentinel known-sentinel %s %s %d %s",
-                qname, announceSentinelAddr(ri->addr), ri->addr->port, ri->runid);
+            /* The address and the run ID are what the other Sentinel said
+             * about itself in a hello message. */
+            line = sdscatprintf(sdsempty(),"sentinel known-sentinel %s ", qname);
+            line = sentinelSdscatConfigAddr(line, ri->addr);
+            line = sdscatprintf(line," %d ", ri->addr->port);
+            line = sentinelSdscatConfigArg(line, ri->runid);
             rewriteConfigRewriteLine(state,"sentinel known-sentinel",line,1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
@@ -3031,6 +3050,17 @@ void sentinelProcessHelloMessage(char *hello, int hello_len) {
         /* Obtain a reference to the master this hello message is about */
         master = sentinelGetMasterByName(token[4]);
         if (!master) goto cleanup; /* Unknown master, skip the message. */
+
+        /* Skip the message if the run ID can't be the ID of a Sentinel. Any
+         * client that can publish to the hello channel of a monitored instance
+         * can send one, and the run ID is used as the name of the new instance
+         * in logs and events, and is stored in the config file. The ID a
+         * Sentinel generates is CONFIG_RUN_ID_SIZE hex characters, but the
+         * "myid" option takes any string of that length, so hex characters
+         * are not required here. Control characters are refused all the same:
+         * a Sentinel given an ID with one by hand is not seen by the others. */
+        if (sdslen(token[2]) != CONFIG_RUN_ID_SIZE ||
+            sentinelStringContainsControlChars(token[2])) goto cleanup;
 
         /* First, try to see if we already have this sentinel. */
         port = atoi(token[1]);

@@ -2028,6 +2028,145 @@ start_server {tags {"scripting external:skip"}} {
     r eval {return 'hello'} 0
 }
 
+
+# Regression tests for the Lua debugger connection being shared across clients.
+start_server {tags {"scripting needs:debug external:skip"}} {
+    test {Lua debugger input stays on the EVAL client's connection} {
+        r ACL SETUSER alice reset on >alice-pass +@all ~alice:*
+        r ACL SETUSER mallory reset on >mallory-pass +@scripting +get
+        r SET alice:private alice-secret
+
+        set alice [redis_deferring_client]
+        set mallory [redis_deferring_client]
+        $alice auth alice alice-pass
+        assert_equal {OK} [$alice read]
+        $mallory auth mallory mallory-pass
+        assert_equal {OK} [$mallory read]
+        $mallory get alice:private
+        catch {$mallory read} mallory_get_error
+        assert_match {*NOPERM*} $mallory_get_error
+
+        $alice script debug sync
+        assert_equal {OK} [$alice read]
+        $mallory script debug sync
+        assert_equal {OK} [$mallory read]
+
+        # Start Alice's EVAL and wait for its first debugger response.
+        $alice eval {return redis.call('get', KEYS[1])} 1 alice:private
+        $alice flush
+        set alice_handle [string range $alice [string length {::redis::redisHandle}] end]
+        set mallory_handle [string range $mallory [string length {::redis::redisHandle}] end]
+        set alice_fd $::redis::fd($alice_handle)
+        set mallory_fd $::redis::fd($mallory_handle)
+        set ::lua_debugger_output_ready 0
+        fileevent $alice_fd readable {set ::lua_debugger_output_ready 1}
+        fileevent $mallory_fd readable {set ::lua_debugger_output_ready 1}
+        set debugger_timeout [after 5000 {set ::lua_debugger_output_ready timeout}]
+        vwait ::lua_debugger_output_ready
+        after cancel $debugger_timeout
+        fileevent $alice_fd readable {}
+        fileevent $mallory_fd readable {}
+        assert_equal 1 $::lua_debugger_output_ready
+
+        # Before the fix, Mallory's input is consumed by Alice's debugger.
+        $alice continue
+        $alice flush
+        $mallory redis GET alice:private
+        $mallory continue
+        $mallory flush
+
+        set mallory_output [list]
+        catch {$mallory read} first_reply
+        catch {$mallory read} second_reply
+        lappend mallory_output $first_reply $second_reply
+        assert {[string first {alice-secret} $mallory_output] == -1}
+
+        $alice close
+        $mallory close
+        r ACL DELUSER alice mallory
+    }
+}
+
+start_server {tags {"scripting needs:debug external:skip"}} {
+    test {Lua debugger does not retain a disconnected client's connection} {
+        r ACL SETUSER alice reset on >alice-pass +@all ~alice:*
+        r ACL SETUSER mallory reset on >mallory-pass +@scripting +client|id
+
+        set alice [redis_deferring_client]
+        set mallory [redis_deferring_client]
+        $alice auth alice alice-pass
+        assert_equal {OK} [$alice read]
+        $mallory auth mallory mallory-pass
+        assert_equal {OK} [$mallory read]
+
+        $alice script debug sync
+        assert_equal {OK} [$alice read]
+        $mallory script debug sync
+        assert_equal {OK} [$mallory read]
+
+        # Free the registered connection before Alice starts EVAL.
+        $mallory client id
+        set mallory_id [$mallory read]
+        assert_equal 1 [r client kill id $mallory_id]
+
+        $alice eval {return 'ok'} 0
+        $alice flush
+
+        # Wait for the debugger prompt before sending the command.
+        set alice_handle [string range $alice [string length {::redis::redisHandle}] end]
+        set alice_fd $::redis::fd($alice_handle)
+        set ::lua_debugger_output_ready 0
+        fileevent $alice_fd readable {set ::lua_debugger_output_ready 1}
+        set debugger_timeout [after 5000 {set ::lua_debugger_output_ready timeout}]
+        vwait ::lua_debugger_output_ready
+        after cancel $debugger_timeout
+        fileevent $alice_fd readable {}
+        assert_equal 1 $::lua_debugger_output_ready
+
+        $alice continue
+        $alice flush
+        $alice read
+        $alice read
+        assert_equal {ok} [$alice read]
+
+        $alice close
+        $mallory close
+        r ACL DELUSER alice mallory
+    }
+}
+
+
+start_server {tags {"scripting needs:debug external:skip tls:skip"}} {
+    test {Forked Lua debugger I/O uses the EVAL client's connection} {
+        set b [redis_deferring_client]
+        set a [redis_deferring_client]
+
+        $b client id
+        set b_id [$b read]
+        $b script debug yes
+        assert_equal {OK} [$b read]
+        $a script debug yes
+        assert_equal {OK} [$a read]
+
+        # Start a forked session on B, then wait until the parent closes B.
+        $b eval {return 'ok'} 0
+        $b flush
+        wait_for_condition 50 100 {
+            [r client list id $b_id] eq {}
+        } else {
+            fail "Forked debug session did not start"
+        }
+
+        # With the old connection binding, closing A makes the child read EOF.
+        $a close
+        assert_match {*Stopped at 1*} [$b read]
+        $b continue
+        $b flush
+        assert_equal {<endsession>} [$b read]
+        assert_equal {ok} [$b read]
+    }
+}
+
 start_server {tags {"scripting needs:debug external:skip"}} {
     test {Test scripting debug protocol parsing} {
         r script debug sync
