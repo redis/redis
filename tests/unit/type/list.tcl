@@ -458,6 +458,28 @@ if {[lindex [r config get proto-max-bulk-len] 1] == 10000000000} {
        assert_equal [read_big_bulk {r rpop lst{t}}] $str_length
    } {} {large-memory}
 
+    test {Test LPOS, LREM and LINSERT with an element over 4GB} {
+        # The element is 2^32 + 1 bytes of "x", so it must not be compared
+        # with its length truncated to 32 bits, which would make it equal to "x".
+        foreach {enc size} {quicklist 4 listpack -2} {
+            r flushdb
+            r config set list-max-listpack-size $size
+            r rpush lst a x b c d e x f
+            assert_encoding $enc lst
+            r write "*3\r\n\$4\r\nLPOS\r\n\$3\r\nlst\r\n"
+            assert_equal {} [write_big_bulk 4294967297] "LPOS - $enc"
+            r write "*4\r\n\$4\r\nLREM\r\n\$3\r\nlst\r\n\$1\r\n0\r\n"
+            assert_equal 0 [write_big_bulk 4294967297] "LREM - $enc"
+            r write "*5\r\n\$7\r\nLINSERT\r\n\$3\r\nlst\r\n\$6\r\nBEFORE\r\n"
+            write_big_bulk 4294967297 "" yes
+            r write "\$1\r\ny\r\n"
+            r flush
+            assert_equal -1 [r read] "LINSERT - $enc"
+            assert_equal {a x b c d e x f} [r lrange lst 0 -1] $enc
+        }
+        r config set list-max-listpack-size -2
+    } {OK} {large-memory}
+
     # restore defaults
     r config set proto-max-bulk-len 536870912
     r config set client-query-buffer-limit 1073741824
@@ -606,6 +628,116 @@ foreach {type large} [array get largevalue] {
         assert_error "*ERR*range*" {r lpop forbarqaz -123}
     }
 }
+
+    # LPOS, LREM and LINSERT on a Tcl list, to check the commands against.
+    proc lpos_ref {list ele rank count maxlen} {
+        set len [llength $list]
+        set res {}
+        set matches 0
+        for {set j 0} {$j < $len && ($maxlen == 0 || $j < $maxlen)} {incr j} {
+            set i [expr {$rank > 0 ? $j : $len - $j - 1}]
+            if {[lindex $list $i] ne $ele} continue
+            if {[incr matches] < abs($rank)} continue
+            lappend res $i
+            if {$count && [llength $res] == $count} break
+        }
+        return $res
+    }
+
+    proc lrem_ref {list ele count} {
+        set idx [lsearch -all -exact $list $ele]
+        if {$count < 0} {set idx [lreverse $idx]}
+        if {$count != 0} {set idx [lrange $idx 0 [expr {abs($count) - 1}]]}
+        foreach i [lsort -integer -decreasing $idx] {
+            set list [lreplace $list $i $i]
+        }
+        list [llength $idx] $list
+    }
+
+    proc linsert_ref {list where pivot ele} {
+        set i [lsearch -exact $list $pivot]
+        if {$i < 0} {return [list -1 $list]}
+        if {$where eq "after"} {incr i}
+        set list [linsert $list $i $ele]
+        list [llength $list] $list
+    }
+
+    proc create_list_with_encoding {key elements enc} {
+        r del $key
+        r rpush $key {*}$elements
+        assert_encoding $enc $key
+    }
+
+    # With list-max-listpack-size 4 the nodes are [1 x 007 A] [B 7 x C]
+    # [D x x E], so matches are at the first and last entry of nodes and
+    # MAXLEN can end at a node boundary. The long elements make the middle node
+    # big enough to be compressed. With a packed threshold of 2 bytes, 007 and
+    # the long elements are plain nodes between packed nodes.
+    set A [string repeat a 50]
+    set B [string repeat b 50]
+    set C [string repeat c 50]
+    set D [string repeat d 50]
+    set E [string repeat e 50]
+    set elements [list 1 x 007 $A $B 7 x $C $D x x $E]
+    set needles [list x 7 007 1 $A $B z]
+
+    foreach {desc enc size depth threshold} {
+        "listpack" listpack -2 0 0
+        "quicklist" quicklist 4 0 0
+        "compressed quicklist" quicklist 4 1 0
+        "quicklist with plain nodes" quicklist 4 0 2
+    } {
+        test "LPOS, LREM and LINSERT match a reference across nodes - $desc" {
+            r config set list-max-listpack-size $size
+            r config set list-compress-depth 0
+            if {$threshold} {r debug quicklist-packed-threshold ${threshold}b}
+            if {$depth} {
+                create_list_with_encoding lst $elements $enc
+                set raw_usage [r memory usage lst]
+                r config set list-compress-depth $depth
+                create_list_with_encoding lst $elements $enc
+                assert_lessthan [r memory usage lst] $raw_usage
+            }
+
+            create_list_with_encoding lst $elements $enc
+            foreach ele $needles {
+                foreach rank {1 2 4 5 -1 -2 -4 -5} {
+                    foreach maxlen {0 1 3 4 5 8 9 12} {
+                        set cmd [list lpos lst $ele RANK $rank MAXLEN $maxlen]
+                        set expected [lpos_ref $elements $ele $rank 0 $maxlen]
+                        assert_equal [lindex $expected 0] [r {*}$cmd] $cmd
+                        foreach count {0 1 2} {
+                            assert_equal [lpos_ref $elements $ele $rank $count $maxlen] \
+                                [r {*}$cmd COUNT $count] "$cmd COUNT $count"
+                        }
+                    }
+                }
+            }
+            assert_equal $elements [r lrange lst 0 -1]
+
+            foreach ele $needles {
+                foreach count {0 1 2 3 -1 -2 -3} {
+                    create_list_with_encoding lst $elements $enc
+                    lassign [lrem_ref $elements $ele $count] removed rest
+                    assert_equal $removed [r lrem lst $count $ele] "lrem lst $count $ele"
+                    assert_equal $rest [r lrange lst 0 -1] "lrem lst $count $ele"
+                }
+            }
+
+            foreach pivot [concat $elements z] {
+                foreach where {before after} {
+                    create_list_with_encoding lst $elements $enc
+                    lassign [linsert_ref $elements $where $pivot new] len rest
+                    assert_equal $len [r linsert lst $where $pivot new] "linsert lst $where $pivot"
+                    assert_equal $rest [r lrange lst 0 -1] "linsert lst $where $pivot"
+                }
+            }
+
+            if {$threshold} {r debug quicklist-packed-threshold 0}
+            r config set list-compress-depth 0
+            r config set list-max-listpack-size -1
+        } {OK} [expr {$threshold ? "needs:debug" : ""}]
+    }
 
     proc verify_resp_response {resp response resp2_response resp3_response} {
         if {$resp == 2} {
