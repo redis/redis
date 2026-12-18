@@ -13,6 +13,7 @@
 #include "functions.h"
 #include "cluster_asm.h"
 #include "zset_btree.h"
+#include "hashpack.h"
 
 #include <signal.h>
 #include <fcntl.h>
@@ -2421,7 +2422,44 @@ int rewriteSetObject(rio *r, robj *key, robj *o) {
 int rewriteSortedSetObject(rio *r, robj *key, robj *o) {
     long long count = 0, items = zsetLength(o);
 
-    if (o->encoding == OBJ_ENCODING_LISTPACK) {
+    if (o->encoding == OBJ_ENCODING_HASHPACK) {
+        unsigned char *zp = o->ptr;
+        unsigned int n = hashpackCount(zp);
+        hashpackPos pos = {0, 0};
+
+        for (unsigned int i = 0; i < n; i++) {
+            unsigned char *vstr;
+            unsigned int vlen = 0;
+            long long vll = 0;
+            hashpackGetKey(HASHPACK_ZSET, zp, i, pos.off, &vstr, &vlen, &vll);
+            hashpackPosNext(HASHPACK_ZSET, zp, &pos);
+
+            if (count == 0) {
+                int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ?
+                    AOF_REWRITE_ITEMS_PER_CMD : items;
+
+                if (!rioWriteBulkCount(r,'*',2+cmd_items*2) ||
+                    !rioWriteBulkString(r,"ZADD",4) ||
+                    !rioWriteBulkObject(r,key))
+                {
+                    return 0;
+                }
+            }
+            /* A text score is written as it is stored, d2string() text that
+             * ZADD reads back as the same score, without a parse and a format. */
+            size_t tlen;
+            const unsigned char *t = hashpackScoreText(zp, i, &tlen);
+            if (t ? !rioWriteBulkString(r,(const char*)t,tlen) :
+                    !rioWriteBulkDouble(r,hashpackScoreAt(zp, i))) return 0;
+            if (vstr != NULL) {
+                if (!rioWriteBulkString(r,(char*)vstr,vlen)) return 0;
+            } else {
+                if (!rioWriteBulkLongLong(r,vll)) return 0;
+            }
+            if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
+            items--;
+        }
+    } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = o->ptr;
         unsigned char *eptr, *sptr;
         unsigned char *vstr;
