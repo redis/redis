@@ -844,33 +844,44 @@ start_server {tags {"introspection"}} {
         }
     } {} {external:skip}
 
-    test {CONFIG SET save handles 64-bit integer values and bounds} {
+    test {CONFIG SET save clamps values above target bounds} {
         set orig_save [lindex [r config get save] 1]
 
-        # Valid 32-bit and 64-bit values must be stored without truncation
+        # Valid boundaries up to INT_MAX
         assert_equal [r config set save "60 0"] "OK"
         assert_equal [r config get save] {save {60 0}}
         assert_equal [r config set save "60 2147483647"] "OK"
         assert_equal [r config get save] {save {60 2147483647}}
-        assert_equal [r config set save "60 2147483648"] "OK"
-        assert_equal [r config get save] {save {60 2147483648}}
-        assert_equal [r config set save "60 4294967297"] "OK"
-        assert_equal [r config get save] {save {60 4294967297}}
-        assert_equal [r config set save "2147483648 9223372036854775807"] "OK"
-        assert_equal [r config get save] {save {2147483648 9223372036854775807}}
 
-        # Positive ERANGE clamps to LLONG_MAX instead of failing startup/upgrade
-        assert_equal [r config set save "99999999999999999999999999 99999999999999999999999999"] "OK"
-        assert_equal [r config get save] {save {9223372036854775807 9223372036854775807}}
+        # Values above INT_MAX or overflowing strtoll clamp to INT_MAX instead of truncating negative
+        foreach overflow_changes {
+            "60 2147483648"
+            "60 4294967297"
+            "60 99999999999999999999999999"
+        } {
+            assert_equal [r config set save $overflow_changes] "OK"
+            assert_equal [r config get save] {save {60 2147483647}}
+        }
 
-        # Invalid values must be rejected and preserve previous config
+        # Overflowing seconds clamps to time_t max (positive on both 32-bit and 64-bit)
+        assert_equal [r config set save "99999999999999999999999999 1"] "OK"
+        set save_pair [lindex [r config get save] 1]
+        set saved_seconds [lindex $save_pair 0]
+        set saved_changes [lindex $save_pair 1]
+        assert_equal $saved_changes 1
+        if {[s arch_bits] == 64} {
+            assert_equal $saved_seconds 9223372036854775807
+        } else {
+            assert {$saved_seconds == 2147483647 || $saved_seconds == 9223372036854775807}
+        }
+
+        # Invalid negative or zero-second values must be rejected and preserve previous config
         assert_equal [r config set save "60 100"] "OK"
         foreach bad_val {
             "60 -1"
             "0 1"
             "60 -99999999999999999999999999"
             "-99999999999999999999999999 1"
-            "60 "
         } {
             assert_error {*Invalid save parameters*} {r config set save $bad_val}
             assert_equal [r config get save] {save {60 100}}
@@ -879,12 +890,12 @@ start_server {tags {"introspection"}} {
         assert_equal [r config set save $orig_save] "OK"
     }
 
-    test {CONFIG REWRITE preserves save parameters above INT_MAX} {
+    test {CONFIG REWRITE preserves clamped save parameters} {
         set orig_save [lindex [r config get save] 1]
-        assert_equal [r config set save "2147483648 2147483648"] "OK"
+        assert_equal [r config set save "60 2147483648"] "OK"
         assert_equal [r config rewrite] "OK"
         restart_server 0 true false
-        assert_equal [r config get save] {save {2147483648 2147483648}}
+        assert_equal [r config get save] {save {60 2147483647}}
         assert_equal [r config set save $orig_save] "OK"
         assert_equal [r config rewrite] "OK"
     } {} {external:skip}

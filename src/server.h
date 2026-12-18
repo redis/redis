@@ -1845,8 +1845,8 @@ typedef struct aclInfo {
 } aclInfo;
 
 struct saveparam {
-    long long seconds;
-    long long changes;
+    time_t seconds;
+    int changes;
 };
 
 /* Shared startup defaults used by server initialization and CONFIG REWRITE. */
@@ -4473,7 +4473,7 @@ typedef enum {
 } configType;
 
 void loadServerConfig(char *filename, char config_from_stdin, char *options, configSource source);
-void appendServerSaveParams(long long seconds, long long changes);
+void appendServerSaveParams(time_t seconds, int changes);
 void resetServerSaveParams(void);
 struct rewriteConfigState; /* Forward declaration to export API. */
 int rewriteConfigRewriteLine(struct rewriteConfigState *state, const char *option, sds line, int force);

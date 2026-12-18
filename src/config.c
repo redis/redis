@@ -401,7 +401,7 @@ int yesnotoi(char *s) {
     else return -1;
 }
 
-void appendServerSaveParams(long long seconds, long long changes) {
+void appendServerSaveParams(time_t seconds, int changes) {
     server.saveparams = zrealloc(server.saveparams,sizeof(struct saveparam)*(server.saveparamslen+1));
     server.saveparams[server.saveparamslen].seconds = seconds;
     server.saveparams[server.saveparamslen].changes = changes;
@@ -1655,8 +1655,8 @@ void rewriteConfigSaveOption(standardConfig *config, const char *name, struct re
         rewriteConfigRewriteLine(state,name,sdsnew("save \"\""),1);
     } else {
         for (j = 0; j < server.saveparamslen; j++) {
-            line = sdscatprintf(sdsempty(),"save %lld %lld",
-                server.saveparams[j].seconds, server.saveparams[j].changes);
+            line = sdscatprintf(sdsempty(),"save %ld %d",
+                (long) server.saveparams[j].seconds, server.saveparams[j].changes);
             rewriteConfigRewriteLine(state,name,line,1);
         }
     }
@@ -2787,8 +2787,8 @@ static sds rewriteConfigGetDefaultValue(standardConfig *config) {
         if (!strcasecmp(config->name, "save")) {
             sds defaults = sdsempty();
             for (size_t i = 0; i < configDefaultSaveParamsLen; i++) {
-                defaults = sdscatprintf(defaults, "%s%lld %lld", i ? " " : "",
-                                        configDefaultSaveParams[i].seconds,
+                defaults = sdscatprintf(defaults, "%s%ld %d", i ? " " : "",
+                                        (long)configDefaultSaveParams[i].seconds,
                                         configDefaultSaveParams[i].changes);
             }
             return defaults;
@@ -3862,12 +3862,15 @@ static int setConfigSaveOption(standardConfig *config, sds *argv, int argc, cons
         }
     }
 
-    for (j = 0; j < argc; j += 2) {
-        long long seconds;
-        long long changes;
+    const long long max_seconds = sizeof(time_t) < sizeof(long long) ?
+        (long long)((1ULL << (sizeof(time_t) * CHAR_BIT - 1)) - 1) : LLONG_MAX;
 
-        seconds = strtoll(argv[j],NULL,10);
-        changes = strtoll(argv[j+1],NULL,10);
+    for (j = 0; j < argc; j += 2) {
+        long long sec_val = strtoll(argv[j],NULL,10);
+        long long chg_val = strtoll(argv[j+1],NULL,10);
+        time_t seconds = sec_val > max_seconds ? (time_t)max_seconds : (time_t)sec_val;
+        int changes = chg_val > INT_MAX ? INT_MAX : (int)chg_val;
+
         appendServerSaveParams(seconds, changes);
     }
 
@@ -3880,8 +3883,8 @@ static sds getConfigSaveOption(standardConfig *config) {
     int j;
 
     for (j = 0; j < server.saveparamslen; j++) {
-        buf = sdscatprintf(buf,"%lld %lld",
-                           server.saveparams[j].seconds,
+        buf = sdscatprintf(buf,"%jd %d",
+                           (intmax_t)server.saveparams[j].seconds,
                            server.saveparams[j].changes);
         if (j != server.saveparamslen-1)
             buf = sdscatlen(buf," ",1);
