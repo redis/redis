@@ -3389,6 +3389,45 @@ void sinterstoreCommand(client *c) {
     sinterGenericCommand(c, c->argv+2, c->argc-2, c->argv[1], 0, 0);
 }
 
+/* Return the exact (possibly capped) cardinality, or -1 to use the general
+ * algorithm. Stored sizes may include logically expired members. */
+static long long twoSetCardinality(client *c, robj **setkeys, setopsrc *sets, int op, long limit) {
+    robj *a = sets[0].set, *b = sets[1].set;
+    if ((a && setTypeHasExpireSupport(a)) || (b && setTypeHasExpireSupport(b)))
+        return -1;
+
+    /* Count members of the smaller set absent from the larger. Union starts
+     * at the larger size. For difference, |A-B| = |A|-|B| + |B-A| when
+     * scanning B instead of A. Both starting counts are lower bounds. */
+    long long na = a ? setTypeSize(a) : 0;
+    long long nb = b ? setTypeSize(b) : 0;
+    long long count = op == SET_OP_UNION ? max(na,nb) : max(na-nb,0);
+    if (limit && count >= limit) return limit;
+    if (!na || !nb || a == b) return count;
+
+    int idx = na > nb ? 0 : 1;
+    robj *large = sets[idx].set, *small = sets[1-idx].set;
+    /* Repeated linear membership checks would make union quadratic. */
+    if (large->encoding == OBJ_ENCODING_LISTPACK) return -1;
+
+    setTypeIterator si;
+    char *str;
+    size_t len = 0;
+    int64_t llval = 0;
+    int encoding;
+    setTypeInitIterator(&si, small, SET_ITER_SKIP_EXPIRED);
+    while ((encoding = setTypeNext(&si, &str, &len, &llval)) != -1) {
+        if (setTypeIsMemberAux(large, str, len, llval, encoding == OBJ_ENCODING_HT)) continue;
+        count++;
+        if (limit && count >= limit) break;
+    }
+    setTypeResetIterator(&si);
+    if (server.memory_tracking_enabled)
+        updateSlotAllocSize(c->db, getKeySlot(setkeys[idx]->ptr), large,
+                            sets[idx].oldsize, kvobjAllocSize(large));
+    return count;
+}
+
 void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum,
                               robj *dstkey, int op,
                               int cardinality_only, int approx, long limit)
@@ -3409,10 +3448,10 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum,
     int j, diff_algo = 1;
     long cardinality = 0;
     int sameset = 0;
-    /* Memory tracking is only needed for SET_OP_DIFF. UNION just iterates the
-     * source sets; it never calls dictFind/dictAdd/dictDelete on a passed key,
-     * so it can't advance a rehash and change a source set's allocation size. */
-    int must_track_memory = (op != SET_OP_UNION && server.memory_tracking_enabled);
+    int two_set_card = cardinality_only && !approx && setnum == 2;
+    /* DIFF and the two-set cardinality path can advance a source rehash
+     * through membership lookups. General UNION only iterates its sources. */
+    int must_track_memory = server.memory_tracking_enabled && (op == SET_OP_DIFF || two_set_card);
 
     for (j = 0; j < setnum; j++) {
         kvobj *setobj = lookupKeyRead(c->db, setkeys[j]);
@@ -3456,6 +3495,15 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum,
             sets[j].oldsize = kvobjAllocSize(setobj);
         if (j > 0 && sets[0].set == sets[j].set) {
             sameset = 1; 
+        }
+    }
+
+    if (two_set_card) {
+        long long count = twoSetCardinality(c, setkeys, sets, op, limit);
+        if (count >= 0) {
+            addReplyLongLong(c, count);
+            zfree(sets);
+            return;
         }
     }
 
@@ -3640,7 +3688,7 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum,
             if (cardinality == 0) break;
         }
     }
-    if (must_track_memory) {
+    if (must_track_memory && op == SET_OP_DIFF) {
         for (j = 0; j < setnum; j++) {
             robj *obj = sets[j].set;
             if (!obj) continue;

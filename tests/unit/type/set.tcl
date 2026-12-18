@@ -382,6 +382,26 @@ foreach type {single multiple single_multiple} {
         assert_equal 0 [r sdiffcard 1 non-existing-key limit 10]
     }
 
+    test "Two-set cardinalities with unequal sizes, repeated keys and LIMIT" {
+        create_set a{t} {1 2 3 4 5}
+        create_set b{t} {2 4 6}
+        create_set c{t} [concat $initelems(hashtable) {2 4 6}]
+        create_set d{t} {foo 2 02 bar}
+        create_set e{t} {7 8 9}
+        r del missing{t}
+        foreach {first second} {
+            a b  b a  b e  c a  a c  c d  d c  d a  c c  missing c  c missing  missing missing
+        } {
+            foreach op {sunion sdiff} {
+                set expected [llength [r $op $first{t} $second{t}]]
+                foreach cap [list 0 1 2 [expr {max(0,$expected-1)}] $expected [expr {$expected+1}]] {
+                    assert_equal [expr {$cap ? min($cap,$expected) : $expected}] \
+                        [r ${op}card 2 $first{t} $second{t} LIMIT $cap]
+                }
+            }
+        }
+    }
+
     test "SDIFFCARD basic" {
         r del s0{t} s1{t} s2{t}
         r sadd s0{t} a b c d e
