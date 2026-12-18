@@ -348,6 +348,26 @@ test {Migrate the last slot away from a node using redis-cli} {
     }
 }
 
+# Test redis-cli --cluster import from a standalone server.
+start_cluster 3 0 {} {
+    start_server {overrides {cluster-enabled no save ""}} {
+        test {redis-cli --cluster import migrates keys containing null bytes} {
+            r set "plain" v1
+            r set "bin\x00key" v2
+
+            exec src/redis-cli --cluster import 127.0.0.1:[srv -1 port] \
+                               --cluster-from 127.0.0.1:[srv 0 port]
+
+            # Both keys must have left the source and reached the cluster.
+            assert_equal 0 [r dbsize]
+            set cluster [redis_cluster 127.0.0.1:[srv -1 port]]
+            assert_equal v1 [$cluster get "plain"]
+            assert_equal v2 [$cluster get "bin\x00key"]
+            $cluster close
+        }
+    }
+}
+
 # Test redis-cli --cluster rebalance without CROSSSLOT error
 # when --user is specified without -a (no password).
 
