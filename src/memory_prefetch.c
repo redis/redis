@@ -15,8 +15,8 @@
  * Portions of this file are available under BSD3 terms; see REDISCONTRIBUTIONS for more information.
  */
 
-#include "memory_prefetch.h"
 #include "server.h"
+#include "memory_prefetch.h"
 #include "dict.h"
 
 /* --------------------------------------------------------------------------
@@ -132,18 +132,21 @@ static void dictPrefetcherRun(dictPrefetcher *p) {
  *               keys[k] = c->argv[j+k+1]->ptr;
  *               dicts[k] = d;
  *           }
- *           dictPrefetchKeys(dicts, keys, n);
+ *           dictPrefetchKeys(dicts, keys, n, NULL);
  *           // Now process these n keys — dict bucket / entry (the kvobj)
  *           // (and value payload, if dictType->prefetchEntryValue is set)
  *           // are warm in cache.
  *       }
  *   }
  * ----------------------------------------------------------------------- */
-void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys) {
+void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys, uint64_t *hashes) {
     /* Single-key prefetch has no benefit — nothing to interleave with.
      * Callers passing nkeys==1 (e.g. tail of a multi-key batch) should
      * fall through to a direct lookup. */
-    if (nkeys <= 1) return;
+    if (nkeys <= 1) {
+        if (hashes && nkeys == 1 && dicts[0]) hashes[0] = dictGetHash(dicts[0], keys[0]);
+        return;
+    }
 
     /* Guard the fixed-size stack array below; callers must batch larger
      * inputs into chunks of DICT_PREFETCH_MAX_SIZE or smaller. */
@@ -153,6 +156,13 @@ void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys) {
     dictPrefetchState lookups[DICT_PREFETCH_MAX_SIZE];
     dictPrefetcher p = { .lookups = lookups, .max_keys = nkeys };
     dictPrefetcherReset(&p, dicts, keys, nkeys);
+    if (hashes) {
+        /* Hand the hashes to the caller so its lookups can skip hashFunction(). */
+        for (size_t i = 0; i < nkeys; i++) {
+            if (!lookups[i].done) hashes[i] = dictPrefetchHash(&lookups[i]);
+            else if (dicts[i]) hashes[i] = dictGetHash(dicts[i], keys[i]);
+        }
+    }
     dictPrefetcherRun(&p);
 }
 
@@ -348,15 +358,17 @@ int addCommandToBatch(client *c) {
 
         serverAssert(pcmd->flags & PENDING_CMD_KEYS_RESULT_VALID);
         dict *cmd_dict = kvstoreGetDict(c->db->keys, pcmd->slot > 0 ? pcmd->slot : 0);
-        for (int i = 0; i < pcmd->keys_result.numkeys && batch->key_count < batch->max_prefetch_size; i++) {
+        int i;
+        for (i = 0; i < pcmd->keys_result.numkeys && batch->key_count < batch->max_prefetch_size; i++) {
             batch->keys[batch->key_count] = pcmd->argv[pcmd->keys_result.keys[i].pos];
             batch->keys_dicts[batch->key_count] = cmd_dict;
             batch->key_count++;
-            /* Mark the command as prefetched so the intra-command prefetch
-             * path skips it. Even on a partial batch, running both paths
-             * would just contend for cache bandwidth. */
-            pcmd->flags |= PENDING_CMD_KEYS_PREFETCHED;
         }
+        /* Record how many of the command's keys the batch covers, so that a
+         * multi-key command (MGET, MSET) prefetches only the rest itself: each
+         * key is then prefetched once, and none is left out when the batch
+         * fills up mid-command. Keep the larger count if batched again. */
+        if (i > pcmd->prefetched_keys) pcmd->prefetched_keys = i;
         pcmd = pcmd->next;
     }
 
