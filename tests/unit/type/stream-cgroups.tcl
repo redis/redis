@@ -2175,6 +2175,219 @@ start_server {
             assert {[llength $result] == 50}
             r PING
         }
+
+        test "XDELEX ACKED/DELREF with 70 consumer groups, after DEBUG RELOAD and COPY" {
+            # The first 63 groups (31 on 32-bit builds) keep an entry's
+            # reference set inline, the others move it to a heap bitmap.
+            r DEL mystream mystream2
+            r XADD mystream 1-0 f v
+            r XADD mystream 2-0 f v
+            r XADD mystream 3-0 f v
+            set ngroups 70
+            for {set g 0} {$g < $ngroups} {incr g} {
+                r XGROUP CREATE mystream g$g 0
+                r XREADGROUP GROUP g$g c STREAMS mystream >
+            }
+
+            # The reference sets survive a reload and a copy.
+            r DEBUG RELOAD
+            r COPY mystream mystream2
+            foreach key {mystream mystream2} {
+                # 1-0 stays referenced until the last group, a heap one, acks it.
+                for {set g 0} {$g < $ngroups - 1} {incr g} {
+                    r XACK $key g$g 1-0
+                }
+                assert_equal {2} [r XDELEX $key ACKED IDS 1 1-0]
+                r XACK $key g[expr {$ngroups - 1}] 1-0
+                assert_equal {1} [r XDELEX $key ACKED IDS 1 1-0]
+
+                # Only the heap group acks 2-0: the inline groups still hold it.
+                r XACK $key g[expr {$ngroups - 1}] 2-0
+                assert_equal {2} [r XDELEX $key ACKED IDS 1 2-0]
+                # DELREF removes it from every PEL, inline and heap groups alike.
+                assert_equal {1} [r XDELEX $key DELREF IDS 1 2-0]
+                for {set g 0} {$g < $ngroups} {incr g} {
+                    assert_equal 1 [lindex [r XPENDING $key g$g] 0]
+                }
+
+                # Destroying groups drops their references: g0 is the last one.
+                for {set g 1} {$g < $ngroups} {incr g} {
+                    r XGROUP DESTROY $key g$g
+                }
+                assert_equal {2} [r XDELEX $key ACKED IDS 1 3-0]
+                assert_equal {1} [r XACKDEL $key g0 ACKED IDS 1 3-0]
+                assert_equal 0 [r XLEN $key]
+            }
+        } {} {external:skip needs:debug}
+
+        test "XDELEX after XGROUP DESTROY and CREATE does not see the old group's PEL" {
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            r XGROUP CREATE mystream g1 0
+            r XGROUP CREATE mystream g2 0
+            r XREADGROUP GROUP g1 c STREAMS mystream >
+            r XREADGROUP GROUP g2 c STREAMS mystream >
+
+            # g3 takes the ref index g1 had; it has not read 1-0.
+            r XGROUP DESTROY mystream g1
+            r XGROUP CREATE mystream g3 $
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            r XACK mystream g2 1-0
+            assert_equal {1} [r XDELEX mystream ACKED IDS 1 1-0]
+
+            # DELREF must not look for the entry in the PEL of the new group.
+            r XADD mystream 2-0 f v
+            r XREADGROUP GROUP g2 c STREAMS mystream >
+            r XGROUP DESTROY mystream g2
+            r XGROUP CREATE mystream g4 $
+            r XREADGROUP GROUP g3 c STREAMS mystream >
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 2-0]
+            assert_equal {0 {} {} {}} [r XPENDING mystream g3]
+            assert_equal {0 {} {} {}} [r XPENDING mystream g4]
+
+            # Deleting a consumer drops the references of its pending entries.
+            r XADD mystream 3-0 f v
+            r XREADGROUP GROUP g3 c STREAMS mystream >
+            r XREADGROUP GROUP g4 c STREAMS mystream >
+            r XGROUP DELCONSUMER mystream g3 c
+            r XGROUP DELCONSUMER mystream g4 c
+            assert_equal {1} [r XDELEX mystream ACKED IDS 1 3-0]
+        }
+
+        test "XDELEX ACKED waits for all 202 groups after some are destroyed and recreated" {
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            for {set g 0} {$g < 200} {incr g} { r XGROUP CREATE mystream g$g $ }
+            # Free ref indexes in four bitmap words, then fill them and two more.
+            foreach g {5 70 150 199} { r XGROUP DESTROY mystream g$g }
+            foreach g {5 70 150 199 200 201} { r XGROUP CREATE mystream g$g $ }
+            for {set g 0} {$g < 202} {incr g} {
+                r XCLAIM mystream g$g c 0 1-0 FORCE JUSTID
+            }
+            # Each group holds its own reference: none is lost or shared.
+            for {set g 0} {$g < 201} {incr g} { r XACK mystream g$g 1-0 }
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            r XACK mystream g201 1-0
+            assert_equal {1} [r XDELEX mystream ACKED IDS 1 1-0]
+        }
+
+        # Sum the pending entries of groups g0 .. g<ngroups - 1> of 'key'.
+        proc stream_groups_pending {key ngroups} {
+            set n 0
+            for {set g 0} {$g < $ngroups} {incr g} {
+                incr n [lindex [r XPENDING $key g$g] 0]
+            }
+            return $n
+        }
+
+        # XACK 'id' in groups g0 .. g<ngroups - 1> of 'key', except the ones in 'keep'.
+        proc stream_groups_ack_all_but {key ngroups id keep} {
+            for {set g 0} {$g < $ngroups} {incr g} {
+                if {$g ni $keep} { r XACK $key g$g $id }
+            }
+        }
+
+        # Put 'id' in the PEL of the listed groups of 'key'.
+        proc stream_groups_claim {key id groups} {
+            foreach g $groups { r XCLAIM $key g$g c 0 $id FORCE JUSTID }
+        }
+
+        # XACK 'id' in the listed groups of 'key'.
+        proc stream_groups_ack {key id groups} {
+            foreach g $groups { r XACK $key g$g $id }
+        }
+
+        # With 1100 groups, the groups holding a message are stored as an
+        # inline mask (only groups 0..62), an inline single (one higher
+        # group), a sorted array (a few higher groups) or a bitmap (many).
+        test "XDELEX ACKED/DELREF with 1100 consumer groups" {
+            r DEL mystream
+            for {set i 1} {$i <= 5} {incr i} { r XADD mystream $i-0 f v }
+            set ngroups 1100
+            for {set g 0} {$g < $ngroups} {incr g} {
+                r XGROUP CREATE mystream g$g 0
+                r XREADGROUP GROUP g$g c STREAMS mystream >
+            }
+
+            # 1-0: bitmap, then array, then single, then gone.
+            stream_groups_ack_all_but mystream $ngroups 1-0 {1098 1099}
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            r XACK mystream g1098 1-0
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            r XACK mystream g1099 1-0
+            assert_equal {1} [r XDELEX mystream ACKED IDS 1 1-0]
+
+            # 2-0: down to two low groups, which fit the inline mask.
+            stream_groups_ack_all_but mystream $ngroups 2-0 {3 40}
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 2-0]
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 2-0]
+
+            # 3-0: eight scattered groups, an array.
+            stream_groups_ack_all_but mystream $ngroups 3-0 {100 200 300 400 500 600 700 1099}
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 3-0]
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 3-0]
+
+            # 4-0: one high group, an inline single.
+            stream_groups_ack_all_but mystream $ngroups 4-0 {1099}
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 4-0]
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 4-0]
+
+            # 5-0: still held by every group, a bitmap.
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 5-0]
+
+            assert_equal 0 [r XLEN mystream]
+            assert_equal 0 [stream_groups_pending mystream $ngroups]
+        }
+
+        test "XCLAIM and XACK in 1100 consumer groups keep XDELEX ACKED/DELREF correct" {
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            set ngroups 1100
+            for {set g 0} {$g < $ngroups} {incr g} { r XGROUP CREATE mystream g$g $ }
+            set first100 {}
+            for {set g 0} {$g < 100} {incr g} { lappend first100 $g }
+
+            # A mask, turned into an array by a high group, and back.
+            stream_groups_claim mystream 1-0 {0 1 2}
+            r XCLAIM mystream g700 c 0 1-0 FORCE JUSTID
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            r XACK mystream g700 1-0
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            stream_groups_ack mystream 1-0 {0 1 2}
+
+            # A small bitmap that gets a much higher group turns into an array.
+            stream_groups_claim mystream 1-0 {63 64 65 66 67}
+            r XCLAIM mystream g1099 c 0 1-0 FORCE JUSTID
+            stream_groups_ack mystream 1-0 {63 64 65 66 67}
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            r XACK mystream g1099 1-0
+
+            # A single, an array of two, then a bitmap once 100 more join.
+            r XCLAIM mystream g1099 c 0 1-0 FORCE JUSTID
+            r XCLAIM mystream g1000 c 0 1-0 FORCE JUSTID
+            stream_groups_claim mystream 1-0 $first100
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            assert_equal 102 [stream_groups_pending mystream $ngroups]
+
+            # Acks shrink it to an array and then to the single 1099.
+            stream_groups_ack mystream 1-0 [concat $first100 1000]
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 1-0]
+            assert_equal 1 [stream_groups_pending mystream $ngroups]
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 1-0]
+            assert_equal 0 [stream_groups_pending mystream $ngroups]
+
+            # A bitmap that loses its highest groups shrinks, down to the mask
+            # once only groups 0..62 are left.
+            r XADD mystream 2-0 f v
+            stream_groups_claim mystream 2-0 [concat $first100 1000]
+            r XACK mystream g1000 2-0
+            assert_equal 100 [stream_groups_pending mystream $ngroups]
+            stream_groups_ack mystream 2-0 [lrange $first100 63 end]
+            assert_equal 63 [stream_groups_pending mystream $ngroups]
+            assert_equal {2} [r XDELEX mystream ACKED IDS 1 2-0]
+            assert_equal {1} [r XDELEX mystream DELREF IDS 1 2-0]
+            assert_equal 0 [stream_groups_pending mystream $ngroups]
+        }
     }
 
     start_server {tags {"repl external:skip"}} {
