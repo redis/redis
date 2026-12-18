@@ -149,8 +149,58 @@ endif
 # Override default settings if possible
 -include .make-settings
 
-FINAL_CFLAGS=$(STD) $(WARN) $(OPT) $(DEBUG) $(CFLAGS) $(REDIS_CFLAGS)
-FINAL_LDFLAGS=$(LDFLAGS) $(OPT) $(REDIS_LDFLAGS) $(DEBUG)
+# Profile guided optimization (GCC, Linux):
+#
+#   make pgo        builds instrumented binaries, runs the training workload in
+#                   utils/pgo-train.sh against them, then builds the final
+#                   binaries using the collected profile.
+#   make pgo-clean  removes the profile.
+#
+# While a profile exists 'make' and 'make install' keep building with it, so
+# 'make pgo && make install' installs the optimized binaries. 'make pgo' always
+# collects a new profile. 'make distclean' removes it.
+#
+# jemalloc and lua are built with the same flags, so they are instrumented and
+# optimized together with the server (dependencies are rebuilt whenever the
+# flags change).
+#
+# The profile is tied to the compiler, to the build settings and to the location
+# of the tree (all recorded in the stamp file). If one of them changed the
+# profile is not used, and the build says so.
+PGO_DIR=$(CURDIR)/pgo-profile
+PGO_STAMP=pgo-profile/.trained
+# The compiler version without the name it was called with ("cc" and "gcc" are
+# often the same compiler).
+PGO_ID=$(CURDIR) cc=$(shell $(CC) --version 2>/dev/null | head -1 | cut -d' ' -f2-) \
+	opt=$(OPT) malloc=$(MALLOC) tls=$(BUILD_TLS) compression=$(BUILD_COMPRESSION) \
+	systemd=$(USE_SYSTEMD) skip_vec_sets=$(SKIP_VEC_SETS) cflags=$(CFLAGS) \
+	redis_cflags=$(REDIS_CFLAGS)
+# A coverage build writes its own counters over the profile.
+PGO_COVERAGE=$(findstring -fprofile-arcs,$(REDIS_CFLAGS) $(CFLAGS))$(findstring --coverage,$(REDIS_CFLAGS) $(CFLAGS))
+PGO_CFLAGS=
+PGO_LDFLAGS=
+PGO_USE=
+ifeq ($(PGO_STAGE),use)
+	PGO_USE=yes
+else ifeq ($(strip $(PGO_ID)),$(strip $(shell cat $(PGO_STAMP) 2>/dev/null)))
+	PGO_USE=yes
+endif
+ifneq (,$(PGO_COVERAGE))
+	PGO_USE=
+endif
+ifeq ($(PGO_STAGE),generate)
+	# prefer-atomic: io-threads update the counters concurrently.
+	PGO_CFLAGS=-fprofile-generate=$(PGO_DIR) -fprofile-update=prefer-atomic -DPGO_TRAIN
+	PGO_LDFLAGS=-fprofile-generate=$(PGO_DIR)
+else ifeq ($(PGO_USE),yes)
+	# partial-training: code the training did not run is optimized as in a
+	# regular build instead of for size, so it cannot end up slower.
+	PGO_CFLAGS=-fprofile-use=$(PGO_DIR) -fprofile-correction -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch
+	PGO_LDFLAGS=-fprofile-use=$(PGO_DIR)
+endif
+
+FINAL_CFLAGS=$(STD) $(WARN) $(OPT) $(DEBUG) $(CFLAGS) $(REDIS_CFLAGS) $(PGO_CFLAGS)
+FINAL_LDFLAGS=$(LDFLAGS) $(OPT) $(REDIS_LDFLAGS) $(PGO_LDFLAGS) $(DEBUG)
 FINAL_LIBS=-lm
 
 # Replication compression (opt-in via BUILD_COMPRESSION=yes). When enabled the
@@ -426,6 +476,55 @@ all: $(REDIS_SERVER_NAME) $(REDIS_SENTINEL_NAME) $(REDIS_CLI_NAME) $(REDIS_BENCH
 	@echo ""
 	@echo "Hint: It's a good idea to run 'make test' ;)"
 	@echo ""
+ifneq (,$(PGO_LDFLAGS))
+ifneq ($(PGO_STAGE),generate)
+	@echo "PGO: built with the profile in $(PGO_DIR)"
+	@echo ""
+endif
+else ifneq (,$(wildcard $(PGO_STAMP)))
+	@echo "PGO: the profile in $(PGO_DIR) was NOT used: the compiler, the build"
+	@echo "settings or the location of the tree changed. Run 'make pgo' again."
+	@echo ""
+endif
+
+# Each step is a recipe line of its own: with 'make -n' only the lines that
+# call $(MAKE) are run, so a dry run neither trains nor touches the profile.
+# The final build is a sub-make because the compiler flags depend on the stage.
+pgo:
+ifneq ($(uname_S),Linux)
+	@echo "PGO: 'make pgo' is supported on Linux only" >&2; exit 1
+endif
+ifeq (clang,$(CLANG))
+	@echo "PGO: 'make pgo' needs GCC" >&2; exit 1
+endif
+ifneq (1,$(words $(CURDIR)))
+	@echo "PGO: 'make pgo' does not work in a path that contains spaces" >&2; exit 1
+endif
+	@v=$$($(CC) -dumpversion | cut -d. -f1); [ "$$v" -ge 10 ] 2>/dev/null || \
+		{ echo "PGO: 'make pgo' needs GCC 10 or newer" >&2; exit 1; }
+	@[ "$$(echo __SIZEOF_POINTER__ | $(CC) $(CFLAGS) $(REDIS_CFLAGS) -E -P - 2>/dev/null | tr -d ' \n')" = 8 ] || \
+		{ echo "PGO: 'make pgo' needs a 64 bit build" >&2; exit 1; }
+	@command -v bash >/dev/null 2>&1 || { echo "PGO: 'make pgo' needs bash" >&2; exit 1; }
+ifneq (,$(PGO_COVERAGE))
+	@echo "PGO: 'make pgo' does not work with a coverage build, run 'make distclean' first" >&2; exit 1
+endif
+	@echo ""
+	@echo "PGO: building the instrumented binaries"
+	@echo ""
+	@rm -rf pgo-profile
+	@$(MAKE) PGO_STAGE=generate all
+	@echo ""
+	@echo "PGO: running the training workload"
+	@echo ""
+	@bash ../utils/pgo-train.sh $(CURDIR)/$(REDIS_SERVER_NAME) $(CURDIR)/$(REDIS_CLI_NAME) $(CURDIR)/$(REDIS_BENCHMARK_NAME) || \
+		{ rm -rf pgo-profile; echo "PGO: training failed" >&2; exit 1; }
+	@$(MAKE) PGO_STAGE=use all
+	@echo '$(strip $(PGO_ID))' > $(PGO_STAMP)
+
+pgo-clean:
+	rm -rf pgo-profile
+
+.PHONY: pgo pgo-clean
 
 Makefile.dep:
 	-$(REDIS_CC) -MM $(ALL_SOURCES) > Makefile.dep 2> /dev/null || true
@@ -455,7 +554,7 @@ persist-settings: distclean
 	echo REDIS_LDFLAGS=$(REDIS_LDFLAGS) >> .make-settings
 	echo PREV_FINAL_CFLAGS=$(FINAL_CFLAGS) >> .make-settings
 	echo PREV_FINAL_LDFLAGS=$(FINAL_LDFLAGS) >> .make-settings
-	-(cd ../deps && $(MAKE) $(DEPENDENCY_TARGETS) ENABLE_LTO="$(ENABLE_LTO)")
+	-(cd ../deps && $(MAKE) $(DEPENDENCY_TARGETS) ENABLE_LTO="$(ENABLE_LTO)" PGO_CFLAGS="$(PGO_CFLAGS)")
 
 .PHONY: persist-settings
 
@@ -509,6 +608,11 @@ DEP = $(REDIS_SERVER_OBJ:%.o=%.d) $(REDIS_VEC_SETS_OBJ:%.o=%.d) $(REDIS_CLI_OBJ:
 %.o: %.c .make-prerequisites
 	$(REDIS_CC) -MMD -o $@ -c $<
 
+# LZF compression is built without the profile: with it lzf_compress() gets
+# slower (measured on x86: RDB save takes up to 20% longer).
+lzf_c.o: lzf_c.c .make-prerequisites
+	$(QUIET_CC)$(CC) $(filter-out $(PGO_CFLAGS),$(FINAL_CFLAGS)) -MMD -o $@ -c $<
+
 # The following files are checked in and don't normally need to be rebuilt. They
 # are built only if python is available and their prereqs are modified.
 ifneq (,$(PYTHON))
@@ -535,6 +639,9 @@ distclean: clean
 	-(cd modules && $(MAKE) clean)
 	-(cd ../tests/modules && $(MAKE) clean)
 	-(rm -f .make-*)
+ifneq (,$(filter distclean,$(MAKECMDGOALS)))
+	-(rm -rf pgo-profile)
+endif
 
 .PHONY: distclean
 
