@@ -5253,6 +5253,9 @@ int RM_ListInsert(RedisModuleKey *key, long index, RedisModuleString *value) {
                (index == 0 || index == -(long)listTypeLength(key->kv) - 1)) {
         /* Insert before the first element => push head. */
         return RM_ListPush(key, REDISMODULE_LIST_HEAD, value);
+    if (!key->kv || key->kv->type != OBJ_LIST) {
+        errno = ENOTSUP;
+        return REDISMODULE_ERR;
     }
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(key->kv);
