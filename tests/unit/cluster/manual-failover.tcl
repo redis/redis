@@ -169,3 +169,43 @@ test "Wait for instance #0 to return back alive" {
 }
 
 } ;# start_cluster
+
+start_cluster 3 7 {tags {external:skip cluster} overrides {
+    cluster-allow-replica-migration no
+    repl-ping-replica-period 120
+}} {
+    test "CLUSTER FAILOVER FORCE skips a pending automatic election delay" {
+        # Move replicas 4, 5, 7 and 8 to primary 0 alongside 3, 6 and 9.
+        set primary_id [R 0 CLUSTER MYID]
+        foreach replica {4 5 7 8} {
+            R $replica CLUSTER REPLICATE $primary_id
+        }
+        wait_for_cluster_propagation
+
+        set replicas {}
+        foreach replica {3 4 5 6 7 8 9} {
+            wait_for_sync [Rn $replica]
+            dict set replicas [R $replica CLUSTER MYID] $replica
+        }
+        # With equal offsets, the replica with the largest node ID ranks last.
+        set ids [lsort [dict keys $replicas]]
+        set candidate [dict get $replicas [lindex $ids end]]
+
+        # Stopped replicas still count toward rank 6, so the automatic
+        # election delay (6.5-7s) exceeds the manual failover timeout (5s).
+        foreach id [lrange $ids 0 end-1] {
+            cluster_kill_node [dict get $replicas $id]
+        }
+        cluster_kill_node 0
+        wait_for_log_messages -$candidate {{*Start of election*rank #6,*}} 0 300 100
+
+        assert_equal OK [R $candidate CLUSTER FAILOVER FORCE]
+        wait_for_condition 200 50 {
+            [s -$candidate role] eq "master"
+        } else {
+            fail "Replica $candidate did not take over after CLUSTER FAILOVER FORCE"
+        }
+        # Automatic failover could still promote the replica after FORCE timed out.
+        assert_equal 0 [count_log_message -$candidate "Manual failover timed out"]
+    }
+}
