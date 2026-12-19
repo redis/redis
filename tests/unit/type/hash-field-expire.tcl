@@ -146,6 +146,21 @@ start_server {tags {"external:skip needs:debug"}} {
             assert_equal [r HPEXPIREAT myhash 1000 FIELDS 2 a b] [list $E_NO_FIELD $E_NO_FIELD]
         }
 
+        test "HEXPIRE - Does not revive a field that already expired ($type)" {
+            r debug set-active-expire 0
+            foreach cond {"" XX GT} {
+                r del myhash
+                r hset myhash f secret g other
+                r hpexpire myhash 1 FIELDS 1 f
+                after 10
+                assert_equal [r hexpire myhash 100 {*}$cond FIELDS 1 f] [list $E_NO_FIELD]
+                assert_equal [r hget myhash f] {}
+                assert_equal [r httl myhash FIELDS 1 f] [list $E_NO_FIELD]
+                assert_equal [r hlen myhash] 1
+            }
+            r debug set-active-expire 1
+        }
+
         test "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Verify that the expire time does not overflow" {
             r del myhash
             r hset myhash f1 v1
@@ -2072,6 +2087,25 @@ start_server {tags {"external:skip needs:debug"}} {
                 assert_equal [r httl h1 FIELDS 2 f1 f2] {-2 -1}
                 r debug set-active-expire 1
             } {OK} {needs:debug}
+
+            test {HEXPIRE extending a TTL is replayed from AOF after the old field expiry time} {
+                assert_with_retry 3 iter {
+                    set ttl [expr {50 << ($iter - 1)}]
+                    r flushall
+                    r hset h1 f1 v1 f2 v2
+                    r hpexpire h1 $ttl FIELDS 1 f1
+                    # Extended before the first TTL passes on the live server
+                    set res [r hpexpire h1 600000 FIELDS 1 f1]
+                } {$res eq {1}}
+                after [expr {$ttl + 50}]
+
+                # On replay the first HPEXPIREAT is already in the past, the
+                # second one must still be applied.
+                r debug loadaof
+                assert_equal [r hget h1 f1] v1
+                assert_range [r hpttl h1 FIELDS 1 f1] 1 600000
+                assert_equal [lsort [r hkeys h1]] {f1 f2}
+            } {} {needs:debug}
         }
 
         # Based on test, with same name, at expire.tcl:
