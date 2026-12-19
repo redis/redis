@@ -3251,6 +3251,11 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpR
 
     if (paused) dictResumeAutoResize(d);
 
+    if (cardinality == 0) {
+        res->nmembers = 0;
+        return;
+    }
+
     /* Compact surviving members and compute length stats. */
     size_t out = 0;
     for (size_t i = 0; i < res->nmembers; i++) {
