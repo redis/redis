@@ -429,3 +429,128 @@ start_server {tags {"pause network"}} {
     # Make sure we unpause at the end
     r client unpause
 }
+
+# Issue 16279: a write queued after CLIENT PAUSE inside MULTI used to see a
+# logically expired key as missing while the dict entry was still there, and
+# inserted a second copy of the key.
+start_server {tags {"pause network"}} {
+    test "MULTI write after CLIENT PAUSE WRITE replaces a logically expired key" {
+        r debug set-active-expire 0
+        r flushall
+
+        # One hash slot, so the transaction is valid in cluster mode too.
+        r set appendkey{e} v px 50
+        r set incrkey{e} v px 50
+        r set setkey{e} old px 50
+        r set msetkey{e} old px 50
+        r set getsetkey{e} old px 50
+        r set rangekey{e} hello px 50
+        r set nxkey{e} old px 50
+        r set xxkey{e} old px 50
+        r set untouched{e} still px 50
+        r set live{e} keep
+        after 200
+
+        # Active expire is off, so the expired keys are still resident.
+        assert_equal 10 [r dbsize]
+        set expired_before [s expired_keys]
+
+        r multi
+        r client pause 60000 write
+        r append appendkey{e} new
+        r incr incrkey{e}
+        r set setkey{e} fresh
+        r mset msetkey{e} mval
+        r getset getsetkey{e} gval
+        r setrange rangekey{e} 0 X
+        r set nxkey{e} nx NX
+        r set xxkey{e} xx XX
+        r get untouched{e}
+        r append live{e} !
+        set res [r exec]
+
+        assert_equal {OK 3 1 OK OK {} 1 OK {} {} 5} $res
+
+        # One deletion (SET XX) and no duplicate inserts. The untouched
+        # expired key is still resident because the read did not delete it.
+        assert_equal 9 [r dbsize]
+        assert_equal [expr {$expired_before + 8}] [s expired_keys]
+
+        assert_equal new [r get appendkey{e}]
+        assert_equal 1 [r get incrkey{e}]
+        assert_equal fresh [r get setkey{e}]
+        assert_equal mval [r get msetkey{e}]
+        assert_equal gval [r get getsetkey{e}]
+        assert_equal X [r get rangekey{e}]
+        assert_equal nx [r get nxkey{e}]
+        assert_equal {} [r get xxkey{e}]
+        assert_equal {keep!} [r get live{e}]
+        # Still paused: the read sees the key as gone but does not delete it.
+        assert_equal {} [r get untouched{e}]
+        assert_equal -1 [r ttl setkey{e}]
+        assert_equal 9 [r dbsize]
+        assert_equal [expr {$expired_before + 8}] [s expired_keys]
+
+        # The pause still blocks other clients' writes. Overwrite an existing
+        # key so this does not change DBSIZE.
+        set rd [redis_deferring_client]
+        $rd set live{e} paused
+        wait_for_blocked_clients_count 1 50 100
+
+        r client unpause
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal paused [r get live{e}]
+
+        # Once unpaused, a read lazy-expires the key the transaction did not write.
+        assert_equal {} [r get untouched{e}]
+        assert_equal 0 [r exists untouched{e}]
+        assert_equal [expr {$expired_before + 9}] [s expired_keys]
+        assert_equal 8 [r dbsize]
+
+        r debug set-active-expire 1
+    }
+}
+
+start_server {tags {"pause network repl external:skip"}} {
+    start_server {tags {repl}} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        test "Replica applies the expired-key write from a paused transaction as a new key" {
+            $replica replicaof $primary_host $primary_port
+            wait_for_sync $replica
+
+            $primary debug set-active-expire 0
+            $replica debug set-active-expire 0
+            $primary config set repl-ping-replica-period 3600
+            $replica config set repl-ping-replica-period 3600
+
+            $primary set k v px 100
+            wait_for_ofs_sync $primary $replica
+            after 200
+            assert_equal 1 [$primary dbsize]
+            assert_equal 1 [$replica dbsize]
+
+            $primary multi
+            $primary client pause 60000 write
+            $primary append k new
+            assert_equal {OK 3} [$primary exec]
+
+            wait_for_ofs_sync $primary $replica
+            # Without the explicit lazy DEL, the replica would append to "v".
+            assert_equal new [$primary get k]
+            assert_equal new [$replica get k]
+            assert_equal 1 [$primary dbsize]
+            assert_equal 1 [$replica dbsize]
+            assert_equal -1 [$primary ttl k]
+            assert_equal -1 [$replica ttl k]
+
+            $primary client unpause
+            $primary debug set-active-expire 1
+            $replica debug set-active-expire 1
+        }
+    }
+}

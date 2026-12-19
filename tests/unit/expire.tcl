@@ -1012,3 +1012,91 @@ foreach mode {direct multi lua} {
         } {} {needs:debug repl}
     }
 }}
+
+# Issue 16279: CONFIG SET replica-read-only yes inside MULTI makes the
+# following write look the key up on a read-only replica. The expired entry
+# used to stay in the dict and the write inserted a duplicate key.
+start_server {tags {"expire repl external:skip"}} {
+    start_server {} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        test "Write in MULTI after replica-read-only yes replaces a logically expired key" {
+            $replica replicaof $primary_host $primary_port
+            wait_for_sync $replica
+            $replica config set replica-read-only no
+            $replica debug set-active-expire 0
+            $replica flushall
+
+            foreach {cmd setup} {
+                set {set k v px 50}
+                append {set k v px 50}
+                incr {set k v px 50}
+                mset {set k old px 50}
+                getset {set k old px 50}
+                setrange {set k hello px 50}
+            } {
+                $replica flushall
+                $replica {*}$setup
+                after 200
+                assert_equal 1 [$replica dbsize]
+                set expired_before [status $replica expired_keys]
+
+                $replica multi
+                $replica config set replica-read-only yes
+                switch -- $cmd {
+                    set { $replica set k v2 }
+                    append { $replica append k new }
+                    incr { $replica incr k }
+                    mset { $replica mset k mval }
+                    getset { $replica getset k gval }
+                    setrange { $replica setrange k 0 X }
+                }
+                set res [$replica exec]
+                assert_equal {OK} [lindex $res 0]
+
+                switch -- $cmd {
+                    set {
+                        assert_equal OK [lindex $res 1]
+                        assert_equal v2 [$replica get k]
+                    }
+                    append {
+                        assert_equal 3 [lindex $res 1]
+                        assert_equal new [$replica get k]
+                    }
+                    incr {
+                        assert_equal 1 [lindex $res 1]
+                        assert_equal 1 [$replica get k]
+                    }
+                    mset {
+                        assert_equal OK [lindex $res 1]
+                        assert_equal mval [$replica get k]
+                    }
+                    getset {
+                        assert_equal {} [lindex $res 1]
+                        assert_equal gval [$replica get k]
+                    }
+                    setrange {
+                        assert_equal 1 [lindex $res 1]
+                        assert_equal X [$replica get k]
+                    }
+                }
+
+                # The expired entry was deleted, not shadowed by a duplicate.
+                assert_equal 1 [$replica dbsize]
+                assert_equal [expr {$expired_before + 1}] [status $replica expired_keys]
+                assert_equal -1 [$replica ttl k]
+                assert_equal yes [lindex [$replica config get replica-read-only] 1]
+
+                # The replica is read-only again. Further user writes are rejected.
+                assert_error {READONLY*} {$replica set k later}
+                $replica config set replica-read-only no
+            }
+
+            $replica debug set-active-expire 1
+            $replica config set replica-read-only yes
+        }
+    }
+}
