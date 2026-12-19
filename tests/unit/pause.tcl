@@ -433,7 +433,7 @@ start_server {tags {"pause network"}} {
 # Issue 16279: a write queued after CLIENT PAUSE inside MULTI used to see a
 # logically expired key as missing while the dict entry was still there, and
 # inserted a second copy of the key.
-start_server {tags {"pause network"}} {
+start_server {tags {"pause network" needs:debug}} {
     test "MULTI write after CLIENT PAUSE WRITE replaces a logically expired key" {
         r debug set-active-expire 0
         r flushall
@@ -512,7 +512,7 @@ start_server {tags {"pause network"}} {
     }
 }
 
-start_server {tags {"pause network repl external:skip"}} {
+start_server {tags {"pause network repl external:skip" needs:debug}} {
     start_server {tags {repl}} {
         set primary [srv -1 client]
         set primary_host [srv -1 host]

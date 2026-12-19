@@ -1016,7 +1016,7 @@ foreach mode {direct multi lua} {
 # Issue 16279: CONFIG SET replica-read-only yes inside MULTI makes the
 # following write look the key up on a read-only replica. The expired entry
 # used to stay in the dict and the write inserted a duplicate key.
-start_server {tags {"expire repl external:skip"}} {
+start_server {tags {"expire repl external:skip" needs:debug}} {
     start_server {} {
         set primary [srv -1 client]
         set primary_host [srv -1 host]
