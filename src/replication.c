@@ -3073,7 +3073,7 @@ int slaveTryPartialResynchronization(connection *conn, int read_reply) {
             sdsfree(reply);
             return PSYNC_NOT_SUPPORTED;
         }
-        server.repl_main_ch_client_id = strtoll(client_id, NULL, 10);;
+        server.repl_main_ch_client_id = strtoll(client_id, NULL, 10);
         /* A response of +RDBCHANNELSYNC from the master implies that partial
          * synchronization is not possible and that the master supports full
          * sync using dedicated RDB channel. Full sync will continue that way.*/
