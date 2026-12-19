@@ -137,6 +137,7 @@ static uint64_t VectorSetTypeNextId = 0;
 
 // Maximum allowed vector dimension for input vectors and sets.
 #define VSET_MAX_VECTOR_DIM (1<<16)
+#define VSET_MAX_PROJECTION_CELLS (1<<24)
 
 /* ========================== Internal data structure  ====================== */
 
@@ -194,7 +195,9 @@ static inline uint32_t bit_count(uint32_t n) {
  * in the future we may change the weights generation, and we want everything
  * to be backward compatible. */
 float *createProjectionMatrix(uint32_t input_dim, uint32_t output_dim) {
-    float *matrix = RedisModule_Alloc(sizeof(float) * input_dim * output_dim);
+    size_t matrix_size = sizeof(float) * (size_t)input_dim * output_dim;
+    float *matrix = RedisModule_TryAlloc(matrix_size);
+    if (matrix == NULL) return NULL;
 
     /* Scale factor to normalize the projection. */
     const float scale = 1.0f / sqrt(input_dim);
@@ -590,6 +593,12 @@ int VADD_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     if (!vec)
         return RedisModule_ReplyWithError(ctx,"ERR invalid vector specification");
 
+    /* Bound synchronous projection allocation and initialization work. */
+    if (reduce_dim && dim > VSET_MAX_PROJECTION_CELLS / reduce_dim) {
+        RedisModule_Free(vec);
+        return RedisModule_ReplyWithError(ctx, "ERR projection matrix is too large");
+    }
+
     /* Missing element string at the end? */
     if (argc-2-consumed_args < 1) {
         RedisModule_Free(vec);
@@ -687,6 +696,11 @@ int VADD_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         /* Initialize projection if requested */
         if (reduce_dim) {
             vset->proj_matrix = createProjectionMatrix(dim, reduce_dim);
+            if (vset->proj_matrix == NULL) {
+                RedisModule_Free(vec);
+                vectorSetReleaseObject(vset);
+                return RedisModule_ReplyWithError(ctx, "ERR unable to allocate projection matrix");
+            }
             vset->proj_input_size = dim;
 
             /* Project the vector */
