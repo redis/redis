@@ -10646,8 +10646,10 @@ static void LRUTestMode(void) {
                 LRUTestGenKey(key,sizeof(key));
                 redisAppendCommand(context, "SET %s %s",key,val);
             }
-            for (j = 0; j < LRU_CYCLE_PIPELINE_SIZE; j++)
-                redisGetReply(context, (void**)&reply);
+            for (j = 0; j < LRU_CYCLE_PIPELINE_SIZE; j++) {
+                if (redisGetReply(context, (void**)&reply) == REDIS_OK)
+                    freeReplyObject(reply);
+            }
 
             /* Read cycle. */
             for (j = 0; j < LRU_CYCLE_PIPELINE_SIZE; j++) {
@@ -10667,6 +10669,7 @@ static void LRUTestMode(void) {
                             hits++;
                             break;
                     }
+                    freeReplyObject(reply);
                 }
             }
 
