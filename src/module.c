@@ -7302,7 +7302,13 @@ RedisModuleCallReply *RM_Call(RedisModuleCtx *ctx, const char *cmdname, const ch
     }
 
     if (flags & REDISMODULE_ARGV_NO_WRITES) {
-        if (cmd_flags & CMD_WRITE) {
+        /* EVAL/EVALSHA are MAY_REPLICATE rather than WRITE for backwards
+         * compatibility, but can run write scripts. Do not let RM_Call's
+         * no-writes mode enter a script runner without a read-only guard. */
+        if ((cmd_flags & CMD_WRITE) ||
+            ((cmd_flags & (CMD_MAY_REPLICATE|CMD_SCRIPT_RUNNER)) ==
+             (CMD_MAY_REPLICATE|CMD_SCRIPT_RUNNER)))
+        {
             errno = ENOSPC;
             if (error_as_call_replies) {
                 sds msg = sdscatfmt(sdsempty(), "Write command '%S' was "
