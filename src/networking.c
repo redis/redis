@@ -29,6 +29,7 @@
 
 static void setProtocolError(const char *errstr, client *c);
 static void pauseClientsByClient(mstime_t end, int isPauseClientAll);
+static void clampUnsharedReplyBytes(client *c);
 char *getClientSockname(client *c);
 static inline int clientTypeIsSlave(client *c);
 static inline int _clientHasPendingRepliesSlave(client *c);
@@ -2140,6 +2141,14 @@ void updateClientUnsharedReplyBytes(client *c) {
     }
 }
 
+/* Unshared bytes are a subset of shared bytes. After shared bytes are released,
+ * clamp the cached unshared value so it never exceeds the shared one (e.g.
+ * CLIENT LIST reporting omem-unshared > 0 while omem-shared is already 0). */
+static void clampUnsharedReplyBytes(client *c) {
+    if (c->reply_bytes_unshared > c->reply_bytes_shared)
+        c->reply_bytes_unshared = c->reply_bytes_shared;
+}
+
 /* Drop all of the client's Pub/Sub state: unsubscribe every channel, shard
  * channel and pattern — without notifying the client — and clear the Pub/Sub
  * client flags (including the provenance re-auth hint). */
@@ -2269,6 +2278,7 @@ static void releaseBufReferences(client *c, char *buf, size_t bufpos) {
             /* Only release if not already released. */
             if (str_ref->obj != NULL) {
                 c->reply_bytes_shared -= sdslen(str_ref->obj->ptr);
+                clampUnsharedReplyBytes(c);
                 if (in_io_thread)
                     ioDeferFreeRobj(c, str_ref->obj);
                 else
@@ -2698,6 +2708,7 @@ static payloadHeader *processSentDataInEncodedBuffer(client *c, char *start_ptr,
             }
             *remaining -= (written_len - *sentlen);
             c->reply_bytes_shared -= sdslen(str_ref->obj->ptr);
+            clampUnsharedReplyBytes(c);
             if (in_io_thread) {
                 ioDeferFreeRobj(c, str_ref->obj);
             } else {
