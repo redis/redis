@@ -1013,7 +1013,7 @@ foreach mode {direct multi lua} {
     }
 }}
 
-start_server {tags {"expire"}} {
+start_server {tags {"expire" "needs:debug"}} {
     test {INFO keyspace avg_ttl does not overflow with huge PEXPIREAT} {
         r flushdb
         r debug set-active-expire 0
@@ -1027,5 +1027,6 @@ start_server {tags {"expire"}} {
         } else {
             fail "avg_ttl should be positive and not overflow, got: [r info keyspace]"
         }
+ 
     }
 }
