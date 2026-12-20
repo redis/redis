@@ -373,7 +373,7 @@ static int tlsValidateConfig(void *priv) {
     serverLog(LL_WARNING, "tls-groups-mode strict requires TLS groups support, which this build lacks");
     return C_ERR;
 #else
-    if (!ctx_config->groups || !ctx_config->groups[0]) {
+    if (!ctx_config->groups) {
         serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to list the allowed hybrid "
                   "post-quantum groups, for example X25519MLKEM768:SecP256r1MLKEM768");
         return C_ERR;
