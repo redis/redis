@@ -105,8 +105,9 @@ ConnectionType *connectionTypeTcp(void) {
 }
 
 /* Whether a connection type is registered right now. Unlike connectionByType
- * this neither logs nor caches, so it can be asked before every type has been
- * registered, as at config load time, when a TLS module is not loaded yet. */
+ * this does not log, and unlike connectionTypeTls() it does not cache, so it
+ * can be asked before every type has been registered, as at config load time,
+ * when a TLS module is not loaded yet. */
 int connectionTypeIsRegistered(const char *typename) {
     return connTypeLookup(typename) != NULL;
 }

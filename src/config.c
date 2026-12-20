@@ -497,9 +497,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
 static int reading_config_file;
 
 /* tls-groups-mode strict spans two settings, so it is checked once both are
- * set: after a config file is fully parsed, and on CONFIG SET. With TLS built
- * as a module the type is not registered yet at load; TLS configuration
- * checks it later. */
+ * set: after a config file is fully parsed, and on CONFIG SET. */
 #define TLS_GROUPS_MODE_UNMET_ERR \
     "Unable to update TLS configuration: tls-groups-mode strict requires tls-groups " \
     "to list supported hybrid post-quantum groups only, such as X25519MLKEM768. " \

@@ -745,8 +745,8 @@ typedef enum {
 typedef struct tls_connection {
     connection c;
     int flags;
-    /* Key exchange group of the handshake, NULL until it completes, then set
-     * once and only read. Kept apart from flags, which IO threads update. */
+    /* Key exchange group of the handshake, NULL until it completes; set once
+     * by the handshake, then only read. */
     int kx_resumed;
     const char *kx_group;
     SSL *ssl;
