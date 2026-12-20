@@ -307,8 +307,8 @@ one that names a group the linked OpenSSL does not know (`unknown group
 '<name>'`; an optional name, `?<name>`, is allowed next to a known one), and one
 that leaves no usable group at all, such as `?bogus` alone, which some OpenSSL
 versions accept although every handshake would then fail. A list using a
-modifier the linked OpenSSL does not have (`?` needs 3.3, `*` and `/` tuples
-need 3.5) is refused as unsupported syntax.
+modifier the linked OpenSSL does not have (`?` needs 3.3; `*`, `-`, `/` tuples
+and `DEFAULT` need 3.5) is refused as unsupported syntax.
 
 The setting applies to both the server context and Redis' client context used
 for replication, cluster, and other server-to-server TLS connections. The
@@ -387,7 +387,8 @@ strict` does both:
   empty. Only TLSv1.3 is enabled, whatever `tls-protocols` says: hybrid key
   exchange exists only in TLSv1.3, and a TLSv1.2 peer would otherwise still
   connect with a classical (or even static RSA) key exchange. A client that
-  offers no hybrid group fails the handshake with `no suitable key share`.
+  offers no hybrid group gets a `handshake failure` alert; the server log
+  says `no suitable key share`.
 
 The two directives are validated together, at startup in either order and on
 `CONFIG SET`, where a refused change is rolled back as a whole. Since strict
@@ -411,7 +412,7 @@ a replicated or clustered deployment switch to strict last, in this order:
 2. On every node set a permissive list with the hybrid groups first, for
    example `tls-groups X25519MLKEM768:X25519`. Links renegotiate hybrid as
    they reconnect; peers and clients that cannot do hybrid still connect.
-3. Upgrade the clients (see the version notes below) and check the readout:
+3. Upgrade the clients and check the readout:
    every entry in `CLUSTER LINKS`, `master_link_tls_group` on every replica
    and the `tls-group` field of every client should show a hybrid group.
 4. Only then set `tls-groups-mode strict` node by node. Established links stay
@@ -497,12 +498,12 @@ handshake:
 prints `Negotiated TLS1.3 group: X25519MLKEM768`. A classical key exchange
 shows up as `Peer Temp Key` instead, for example `Peer Temp Key: X25519, 253
 bits`. A server in strict mode refuses a client that offers only classical
-groups with `no suitable key share` in both the client output and the server
-log.
+groups: the client sees a `handshake failure` alert and the server log says
+`no suitable key share`.
 
 #### OpenSSL version matrix
 
-| OpenSSL | Hybrid groups | `?` modifier | `*` and `/` modifiers | Group name readout |
+| OpenSSL | Hybrid groups | `?` modifier | `*`, `-`, `/` and `DEFAULT` | Group name readout |
 |---|---|---|---|---|
 | 3.0, 3.1 | no | no (list refused) | no (list refused) | NID short name |
 | 3.2 | no | no | no | yes |
