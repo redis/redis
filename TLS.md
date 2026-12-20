@@ -479,7 +479,7 @@ Values:
 | `none` | no key exchange group, as with a TLSv1.2 static RSA cipher |
 | `unknown` | a group OpenSSL 3.0 or 3.1 has no name for, such as a provider group |
 | `unavailable` | the linked OpenSSL predates the readout APIs (3.0) |
-| empty | plain TCP, or the TLS handshake has not completed yet |
+| empty | plain TCP, or the TLS handshake has not completed yet; for `master_link_tls_group`, also while the master link is not up |
 
 OpenSSL 3.2 and later report TLS group names (`x25519`, `secp256r1`); 3.0 and
 3.1 have no name API, so Redis maps the negotiated group's NID to its short

@@ -37,6 +37,7 @@ runs:
       if: steps.openssl-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
+        cd "$RUNNER_TEMP"
         curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$VERSION/openssl-$VERSION.tar.gz"
         echo "$SHA256  openssl.tar.gz" | sha256sum -c -
         tar xzf openssl.tar.gz

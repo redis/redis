@@ -311,6 +311,7 @@ static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     return usable;
 }
 
+#ifdef TLS1_3_VERSION
 /* The hybrid groups strict mode accepts, by OpenSSL name: classical key
  * exchange combined with ML-KEM. Pure MLKEM* groups are left out on purpose;
  * new hybrid groups are added here once an OpenSSL release ships them. */
@@ -351,6 +352,7 @@ static int tlsStrictEntryCheck(const char *name, int flags, void *privdata) {
     snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
     return 1;
 }
+#endif /* TLS1_3_VERSION */
 #endif
 
 /* Check the tls-groups settings without touching the live contexts. Only
@@ -745,7 +747,8 @@ typedef struct tls_connection {
     connection c;
     int flags;
     /* Key exchange group of the handshake, NULL until it completes; set once
-     * by the handshake, then only read. */
+     * by the handshake, then only read. Points into storage OpenSSL owns for
+     * as long as ssl lives (the SSL keeps its SSL_CTX alive) or at a literal. */
     int kx_resumed;
     const char *kx_group;
     SSL *ssl;
