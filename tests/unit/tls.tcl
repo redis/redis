@@ -232,8 +232,26 @@ start_server {tags {"tls"}} {
                 catch {r CONFIG SET tls-groups $list} e
                 assert_match {*Unable to update TLS configuration*} $e
             }
-            verify_log_message 0 "*no group in the list can be used*" $loglines
+            verify_log_message 0 "*no group in the list can be offered*" $loglines
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+        }
+
+        # secp224r1 is a TLSv1.2-only curve (OpenSSL 4.0 does not know it at
+        # all): with TLSv1.3 enabled the server could not offer it to a master
+        # or cluster peer, so the list is refused until only TLSv1.2 is enabled.
+        test {TLS: tls-groups refuses a TLSv1.2-only group unless tls-protocols is TLSv1.2} {
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups secp224r1} e
+            assert_match {*Unable to update TLS configuration*} $e
+            if {![catch {verify_log_message 0 "*unknown group 'secp224r1'*" $loglines}]} {
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+            } else {
+                verify_log_message 0 "*secp224r1: no group in the list can be offered*" $loglines
+                r CONFIG SET tls-protocols TLSv1.2
+                assert_equal {OK} [r CONFIG SET tls-groups secp224r1]
+                r CONFIG SET tls-groups ""
+                r CONFIG SET tls-protocols ""
+            }
         }
 
         test {TLS: tls-groups with a group listed twice is accepted or explained} {
@@ -278,7 +296,7 @@ start_server {tags {"tls"}} {
                 # it cannot build a ClientHello from it, so the server refuses it.
                 catch {r CONFIG SET tls-groups "X25519:-X25519"} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*X25519:-X25519: no group in the list can be used*" $loglines
+                verify_log_message 0 "*X25519:-X25519: no group in the list can be offered*" $loglines
                 assert_equal {X25519:prime256v1:-prime256v1} [lindex [r CONFIG GET tls-groups] 1]
             } else {
                 catch {r CONFIG SET tls-groups "DEFAULT:prime256v1"} e

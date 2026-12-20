@@ -284,8 +284,13 @@ static int tlsGroupEntryCheck(const char *name, int flags, void *privdata) {
  * throwaway client from the same context builds a ClientHello into a memory
  * BIO (nothing is sent, ctx is untouched) and fails with
  * SSL_R_NO_SUITABLE_GROUPS when the list resolves to no group, as "?bogus" or
- * "X25519:-X25519" do. */
-#define TLS_GROUPS_NONE_USABLE "no group in the list can be used, so no TLS handshake could succeed"
+ * "X25519:-X25519" do, or when TLSv1.3 is enabled and no group in it can be
+ * used there, as a list of TLSv1.2-only curves like secp224r1 cannot. The
+ * server's own connections to a master or cluster peer would fail the same
+ * way, so such a list is refused even though TLSv1.2 clients could connect. */
+#define TLS_GROUPS_NONE_USABLE \
+    "no group in the list can be offered with the enabled TLS protocols, so the server's own " \
+    "replication and cluster connections would fail"
 static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     int usable = 1;
 #ifdef SSL_R_NO_SUITABLE_GROUPS
