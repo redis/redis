@@ -144,7 +144,24 @@ configEnum tls_groups_mode_enum[] = {
     {NULL, 0}
 };
 
-static int tlsGroupsModeUnmet(void);
+/* tls-groups-mode strict spans two settings (the mode and the group list), so
+ * it is checked once both are set: after a config file has been fully parsed,
+ * and on CONFIG SET. With a TLS module (BUILD_TLS=module) the type is not
+ * registered at config load, so the check runs when TLS is configured. */
+#define TLS_GROUPS_MODE_UNMET_ERR \
+    "Unable to update TLS configuration: tls-groups-mode strict requires tls-groups " \
+    "to list supported hybrid post-quantum groups only, such as X25519MLKEM768. " \
+    "Check server logs."
+
+static int tlsGroupsModeUnmet(void) {
+    if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
+    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
+        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
+                  "so the setting is checked when TLS is configured");
+        return 0;
+    }
+    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
+}
 
 configEnum oom_score_adj_enum[] = {
     {"no", OOM_SCORE_ADJ_NO},
@@ -768,9 +785,7 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
         /* Checked here rather than per directive so that the order of
          * tls-groups-mode and tls-groups in the file does not matter. */
         if (tlsGroupsModeUnmet()) {
-            err = "tls-groups-mode strict requires tls-groups to list supported "
-                  "hybrid post-quantum groups only, such as X25519MLKEM768. "
-                  "See the log line above for the group that was refused.";
+            err = TLS_GROUPS_MODE_UNMET_ERR;
             goto loaderr;
         }
 
@@ -3720,33 +3735,7 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
     return 1;
 }
 
-/* tls-groups-mode strict has rules that span two settings (the mode and the
- * group list), so they are checked once both are set: here for CONFIG SET,
- * where every parameter of the call is applied before the apply callbacks
- * run, and in the post-load block of loadServerConfigFromString for startup,
- * after every file and include has been parsed. The check runs even while
- * TLS is disabled, so that enabling TLS later cannot fail on it. Without TLS
- * support there is nothing to check against; the TLS type checks again when
- * it is configured. */
-static int tlsGroupsModeUnmet(void) {
-    if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
-    /* connectionTypeTls() remembers a missing type for good, and at config
-     * load a TLS module (BUILD_TLS=module) is not loaded yet, so ask without
-     * caching. The check then runs when TLS is configured, as noted here. */
-    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
-        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
-                  "so the setting is checked when TLS is configured");
-        return 0;
-    }
-    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
-}
-
 static int applyTlsCfg(const char **err) {
-    if (tlsGroupsModeUnmet()) {
-        *err = "Invalid tls-groups-mode strict configuration: tls-groups must list "
-               "supported hybrid post-quantum groups. Check server logs.";
-        return 0;
-    }
     /* If TLS is enabled, try to configure OpenSSL. */
     if (server.tls_port || server.tls_replication || server.tls_cluster) {
         ConnectionType *ct_tls = connectionTypeTls();
@@ -3759,6 +3748,11 @@ static int applyTlsCfg(const char **err) {
             *err = "Unable to update TLS configuration. Check server logs.";
             return 0;
         }
+    } else if (tlsGroupsModeUnmet()) {
+        /* Configuring TLS validates tls-groups-mode; with TLS disabled only
+         * this check does, so that enabling TLS later cannot fail on it. */
+        *err = TLS_GROUPS_MODE_UNMET_ERR;
+        return 0;
     }
     return 1;
 }

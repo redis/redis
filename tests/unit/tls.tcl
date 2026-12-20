@@ -279,7 +279,7 @@ start_server {tags {"tls"}} {
             # Strict alone, with the empty default list, is refused.
             set loglines [count_log_lines 0]
             catch {r CONFIG SET tls-groups-mode strict} e
-            assert_match {*Invalid tls-groups-mode strict*} $e
+            assert_match {*Unable to update TLS configuration*} $e
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
             verify_log_message 0 "*requires tls-groups to list*" $loglines
 
@@ -295,7 +295,7 @@ start_server {tags {"tls"}} {
             } {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
-                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_match {*Unable to update TLS configuration*} $e
                 assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
                 verify_log_message 0 "*$reason*" $loglines
@@ -306,7 +306,7 @@ start_server {tags {"tls"}} {
             foreach list {"?X25519MLKEM768" "*X25519MLKEM768" "X25519MLKEM768/SecP256r1MLKEM768"} {
                 # Set both in one call so the list itself needs no OpenSSL support.
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
-                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_match {*Unable to update TLS configuration*} $e
                 assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
             }
@@ -317,7 +317,7 @@ start_server {tags {"tls"}} {
             # name is refused as not hybrid, whatever OpenSSL thinks of it.
             set loglines [count_log_lines 0]
             catch {r CONFIG SET tls-groups X25519MLKEM9999 tls-groups-mode strict} e
-            assert_match {*Invalid tls-groups-mode strict*} $e
+            assert_match {*Unable to update TLS configuration*} $e
             verify_log_message 0 "*X25519MLKEM9999*not a hybrid post-quantum group*" $loglines
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
         }
@@ -327,7 +327,7 @@ start_server {tags {"tls"}} {
                 # A real hybrid group on an OpenSSL before 3.5.
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict} e
-                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_match {*Unable to update TLS configuration*} $e
                 verify_log_message 0 "*X25519MLKEM768*not supported by the linked OpenSSL*" $loglines
                 assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
             }
@@ -337,7 +337,7 @@ start_server {tags {"tls"}} {
             test {TLS: tls-groups-mode strict needs the list set first, or both in one call} {
                 # Strict alone, with an empty list, is refused.
                 catch {r CONFIG SET tls-groups-mode strict} e
-                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_match {*Unable to update TLS configuration*} $e
                 # Both parameters in one call succeed in either order.
                 assert_equal {OK} [r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict]
                 assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
@@ -348,7 +348,7 @@ start_server {tags {"tls"}} {
                 # Changing the list to a classical group under strict is refused
                 # and the old list stays.
                 catch {r CONFIG SET tls-groups prime256v1} e
-                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_match {*Unable to update TLS configuration*} $e
                 assert_equal {X25519MLKEM768} [lindex [r CONFIG GET tls-groups] 1]
                 r CONFIG SET tls-groups-mode permissive
                 r CONFIG SET tls-groups ""
@@ -553,7 +553,7 @@ start_server {tags {"tls"}} {
                 }
                 # A pure ML-KEM group has no classical part and is not hybrid.
                 catch {r CONFIG SET tls-groups MLKEM1024} e
-                assert_match {*Invalid tls-groups-mode strict*} $e
+                assert_match {*Unable to update TLS configuration*} $e
                 assert_equal [join $hybrids :] [lindex [r CONFIG GET tls-groups] 1]
                 r CONFIG SET tls-groups-mode permissive tls-groups ""
             }

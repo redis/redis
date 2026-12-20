@@ -707,7 +707,7 @@ start_server {tags {"introspection"}} {
         # checked yet, the log says so, and the mode is stored.
         set loglines [count_log_lines 0]
         if {[catch {r CONFIG SET tls-groups-mode strict} e]} {
-            assert_match {*Invalid tls-groups-mode strict*} $e
+            assert_match {*Unable to update TLS configuration*} $e
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
         } else {
             verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" $loglines
