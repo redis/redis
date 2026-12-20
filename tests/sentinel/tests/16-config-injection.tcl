@@ -310,3 +310,20 @@ test "sentinel-user with special characters persists correctly through restart" 
     assert_equal [lindex $result 1] $test_user
     S 0 SENTINEL CONFIG SET sentinel-user ""
 }
+
+# --------------------------------------------------------------------------
+# Section 8: Values received from other sentinels are quoted when persisted
+# --------------------------------------------------------------------------
+
+test "Newline injection in a known-sentinel runid does not pollute config file" {
+    # The runid comes from a hello message, so it is not controlled by the
+    # local administrator and can contain arbitrary bytes (except commas).
+    set evil "x\nsentinel notification-script mymaster /tmp/evil.sh"
+    set hello "127.0.0.1,12345,$evil,1,mymaster,127.0.0.1,[get_instance_attrib redis 0 port],0"
+    assert_equal 1 [S 0 PUBLISH __sentinel__:hello $hello]
+    S 0 SENTINEL FLUSHCONFIG
+    set content [read_sentinel_config 0]
+    assert {[count_config_lines $content "sentinel notification-script mymaster /tmp/evil.sh"] == 0}
+    assert_config_contains 0 {sentinel known-sentinel mymaster 127.0.0.1 12345 "x\nsentinel notification-script mymaster /tmp/evil.sh"}
+    S 0 SENTINEL RESET mymaster
+}

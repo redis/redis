@@ -2223,9 +2223,12 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         while((de = dictNext(&di2)) != NULL) {
             ri = dictGetVal(de);
             if (ri->runid == NULL) continue;
+            /* The runid is received from the network (hello messages) and is
+             * not validated, so it must be quoted when written to the config. */
             line = sdscatprintf(sdsempty(),
-                "sentinel known-sentinel %s %s %d %s",
-                qname, announceSentinelAddr(ri->addr), ri->addr->port, ri->runid);
+                "sentinel known-sentinel %s %s %d ",
+                qname, announceSentinelAddr(ri->addr), ri->addr->port);
+            line = sentinelSdscatConfigArg(line, ri->runid);
             rewriteConfigRewriteLine(state,"sentinel known-sentinel",line,1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
