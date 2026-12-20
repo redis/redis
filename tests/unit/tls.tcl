@@ -83,6 +83,22 @@ start_server {tags {"tls"}} {
             exec {*}$cmd 2>@1
         }
 
+        # tls-group of CLIENT LIST / CLIENT INFO: the key exchange group of the
+        # connection.
+        proc client_tls_group {info} {
+            if {![regexp {tls-group=(\S*)} $info -> group]} {
+                fail "no tls-group field in client info: $info"
+            }
+            return $group
+        }
+
+        # OpenSSL 3.0 added the APIs the readout needs; an older OpenSSL
+        # reports "unavailable" for every TLS connection, and the tests that
+        # look at the group skip in favour of one that checks that value.
+        proc tls_group_readout_available {} {
+            expr {[client_tls_group [r CLIENT INFO]] ne "unavailable"}
+        }
+
         test {TLS: Not accepting non-TLS connections on a TLS port} {
             set s [redis [srv 0 host] [srv 0 port]]
             catch {$s PING} e
@@ -472,22 +488,6 @@ start_server {tags {"tls"}} {
                     assert_match {*tls-groups-mode strict requires tls-groups*} $err
                 }
             }
-        }
-
-        # tls-group of CLIENT LIST / CLIENT INFO: the key exchange group of the
-        # connection.
-        proc client_tls_group {info} {
-            if {![regexp {tls-group=(\S*)} $info -> group]} {
-                fail "no tls-group field in client info: $info"
-            }
-            return $group
-        }
-
-        # OpenSSL 3.0 added the APIs the readout needs; an older OpenSSL
-        # reports "unavailable" for every TLS connection, and the tests that
-        # look at the group skip in favour of one that checks that value.
-        proc tls_group_readout_available {} {
-            expr {[client_tls_group [r CLIENT INFO]] ne "unavailable"}
         }
 
         if {![tls_group_readout_available]} {
