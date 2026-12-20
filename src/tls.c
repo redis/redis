@@ -1864,13 +1864,14 @@ int RedisModule_OnLoad(void *ctx, RedisModuleString **argv, int argc) {
 
     RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD);
 
-    if(connTypeRegister(&CT_TLS) != C_OK)
-        return REDISMODULE_ERR;
-
     /* The config file was parsed before this type existed, so its post-load
      * check of tls-groups-mode strict could not run; with TLS enabled, the
-     * TLS configuration that follows checks it instead. */
+     * TLS configuration that follows checks it instead. Checked before the
+     * type is registered, since a failed load unregisters nothing. */
     if (!tlsEnabled() && tlsValidateConfig(&server.tls_ctx_config) == C_ERR)
+        return REDISMODULE_ERR;
+
+    if(connTypeRegister(&CT_TLS) != C_OK)
         return REDISMODULE_ERR;
 
     return REDISMODULE_OK;
