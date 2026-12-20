@@ -3747,7 +3747,8 @@ static int applyTlsCfg(const char **err) {
         }
     } else if (tlsGroupsModeUnmet()) {
         /* Configuring TLS validates tls-groups-mode; with TLS disabled only
-         * this check does, so that enabling TLS later cannot fail on it. */
+         * this check does, so that enabling TLS later cannot fail on it. The
+         * context is rebuilt when TLS is enabled again. */
         *err = "Unable to update TLS configuration: " TLS_GROUPS_MODE_UNMET_ERR;
         return 0;
     }
@@ -3809,8 +3810,10 @@ static int applyTLSPort(const char **err) {
         return 0;
     }
 
-    /* Configure TLS in case it wasn't enabled */
-    if (connTypeConfigure(ct_tls, &server.tls_ctx_config, 0) == C_ERR) {
+    /* Build the TLS context, or rebuild it: while no TLS port or link was
+     * enabled, applyTlsCfg() only checked the tls-* settings and left the
+     * context as it was, so it may be stale. */
+    if (connTypeConfigure(ct_tls, &server.tls_ctx_config, 1) == C_ERR) {
         *err = "Unable to update TLS configuration. Check server logs.";
         return 0;
     }

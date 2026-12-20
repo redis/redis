@@ -686,6 +686,20 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-ciphers DEFAULT
         }
 
+        # While no TLS port or link is enabled, CONFIG SET only checks the
+        # tls-* settings; the context must be rebuilt when TLS comes back, or
+        # the server would still offer its old group list.
+        test {TLS: tls-groups set while TLS is disabled apply once tls-port is re-enabled} {
+            set port [srv 0 port]
+            r CONFIG SET tls-port 0 tls-replication no tls-cluster no
+            r CONFIG SET tls-groups prime256v1
+            r CONFIG SET tls-port $port
+            assert_equal 1 [catch {tls_redis_cli [srv 0 host] $port X25519} e]
+            assert_equal {PONG} [tls_redis_cli [srv 0 host] $port prime256v1]
+            r CONFIG SET tls-groups ""
+            r CONFIG SET tls-replication yes tls-cluster yes
+        }
+
         test {TLS: Verify tls-prefer-server-ciphers behaves as expected} {
             r CONFIG SET tls-protocols TLSv1.2
             r CONFIG SET tls-ciphers "AES128-SHA256:AES256-SHA256"
