@@ -700,7 +700,7 @@ start_server {tags {"introspection"}} {
         }
     } {} {external:skip}
 
-    test {tls-groups-mode strict is checked at CONFIG SET even while TLS is off} {
+    test {tls-groups-mode strict is checked at CONFIG SET} {
         # With the TLS connection type built in, the empty default list fails
         # the strict rules and the change is refused. Without it (no TLS in
         # the build, or TLS as a module not yet loaded) nothing can be
@@ -720,7 +720,7 @@ start_server {tags {"introspection"}} {
     # loads, after the config file is parsed, so a bare redis-server has
     # nothing to check against here; tls.tcl covers the module case.
     if {!$::tls_module} {
-        test {tls-groups-mode strict in the config file is checked at startup even while TLS is off} {
+        test {tls-groups-mode strict in the config file is checked at startup} {
             # Same two cases at startup: the post-load check refuses the empty
             # default list when the TLS connection type is built in, and logs
             # that nothing can be checked yet when it is not. A failed CONFIG SET
