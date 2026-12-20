@@ -208,13 +208,10 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 }
 
 #if CONN_TLS_SUPPORTS_GROUPS
-/* Walk the entries of a tls-groups list in OpenSSL's syntax. Entries are
- * separated by ':' (and '/' between group tuples). Each entry may carry the
- * prefixes '?' (optional: ignore it when the group is unknown), '*' (send a key
- * share) and '-' (remove the group). The callback gets the bare group name,
- * empty for an empty entry such as the one a trailing ':' leaves, and whether
- * the entry was optional or a removal; a non-zero return stops the walk and is
- * returned. The list itself is never rewritten: this only reads it. */
+/* Walk a tls-groups list in OpenSSL's syntax: entries separated by ':' (and
+ * '/' within a tuple), each with optional '?' (optional), '*' (key share) and
+ * '-' (removal) prefixes. The callback gets the bare name ("" for an empty
+ * entry) and the flags; a non-zero return stops the walk and is returned. */
 typedef int (*tlsGroupEntryCb)(const char *name, int optional, int removal, void *privdata);
 
 static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
@@ -289,13 +286,11 @@ static void tlsGroupsListExplainRefusal(const char *list, tlsGroupsCheck *chk) {
     chk->probe = NULL;
 }
 
-/* Ask OpenSSL whether the groups configured on ctx leave anything to offer. A
- * throwaway client from the same context starts a handshake into a memory BIO,
- * which makes OpenSSL build a ClientHello; nothing is sent and ctx is not
- * changed. OpenSSL fails that with SSL_R_NO_SUITABLE_GROUPS when the list
- * resolves to no group, such as only optional unknown names ("?bogus") or
- * every added group removed again ("X25519:-X25519"). The decision is
- * OpenSSL's, so no model of the list syntax is needed here. */
+/* Ask OpenSSL whether the groups configured on ctx leave anything to offer: a
+ * throwaway client from the same context builds a ClientHello into a memory
+ * BIO (nothing is sent, ctx is untouched) and fails with
+ * SSL_R_NO_SUITABLE_GROUPS when the list resolves to no group, as "?bogus" or
+ * "X25519:-X25519" do. */
 static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     int usable = 1;
 #ifdef SSL_R_NO_SUITABLE_GROUPS
@@ -321,11 +316,9 @@ static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     return usable;
 }
 
-/* The hybrid post-quantum groups strict mode accepts, by their OpenSSL names:
- * each combines a classical key exchange with ML-KEM. The pure MLKEM512,
- * MLKEM768 and MLKEM1024 groups have no classical part and are left out on
- * purpose. A hybrid group that a later OpenSSL ships is added here once it is
- * released, so that strict mode never accepts a name it was not reviewed for. */
+/* The hybrid groups strict mode accepts, by OpenSSL name: classical key
+ * exchange combined with ML-KEM. Pure MLKEM* groups are left out on purpose;
+ * new hybrid groups are added here once an OpenSSL release ships them. */
 static const char *tls_hybrid_groups[] = {
     "X25519MLKEM768",
     "SecP256r1MLKEM768",

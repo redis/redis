@@ -144,25 +144,6 @@ configEnum tls_groups_mode_enum[] = {
     {NULL, 0}
 };
 
-/* tls-groups-mode strict spans two settings (the mode and the group list), so
- * it is checked once both are set: after a config file has been fully parsed,
- * and on CONFIG SET. With a TLS module (BUILD_TLS=module) the type is not
- * registered at config load, so the check runs when TLS is configured. */
-#define TLS_GROUPS_MODE_UNMET_ERR \
-    "Unable to update TLS configuration: tls-groups-mode strict requires tls-groups " \
-    "to list supported hybrid post-quantum groups only, such as X25519MLKEM768. " \
-    "Check server logs."
-
-static int tlsGroupsModeUnmet(void) {
-    if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
-    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
-        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
-                  "so the setting is checked when TLS is configured");
-        return 0;
-    }
-    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
-}
-
 configEnum oom_score_adj_enum[] = {
     {"no", OOM_SCORE_ADJ_NO},
     {"yes", OOM_SCORE_RELATIVE},
@@ -515,6 +496,26 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
+/* tls-groups-mode strict spans two settings, so it is checked once both are
+ * set: after a config file is fully parsed, and on CONFIG SET. With TLS built
+ * as a module the type is not registered yet at load, so TLS configuration
+ * checks it later. connectionTypeTls() caches a missing type, hence the
+ * registration test first. */
+#define TLS_GROUPS_MODE_UNMET_ERR \
+    "Unable to update TLS configuration: tls-groups-mode strict requires tls-groups " \
+    "to list supported hybrid post-quantum groups only, such as X25519MLKEM768. " \
+    "Check server logs."
+
+static int tlsGroupsModeUnmet(void) {
+    if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
+    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
+        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
+                  "so the setting is checked when TLS is configured");
+        return 0;
+    }
+    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
+}
+
 /* Nesting depth of loadServerConfigFromString(): "include" re-enters it, and
  * post-load advisories must run only when the outermost load finishes. */
 static int config_load_depth;
@@ -782,9 +783,8 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
             goto loaderr;
         }
 
-        /* Checked here rather than per directive so that the order of
-         * tls-groups-mode and tls-groups in the file does not matter. With
-         * TLS enabled, configuring TLS at startup validates it instead. */
+        /* Checked after the whole file so the directive order does not
+         * matter; with TLS enabled, configuring TLS at startup checks it. */
         if (!(server.tls_port || server.tls_replication || server.tls_cluster) &&
             tlsGroupsModeUnmet())
         {
