@@ -200,6 +200,16 @@ start_server {tags {"tls"}} {
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
         }
 
+        test {TLS: tls-groups names an empty entry in the server log} {
+            set loglines [count_log_lines 0]
+            foreach list {"X25519:" ":X25519" "X25519::prime256v1"} {
+                catch {r CONFIG SET tls-groups $list} e
+                assert_match {*Unable to update TLS configuration*} $e
+            }
+            verify_log_message 0 "*X25519::prime256v1: the list has an empty entry*" $loglines
+            assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+        }
+
         # Whether the linked OpenSSL understands the "?" (optional group)
         # prefix in a groups list. OpenSSL 3.3 added it; 3.0 rejects it.
         proc tls_optional_prefix_supported {} {
@@ -283,7 +293,7 @@ start_server {tags {"tls"}} {
                 "prime256v1"             "not a hybrid post-quantum group"
                 "MLKEM768"               "not a hybrid post-quantum group"
                 "DEFAULT"                "DEFAULT is not allowed"
-                ":"                      "names none"
+                ":"                      "empty entry"
             } {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e

@@ -211,9 +211,10 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 /* Walk the entries of a tls-groups list in OpenSSL's syntax. Entries are
  * separated by ':' (and '/' between group tuples). Each entry may carry the
  * prefixes '?' (optional: ignore it when the group is unknown), '*' (send a key
- * share) and '-' (remove the group). The callback gets the bare group name and
- * whether the entry was optional or a removal; a non-zero return stops the walk
- * and is returned. The list itself is never rewritten: this only reads it. */
+ * share) and '-' (remove the group). The callback gets the bare group name,
+ * empty for an empty entry such as the one a trailing ':' leaves, and whether
+ * the entry was optional or a removal; a non-zero return stops the walk and is
+ * returned. The list itself is never rewritten: this only reads it. */
 typedef int (*tlsGroupEntryCb)(const char *name, int optional, int removal, void *privdata);
 
 static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
@@ -221,6 +222,11 @@ static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *priv
     sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);
     for (int i = 0; i < count && ret == 0; i++) {
         int tcount;
+        if (sdslen(entries[i]) == 0) {
+            /* sdssplitlen() yields no token for an empty string. */
+            ret = cb("", 0, 0, privdata);
+            continue;
+        }
         sds *tuple = sdssplitlen(entries[i], sdslen(entries[i]), "/", 1, &tcount);
         for (int j = 0; j < tcount && ret == 0; j++) {
             const char *name = tuple[j];
@@ -230,7 +236,7 @@ static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *priv
                 if (*name == '-') removal = 1;
                 name++;
             }
-            if (*name) ret = cb(name, optional, removal, privdata);
+            ret = cb(name, optional, removal, privdata);
         }
         sdsfreesplitres(tuple, tcount);
     }
@@ -248,15 +254,19 @@ static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
 
 typedef struct tlsGroupsCheck {
     SSL_CTX *probe;
-    int usable;         /* An entry that adds a group the linked OpenSSL knows. */
+    int usable;          /* An entry adds a group the linked OpenSSL knows. */
+    int empty;           /* An entry is empty, as with "a::b" or a trailing ':'. */
     const char *unknown; /* First unprefixed entry OpenSSL does not know. */
     char unknown_buf[128];
 } tlsGroupsCheck;
 
 static int tlsGroupEntryCheck(const char *name, int optional, int removal, void *privdata) {
     tlsGroupsCheck *chk = privdata;
-    if (removal) return 0;
-    if (tlsGroupNameKnown(chk->probe, name)) {
+    if (!*name) {
+        chk->empty = 1;
+    } else if (removal) {
+        return 0;
+    } else if (tlsGroupNameKnown(chk->probe, name)) {
         chk->usable = 1;
     } else if (!optional && !chk->unknown) {
         snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
@@ -266,19 +276,17 @@ static int tlsGroupEntryCheck(const char *name, int optional, int removal, void 
 }
 
 /* Explain a tls-groups list that OpenSSL refused, using a throwaway context
- * so the real one is not touched. On return, *unknown_name holds the first
- * group name without the optional '?' prefix that the linked OpenSSL does not
- * know, and the return value is 1 if at least one entry adds a group OpenSSL
- * knows. Whether the list as a whole leaves a group to offer is OpenSSL's
+ * so the real one is not touched: which entry is unknown to the linked
+ * OpenSSL, whether an entry is empty, and whether any entry adds a known
+ * group. Whether the list as a whole leaves a group to offer is OpenSSL's
  * call, see tlsGroupsCanBeOffered(). */
-static int tlsGroupsListExplainRefusal(const char *list, char *unknown_name, size_t unknown_len) {
-    tlsGroupsCheck chk = {0};
-    chk.probe = SSL_CTX_new(SSLv23_method());
-    if (!chk.probe) return 0;
-    tlsForEachGroupEntry(list, tlsGroupEntryCheck, &chk);
-    SSL_CTX_free(chk.probe);
-    snprintf(unknown_name, unknown_len, "%s", chk.unknown ? chk.unknown : "");
-    return chk.usable;
+static void tlsGroupsListExplainRefusal(const char *list, tlsGroupsCheck *chk) {
+    memset(chk, 0, sizeof(*chk));
+    chk->probe = SSL_CTX_new(SSLv23_method());
+    if (!chk->probe) return;
+    tlsForEachGroupEntry(list, tlsGroupEntryCheck, chk);
+    SSL_CTX_free(chk->probe);
+    chk->probe = NULL;
 }
 
 /* Ask OpenSSL whether the groups configured on ctx leave anything to offer. A
@@ -297,6 +305,7 @@ static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
         SSL_set_bio(ssl, rbio, wbio); /* Owned by ssl from here on. */
         rbio = wbio = NULL;
         SSL_set_connect_state(ssl);
+        ERR_clear_error();
         int ret = SSL_do_handshake(ssl);
         if (ret <= 0 && SSL_get_error(ssl, ret) == SSL_ERROR_SSL &&
             ERR_GET_REASON(ERR_peek_error()) == SSL_R_NO_SUITABLE_GROUPS)
@@ -332,7 +341,6 @@ static int tlsIsHybridGroupName(const char *name) {
 
 typedef struct tlsStrictCheck {
     SSL_CTX *probe;
-    int entries;        /* Group names seen; a list of separators only has none. */
     const char *bad;    /* Points into bad_buf when a group was refused. */
     const char *why;
     char bad_buf[128];  /* The walker frees its copy of the list, so keep the name. */
@@ -341,10 +349,11 @@ typedef struct tlsStrictCheck {
 static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
     tlsStrictCheck *chk = privdata;
     (void)optional; (void)removal; /* Prefixes were already refused on the raw list. */
-    chk->entries++;
     snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
     chk->bad = chk->bad_buf;
-    if (!strcasecmp(name, "DEFAULT")) {
+    if (!*name) {
+        chk->why = "empty entry";
+    } else if (!strcasecmp(name, "DEFAULT")) {
         chk->why = "DEFAULT is not allowed, list the hybrid groups explicitly";
     } else if (!tlsIsHybridGroupName(name)) {
         chk->why = "not a hybrid post-quantum group";
@@ -394,13 +403,6 @@ static int tlsValidateConfig(void *priv) {
     if (chk.bad) {
         serverLog(LL_WARNING, "tls-groups-mode strict refuses group '%s' in tls-groups '%s': %s",
                   chk.bad, ctx_config->groups, chk.why);
-        return C_ERR;
-    }
-    if (!chk.entries) {
-        /* Separators only, such as ":": nothing was checked, and OpenSSL
-         * would be left with no group to negotiate. */
-        serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to name at least one "
-                  "hybrid post-quantum group: '%s' names none", ctx_config->groups);
         return C_ERR;
     }
     return C_OK;
@@ -482,15 +484,18 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
 
     if (ctx_config->groups) {
 #if CONN_TLS_SUPPORTS_GROUPS
-        char unknown[128];
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
             ERR_clear_error();
-            int usable = tlsGroupsListExplainRefusal(ctx_config->groups, unknown, sizeof(unknown));
-            if (unknown[0]) {
+            tlsGroupsCheck chk;
+            tlsGroupsListExplainRefusal(ctx_config->groups, &chk);
+            if (chk.unknown) {
                 serverLog(LL_WARNING, "Failed to configure TLS groups: %s: unknown group '%s'%s",
-                          ctx_config->groups, unknown,
-                          !strcasecmp(unknown, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
-            } else if (!usable) {
+                          ctx_config->groups, chk.unknown,
+                          !strcasecmp(chk.unknown, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
+            } else if (chk.empty) {
+                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list has an empty entry",
+                          ctx_config->groups);
+            } else if (!chk.usable) {
                 /* Some OpenSSL versions refuse a list that leaves no group
                  * (for example "?bogus" on 3.3 and 3.4) instead of accepting it. */
                 serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list can be "
