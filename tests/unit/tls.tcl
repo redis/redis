@@ -289,7 +289,7 @@ start_server {tags {"tls"}} {
                 verify_log_message 0 "*OpenSSL refused the list*" $loglines
             }
             r CONFIG SET tls-groups ""
-        } {OK}
+        }
 
         test {TLS: tls-groups-mode defaults to permissive} {
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
