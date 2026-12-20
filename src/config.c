@@ -3732,9 +3732,8 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
     return 1;
 }
 
-/* Set when a tls-* option changes while no TLS port or link is enabled: the
- * SSL_CTX, if any, is left as it is and has to be rebuilt when TLS is enabled
- * again. */
+/* A tls-* option changed while no TLS port or link was enabled, so the
+ * SSL_CTX was not rebuilt. */
 static int tls_ctx_stale = 0;
 
 static int applyTlsCfg(const char **err) {

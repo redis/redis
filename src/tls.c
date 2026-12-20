@@ -214,12 +214,10 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 #define TLS_GROUP_TUPLE    8
 typedef int (*tlsGroupEntryCb)(const char *name, int flags, void *privdata);
 
-/* Walk a tls-groups list in OpenSSL's syntax: entries separated by ':' (and
- * '/' within a tuple), each with optional '?' (optional), '*' (key share) and
- * '-' (removal) prefixes. The callback gets the bare name ("" for an empty
- * entry) and the modifiers seen as TLS_GROUP_* flags; a non-zero return stops
- * the walk and is returned. Spaces around separators are ignored, as OpenSSL
- * ignores them. */
+/* Walk a tls-groups list in OpenSSL's syntax: ':'-separated entries, '/'
+ * within a tuple, '?', '*' and '-' prefixes reported as TLS_GROUP_* flags.
+ * The callback gets the bare name ("" for an empty entry); a non-zero return
+ * stops the walk and is returned. Spaces around separators are ignored. */
 static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
     int count, ret = 0;
     sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);
@@ -258,10 +256,8 @@ static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
     return ok;
 }
 
-/* Explains a tls-groups list that OpenSSL refused, one entry per call: which
- * entry is unknown to the linked OpenSSL (tried on probe), whether an entry is
- * empty, and whether any entry adds a known group. Whether the list as a whole
- * leaves a group to offer is OpenSSL's call, see tlsGroupsCanBeOffered(). */
+/* Explains a list OpenSSL refused, one entry per call: the first unknown
+ * entry, whether one is empty, and whether any adds a known group. */
 typedef struct tlsGroupsCheck {
     SSL_CTX *probe;
     int usable;          /* An entry adds a group the linked OpenSSL knows. */
@@ -285,14 +281,12 @@ static int tlsGroupEntryCheck(const char *name, int flags, void *privdata) {
     "no group in the list can be offered with the enabled TLS protocols, so the server's own " \
     "replication and cluster connections would fail"
 
-/* Ask OpenSSL whether the groups configured on ctx leave anything to offer: a
- * throwaway client from the same context builds a ClientHello into a memory
- * BIO (nothing is sent, ctx is untouched) and fails with
- * SSL_R_NO_SUITABLE_GROUPS when the list resolves to no group, as "?bogus" or
- * "X25519:-X25519" do, or when TLSv1.3 is enabled and no group in it can be
- * used there, as a list of TLSv1.2-only curves like secp224r1 cannot. The
- * server's own connections to a master or cluster peer would fail the same
- * way, so such a list is refused even though TLSv1.2 clients could connect. */
+/* Ask OpenSSL whether the configured groups leave anything to offer: a
+ * throwaway client builds a ClientHello into a memory BIO and fails with
+ * SSL_R_NO_SUITABLE_GROUPS when nothing is left ("?bogus", "X25519:-X25519")
+ * or, with TLSv1.3 enabled, when no group can be used there (TLSv1.2-only
+ * curves like secp224r1). The server's own replication and cluster
+ * connections would fail the same way. */
 static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     int usable = 1;
 #ifdef SSL_R_NO_SUITABLE_GROUPS
@@ -320,8 +314,7 @@ static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
 
 #ifdef TLS1_3_VERSION
 /* The hybrid groups strict mode accepts, by OpenSSL name: classical key
- * exchange combined with ML-KEM. Pure MLKEM* groups are left out on purpose;
- * new hybrid groups are added here once an OpenSSL release ships them. */
+ * exchange combined with ML-KEM. Pure MLKEM* groups are left out on purpose. */
 static const char *tls_hybrid_groups[] = {
     "X25519MLKEM768",
     "SecP256r1MLKEM768",
@@ -363,12 +356,9 @@ static int tlsStrictEntryCheck(const char *name, int flags, void *privdata) {
 #endif
 
 /* Check the tls-groups settings without touching the live contexts. Only
- * strict mode has rules of its own: the list must be non-empty, made of plain
- * names (no '?', '*', '-', '/' or DEFAULT, so nothing can be silently dropped),
- * every name must be a hybrid post-quantum group the linked OpenSSL knows, and
- * TLS 1.3 must be available, since hybrid key exchange only exists there.
- * Permissive mode is checked when the contexts are built.
- * Logs the reason and returns C_ERR on failure. */
+ * strict mode has rules of its own: a non-empty list of plain names (no '?',
+ * '*', '-', '/' or DEFAULT), each a hybrid post-quantum group the linked
+ * OpenSSL knows, with TLS 1.3 available. Logs the reason and returns C_ERR. */
 static int tlsValidateConfig(void *priv) {
     redisTLSContextConfig *ctx_config = priv;
     if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) return C_OK;
@@ -561,9 +551,8 @@ static int tlsConfigure(void *priv, int reconfigure) {
     if (protocols == -1) goto error;
 
 #ifdef TLS1_3_VERSION
-    /* Hybrid key exchange exists only in TLS 1.3. A TLS 1.2 peer would
-     * otherwise still connect, with a classical or even static-RSA key
-     * exchange, which is exactly what strict mode promises cannot happen. */
+    /* Hybrid key exchange exists only in TLS 1.3; a TLS 1.2 peer would
+     * otherwise connect with a classical key exchange. */
     if (ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT) protocols = REDIS_TLS_PROTO_TLSv1_3;
 #endif
 
@@ -606,8 +595,7 @@ static int tlsConfigure(void *priv, int reconfigure) {
     redis_tls_client_ctx = client_ctx;
     redis_tls_cluster_ctx = cluster_ctx;
 
-    /* One line an operator can check: which OpenSSL the server actually
-     * runs with (hybrid groups need 3.5+) and what it was told about groups. */
+    /* Which OpenSSL the server runs with and what it was told about groups. */
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
     const char *openssl_version = OpenSSL_version(OPENSSL_VERSION);
 #else
@@ -759,9 +747,8 @@ typedef enum {
 typedef struct tls_connection {
     connection c;
     int flags;
-    /* Key exchange group of the handshake, NULL until it completes; set once
-     * by the handshake, then only read. Points into storage OpenSSL owns for
-     * as long as ssl lives (the SSL keeps its SSL_CTX alive) or at a literal. */
+    /* Key exchange group, NULL until the handshake completes, set once. Points
+     * into storage OpenSSL owns for as long as ssl lives, or at a literal. */
     int kx_resumed;
     const char *kx_group;
     SSL *ssl;
@@ -1878,9 +1865,8 @@ int RedisModule_OnLoad(void *ctx, RedisModuleString **argv, int argc) {
     RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD);
 
     /* The config file was parsed before this type existed, so its post-load
-     * check of tls-groups-mode strict could not run; with TLS enabled, the
-     * TLS configuration that follows checks it instead. Checked before the
-     * type is registered, since a failed load unregisters nothing. */
+     * check of tls-groups-mode strict could not run. Done before registering,
+     * as a failed load unregisters nothing. */
     if (!tlsEnabled() && tlsValidateConfig(&server.tls_ctx_config) == C_ERR)
         return REDISMODULE_ERR;
 

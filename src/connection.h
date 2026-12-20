@@ -54,9 +54,9 @@ typedef struct ConnectionType {
     void (*init)(void); /* auto-call during register */
     void (*cleanup)(void);
     int (*configure)(void *priv, int reconfigure);
-    /* Check a configuration without applying it, so that settings which must
-     * hold even while the type is not in use (tls-groups-mode strict with TLS
-     * disabled) are refused at config load and CONFIG SET. Optional. */
+    /* Check a configuration without applying it, for settings that must hold
+     * while the type is not in use (tls-groups-mode strict with TLS disabled).
+     * Optional. */
     int (*validate_config)(void *priv);
 
     /* ae & accept & listen & error & address handler */
