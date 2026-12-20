@@ -506,7 +506,7 @@ static int tlsGroupsModeUnmet(void) {
     if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
     if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
         serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
-                  "so the setting is checked when it loads");
+                  "the setting is checked if a TLS module loads");
         return 0;
     }
     return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
