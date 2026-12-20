@@ -212,7 +212,8 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
  * '/' within a tuple), each with optional '?' (optional), '*' (key share) and
  * '-' (removal) prefixes. The callback gets the bare name ("" for an empty
  * entry) and the modifiers seen as TLS_GROUP_* flags; a non-zero return stops
- * the walk and is returned. */
+ * the walk and is returned. Spaces around separators are ignored, as OpenSSL
+ * ignores them. */
 #define TLS_GROUP_OPTIONAL 1
 #define TLS_GROUP_REMOVAL  2
 #define TLS_GROUP_KEYSHARE 4
@@ -224,6 +225,7 @@ static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *priv
     sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);
     for (int i = 0; i < count && ret == 0; i++) {
         int tcount;
+        sdstrim(entries[i], " \t");
         if (sdslen(entries[i]) == 0) {
             /* sdssplitlen() yields no token for an empty string. */
             ret = cb("", 0, privdata);
@@ -231,7 +233,7 @@ static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *priv
         }
         sds *tuple = sdssplitlen(entries[i], sdslen(entries[i]), "/", 1, &tcount);
         for (int j = 0; j < tcount && ret == 0; j++) {
-            const char *name = tuple[j];
+            const char *name = sdstrim(tuple[j], " \t");
             int flags = tcount > 1 ? TLS_GROUP_TUPLE : 0;
             for (;; name++) {
                 if (*name == '?') flags |= TLS_GROUP_OPTIONAL;

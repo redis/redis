@@ -322,6 +322,21 @@ start_server {tags {"tls"}} {
             }
         }
 
+        test {TLS: tls-groups tolerates spaces around separators, as OpenSSL does} {
+            assert_equal {OK} [r CONFIG SET tls-groups "X25519: prime256v1"]
+            r CONFIG SET tls-groups ""
+            # Strict mode trims the same way, so the refused name is the bare one.
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups "P-256 : X25519MLKEM768" tls-groups-mode strict} e
+            assert_match {*Unable to update TLS configuration*} $e
+            verify_log_message 0 "*refuses group 'P-256'*" $loglines
+            if {[tls_server_knows_hybrid]} {
+                assert_equal {OK} [r CONFIG SET tls-groups "X25519MLKEM768: SecP256r1MLKEM768" tls-groups-mode strict]
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+            }
+        }
+
         test {TLS: tls-groups-mode strict accepts only the hybrid groups it knows by name} {
             # Strict mode has an explicit list of hybrid groups; a made-up
             # name is refused as not hybrid, whatever OpenSSL thinks of it.
