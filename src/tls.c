@@ -249,6 +249,10 @@ static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
     return ok;
 }
 
+/* Explains a tls-groups list that OpenSSL refused, one entry per call: which
+ * entry is unknown to the linked OpenSSL (tried on probe), whether an entry is
+ * empty, and whether any entry adds a known group. Whether the list as a whole
+ * leaves a group to offer is OpenSSL's call, see tlsGroupsCanBeOffered(). */
 typedef struct tlsGroupsCheck {
     SSL_CTX *probe;
     int usable;          /* An entry adds a group the linked OpenSSL knows. */
@@ -268,17 +272,6 @@ static int tlsGroupEntryCheck(const char *name, int optional, int removal, void 
         snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
     }
     return 0;
-}
-
-/* Explain a tls-groups list that OpenSSL refused: which entry is unknown to
- * the linked OpenSSL, whether an entry is empty, and whether any entry adds a
- * known group. The names are tried on probe, a context about to be discarded.
- * Whether the list as a whole leaves a group to offer is OpenSSL's call, see
- * tlsGroupsCanBeOffered(). */
-static void tlsGroupsListExplainRefusal(SSL_CTX *probe, const char *list, tlsGroupsCheck *chk) {
-    memset(chk, 0, sizeof(*chk));
-    chk->probe = probe;
-    tlsForEachGroupEntry(list, tlsGroupEntryCheck, chk);
 }
 
 /* Ask OpenSSL whether the groups configured on ctx leave anything to offer: a
@@ -383,7 +376,10 @@ static int tlsValidateConfig(void *priv) {
     }
     tlsStrictCheck chk = {0};
     chk.probe = SSL_CTX_new(SSLv23_method());
-    if (!chk.probe) return C_ERR;
+    if (!chk.probe) {
+        serverLog(LL_WARNING, "tls-groups-mode strict: cannot create an SSL context to check tls-groups");
+        return C_ERR;
+    }
     tlsForEachGroupEntry(ctx_config->groups, tlsStrictEntryCheck, &chk);
     SSL_CTX_free(chk.probe);
     if (chk.why) {
@@ -474,8 +470,8 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
         char why_buf[192];
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
             ERR_clear_error();
-            tlsGroupsCheck chk;
-            tlsGroupsListExplainRefusal(ctx, ctx_config->groups, &chk); /* ctx is freed at error */
+            tlsGroupsCheck chk = {.probe = ctx}; /* ctx is freed at error anyway. */
+            tlsForEachGroupEntry(ctx_config->groups, tlsGroupEntryCheck, &chk);
             if (chk.unknown_buf[0]) {
                 snprintf(why_buf, sizeof(why_buf), "unknown group '%s'%s", chk.unknown_buf,
                          !strcasecmp(chk.unknown_buf, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
@@ -765,7 +761,7 @@ typedef struct tls_connection {
  * from SSL_get_negotiated_group is NID_undef when the handshake had no group
  * (TLSv1.2 static RSA) or TLSEXT_nid_unknown-flagged for a group without one. */
 static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
     conn->kx_resumed = SSL_session_reused(conn->ssl);
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
     conn->kx_group = SSL_get0_group_name(conn->ssl);

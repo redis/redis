@@ -7258,9 +7258,9 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
                 slave_read_repl_offset = server.cached_master->read_reploff;
             }
 
-            char master_tls_group[CONN_TLS_GROUP_LEN] = "";
-            if (server.master)
-                connGetKeyExchangeGroup(server.master->conn, master_tls_group, sizeof(master_tls_group));
+            char master_tls_group[CONN_TLS_GROUP_LEN];
+            connGetKeyExchangeGroup(server.master ? server.master->conn : NULL,
+                                    master_tls_group, sizeof(master_tls_group));
 
             info = sdscatprintf(info, FMTARGS(
                 "master_host:%s\r\n", server.masterhost,
