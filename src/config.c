@@ -498,9 +498,8 @@ static int reading_config_file;
 
 /* tls-groups-mode strict spans two settings, so it is checked once both are
  * set: after a config file is fully parsed, and on CONFIG SET. With TLS built
- * as a module the type is not registered yet at load, so TLS configuration
- * checks it later. connectionTypeTls() caches a missing type, hence the
- * registration test first. */
+ * as a module the type is not registered yet at load; TLS configuration
+ * checks it later. */
 #define TLS_GROUPS_MODE_UNMET_ERR \
     "Unable to update TLS configuration: tls-groups-mode strict requires tls-groups " \
     "to list supported hybrid post-quantum groups only, such as X25519MLKEM768. " \

@@ -754,14 +754,14 @@ typedef enum {
 typedef struct tls_connection {
     connection c;
     int flags;
-    SSL *ssl;
-    char *ssl_error;
-    listNode *pending_list_node;
     /* Key exchange group of the handshake, NULL until it completes. Written
      * once by tlsHandshakeCompleted, read by other threads for CLIENT LIST
      * and INFO, so kept apart from flags, which the IO thread keeps updating. */
-    const char *kx_group;
     int kx_resumed;
+    const char *kx_group;
+    SSL *ssl;
+    char *ssl_error;
+    listNode *pending_list_node;
 } tls_connection;
 
 /* Record the key exchange group of a finished handshake, by the thread that

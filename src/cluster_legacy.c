@@ -5870,8 +5870,6 @@ void addReplyClusterLinkDescription(client *c, clusterLink *link) {
     addReplyBulkCString(c, "send-buffer-used");
     addReplyLongLong(c, link->send_msg_queue_mem);
 
-    /* Key exchange group of the bus connection (see tls-group in CLIENT
-     * LIST); empty for a plain TCP bus or while the link is not connected. */
     char tls_group[CONN_TLS_GROUP_LEN];
     addReplyBulkCString(c, "tls-group");
     addReplyBulkCString(c, connGetKeyExchangeGroup(link->conn, tls_group, sizeof(tls_group)));
