@@ -276,7 +276,6 @@ start_cluster 3 0 {tags {external:skip cluster}} {
                 assert_equal X25519MLKEM768 [dict get $l tls-group]
             }
 
-            # Back to the defaults so later tests see the usual setup.
             R 0 CONFIG SET tls-groups-mode permissive
             for {set id 0} {$id < [llength $::servers]} {incr id} {
                 R $id CONFIG SET tls-groups ""

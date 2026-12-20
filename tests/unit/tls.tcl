@@ -201,7 +201,6 @@ start_server {tags {"tls"}} {
             catch {r CONFIG SET tls-groups "prime256v1:-bogus-group"} e
             assert_match {*Unable to update TLS configuration*} $e
             verify_log_message 0 "*unknown group 'bogus-group'*" $loglines
-            # The failed CONFIG SET keeps the previous value.
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
         }
 
@@ -326,7 +325,6 @@ start_server {tags {"tls"}} {
             # Each list is set together with strict in one call, so the strict
             # rules are what refuses it (pure MLKEM768 is unknown to OpenSSL
             # before 3.5, so permissive mode would refuse it too on its own).
-            # Both values must be rolled back.
             foreach {list reason} {
                 "prime256v1"             "not a hybrid post-quantum group"
                 "MLKEM768"               "not a hybrid post-quantum group"
@@ -476,9 +474,8 @@ start_server {tags {"tls"}} {
             }
         }
 
-        # The tls-group field of CLIENT LIST / CLIENT INFO: the key exchange
-        # group of the connection, which is how one checks that a connection
-        # really used a hybrid post-quantum key exchange.
+        # tls-group of CLIENT LIST / CLIENT INFO: the key exchange group of the
+        # connection.
         proc client_tls_group {info} {
             if {![regexp {tls-group=(\S*)} $info -> group]} {
                 fail "no tls-group field in client info: $info"
@@ -689,8 +686,7 @@ start_server {tags {"tls"}} {
         }
 
         # While no TLS port or link is enabled, CONFIG SET only checks the
-        # tls-* settings; the context must be rebuilt when TLS comes back, or
-        # the server would still offer its old group list.
+        # tls-* settings; the context is rebuilt when TLS comes back.
         test {TLS: tls-groups set while TLS is disabled apply once tls-port is re-enabled} {
             set port [srv 0 port]
             r CONFIG SET tls-port 0 tls-replication no tls-cluster no
