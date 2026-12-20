@@ -253,8 +253,7 @@ typedef struct tlsGroupsCheck {
     SSL_CTX *probe;
     int usable;          /* An entry adds a group the linked OpenSSL knows. */
     int empty;           /* An entry is empty, as with "a::b" or a trailing ':'. */
-    const char *unknown; /* First unprefixed entry OpenSSL does not know. */
-    char unknown_buf[128];
+    char unknown_buf[128]; /* First unprefixed entry OpenSSL does not know, "" if none. */
 } tlsGroupsCheck;
 
 static int tlsGroupEntryCheck(const char *name, int optional, int removal, void *privdata) {
@@ -265,9 +264,8 @@ static int tlsGroupEntryCheck(const char *name, int optional, int removal, void 
         return 0;
     } else if (tlsGroupNameKnown(chk->probe, name)) {
         chk->usable = 1;
-    } else if (!optional && !chk->unknown) {
+    } else if (!optional && !chk->unknown_buf[0]) {
         snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
-        chk->unknown = chk->unknown_buf;
     }
     return 0;
 }
@@ -291,6 +289,7 @@ static void tlsGroupsListExplainRefusal(const char *list, tlsGroupsCheck *chk) {
  * BIO (nothing is sent, ctx is untouched) and fails with
  * SSL_R_NO_SUITABLE_GROUPS when the list resolves to no group, as "?bogus" or
  * "X25519:-X25519" do. */
+#define TLS_GROUPS_NONE_USABLE "no group in the list can be used, so no TLS handshake could succeed"
 static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     int usable = 1;
 #ifdef SSL_R_NO_SUITABLE_GROUPS
@@ -334,16 +333,14 @@ static int tlsIsHybridGroupName(const char *name) {
 
 typedef struct tlsStrictCheck {
     SSL_CTX *probe;
-    const char *bad;    /* Points into bad_buf when a group was refused. */
-    const char *why;
-    char bad_buf[128];  /* The walker frees its copy of the list, so keep the name. */
+    const char *why;    /* Set when a group was refused; bad_buf then holds its name. */
+    char bad_buf[128];  /* A copy: the walker frees the list it split. */
 } tlsStrictCheck;
 
 static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
     tlsStrictCheck *chk = privdata;
     (void)optional; (void)removal; /* Prefixes were already refused on the raw list. */
     snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
-    chk->bad = chk->bad_buf;
     if (!*name) {
         chk->why = "empty entry";
     } else if (!strcasecmp(name, "DEFAULT")) {
@@ -353,7 +350,6 @@ static int tlsStrictEntryCheck(const char *name, int optional, int removal, void
     } else if (!tlsGroupNameKnown(chk->probe, name)) {
         chk->why = "not supported by the linked OpenSSL";
     } else {
-        chk->bad = NULL;
         return 0;
     }
     return 1;
@@ -393,9 +389,9 @@ static int tlsValidateConfig(void *priv) {
     if (!chk.probe) return C_ERR;
     tlsForEachGroupEntry(ctx_config->groups, tlsStrictEntryCheck, &chk);
     SSL_CTX_free(chk.probe);
-    if (chk.bad) {
+    if (chk.why) {
         serverLog(LL_WARNING, "tls-groups-mode strict refuses group '%s' in tls-groups '%s': %s",
-                  chk.bad, ctx_config->groups, chk.why);
+                  chk.bad_buf, ctx_config->groups, chk.why);
         return C_ERR;
     }
     return C_OK;
@@ -477,38 +473,34 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
 
     if (ctx_config->groups) {
 #if CONN_TLS_SUPPORTS_GROUPS
+        const char *why = NULL;
+        char why_buf[192];
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
             ERR_clear_error();
             tlsGroupsCheck chk;
             tlsGroupsListExplainRefusal(ctx_config->groups, &chk);
-            if (chk.unknown) {
-                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: unknown group '%s'%s",
-                          ctx_config->groups, chk.unknown,
-                          !strcasecmp(chk.unknown, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
+            if (chk.unknown_buf[0]) {
+                snprintf(why_buf, sizeof(why_buf), "unknown group '%s'%s", chk.unknown_buf,
+                         !strcasecmp(chk.unknown_buf, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
+                why = why_buf;
             } else if (chk.empty) {
-                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list has an empty entry",
-                          ctx_config->groups);
+                why = "the list has an empty entry";
             } else if (!chk.usable) {
                 /* Some OpenSSL versions refuse a list that leaves no group
-                 * (for example "?bogus" on 3.3 and 3.4) instead of accepting it. */
-                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list can be "
-                          "used, so no TLS handshake could succeed", ctx_config->groups);
+                 * ("?bogus" on 3.3 and 3.4) instead of accepting it. */
+                why = TLS_GROUPS_NONE_USABLE;
             } else {
-                /* Every name is known, so the list syntax itself was refused:
-                 * '?' needs OpenSSL 3.3, '*' (key share), '-' (removal) and
-                 * '/' (tuples) need 3.5. */
-                serverLog(LL_WARNING, "Failed to configure TLS groups: %s: the list syntax is not "
-                          "supported by the linked OpenSSL (the '?', '*', '-' and '/' modifiers need "
-                          "a newer OpenSSL)", ctx_config->groups);
+                /* Every name is known, so the syntax was refused: '?' needs
+                 * OpenSSL 3.3, '*', '-' and '/' need 3.5. */
+                why = "the list syntax is not supported by the linked OpenSSL "
+                      "(the '?', '*', '-' and '/' modifiers need a newer OpenSSL)";
             }
-            goto error;
+        } else if (!tlsGroupsCanBeOffered(ctx)) {
+            /* OpenSSL accepts "?bogus" or "X25519:-X25519", which leave nothing to offer. */
+            why = TLS_GROUPS_NONE_USABLE;
         }
-        /* OpenSSL accepts a list that resolves to no group, such as "?bogus"
-         * or "X25519:-X25519". Refuse it rather than start a server nobody
-         * can connect to. */
-        if (!tlsGroupsCanBeOffered(ctx)) {
-            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: no group in the list can be "
-                      "used, so no TLS handshake could succeed", ctx_config->groups);
+        if (why) {
+            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: %s", ctx_config->groups, why);
             goto error;
         }
 #else
