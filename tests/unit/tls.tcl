@@ -236,6 +236,17 @@ start_server {tags {"tls"}} {
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
         }
 
+        test {TLS: tls-groups with a group listed twice is accepted or explained} {
+            # OpenSSL before 3.3 refuses a repeated group, also under two names;
+            # later versions ignore the repeat.
+            set loglines [count_log_lines 0]
+            if {[catch {r CONFIG SET tls-groups "prime256v1:P-256"} e]} {
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*prime256v1:P-256: OpenSSL refused the list*" $loglines
+            }
+            r CONFIG SET tls-groups ""
+        }
+
         if {[tls_optional_prefix_supported]} {
             test {TLS: tls-groups accepts an optional unknown name next to a known one} {
                 assert_equal {OK} [r CONFIG SET tls-groups "?bogus-group:prime256v1"]
@@ -247,7 +258,7 @@ start_server {tags {"tls"}} {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups "?bogus-group:prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*list syntax is not supported*" $loglines
+                verify_log_message 0 "*OpenSSL refused the list*" $loglines
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
             }
         }
@@ -273,7 +284,7 @@ start_server {tags {"tls"}} {
                 verify_log_message 0 "*unknown group 'DEFAULT' (the DEFAULT keyword needs OpenSSL 3.5)*" $loglines
                 catch {r CONFIG SET tls-groups "prime256v1:-prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*list syntax is not supported*" $loglines
+                verify_log_message 0 "*OpenSSL refused the list*" $loglines
             }
             r CONFIG SET tls-groups ""
         } {OK}

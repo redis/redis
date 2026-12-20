@@ -487,10 +487,11 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
                  * ("?bogus" on 3.3 and 3.4) instead of accepting it. */
                 why = TLS_GROUPS_NONE_USABLE;
             } else {
-                /* Every name is known, so the syntax was refused: '?' needs
-                 * OpenSSL 3.3, '*', '-' and '/' need 3.5. */
-                why = "the list syntax is not supported by the linked OpenSSL "
-                      "(the '?', '*', '-' and '/' modifiers need a newer OpenSSL)";
+                /* Every name is known: '?' needs OpenSSL 3.3, '*', '-' and '/'
+                 * need 3.5, and before 3.3 a repeated group is refused too. */
+                why = "OpenSSL refused the list: the '?', '*', '-' and '/' modifiers need a "
+                      "newer OpenSSL, and before OpenSSL 3.3 a group may not be listed twice, "
+                      "even under two names";
             }
         } else if (!tlsGroupsCanBeOffered(ctx)) {
             /* OpenSSL accepts "?bogus" or "X25519:-X25519", which leave nothing to offer. */
