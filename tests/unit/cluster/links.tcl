@@ -241,15 +241,15 @@ start_cluster 3 0 {tags {external:skip cluster}} {
             # either direction, while the strict node's other links are fine.
             set peer_id [dict get [cluster_get_myself 1] id]
             set me_id [dict get [cluster_get_myself 0] id]
+            set loglines [count_log_lines 0]
             R 1 CONFIG SET tls-groups X25519
             R 0 DEBUG CLUSTERLINK KILL ALL $peer_id
             R 1 DEBUG CLUSTERLINK KILL ALL $me_id
-            # Give the cluster cron a few rounds to retry the links.
-            after 600
-            foreach l [get_links_with_peer 0 $peer_id] {
-                assert_equal {} [dict get $l tls-group]
-            }
-            foreach l [get_links_with_peer 1 $me_id] {
+            # The cron retries the links and the strict node refuses the peer's
+            # handshake, so once it has logged a refused bus connection no link
+            # with the peer, in either direction, carries a negotiated group.
+            wait_for_log_messages 0 {"*Error accepting cluster node connection*"} $loglines 50 100
+            foreach l [concat [get_links_with_peer 0 $peer_id] [get_links_with_peer 1 $me_id]] {
                 assert_equal {} [dict get $l tls-group]
             }
             set other_id [dict get [cluster_get_myself 2] id]
