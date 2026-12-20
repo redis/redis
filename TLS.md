@@ -377,9 +377,10 @@ strict` does both:
     tls-groups X25519MLKEM768:SecP256r1MLKEM768
     tls-groups-mode strict
 
-* `permissive` (default): `tls-groups` is a preference, passed to OpenSSL as
-  is. A client that offers none of the hybrid groups connects with a classical
-  key exchange.
+* `permissive` (default): `tls-groups` is passed to OpenSSL as is and a client
+  connects with any group the list allows. A client that offers no hybrid
+  group still connects when the list also names a classical group, as the
+  hybrid-first example above does, and is refused when it does not.
 * `strict`: only hybrid post-quantum key exchange is accepted. `tls-groups`
   must list the allowed hybrid groups by plain name (no `?`, `*`, `-` or `/`
   modifiers and no `DEFAULT`, so nothing can be dropped silently), every name
