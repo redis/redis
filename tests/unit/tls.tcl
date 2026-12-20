@@ -416,10 +416,12 @@ start_server {tags {"tls"}} {
                 {--tls-groups prime256v1 --tls-groups-mode strict}
             } {
                 # TLS is not even enabled here: strict mode is validated regardless.
-                # The built-in type reports the unmet requirement, the module
-                # the group it refused.
-                catch {exec src/redis-server --port 0 --save "" {*}$module_args {*}$args} err
-                assert_match {*tls-groups-mode strict re*} $err
+                assert_equal 1 [catch {exec src/redis-server --port 0 --save "" {*}$module_args {*}$args} err]
+                if {$::tls_module} {
+                    assert_match {*tls-groups-mode strict refuses group 'prime256v1'*} $err
+                } else {
+                    assert_match {*tls-groups-mode strict requires tls-groups*} $err
+                }
             }
         }
 

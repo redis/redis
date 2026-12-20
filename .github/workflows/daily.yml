@@ -510,7 +510,7 @@ jobs:
     - name: make
       run: |
         make BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX REDIS_CFLAGS='-Werror'
-        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ldd src/redis-server | grep -E 'libssl|libcrypto'
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ldd src/redis-server | grep -E 'libssl|libcrypto' | grep "$OPENSSL_PREFIX"
     - name: testprep
       run: |
         sudo apt-get install tcl8.6 tclx tcl-tls
