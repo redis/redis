@@ -1660,16 +1660,24 @@ proc format_command {args} {
     set _ $cmd
 }
 
-# Whether the server's OpenSSL knows the X25519+ML-KEM hybrid group (OpenSSL
-# 3.5 and later); tests that need hybrid key exchange skip otherwise. Cluster
-# tests pass their own client, for example {R 0}. Every server in a run uses
-# the same binary and the probe rebuilds the TLS contexts, so the answer is
-# cached.
-proc tls_hybrid_supported {{client r}} {
+# Whether hybrid key exchange works between the tests and the server at
+# $level: the server's OpenSSL must know the X25519+ML-KEM group (OpenSSL 3.5
+# and later) and so must the tcl-tls the tests connect with, or tests against
+# a hybrid-only server would fail instead of skipping. Every server in a run
+# uses the same binary and the probe rebuilds the TLS contexts, so the answer
+# is cached.
+proc tls_hybrid_supported {{level 0}} {
     if {!$::tls} { return 0 }
     if {![info exists ::tls_hybrid_supported]} {
-        set ::tls_hybrid_supported [expr {![catch {{*}$client CONFIG SET tls-groups X25519MLKEM768}]}]
-        {*}$client CONFIG SET tls-groups ""
+        set client [srv $level client]
+        set ok [expr {![catch {$client CONFIG SET tls-groups X25519MLKEM768}]}]
+        if {$ok} {
+            set s [redis [srv $level host] [srv $level port] 0 1]
+            set ok [expr {![catch {$s PING}]}]
+            catch {$s close}
+        }
+        $client CONFIG SET tls-groups ""
+        set ::tls_hybrid_supported $ok
     }
     return $::tls_hybrid_supported
 }

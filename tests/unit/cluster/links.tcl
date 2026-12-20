@@ -174,12 +174,24 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         }
     }
 
+    # Every bus link of node $id is up: two per peer and, over TLS, with its
+    # handshake done, since an outbound link is listed before it negotiates.
+    proc links_settled {id} {
+        if {[number_of_peers $id]*2 != [number_of_links $id]} { return 0 }
+        if {$::tls} {
+            foreach l [R $id cluster links] {
+                if {[dict get $l tls-group] eq ""} { return 0 }
+            }
+        }
+        return 1
+    }
+
     test {Cluster links report their TLS key exchange group} {
         # The harness runs the bus over TLS (tls-cluster yes) in TLS mode,
         # where every established link negotiated a group; over plain TCP
         # the field is empty.
         wait_for_condition 50 100 {
-            [number_of_peers 0]*2 == [number_of_links 0]
+            [links_settled 0]
         } else {
             fail "links did not stabilize"
         }
@@ -201,13 +213,13 @@ start_cluster 3 0 {tags {external:skip cluster}} {
             R $id DEBUG CLUSTERLINK KILL ALL [dict get $n id]
         }
         wait_for_condition 50 100 {
-            [number_of_peers $id]*2 == [number_of_links $id]
+            [links_settled $id]
         } else {
             fail "links of node $id did not come back"
         }
     }
 
-    if {[tls_hybrid_supported {R 0}]} {
+    if {[tls_hybrid_supported]} {
         test {Cluster bus links renegotiate a hybrid group after a permissive hybrid-first list} {
             # Step 2 of the upgrade order in TLS.md: every node prefers hybrid
             # but still accepts classical. Once the links reconnect, both

@@ -374,13 +374,10 @@ start_server {tags {"tls"}} {
             test {TLS: tls-groups-mode strict refuses TLS 1.2 even when tls-protocols allows it} {
                 r CONFIG SET tls-protocols "TLSv1.2 TLSv1.3"
                 r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
-                # A TLS 1.2-only client cannot connect ...
-                assert_equal 1 [catch {
-                    set s [redis [srv 0 host] [srv 0 port] 0 1 {-tls1.3 0 -tls1.2 1}]
-                    $s PING
-                } e]
-                catch {$s close}
-                # ... while a default client (TLS 1.3) can.
+                # A TLS 1.2-only client gets a protocol version alert ...
+                set out [openssl_s_client [srv 0 host] [srv 0 port] -tls1_2]
+                assert_equal unsupported [openssl_s_client_result $out TLSv1.2]
+                # ... while a default client (TLS 1.3) can connect.
                 set s [redis [srv 0 host] [srv 0 port] 0 1]
                 assert_equal {PONG} [$s PING]
                 $s close
