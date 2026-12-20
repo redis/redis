@@ -4291,7 +4291,7 @@ static inline int isCrashing(void) {
 /* Concatenate a string representing the state of a client in a human
  * readable format, into the sds string 's'. */
 sds catClientInfoString(sds s, client *client) {
-    char flags[17], events[3], conninfo[CONN_INFO_LEN], tlsgroup[64], *p;
+    char flags[17], events[3], conninfo[CONN_INFO_LEN], tlsgroup[CONN_TLS_GROUP_LEN], *p;
 
     /* Pause IO thread to access data of the client safely. */
     int paused = 0;

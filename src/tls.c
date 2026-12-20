@@ -772,21 +772,17 @@ typedef struct tls_connection {
     SSL *ssl;
     char *ssl_error;
     listNode *pending_list_node;
-    /* Key exchange group of the handshake (tls-group in CLIENT LIST): a string
-     * owned by OpenSSL, valid as long as ssl, or a literal; NULL until the
-     * handshake completes. Set once by tlsHandshakeCompleted and read from
-     * other threads afterwards, so they do not live in flags, which the IO
-     * thread serving the connection keeps updating. */
+    /* Key exchange group of the handshake, NULL until it completes. Written
+     * once by tlsHandshakeCompleted, read by other threads for CLIENT LIST
+     * and INFO, so kept apart from flags, which the IO thread keeps updating. */
     const char *kx_group;
     int kx_resumed;
 } tls_connection;
 
-/* Record the key exchange group of a finished handshake. Read from the SSL
- * object once, by the thread that completed the handshake, so CLIENT LIST and
- * INFO never touch the SSL object while an IO thread serves the connection.
- * SSL_get0_group_name needs OpenSSL 3.2; SSL_get_negotiated_group (3.0) gives
- * a NID instead, NID_undef when the handshake had no group (TLSv1.2 static
- * RSA), or a TLSEXT_nid_unknown-flagged id for a group with no NID. */
+/* Record the key exchange group of a finished handshake, by the thread that
+ * completed it. SSL_get0_group_name needs OpenSSL 3.2; before that the NID
+ * from SSL_get_negotiated_group is NID_undef when the handshake had no group
+ * (TLSv1.2 static RSA) or TLSEXT_nid_unknown-flagged for a group without one. */
 static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
     conn->kx_group = NULL;
     conn->kx_resumed = 0;
@@ -1767,13 +1763,11 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
     return processed;
 }
 
-/* Format the key exchange group recorded by tlsHandshakeCompleted: "" before
- * the handshake completes, else the group name, "resumed:" first for a
- * resumed session. Reads only fields fixed at handshake time. */
+/* "" before the handshake completes, else the group name, with "resumed:"
+ * first for a resumed session. */
 static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
     tls_connection *conn = (tls_connection *) conn_;
     buf[0] = '\0';
-    if (conn_->type != connectionTypeTls()) return buf;
     if (conn->kx_group)
         snprintf(buf, buflen, "%s%s", conn->kx_resumed ? "resumed:" : "", conn->kx_group);
     return buf;
