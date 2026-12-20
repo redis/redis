@@ -1629,9 +1629,7 @@ if {$::tls} {
 
         # Hybrid post-quantum groups need OpenSSL 3.5+ on both ends; the
         # server and redis-cli share the same build here.
-        if {![catch {r config set tls-groups X25519MLKEM768}]} {
-            r config set tls-groups ""
-
+        if {[tls_hybrid_supported]} {
             test "redis-cli negotiates a hybrid post-quantum group, shown by CLIENT INFO" {
                 set info [exec src/redis-cli {*}$tls_args -h $host -p $port --tls-groups X25519MLKEM768 CLIENT INFO]
                 assert_match {*tls-group=X25519MLKEM768*} $info

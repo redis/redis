@@ -1661,6 +1661,16 @@ proc format_command {args} {
 }
 
 # Returns whether or not the system supports stack traces
+# Whether the server's OpenSSL knows the X25519+ML-KEM hybrid group (OpenSSL
+# 3.5 and later); tests that need hybrid key exchange skip otherwise. Cluster
+# tests pass their own client, for example {R 0}.
+proc tls_hybrid_supported {{client r}} {
+    if {!$::tls} { return 0 }
+    set ok [expr {![catch {{*}$client CONFIG SET tls-groups X25519MLKEM768}]}]
+    {*}$client CONFIG SET tls-groups ""
+    return $ok
+}
+
 proc system_backtrace_supported {} {
     # Thread sanitizer reports backtrace_symbols_fd() as
     # signal-unsafe since it allocates memory

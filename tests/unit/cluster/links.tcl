@@ -194,15 +194,6 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         }
     }
 
-    # Whether every node's OpenSSL knows the hybrid post-quantum group
-    # (OpenSSL 3.5 and later); the strict-mode link tests skip otherwise.
-    proc cluster_tls_hybrid_supported {} {
-        if {!$::tls} { return 0 }
-        set ok [expr {![catch {R 0 CONFIG SET tls-groups X25519MLKEM768}]}]
-        R 0 CONFIG SET tls-groups ""
-        return $ok
-    }
-
     # Drop every bus link of node $id and wait until they are all back.
     proc relink_all {id} {
         foreach n [get_cluster_nodes $id] {
@@ -216,7 +207,7 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         }
     }
 
-    if {[cluster_tls_hybrid_supported]} {
+    if {[tls_hybrid_supported {R 0}]} {
         test {Cluster bus links renegotiate a hybrid group after a permissive hybrid-first list} {
             # Step 2 of the upgrade order in TLS.md: every node prefers hybrid
             # but still accepts classical. Once the links reconnect, both

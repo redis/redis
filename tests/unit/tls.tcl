@@ -242,7 +242,7 @@ start_server {tags {"tls"}} {
         # apart from earlier versions.
         test {TLS: tls-groups DEFAULT and removal are accepted on OpenSSL 3.5 only} {
             set loglines [count_log_lines 0]
-            if {![catch {r CONFIG SET tls-groups X25519MLKEM768}]} {
+            if {[tls_hybrid_supported]} {
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT"]
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT:-prime256v1"]
                 assert_equal {OK} [r CONFIG SET tls-groups "X25519:prime256v1:-prime256v1"]
@@ -262,14 +262,6 @@ start_server {tags {"tls"}} {
             }
             r CONFIG SET tls-groups ""
         } {OK}
-
-        # Whether the linked OpenSSL knows the X25519+ML-KEM hybrid group
-        # (OpenSSL 3.5 and later). Tests that need it skip otherwise.
-        proc tls_hybrid_supported {} {
-            set ok [expr {![catch {r CONFIG SET tls-groups X25519MLKEM768}]}]
-            r CONFIG SET tls-groups ""
-            return $ok
-        }
 
         test {TLS: tls-groups-mode defaults to permissive} {
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]

@@ -176,8 +176,7 @@ tags {"benchmark network external:skip logreqres:skip"} {
 
             # Hybrid post-quantum groups need OpenSSL 3.5+ on both ends; the
             # server and redis-benchmark share the same build here.
-            if {![catch {r config set tls-groups X25519MLKEM768}]} {
-                r config set tls-groups ""
+            if {[tls_hybrid_supported]} {
                 test {benchmark: hybrid post-quantum tls-groups against a strict server} {
                     r config set tls-groups X25519MLKEM768 tls-groups-mode strict
                     # -k 0 opens a new connection per request, so every request

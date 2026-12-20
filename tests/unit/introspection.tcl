@@ -716,22 +716,27 @@ start_server {tags {"introspection"}} {
         }
     } {} {external:skip}
 
-    test {tls-groups-mode strict in the config file is checked at startup even while TLS is off} {
-        # Same two cases at startup: the post-load check refuses the empty
-        # default list when the TLS connection type is built in, and logs
-        # that nothing can be checked yet when it is not. A failed CONFIG SET
-        # of the mode on the running server tells which build this is.
-        if {[catch {r CONFIG SET tls-groups-mode strict}]} {
-            catch {exec src/redis-server --port 0 --save "" --tls-groups-mode strict} err
-            assert_match {*tls-groups-mode strict requires tls-groups*} $err
-        } else {
-            assert_equal {OK} [r CONFIG SET tls-groups-mode permissive]
-            start_server {overrides {tls-groups-mode strict}} {
-                verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" 0
-                assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+    # With TLS built as a module the type is registered only when the module
+    # loads, after the config file is parsed, so a bare redis-server has
+    # nothing to check against here; tls.tcl covers the module case.
+    if {!$::tls_module} {
+        test {tls-groups-mode strict in the config file is checked at startup even while TLS is off} {
+            # Same two cases at startup: the post-load check refuses the empty
+            # default list when the TLS connection type is built in, and logs
+            # that nothing can be checked yet when it is not. A failed CONFIG SET
+            # of the mode on the running server tells which build this is.
+            if {[catch {r CONFIG SET tls-groups-mode strict}]} {
+                catch {exec src/redis-server --port 0 --save "" --tls-groups-mode strict} err
+                assert_match {*tls-groups-mode strict requires tls-groups*} $err
+            } else {
+                assert_equal {OK} [r CONFIG SET tls-groups-mode permissive]
+                start_server {overrides {tls-groups-mode strict}} {
+                    verify_log_message 0 "*tls-groups-mode strict: no TLS connection type is registered*" 0
+                    assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                }
             }
-        }
-    } {} {external:skip}
+        } {} {external:skip}
+    }
 
     test {CONFIG sanity} {
         # Do CONFIG GET, CONFIG SET and then CONFIG GET again
