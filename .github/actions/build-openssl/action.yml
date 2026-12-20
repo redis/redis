@@ -5,11 +5,11 @@ description: >
   ships, for the TLS tests that need hybrid post-quantum key exchange.
 inputs:
   version:
-    description: OpenSSL release to build, for example 3.5.0
-    required: true
+    description: OpenSSL release to build
+    default: 3.5.0
   sha256:
     description: SHA-256 of the release tarball
-    required: true
+    default: 344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
   prefix:
     description: Install prefix, for example /opt/openssl-3.5.0
     required: true
