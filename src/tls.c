@@ -208,18 +208,18 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 }
 
 #if CONN_TLS_SUPPORTS_GROUPS
-/* Walk a tls-groups list in OpenSSL's syntax: entries separated by ':' (and
- * '/' within a tuple), each with optional '?' (optional), '*' (key share) and
- * '-' (removal) prefixes. The callback gets the bare name ("" for an empty
- * entry) and the modifiers seen as TLS_GROUP_* flags; a non-zero return stops
- * the walk and is returned. Spaces around separators are ignored, as OpenSSL
- * ignores them. */
 #define TLS_GROUP_OPTIONAL 1
 #define TLS_GROUP_REMOVAL  2
 #define TLS_GROUP_KEYSHARE 4
 #define TLS_GROUP_TUPLE    8
 typedef int (*tlsGroupEntryCb)(const char *name, int flags, void *privdata);
 
+/* Walk a tls-groups list in OpenSSL's syntax: entries separated by ':' (and
+ * '/' within a tuple), each with optional '?' (optional), '*' (key share) and
+ * '-' (removal) prefixes. The callback gets the bare name ("" for an empty
+ * entry) and the modifiers seen as TLS_GROUP_* flags; a non-zero return stops
+ * the walk and is returned. Spaces around separators are ignored, as OpenSSL
+ * ignores them. */
 static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
     int count, ret = 0;
     sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);

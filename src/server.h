@@ -3362,7 +3362,6 @@ typedef struct {
  *----------------------------------------------------------------------------*/
 
 extern struct redisServer server;
-
 extern struct sharedObjectsStruct shared;
 extern dictType objectKeyPointerValueDictType;
 extern dictType objectKeyNoValueDictType;
