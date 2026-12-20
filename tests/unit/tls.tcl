@@ -636,6 +636,11 @@ start_server {tags {"tls"}} {
             # The client and server both allow prime256v1, so the handshake
             # should complete.
             assert_equal {PONG} [tls_redis_cli [srv 0 host] [srv 0 port] prime256v1]
+            # A TLSv1.2 ECDHE handshake has a named curve, which the readout shows.
+            if {[tls_group_readout_available]} {
+                set g [string tolower [client_tls_group [tls_redis_cli [srv 0 host] [srv 0 port] prime256v1 "CLIENT INFO"]]]
+                assert {$g in {secp256r1 prime256v1}}
+            }
 
             r CONFIG SET tls-groups ""
             r CONFIG SET tls-protocols ""
