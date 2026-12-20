@@ -3732,6 +3732,11 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
     return 1;
 }
 
+/* Set when a tls-* option changes while no TLS port or link is enabled: the
+ * SSL_CTX, if any, is left as it is and has to be rebuilt when TLS is enabled
+ * again. */
+static int tls_ctx_stale = 0;
+
 static int applyTlsCfg(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
     if (tlsEnabled()) {
@@ -3745,12 +3750,15 @@ static int applyTlsCfg(const char **err) {
             *err = "Unable to update TLS configuration. Check server logs.";
             return 0;
         }
-    } else if (tlsGroupsModeUnmet()) {
+        tls_ctx_stale = 0;
+    } else {
         /* Configuring TLS validates tls-groups-mode; with TLS disabled only
-         * this check does, so that enabling TLS later cannot fail on it. The
-         * context is rebuilt when TLS is enabled again. */
-        *err = "Unable to update TLS configuration: " TLS_GROUPS_MODE_UNMET_ERR;
-        return 0;
+         * this check does, so that enabling TLS later cannot fail on it. */
+        if (tlsGroupsModeUnmet()) {
+            *err = "Unable to update TLS configuration: " TLS_GROUPS_MODE_UNMET_ERR;
+            return 0;
+        }
+        tls_ctx_stale = 1;
     }
     return 1;
 }
@@ -3810,13 +3818,14 @@ static int applyTLSPort(const char **err) {
         return 0;
     }
 
-    /* Build the TLS context, or rebuild it: while no TLS port or link was
-     * enabled, applyTlsCfg() only checked the tls-* settings and left the
-     * context as it was, so it may be stale. */
-    if (connTypeConfigure(ct_tls, &server.tls_ctx_config, 1) == C_ERR) {
+    /* Configure TLS in case it wasn't enabled, rebuilding a context left
+     * stale while it was off. */
+    int rebuild = tls_ctx_stale && server.tls_port;
+    if (connTypeConfigure(ct_tls, &server.tls_ctx_config, rebuild) == C_ERR) {
         *err = "Unable to update TLS configuration. Check server logs.";
         return 0;
     }
+    if (rebuild) tls_ctx_stale = 0;
 
     connListener *listener = listenerByType(CONN_TYPE_TLS);
     serverAssert(listener != NULL);
