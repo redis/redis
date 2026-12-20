@@ -509,7 +509,7 @@ static int tlsGroupsModeUnmet(void) {
     if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
     if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
         serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
-                  "so the setting is checked when TLS is configured");
+                  "so the setting is checked when it loads");
         return 0;
     }
     return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
@@ -784,9 +784,7 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
 
         /* Checked after the whole file so the directive order does not
          * matter; with TLS enabled, configuring TLS at startup checks it. */
-        if (!(server.tls_port || server.tls_replication || server.tls_cluster) &&
-            tlsGroupsModeUnmet())
-        {
+        if (!tlsEnabled() && tlsGroupsModeUnmet()) {
             err = TLS_GROUPS_MODE_UNMET_ERR;
             goto loaderr;
         }
@@ -3739,7 +3737,7 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
 
 static int applyTlsCfg(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (tlsEnabled()) {
         ConnectionType *ct_tls = connectionTypeTls();
         /* Refuse if no TLS support compiled in */
         if (!ct_tls) {

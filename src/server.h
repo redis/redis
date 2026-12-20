@@ -3362,6 +3362,12 @@ typedef struct {
  *----------------------------------------------------------------------------*/
 
 extern struct redisServer server;
+
+/* Whether a TLS listener or TLS link is enabled, so TLS has to be configured. */
+static inline int tlsEnabled(void) {
+    return server.tls_port || server.tls_replication || server.tls_cluster;
+}
+
 extern struct sharedObjectsStruct shared;
 extern dictType objectKeyPointerValueDictType;
 extern dictType objectKeyNoValueDictType;

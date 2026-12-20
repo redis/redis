@@ -3357,7 +3357,7 @@ void initListeners(void) {
         listener->ct = connectionByType(CONN_TYPE_SOCKET);
     }
 
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (tlsEnabled()) {
         ConnectionType *ct_tls = connectionTypeTls();
         if (!ct_tls) {
             serverLog(LL_WARNING, "Failed finding TLS support.");
