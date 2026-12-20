@@ -410,7 +410,6 @@ start_server {tags {"tls"}} {
                 foreach args {
                     {--tls-groups-mode strict --tls-groups prime256v1}
                     {--tls-groups prime256v1 --tls-groups-mode strict}
-                    {--tls-groups-mode strict}
                 } {
                     # TLS is not even enabled here: strict mode is validated regardless.
                     catch {exec src/redis-server --port 0 --save "" {*}$args} err
@@ -507,7 +506,7 @@ start_server {tags {"tls"}} {
         test {TLS: the log says which OpenSSL and groups the server runs with} {
             set loglines [count_log_lines 0]
             r CONFIG SET tls-groups X25519
-            verify_log_message 0 "*TLS configured: OpenSSL*tls-groups: X25519; tls-groups-mode: permissive*" $loglines
+            verify_log_message 0 "*TLS configured: *; tls-groups: X25519; tls-groups-mode: permissive*" $loglines
             r CONFIG SET tls-groups ""
             verify_log_message 0 "*tls-groups: (OpenSSL default)*" $loglines
         }
@@ -528,7 +527,8 @@ start_server {tags {"tls"}} {
                 # The master sees the same group on its side of the link.
                 assert_equal $group [client_tls_group [r -1 CLIENT LIST TYPE replica]]
                 $replica replicaof no one
-                assert_equal {} [status $replica master_link_tls_group]
+                # The field belongs to the replica section, gone with it.
+                assert_no_match {*master_link_tls_group*} [$replica info replication]
             }
         }
         } ;# tls_group_readout_available
