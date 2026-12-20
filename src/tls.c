@@ -227,7 +227,8 @@ static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *priv
         int tcount;
         sdstrim(entries[i], " \t");
         if (sdslen(entries[i]) == 0) {
-            /* sdssplitlen() yields no token for an empty string. */
+            /* Splitting an empty entry on '/' would yield no member at all,
+             * so report the entry itself. */
             ret = cb("", 0, privdata);
             continue;
         }
@@ -280,6 +281,10 @@ static int tlsGroupEntryCheck(const char *name, int flags, void *privdata) {
     return 0;
 }
 
+#define TLS_GROUPS_NONE_USABLE \
+    "no group in the list can be offered with the enabled TLS protocols, so the server's own " \
+    "replication and cluster connections would fail"
+
 /* Ask OpenSSL whether the groups configured on ctx leave anything to offer: a
  * throwaway client from the same context builds a ClientHello into a memory
  * BIO (nothing is sent, ctx is untouched) and fails with
@@ -288,9 +293,6 @@ static int tlsGroupEntryCheck(const char *name, int flags, void *privdata) {
  * used there, as a list of TLSv1.2-only curves like secp224r1 cannot. The
  * server's own connections to a master or cluster peer would fail the same
  * way, so such a list is refused even though TLSv1.2 clients could connect. */
-#define TLS_GROUPS_NONE_USABLE \
-    "no group in the list can be offered with the enabled TLS protocols, so the server's own " \
-    "replication and cluster connections would fail"
 static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     int usable = 1;
 #ifdef SSL_R_NO_SUITABLE_GROUPS
@@ -365,7 +367,7 @@ static int tlsStrictEntryCheck(const char *name, int flags, void *privdata) {
  * names (no '?', '*', '-', '/' or DEFAULT, so nothing can be silently dropped),
  * every name must be a hybrid post-quantum group the linked OpenSSL knows, and
  * TLS 1.3 must be available, since hybrid key exchange only exists there.
- * Permissive mode is checked when the contexts are built, exactly as before.
+ * Permissive mode is checked when the contexts are built.
  * Logs the reason and returns C_ERR on failure. */
 static int tlsValidateConfig(void *priv) {
     redisTLSContextConfig *ctx_config = priv;
