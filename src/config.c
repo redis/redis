@@ -499,9 +499,8 @@ static int reading_config_file;
 /* tls-groups-mode strict spans two settings, so it is checked once both are
  * set: after a config file is fully parsed, and on CONFIG SET. */
 #define TLS_GROUPS_MODE_UNMET_ERR \
-    "Unable to update TLS configuration: tls-groups-mode strict requires tls-groups " \
-    "to list supported hybrid post-quantum groups only, such as X25519MLKEM768. " \
-    "Check server logs."
+    "tls-groups-mode strict requires tls-groups to list supported hybrid post-quantum " \
+    "groups only, such as X25519MLKEM768. Check server logs."
 
 static int tlsGroupsModeUnmet(void) {
     if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
@@ -3749,7 +3748,7 @@ static int applyTlsCfg(const char **err) {
     } else if (tlsGroupsModeUnmet()) {
         /* Configuring TLS validates tls-groups-mode; with TLS disabled only
          * this check does, so that enabling TLS later cannot fail on it. */
-        *err = TLS_GROUPS_MODE_UNMET_ERR;
+        *err = "Unable to update TLS configuration: " TLS_GROUPS_MODE_UNMET_ERR;
         return 0;
     }
     return 1;

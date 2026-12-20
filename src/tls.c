@@ -555,12 +555,7 @@ static int tlsConfigure(void *priv, int reconfigure) {
     /* Hybrid key exchange exists only in TLS 1.3. A TLS 1.2 peer would
      * otherwise still connect, with a classical or even static-RSA key
      * exchange, which is exactly what strict mode promises cannot happen. */
-    if (ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT) {
-        if (protocols != REDIS_TLS_PROTO_TLSv1_3)
-            serverLog(LL_NOTICE, "tls-groups-mode strict: only TLSv1.3 is enabled; "
-                      "tls-protocols is overridden");
-        protocols = REDIS_TLS_PROTO_TLSv1_3;
-    }
+    if (ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT) protocols = REDIS_TLS_PROTO_TLSv1_3;
 #endif
 
     /* Create server-side contexts with identical TLS settings but distinct
