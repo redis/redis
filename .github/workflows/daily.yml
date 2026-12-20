@@ -517,6 +517,8 @@ jobs:
         ./utils/gen-test-certs.sh
     - name: test
       if: true && !contains(github.event.inputs.skiptests, 'redis')
+      # LD_LIBRARY_PATH also makes the runner's tcl-tls and openssl binary load
+      # the 3.5 libraries, so the test clients can do hybrid key exchange too.
       run: |
         LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --accurate --verbose --dump-logs --tls ${{github.event.inputs.test_args}}
     - name: sentinel tests

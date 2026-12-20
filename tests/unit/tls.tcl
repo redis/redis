@@ -252,7 +252,7 @@ start_server {tags {"tls"}} {
         # apart from earlier versions.
         test {TLS: tls-groups DEFAULT and removal are accepted on OpenSSL 3.5 only} {
             set loglines [count_log_lines 0]
-            if {[tls_hybrid_supported]} {
+            if {[tls_server_knows_hybrid]} {
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT"]
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT:-prime256v1"]
                 assert_equal {OK} [r CONFIG SET tls-groups "X25519:prime256v1:-prime256v1"]
@@ -324,7 +324,7 @@ start_server {tags {"tls"}} {
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
         }
 
-        if {![tls_hybrid_supported]} {
+        if {![tls_server_knows_hybrid]} {
             test {TLS: tls-groups-mode strict names a hybrid group this OpenSSL lacks} {
                 # A real hybrid group on an OpenSSL before 3.5.
                 set loglines [count_log_lines 0]

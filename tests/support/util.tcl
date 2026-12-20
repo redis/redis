@@ -1660,24 +1660,31 @@ proc format_command {args} {
     set _ $cmd
 }
 
-# Whether hybrid key exchange works between the tests and the server at
-# $level: the server's OpenSSL must know the X25519+ML-KEM group (OpenSSL 3.5
-# and later) and so must the tcl-tls the tests connect with, or tests against
-# a hybrid-only server would fail instead of skipping. Every server in a run
-# uses the same binary and the probe rebuilds the TLS contexts, so the answer
-# is cached.
-proc tls_hybrid_supported {{level 0}} {
+# Whether the OpenSSL of the server at test level $level knows the X25519+ML-KEM
+# hybrid group (OpenSSL 3.5 and later). Cached: every server in a run uses the
+# same binary, and the probe rebuilds the TLS contexts.
+proc tls_server_knows_hybrid {{level 0}} {
     if {!$::tls} { return 0 }
+    if {![info exists ::tls_server_knows_hybrid]} {
+        set client [srv $level client]
+        set ::tls_server_knows_hybrid [expr {![catch {$client CONFIG SET tls-groups X25519MLKEM768}]}]
+        $client CONFIG SET tls-groups ""
+    }
+    return $::tls_server_knows_hybrid
+}
+
+# Whether hybrid key exchange works between the tests and the server: the
+# tcl-tls the tests connect with must know the group as well, or tests against
+# a hybrid-only server would fail instead of skipping.
+proc tls_hybrid_supported {{level 0}} {
+    if {![tls_server_knows_hybrid $level]} { return 0 }
     if {![info exists ::tls_hybrid_supported]} {
         set client [srv $level client]
-        set ok [expr {![catch {$client CONFIG SET tls-groups X25519MLKEM768}]}]
-        if {$ok} {
-            set s [redis [srv $level host] [srv $level port] 0 1]
-            set ok [expr {![catch {$s PING}]}]
-            catch {$s close}
-        }
+        $client CONFIG SET tls-groups X25519MLKEM768
+        set s [redis [srv $level host] [srv $level port] 0 1]
+        set ::tls_hybrid_supported [expr {![catch {$s PING}]}]
+        catch {$s close}
         $client CONFIG SET tls-groups ""
-        set ::tls_hybrid_supported $ok
     }
     return $::tls_hybrid_supported
 }
