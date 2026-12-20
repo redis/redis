@@ -264,10 +264,8 @@ static int tlsGroupEntryCheck(const char *name, int optional, int removal, void 
     tlsGroupsCheck *chk = privdata;
     if (!*name) {
         chk->empty = 1;
-    } else if (removal) {
-        return 0;
     } else if (tlsGroupNameKnown(chk->probe, name)) {
-        chk->usable = 1;
+        if (!removal) chk->usable = 1;
     } else if (!optional && !chk->unknown_buf[0]) {
         snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
     }

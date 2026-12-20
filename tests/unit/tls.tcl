@@ -196,6 +196,11 @@ start_server {tags {"tls"}} {
             catch {r CONFIG SET tls-groups "prime256v1:bogus-group"} e
             assert_match {*Unable to update TLS configuration*} $e
             verify_log_message 0 "*unknown group 'bogus-group'*" $loglines
+            # A removed name is checked too: a typo there is not a syntax problem.
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups "prime256v1:-bogus-group"} e
+            assert_match {*Unable to update TLS configuration*} $e
+            verify_log_message 0 "*unknown group 'bogus-group'*" $loglines
             # The failed CONFIG SET keeps the previous value.
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
         }
