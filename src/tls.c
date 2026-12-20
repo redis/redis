@@ -211,8 +211,13 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 /* Walk a tls-groups list in OpenSSL's syntax: entries separated by ':' (and
  * '/' within a tuple), each with optional '?' (optional), '*' (key share) and
  * '-' (removal) prefixes. The callback gets the bare name ("" for an empty
- * entry) and the flags; a non-zero return stops the walk and is returned. */
-typedef int (*tlsGroupEntryCb)(const char *name, int optional, int removal, void *privdata);
+ * entry) and the modifiers seen as TLS_GROUP_* flags; a non-zero return stops
+ * the walk and is returned. */
+#define TLS_GROUP_OPTIONAL 1
+#define TLS_GROUP_REMOVAL  2
+#define TLS_GROUP_KEYSHARE 4
+#define TLS_GROUP_TUPLE    8
+typedef int (*tlsGroupEntryCb)(const char *name, int flags, void *privdata);
 
 static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
     int count, ret = 0;
@@ -221,19 +226,20 @@ static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *priv
         int tcount;
         if (sdslen(entries[i]) == 0) {
             /* sdssplitlen() yields no token for an empty string. */
-            ret = cb("", 0, 0, privdata);
+            ret = cb("", 0, privdata);
             continue;
         }
         sds *tuple = sdssplitlen(entries[i], sdslen(entries[i]), "/", 1, &tcount);
         for (int j = 0; j < tcount && ret == 0; j++) {
             const char *name = tuple[j];
-            int optional = 0, removal = 0;
-            while (*name == '?' || *name == '*' || *name == '-') {
-                if (*name == '?') optional = 1;
-                if (*name == '-') removal = 1;
-                name++;
+            int flags = tcount > 1 ? TLS_GROUP_TUPLE : 0;
+            for (;; name++) {
+                if (*name == '?') flags |= TLS_GROUP_OPTIONAL;
+                else if (*name == '*') flags |= TLS_GROUP_KEYSHARE;
+                else if (*name == '-') flags |= TLS_GROUP_REMOVAL;
+                else break;
             }
-            ret = cb(name, optional, removal, privdata);
+            ret = cb(name, flags, privdata);
         }
         sdsfreesplitres(tuple, tcount);
     }
@@ -260,13 +266,13 @@ typedef struct tlsGroupsCheck {
     char unknown_buf[128]; /* First unprefixed entry OpenSSL does not know, "" if none. */
 } tlsGroupsCheck;
 
-static int tlsGroupEntryCheck(const char *name, int optional, int removal, void *privdata) {
+static int tlsGroupEntryCheck(const char *name, int flags, void *privdata) {
     tlsGroupsCheck *chk = privdata;
     if (!*name) {
         chk->empty = 1;
     } else if (tlsGroupNameKnown(chk->probe, name)) {
-        if (!removal) chk->usable = 1;
-    } else if (!optional && !chk->unknown_buf[0]) {
+        if (!(flags & TLS_GROUP_REMOVAL)) chk->usable = 1;
+    } else if (!(flags & TLS_GROUP_OPTIONAL) && !chk->unknown_buf[0]) {
         snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
     }
     return 0;
@@ -325,11 +331,11 @@ typedef struct tlsStrictCheck {
     char bad_buf[128];  /* A copy: the walker frees the list it split. */
 } tlsStrictCheck;
 
-static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
+static int tlsStrictEntryCheck(const char *name, int flags, void *privdata) {
     tlsStrictCheck *chk = privdata;
-    (void)optional; (void)removal;
-    snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
-    if (!*name) {
+    if (flags) {
+        chk->why = "the '?', '*', '-' and '/' modifiers are not allowed, list plain names";
+    } else if (!*name) {
         chk->why = "empty entry";
     } else if (!strcasecmp(name, "DEFAULT")) {
         chk->why = "DEFAULT is not allowed, list the hybrid groups explicitly";
@@ -340,6 +346,7 @@ static int tlsStrictEntryCheck(const char *name, int optional, int removal, void
     } else {
         return 0;
     }
+    snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
     return 1;
 }
 #endif
@@ -365,11 +372,6 @@ static int tlsValidateConfig(void *priv) {
     if (!ctx_config->groups || !ctx_config->groups[0]) {
         serverLog(LL_WARNING, "tls-groups-mode strict requires tls-groups to list the allowed hybrid "
                   "post-quantum groups, for example X25519MLKEM768:SecP256r1MLKEM768");
-        return C_ERR;
-    }
-    if (strpbrk(ctx_config->groups, "?*-/")) {
-        serverLog(LL_WARNING, "tls-groups-mode strict accepts plain group names only: '%s' uses a "
-                  "'?', '*', '-' or '/' modifier", ctx_config->groups);
         return C_ERR;
     }
     tlsStrictCheck chk = {0};

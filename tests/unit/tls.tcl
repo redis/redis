@@ -299,6 +299,7 @@ start_server {tags {"tls"}} {
                 "MLKEM768"               "not a hybrid post-quantum group"
                 "DEFAULT"                "DEFAULT is not allowed"
                 ":"                      "empty entry"
+                "P-256:X25519MLKEM768"   "not a hybrid post-quantum group"
             } {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
@@ -310,12 +311,14 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: tls-groups-mode strict accepts plain group names only} {
-            foreach list {"?X25519MLKEM768" "*X25519MLKEM768" "X25519MLKEM768/SecP256r1MLKEM768"} {
+            foreach list {"?X25519MLKEM768" "*X25519MLKEM768" "-X25519MLKEM768" "X25519MLKEM768/SecP256r1MLKEM768"} {
                 # Set both in one call so the list itself needs no OpenSSL support.
+                set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
                 assert_match {*Unable to update TLS configuration*} $e
                 assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+                verify_log_message 0 "*refuses group 'X25519MLKEM768'*modifiers are not allowed*" $loglines
             }
         }
 
