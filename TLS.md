@@ -305,12 +305,13 @@ Redis does not filter the list, so any group name accepted by the linked
 OpenSSL build can be used. A list is refused, with the reason in the log, when
 it names a group the linked OpenSSL does not know (`unknown group '<name>'`; an
 optional name, `?<name>`, is allowed next to a known one), when no group in it
-can be offered with the enabled protocols, such as `?bogus` alone or, with
-TLSv1.3 enabled, a TLSv1.2-only curve like `secp224r1` (the server's own
-replication and cluster connections would fail), or when OpenSSL itself
-refuses it: for a modifier it does not have (`?` needs 3.3; `*`, `-`, `/`
-tuples and `DEFAULT` need 3.5) or, before 3.3, for a group listed twice, even
-under two names such as `prime256v1` and `P-256`.
+can be offered with the enabled protocols (OpenSSL 3.0 and later report this),
+such as `?bogus` alone or, with TLSv1.3 enabled, a TLSv1.2-only curve like
+`secp224r1`, which the server's own replication and cluster connections could
+not use, or when OpenSSL itself refuses it: for a modifier it does not have
+(`?` needs 3.3; `*`, `-`, `/` tuples and `DEFAULT` need 3.5) or, before 3.3,
+for a group listed twice, even under two names such as `prime256v1` and
+`P-256`.
 
 The setting applies to both the server context and Redis' client context used
 for replication, cluster, and other server-to-server TLS connections. The

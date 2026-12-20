@@ -239,11 +239,13 @@ start_server {tags {"tls"}} {
         # secp224r1 is a TLSv1.2-only curve (OpenSSL 4.0 does not know it at
         # all): with TLSv1.3 enabled the server could not offer it to a master
         # or cluster peer, so the list is refused until only TLSv1.2 is enabled.
+        # OpenSSL before 3.0 does not report this and the list is accepted.
         test {TLS: tls-groups refuses a TLSv1.2-only group unless tls-protocols is TLSv1.2} {
             set loglines [count_log_lines 0]
-            catch {r CONFIG SET tls-groups secp224r1} e
-            assert_match {*Unable to update TLS configuration*} $e
-            if {![catch {verify_log_message 0 "*unknown group 'secp224r1'*" $loglines}]} {
+            if {![catch {r CONFIG SET tls-groups secp224r1}]} {
+                assert {![tls_group_readout_available]}
+                r CONFIG SET tls-groups ""
+            } elseif {![catch {verify_log_message 0 "*unknown group 'secp224r1'*" $loglines}]} {
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
             } else {
                 verify_log_message 0 "*secp224r1: no group in the list can be offered*" $loglines

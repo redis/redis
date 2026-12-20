@@ -313,7 +313,7 @@ static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     SSL_free(ssl);
     ERR_clear_error();
 #else
-    (void)ctx; /* OpenSSL older than 1.1.1 refuses such a list itself. */
+    (void)ctx; /* OpenSSL before 3.0 has no such error and accepts the list. */
 #endif
     return usable;
 }
