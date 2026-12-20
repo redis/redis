@@ -1555,6 +1555,23 @@ static void rewriteConfigClearStringOption(struct rewriteConfigState *state, con
     rewriteConfigRewriteLine(state, option, line, 1);
 }
 
+/* Append 'arg' to a config line being rewritten. Plain arguments (printable,
+ * no whitespace, quotes, backslashes or '#') are appended as is, so the usual
+ * rewritten output is unchanged. Anything else, including an empty argument,
+ * is appended quoted and escaped, so that values containing newlines or other
+ * special characters can't inject directives into the config file and are read
+ * back as a single argument by sdssplitargs(). */
+static sds rewriteConfigCatArg(sds line, const char *arg, size_t len) {
+    int plain = len > 0;
+    for (size_t i = 0; i < len && plain; i++) {
+        unsigned char c = arg[i];
+        if (!isgraph(c) || c == '"' || c == '\'' || c == '\\' || c == '#')
+            plain = 0;
+    }
+    if (plain) return sdscatlen(line, arg, len);
+    return sdscatrepr(line, arg, len);
+}
+
 /* Rewrite a string option. */
 void rewriteConfigStringOption(struct rewriteConfigState *state, const char *option, char *value, const char *defvalue) {
     int force = 1;
@@ -1736,8 +1753,10 @@ void rewriteConfigReplicaOfOption(standardConfig *config, const char *name, stru
         rewriteConfigMarkAsProcessed(state, name);
         return;
     }
-    line = sdscatprintf(sdsempty(),"%s %s %d", name,
-        server.masterhost, server.masterport);
+    line = sdsnew(name);
+    line = sdscatlen(line, " ", 1);
+    line = rewriteConfigCatArg(line, server.masterhost, strlen(server.masterhost));
+    line = sdscatprintf(line, " %d", server.masterport);
     rewriteConfigRewriteLine(state,name,line,1);
 }
 
@@ -1807,7 +1826,7 @@ void rewriteConfigOOMScoreAdjValuesOption(standardConfig *config, const char *na
 void rewriteConfigBindOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     UNUSED(config);
     int force = 1;
-    sds line, addresses;
+    sds line;
     int is_default = 0;
 
     /* Compare server.bindaddr with CONFIG_DEFAULT_BINDADDR */
@@ -1828,14 +1847,16 @@ void rewriteConfigBindOption(standardConfig *config, const char *name, struct re
     }
 
     /* Rewrite as bind <addr1> <addr2> ... <addrN> */
-    if (server.bindaddr_count > 0)
-        addresses = sdsjoin(server.bindaddr,server.bindaddr_count," ");
-    else
-        addresses = sdsnew("\"\"");
     line = sdsnew(name);
     line = sdscatlen(line, " ", 1);
-    line = sdscatsds(line, addresses);
-    sdsfree(addresses);
+    if (server.bindaddr_count > 0) {
+        for (int j = 0; j < server.bindaddr_count; j++) {
+            if (j) line = sdscatlen(line, " ", 1);
+            line = rewriteConfigCatArg(line, server.bindaddr[j], strlen(server.bindaddr[j]));
+        }
+    } else {
+        line = sdscatlen(line, "\"\"", 2);
+    }
 
     rewriteConfigRewriteLine(state,name,line,force);
 }
@@ -1859,10 +1880,11 @@ void rewriteConfigLoadmoduleOption(struct rewriteConfigState *state) {
         }
 
         line = sdsnew("loadmodule ");
-        line = sdscatsds(line, module->loadmod->path);
+        line = rewriteConfigCatArg(line, module->loadmod->path, sdslen(module->loadmod->path));
         for (int i = 0; i < module->loadmod->argc; i++) {
             line = sdscatlen(line, " ", 1);
-            line = sdscatsds(line, module->loadmod->argv[i]->ptr);
+            line = rewriteConfigCatArg(line, module->loadmod->argv[i]->ptr,
+                                       sdslen(module->loadmod->argv[i]->ptr));
         }
         rewriteConfigRewriteLine(state,"loadmodule",line,1);
     }
@@ -4008,6 +4030,24 @@ static int setConfigBindOption(standardConfig *config, sds* argv, int argc, cons
 
     /* A single empty argument is treated as a zero bindaddr count */
     if (argc == 1 && sdslen(argv[0]) == 0) argc = 0;
+
+    /* Accept only characters valid in an IP address, hostname, interface
+     * zone or the special '*' and '-' (optional) forms. This keeps control
+     * characters, quotes and the like out of the config file on rewrite. */
+    for (j = 0; j < argc; j++) {
+        size_t len = sdslen(argv[j]);
+        if (len == 0) {
+            *err = "Invalid bind address: empty address.";
+            return 0;
+        }
+        for (size_t k = 0; k < len; k++) {
+            unsigned char c = argv[j][k];
+            if (c == 0 || (!isalnum(c) && !strchr(".:*%_-", c))) {
+                *err = "Invalid bind address: unexpected character.";
+                return 0;
+            }
+        }
+    }
 
     /* Free old bind addresses */
     for (j = 0; j < server.bindaddr_count; j++) {

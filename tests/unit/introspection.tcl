@@ -1532,6 +1532,40 @@ test {CONFIG REWRITE persists default and empty values overriding includes} {
     }
 } {} {external:skip}
 
+test {CONFIG SET bind rejects invalid characters} {
+    start_server {tags {external:skip}} {
+        set orig [lindex [r config get bind] 1]
+        foreach bad [list "127.0.0.1\nhz 25" "127.0.0.1\rhz 25" "127.0.0.1\thz 25" \
+                          "127.0.0.1\"" "127.0.0.1\\" "127.0.0.1 \"x y\"" "127.0.0.1  ::1"] {
+            catch {r config set bind $bad} e
+            assert_match {*Invalid bind address*} $e
+        }
+        # Same check applies when the listener isn't (re)created.
+        r config set port 0
+        catch {r config set bind "127.0.0.1\nhz 25"} e
+        assert_match {*Invalid bind address*} $e
+        assert_equal $orig [lindex [r config get bind] 1]
+    }
+} {} {external:skip}
+
+test {CONFIG REWRITE does not allow directive injection} {
+    start_server {tags {external:skip}} {
+        # Valid forms still work and are not quoted.
+        r config set bind {127.0.0.1 -::1}
+        r config rewrite
+        assert_equal 1 [regexp -line {^bind 127.0.0.1 -::1$} [read_file [srv 0 config_file]]]
+
+        # REPLICAOF accepts arbitrary host bytes: make sure it can't inject.
+        r replicaof "localhost\nhz 25\nuser pwn on >x ~* +@all" 1
+        r config rewrite
+        set contents [read_file [srv 0 config_file]]
+        assert_equal 0 [regexp -line {^hz 25$} $contents]
+        assert_equal 0 [regexp -line {^user pwn} $contents]
+        assert_equal 1 [regexp -line {^replicaof "localhost\\nhz 25\\nuser pwn} $contents]
+        r replicaof no one
+    }
+} {} {external:skip}
+
 test {CONFIG REWRITE compares aliased config values from includes} {
     # `slaveof` is an alias for `replicaof`; an unchanged included value must
     # not be mistaken for a missing file value and copied into the main file.
