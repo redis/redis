@@ -863,17 +863,10 @@ start_server {tags {"introspection"}} {
             assert_equal [r config get save] {save {60 2147483647}}
         }
 
-        # Overflowing seconds clamps to time_t max (positive on both 32-bit and 64-bit)
+        # Overflowing seconds clamps to LONG_MAX
+        set long_max [expr {[s arch_bits] == 32 ? 2147483647 : 9223372036854775807}]
         assert_equal [r config set save "99999999999999999999999999 1"] "OK"
-        set save_pair [lindex [r config get save] 1]
-        set saved_seconds [lindex $save_pair 0]
-        set saved_changes [lindex $save_pair 1]
-        assert_equal $saved_changes 1
-        if {[s arch_bits] == 64} {
-            assert_equal $saved_seconds 9223372036854775807
-        } else {
-            assert {$saved_seconds == 2147483647 || $saved_seconds == 9223372036854775807}
-        }
+        assert_equal [r config get save] [list save [list $long_max 1]]
 
         # Invalid negative or zero-second values must be rejected and preserve previous config
         assert_equal [r config set save "60 100"] "OK"

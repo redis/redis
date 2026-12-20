@@ -3862,13 +3862,10 @@ static int setConfigSaveOption(standardConfig *config, sds *argv, int argc, cons
         }
     }
 
-    const long long max_seconds = sizeof(time_t) < sizeof(long long) ?
-        (long long)((1ULL << (sizeof(time_t) * CHAR_BIT - 1)) - 1) : LLONG_MAX;
-
     for (j = 0; j < argc; j += 2) {
         long long sec_val = strtoll(argv[j],NULL,10);
         long long chg_val = strtoll(argv[j+1],NULL,10);
-        time_t seconds = sec_val > max_seconds ? (time_t)max_seconds : (time_t)sec_val;
+        time_t seconds = sec_val > LONG_MAX ? (time_t)LONG_MAX : (time_t)sec_val;
         int changes = chg_val > INT_MAX ? INT_MAX : (int)chg_val;
 
         appendServerSaveParams(seconds, changes);
