@@ -270,18 +270,15 @@ static int tlsGroupEntryCheck(const char *name, int optional, int removal, void 
     return 0;
 }
 
-/* Explain a tls-groups list that OpenSSL refused, using a throwaway context
- * so the real one is not touched: which entry is unknown to the linked
- * OpenSSL, whether an entry is empty, and whether any entry adds a known
- * group. Whether the list as a whole leaves a group to offer is OpenSSL's
- * call, see tlsGroupsCanBeOffered(). */
-static void tlsGroupsListExplainRefusal(const char *list, tlsGroupsCheck *chk) {
+/* Explain a tls-groups list that OpenSSL refused: which entry is unknown to
+ * the linked OpenSSL, whether an entry is empty, and whether any entry adds a
+ * known group. The names are tried on probe, a context about to be discarded.
+ * Whether the list as a whole leaves a group to offer is OpenSSL's call, see
+ * tlsGroupsCanBeOffered(). */
+static void tlsGroupsListExplainRefusal(SSL_CTX *probe, const char *list, tlsGroupsCheck *chk) {
     memset(chk, 0, sizeof(*chk));
-    chk->probe = SSL_CTX_new(SSLv23_method());
-    if (!chk->probe) return;
+    chk->probe = probe;
     tlsForEachGroupEntry(list, tlsGroupEntryCheck, chk);
-    SSL_CTX_free(chk->probe);
-    chk->probe = NULL;
 }
 
 /* Ask OpenSSL whether the groups configured on ctx leave anything to offer: a
@@ -296,17 +293,17 @@ static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
     SSL *ssl = SSL_new(ctx);
     BIO *rbio = BIO_new(BIO_s_mem()), *wbio = BIO_new(BIO_s_mem());
     if (ssl && rbio && wbio) {
-        SSL_set_bio(ssl, rbio, wbio); /* Owned by ssl from here on. */
-        rbio = wbio = NULL;
+        SSL_set_bio(ssl, rbio, wbio); /* Freed with ssl. */
         SSL_set_connect_state(ssl);
         ERR_clear_error();
         int ret = SSL_do_handshake(ssl);
         if (ret <= 0 && SSL_get_error(ssl, ret) == SSL_ERROR_SSL &&
             ERR_GET_REASON(ERR_peek_error()) == SSL_R_NO_SUITABLE_GROUPS)
             usable = 0;
+    } else {
+        BIO_free(rbio);
+        BIO_free(wbio);
     }
-    BIO_free(rbio);
-    BIO_free(wbio);
     SSL_free(ssl);
     ERR_clear_error();
 #else
@@ -339,7 +336,7 @@ typedef struct tlsStrictCheck {
 
 static int tlsStrictEntryCheck(const char *name, int optional, int removal, void *privdata) {
     tlsStrictCheck *chk = privdata;
-    (void)optional; (void)removal; /* Prefixes were already refused on the raw list. */
+    (void)optional; (void)removal;
     snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
     if (!*name) {
         chk->why = "empty entry";
@@ -478,7 +475,7 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
             ERR_clear_error();
             tlsGroupsCheck chk;
-            tlsGroupsListExplainRefusal(ctx_config->groups, &chk);
+            tlsGroupsListExplainRefusal(ctx, ctx_config->groups, &chk); /* ctx is freed at error */
             if (chk.unknown_buf[0]) {
                 snprintf(why_buf, sizeof(why_buf), "unknown group '%s'%s", chk.unknown_buf,
                          !strcasecmp(chk.unknown_buf, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
@@ -754,9 +751,8 @@ typedef enum {
 typedef struct tls_connection {
     connection c;
     int flags;
-    /* Key exchange group of the handshake, NULL until it completes. Written
-     * once by tlsHandshakeCompleted, read by other threads for CLIENT LIST
-     * and INFO, so kept apart from flags, which the IO thread keeps updating. */
+    /* Key exchange group of the handshake, NULL until it completes, then set
+     * once and only read. Kept apart from flags, which IO threads update. */
     int kx_resumed;
     const char *kx_group;
     SSL *ssl;
@@ -769,9 +765,6 @@ typedef struct tls_connection {
  * from SSL_get_negotiated_group is NID_undef when the handshake had no group
  * (TLSv1.2 static RSA) or TLSEXT_nid_unknown-flagged for a group without one. */
 static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
-    conn->kx_group = NULL;
-    conn->kx_resumed = 0;
-    if (!conn->ssl || !SSL_is_init_finished(conn->ssl)) return;
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
     conn->kx_resumed = SSL_session_reused(conn->ssl);
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
@@ -788,9 +781,8 @@ static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
 #endif
 }
 
-/* The handshake is done: the connection is usable, and its key exchange group
- * is recorded now, while this thread still owns the SSL object. Every path
- * that completes a handshake ends here. */
+/* The handshake is done: the connection is usable and its key exchange group
+ * is recorded, while this thread still owns the SSL object. */
 static void tlsHandshakeCompleted(tls_connection *conn) {
     conn->c.state = CONN_STATE_CONNECTED;
     tlsRecordKeyExchangeGroup(conn);
