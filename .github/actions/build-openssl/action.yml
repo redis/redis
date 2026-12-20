@@ -43,8 +43,7 @@ runs:
         cd "openssl-$VERSION"
         ./Configure --prefix="$PREFIX" --openssldir="$PREFIX/ssl" --libdir=lib no-docs no-tests > /dev/null
         make -j"$(nproc)" > /dev/null
-        sudo make install_sw install_ssldirs > /dev/null
-        sudo chown -R "$(id -u):$(id -g)" "$PREFIX"
+        make install_sw install_ssldirs > /dev/null
         LD_LIBRARY_PATH="$PREFIX/lib" "$PREFIX/bin/openssl" version
       env:
         VERSION: ${{ inputs.version }}
