@@ -622,6 +622,7 @@ static int tlsConfigure(void *priv, int reconfigure) {
               openssl_version,
               ctx_config->groups ? ctx_config->groups : "(OpenSSL default)",
               ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT ? "strict" : "permissive",
+              ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT ? "TLSv1.3 (strict)" :
               ctx_config->protocols ? ctx_config->protocols : "(default)");
 
     return C_OK;
