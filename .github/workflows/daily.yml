@@ -496,30 +496,12 @@ jobs:
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
-    - name: openssl install dir
-      # /opt is root-owned on the runner image; the cache restores as the
-      # runner user, so the directory must exist and be writable first.
-      run: |
-        sudo mkdir -p $OPENSSL_PREFIX
-        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
-    - name: cache openssl
-      id: openssl-cache
-      uses: actions/cache@v4
-      with:
-        path: ${{ env.OPENSSL_PREFIX }}
-        key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-${{ runner.arch }}
     - name: build openssl
-      if: steps.openssl-cache.outputs.cache-hit != 'true'
-      run: |
-        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
-        echo "$OPENSSL_SHA256  openssl.tar.gz" | sha256sum -c -
-        tar xzf openssl.tar.gz
-        cd openssl-$OPENSSL_VERSION
-        ./Configure --prefix=$OPENSSL_PREFIX --openssldir=$OPENSSL_PREFIX/ssl --libdir=lib no-docs no-tests > /dev/null
-        make -j"$(nproc)" > /dev/null
-        sudo make install_sw install_ssldirs > /dev/null
-        sudo chown -R "$(id -u):$(id -g)" $OPENSSL_PREFIX
-        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib $OPENSSL_PREFIX/bin/openssl version
+      uses: ./.github/actions/build-openssl
+      with:
+        version: ${{ env.OPENSSL_VERSION }}
+        sha256: ${{ env.OPENSSL_SHA256 }}
+        prefix: ${{ env.OPENSSL_PREFIX }}
     - name: make
       run: |
         make BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX REDIS_CFLAGS='-Werror'
