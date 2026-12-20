@@ -759,7 +759,6 @@ typedef enum {
 #define TLS_CONN_FLAG_READ_WANT_WRITE   (1<<0)
 #define TLS_CONN_FLAG_WRITE_WANT_READ   (1<<1)
 #define TLS_CONN_FLAG_FD_SET            (1<<2)
-#define TLS_CONN_FLAG_RESUMED           (1<<3)
 
 typedef struct tls_connection {
     connection c;
@@ -767,57 +766,35 @@ typedef struct tls_connection {
     SSL *ssl;
     char *ssl_error;
     listNode *pending_list_node;
-    /* Key exchange group of the handshake, set by tlsHandshakeCompleted and
-     * formatted by connTLSGetKeyExchangeGroup. kx_group points at a string
-     * owned by OpenSSL, valid as long as the SSL object, or at a literal; it
-     * is NULL until the handshake completes, or when OpenSSL knows the group
-     * by its TLS group id only, kept in kx_group_id. */
+    /* Key exchange group of the handshake (tls-group in CLIENT LIST): a string
+     * owned by OpenSSL, valid as long as ssl, or a literal; NULL until the
+     * handshake completes. Set once by tlsHandshakeCompleted and read from
+     * other threads afterwards, so they do not live in flags, which the IO
+     * thread serving the connection keeps updating. */
     const char *kx_group;
-    int kx_group_id;
+    int kx_resumed;
 } tls_connection;
 
-/* The key exchange group of a TLS connection, as shown in the tls-group field
- * of CLIENT LIST. This is how an operator checks that a connection really
- * used a hybrid post-quantum key exchange. Values:
- *
- *   <group>          the group OpenSSL reports for the handshake, in OpenSSL's
- *                    own spelling (x25519, secp256r1, X25519MLKEM768, ...)
- *   resumed:<group>  the same, for a resumed session
- *   none             the handshake had no key exchange group, as with a
- *                    TLSv1.2 static RSA cipher (or resumed:none)
- *   id:0x<hex>       a group OpenSSL knows by its TLS group id only
- *   unavailable      the linked OpenSSL predates the readout APIs (3.0)
- *   (empty)          the handshake has not completed yet
- *
- * The group is read from the SSL object once, by the thread that completed
- * the handshake, and kept in the connection: a client may later be served by
- * an IO thread while the main thread answers CLIENT LIST or INFO, and an SSL
- * object must not be touched by two threads at once. The fields are fixed
- * before the connection is handed over, so reading them needs no lock.
- *
- * SSL_get0_group_name needs OpenSSL 3.2; before it, SSL_get_negotiated_group
- * (3.0) gives a NID, which is mapped to its short name. */
+/* Record the key exchange group of a finished handshake. Read from the SSL
+ * object once, by the thread that completed the handshake, so CLIENT LIST and
+ * INFO never touch the SSL object while an IO thread serves the connection.
+ * SSL_get0_group_name needs OpenSSL 3.2; SSL_get_negotiated_group (3.0) gives
+ * a NID instead, NID_undef when the handshake had no group (TLSv1.2 static
+ * RSA), or a TLSEXT_nid_unknown-flagged id for a group with no NID. */
 static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
     conn->kx_group = NULL;
-    conn->kx_group_id = 0;
-    conn->flags &= ~TLS_CONN_FLAG_RESUMED;
+    conn->kx_resumed = 0;
     if (!conn->ssl || !SSL_is_init_finished(conn->ssl)) return;
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
-    if (SSL_session_reused(conn->ssl)) conn->flags |= TLS_CONN_FLAG_RESUMED;
+    conn->kx_resumed = SSL_session_reused(conn->ssl);
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
     conn->kx_group = SSL_get0_group_name(conn->ssl);
 #endif
     if (!conn->kx_group) {
         int nid = SSL_get_negotiated_group(conn->ssl);
-        if (nid == NID_undef) {
-            conn->kx_group = "none";
-        } else if (nid & TLSEXT_nid_unknown) {
-            /* Not an OpenSSL built-in group: the TLS group id is all we have. */
-            conn->kx_group_id = nid & 0xffff;
-        } else {
-            conn->kx_group = OBJ_nid2sn(nid);
-            if (!conn->kx_group) conn->kx_group_id = nid;
-        }
+        if (nid == NID_undef) conn->kx_group = "none";
+        else if (!(nid & TLSEXT_nid_unknown)) conn->kx_group = OBJ_nid2sn(nid);
+        if (!conn->kx_group) conn->kx_group = "unknown";
     }
 #else
     conn->kx_group = "unavailable";
@@ -1784,18 +1761,15 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
     return processed;
 }
 
-/* Format the key exchange group recorded by tlsHandshakeCompleted. Only the
- * connection's own fields are read, never the SSL object, so this is safe from
- * the main thread while an IO thread serves the connection. */
+/* Format the key exchange group recorded by tlsHandshakeCompleted: "" before
+ * the handshake completes, else the group name, "resumed:" first for a
+ * resumed session. Reads only fields fixed at handshake time. */
 static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
     tls_connection *conn = (tls_connection *) conn_;
     buf[0] = '\0';
     if (conn_->type != connectionTypeTls()) return buf;
-    const char *prefix = (conn->flags & TLS_CONN_FLAG_RESUMED) ? "resumed:" : "";
     if (conn->kx_group)
-        snprintf(buf, buflen, "%s%s", prefix, conn->kx_group);
-    else if (conn->kx_group_id)
-        snprintf(buf, buflen, "%sid:0x%x", prefix, conn->kx_group_id);
+        snprintf(buf, buflen, "%s%s", conn->kx_resumed ? "resumed:" : "", conn->kx_group);
     return buf;
 }
 
