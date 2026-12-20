@@ -783,8 +783,11 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
         }
 
         /* Checked here rather than per directive so that the order of
-         * tls-groups-mode and tls-groups in the file does not matter. */
-        if (tlsGroupsModeUnmet()) {
+         * tls-groups-mode and tls-groups in the file does not matter. With
+         * TLS enabled, configuring TLS at startup validates it instead. */
+        if (!(server.tls_port || server.tls_replication || server.tls_cluster) &&
+            tlsGroupsModeUnmet())
+        {
             err = TLS_GROUPS_MODE_UNMET_ERR;
             goto loaderr;
         }
