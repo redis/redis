@@ -243,6 +243,8 @@ start_server {tags {"tls"}} {
             if {[catch {r CONFIG SET tls-groups "prime256v1:P-256"} e]} {
                 assert_match {*Unable to update TLS configuration*} $e
                 verify_log_message 0 "*prime256v1:P-256: OpenSSL refused the list*" $loglines
+            } else {
+                assert_equal {prime256v1:P-256} [lindex [r CONFIG GET tls-groups] 1]
             }
             r CONFIG SET tls-groups ""
         }

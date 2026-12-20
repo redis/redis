@@ -493,9 +493,6 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
                       "newer OpenSSL, and before OpenSSL 3.3 a group may not be listed twice, "
                       "even under two names";
             }
-        } else if (!tlsGroupsCanBeOffered(ctx)) {
-            /* OpenSSL accepts "?bogus" or "X25519:-X25519", which leave nothing to offer. */
-            why = TLS_GROUPS_NONE_USABLE;
         }
         if (why) {
             serverLog(LL_WARNING, "Failed to configure TLS groups: %s: %s", ctx_config->groups, why);
@@ -567,6 +564,14 @@ static int tlsConfigure(void *priv, int reconfigure) {
      * session namespaces. */
     ctx = createSSLContext(ctx_config, protocols, 0);
     if (!ctx) goto error;
+#if CONN_TLS_SUPPORTS_GROUPS
+    /* OpenSSL accepts "?bogus" or "X25519:-X25519", which leave nothing to
+     * offer. Every context gets the same list, so one probe will do. */
+    if (ctx_config->groups && !tlsGroupsCanBeOffered(ctx)) {
+        serverLog(LL_WARNING, "Failed to configure TLS groups: %s: %s", ctx_config->groups, TLS_GROUPS_NONE_USABLE);
+        goto error;
+    }
+#endif
     if (configureServerSSLContext(ctx, ctx_config, "redis",
                                   sizeof("redis") - 1) == C_ERR)
         goto error;
