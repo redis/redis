@@ -217,7 +217,7 @@ start_server {tags {"tls"}} {
                 catch {r CONFIG SET tls-groups $list} e
                 assert_match {*Unable to update TLS configuration*} $e
             }
-            verify_log_message 0 "*no group in the list is supported*" $loglines
+            verify_log_message 0 "*no group in the list can be used*" $loglines
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
         }
 
@@ -245,6 +245,13 @@ start_server {tags {"tls"}} {
             if {![catch {r CONFIG SET tls-groups X25519MLKEM768}]} {
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT"]
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT:-prime256v1"]
+                assert_equal {OK} [r CONFIG SET tls-groups "X25519:prime256v1:-prime256v1"]
+                # OpenSSL accepts a list that removes every group it added, but
+                # it cannot build a ClientHello from it, so the server refuses it.
+                catch {r CONFIG SET tls-groups "X25519:-X25519"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*X25519:-X25519: no group in the list can be used*" $loglines
+                assert_equal {X25519:prime256v1:-prime256v1} [lindex [r CONFIG GET tls-groups] 1]
             } else {
                 catch {r CONFIG SET tls-groups "DEFAULT:prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
