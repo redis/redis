@@ -3666,10 +3666,9 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     }
 
     if (dstkey) {
-        if (dstdict) {
-            dictRelease(dstdict);
-            dstdict = NULL;
-        }
+        /* res.members holds the full result, so we can free the dict now to reduce peak memory */
+        if (dstdict) dictRelease(dstdict);
+
         if (res.nmembers) {
             dstobj = zsetCreateObjectFromMembers(res.members, res.nmembers, maxelelen, totelelen);
             setKey(c, c->db, dstkey, &dstobj, 0);
@@ -3701,11 +3700,14 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             addReplyArrayLen(c, length);
 
         for (size_t k = 0; k < res.nmembers; k++) {
-            if (withscores && c->resp > 2) addReplyArrayLen(c, 2);
+            if (withscores && c->resp > 2)
+                addReplyArrayLen(c, 2);
             sds ele = res.members[k].ele;
             addReplyBulkCBuffer(c, ele, sdslen(ele));
-            if (withscores) addReplyDouble(c, res.members[k].score);
+            if (withscores)
+                addReplyDouble(c, res.members[k].score);
         }
+
         if (server.lazyfree_lazy_server_del) {
             freeZsetOpResultAsync(dstdict, res.members, res.nmembers);
         } else {
