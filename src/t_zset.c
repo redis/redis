@@ -2683,8 +2683,7 @@ void zuiInitIterator(zsetopsrc *op) {
             serverPanic("Unknown set encoding");
         }
     } else if (op->type == OBJ_ZSET) {
-        /* Sorted sets are traversed in reverse order; ZDIFF on a B+tree relies
-         * on this to reverse the result array instead of sorting. */
+        /* ZDIFF relies on all sorted set encodings being traversed in reverse order. */
         iterzset *it = &op->iter.zset;
         if (op->encoding == OBJ_ENCODING_LISTPACK) {
             it->zl.zl = op->subject->ptr;
@@ -3639,11 +3638,9 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         }
     } else if (op == SET_OP_DIFF) {
         zdiff(src, setnum, &dstdict, &res, &maxelelen, &totelelen);
-        /* B+tree iterates in reverse order and ZDIFF preserves it, so we can
-         * just reverse the array instead of sorting. */
-        reverse_sorted = (src[0].subject != NULL &&
-                          src[0].type == OBJ_ZSET &&
-                          src[0].encoding == OBJ_ENCODING_BTREE);
+        /* Both ZDIFF algorithms preserve the first input's iteration order.
+         * For sorted sets, reverse the result array instead of sorting it. */
+        reverse_sorted = (src[0].subject != NULL && src[0].type == OBJ_ZSET);
     } else {
         serverPanic("Unknown operator");
     }
