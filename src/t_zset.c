@@ -3028,7 +3028,7 @@ typedef struct {
 } zsetOpResult;
 
 static inline void zsetOpResultAppend(zsetOpResult *res, sds ele, double score,
-                                      size_t *totelelen, size_t *maxelelen)
+                                      size_t *maxelelen, size_t *totelelen)
 {
     if (res->nmembers == res->memberscap) {
         serverAssert(res->memberscap <= SIZE_MAX / sizeof(*res->members) / 2);
@@ -3170,7 +3170,7 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetOpResult *res, size
 
         if (!exists) {
             zsetOpResultAppend(res, zuiNewSdsFromValue(&zval), zval.score,
-                               totelelen, maxelelen);
+                               maxelelen, totelelen);
         }
     }
     zuiClearIterator(&src[0]);
@@ -3537,7 +3537,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     for (unsigned int k = 0; k < n; k++) {
                         if (!(alive & (1U << k))) continue;
                         zsetOpResultAppend(&res, zuiNewSdsFromValue(&batch[k]),
-                                           scores[k], &totelelen, &maxelelen);
+                                           scores[k], &maxelelen, &totelelen);
                     }
                 }
             }
@@ -3585,7 +3585,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     if (limit && cardinality >= (unsigned long)limit) break;
                 } else if (j == setnum) {
                     zsetOpResultAppend(&res, zuiNewSdsFromValue(&zval), score,
-                                       &totelelen, &maxelelen);
+                                       &maxelelen, &totelelen);
                 }
             }
             zuiDiscardDirtyValue(&zval);
@@ -3628,7 +3628,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     sds ele = zuiNewSdsFromValue(&zval);
                     dictSetKey(dstdict, de, ele);
                     dictSetUnsignedIntegerVal(de, res.nmembers);
-                    zsetOpResultAppend(&res, ele, score, &totelelen, &maxelelen);
+                    zsetOpResultAppend(&res, ele, score, &maxelelen, &totelelen);
                 } else {
                     /* Aggregate score. */
                     size_t idx = dictGetUnsignedIntegerVal(existing);
