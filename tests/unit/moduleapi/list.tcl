@@ -234,11 +234,11 @@ start_server {tags {"modules external:skip"}} {
     test {Module list insert into a missing key with an invalid index} {
         r del nokey
         # A missing key is empty, so only index 0 and -1 are valid and are
-        # served as pushes. Any other index must be rejected with EDOM instead
-        # of touching the missing value of the key handle.
-        assert_error {ERR index out of bounds} {r list.insert nokey 1 v}
-        assert_error {ERR index out of bounds} {r list.insert nokey 5 v}
-        assert_error {ERR index out of bounds} {r list.insert nokey -2 v}
+        # served as pushes. Any other index is rejected as a non-list key
+        # instead of touching the missing value of the key handle.
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey 1 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey 5 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey -2 v}
         assert_equal 0 [r exists nokey]
 
         # Index 0 and -1 on a missing key keep working as pushes.
