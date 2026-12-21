@@ -185,7 +185,8 @@ then
         --cluster-replicas "$REPLICAS" --cluster-yes || exit $?
 
     # Cluster creation can finish before every node sees the cluster as healthy.
-    ready_deadline=$((SECONDS + 10))
+    # Allow 200 ms per node since run_cli polls every 100 ms and checks are sequential.
+    ready_deadline=$((SECONDS + 10 + (NODES + 4) / 5))
     for ((p=PORT+1; p<=ENDPORT; p++)); do
         while true; do
             if (( SECONDS >= ready_deadline )); then
