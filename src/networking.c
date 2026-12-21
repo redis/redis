@@ -2076,7 +2076,7 @@ void unlinkClient(client *c) {
     c->cmd = NULL;
 
     /* Clear the tracking status. */
-    if (c->flags & CLIENT_TRACKING) disableTracking(c);
+    if (c->flags & CLIENT_TRACKING) disableTracking(c,0);
 }
 
 /* Remove client from the list of clients with pending referenced replies.
@@ -2176,7 +2176,7 @@ void clearClientConnectionState(client *c) {
 
     serverAssert(!(c->flags &(CLIENT_SLAVE|CLIENT_MASTER)));
 
-    if (c->flags & CLIENT_TRACKING) disableTracking(c);
+    if (c->flags & CLIENT_TRACKING) disableTracking(c,0);
     selectDb(c,0);
 #ifdef LOG_REQ_RES
     c->resp = server.client_default_resp;
@@ -2214,7 +2214,7 @@ void deauthenticateAndCloseClient(client *c) {
     /* The victim may be owned by an IO thread that reads c->flags concurrently:
      * all flag writes below are guarded by flags implying main-thread residency
      * (see clearClientPubSubState); the other writes are not read by IO threads. */
-    disableTracking(c);
+    disableTracking(c,0);
     /* Clear all Pub/Sub subscriptions synchronously *before* dropping the ACL
      * identity. This removes any provenance-stamped user* values right now, so a
      * subsequent synchronous ACLFreeUser() (e.g. the DELUSER that triggered this
@@ -4987,7 +4987,7 @@ NULL
 
             enableTracking(c,redir,options,prefix,numprefix);
         } else if (!strcasecmp(c->argv[2]->ptr,"off")) {
-            disableTracking(c);
+            disableTracking(c,1);
         } else {
             zfree(prefix);
             addReplyErrorObject(c,shared.syntaxerr);
@@ -5998,6 +5998,7 @@ void evictClients(void) {
                  * changed, then we will evict it, otherwise, not evict it. */
                 updateClientMemUsageAndBucket(c);
             }
+            int evicted = 0;
             if (c->last_memory_usage >= last_memory ||
                 c->mem_usage_bucket == &server.client_mem_usage_buckets[curr_bucket])
             {
@@ -6006,11 +6007,21 @@ void evictClients(void) {
                 freeClient(c);
                 sdsfree(ci);
                 server.stat_evictedclients++;
+                evicted = 1;
             }
             if (tid != IOTHREAD_MAIN_THREAD_ID) {
                 resumeIOThread(tid);
                 /* The 'next' of 'bucket_iter' may be changed after updating client memory
                  * usage and freeing client, so let reset 'bucket_iter'. */
+                listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
+            } else if (evicted) {
+                /* Freeing a client may mutate the bucket list we are iterating,
+                 * including the node cached in 'bucket_iter': besides removing the
+                 * freed client's own node, freeClient() can update the memory usage
+                 * bucket of a *different* client (e.g. tracking redirection sends an
+                 * invalidation to the redirect target), which may move that client
+                 * to another bucket. Restart the scan in that case to avoid
+                 * dereferencing a freed list node. */
                 listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
             }
         } else {
