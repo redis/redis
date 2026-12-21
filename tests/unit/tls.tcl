@@ -207,8 +207,8 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-groups ""
         }
 
-        # The reason OpenSSL gives is logged as is; it names the entry on 3.0
-        # and later, so only the list and the verdict are checked here.
+        # OpenSSL's reason, when it gives one, is logged as is and differs by
+        # version, so only the list and the verdict are checked here.
         test {TLS: tls-groups logs the list OpenSSL refused} {
             # A removed name is checked too: a typo there is not a syntax problem.
             foreach list {"prime256v1:bogus-group" "prime256v1:-bogus-group"
