@@ -3067,15 +3067,14 @@ static robj *zsetCreateObjectFromMembers(zsetUnionMember *members, size_t nmembe
         maxelelen <= server.zset_max_listpack_value &&
         lpSafeToAdd(NULL, totelelen))
     {
-        unsigned char *lp = lpNew(0);
+        zobj = createZsetListpackObject();
         for (size_t i = 0; i < nmembers; i++) {
-            lp = zzlInsertAt(lp, NULL, members[i].ele, members[i].score);
+            zobj->ptr = zzlInsertAt(zobj->ptr, NULL, members[i].ele, members[i].score);
             sdsfree(members[i].ele);
         }
-        zobj = createObject(OBJ_ZSET, lp);
-        zobj->encoding = OBJ_ENCODING_LISTPACK;
     } else {
-        zbtreeSet *bt = zbtreeCreate();
+        zobj = createZsetBtreeObject();
+        zbtreeSet *bt = zobj->ptr;
         zbtreeReserve(bt, nmembers);
         zbtreeAppendBatch *batch = zbtreeAppendBatchCreate(bt);
         for (size_t i = 0; i < nmembers; i++) {
@@ -3085,8 +3084,6 @@ static robj *zsetCreateObjectFromMembers(zsetUnionMember *members, size_t nmembe
             sdsfree(ele);
         }
         zbtreeAppendBatchFinish(batch);
-        zobj = createObject(OBJ_ZSET, bt);
-        zobj->encoding = OBJ_ENCODING_BTREE;
     }
     zfree(members);
     return zobj;
