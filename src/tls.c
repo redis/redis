@@ -208,157 +208,150 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 }
 
 #if CONN_TLS_SUPPORTS_GROUPS
-#define TLS_GROUP_OPTIONAL 1
-#define TLS_GROUP_REMOVAL  2
-#define TLS_GROUP_KEYSHARE 4
-#define TLS_GROUP_TUPLE    8
-typedef int (*tlsGroupEntryCb)(const char *name, int flags, void *privdata);
-
-/* Walk a tls-groups list in OpenSSL's syntax: ':'-separated entries, '/'
- * within a tuple, '?', '*' and '-' prefixes reported as TLS_GROUP_* flags.
- * The callback gets the bare name ("" for an empty entry); a non-zero return
- * stops the walk and is returned. Spaces around separators are ignored. */
-static int tlsForEachGroupEntry(const char *list, tlsGroupEntryCb cb, void *privdata) {
-    int count, ret = 0;
-    sds *entries = sdssplitlen(list, strlen(list), ":", 1, &count);
-    for (int i = 0; i < count && ret == 0; i++) {
-        int tcount;
-        sdstrim(entries[i], " \t");
-        if (sdslen(entries[i]) == 0) {
-            /* Splitting an empty entry on '/' would yield no member at all,
-             * so report the entry itself. */
-            ret = cb("", 0, privdata);
-            continue;
+/* OpenSSL's reason for refusing a groups list, such as "group 'bogus' cannot
+ * be set" (3.0 and later), or "" when it gave none. Drains the error queue. */
+static void tlsGroupsListError(char *buf, size_t len) {
+    unsigned long e;
+    const char *data;
+    int flags, have_data = 0;
+    buf[0] = '\0';
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    while ((e = ERR_get_error_all(NULL, NULL, NULL, &data, &flags)) != 0) {
+#else
+    while ((e = ERR_get_error_line_data(NULL, NULL, &data, &flags)) != 0) {
+#endif
+        if ((flags & ERR_TXT_STRING) && data && *data) {
+            if (!have_data) snprintf(buf, len, "%s", data);
+            have_data = 1;
+        } else if (!buf[0]) {
+            ERR_error_string_n(e, buf, len);
         }
-        sds *tuple = sdssplitlen(entries[i], sdslen(entries[i]), "/", 1, &tcount);
-        for (int j = 0; j < tcount && ret == 0; j++) {
-            const char *name = sdstrim(tuple[j], " \t");
-            int flags = tcount > 1 ? TLS_GROUP_TUPLE : 0;
-            for (;; name++) {
-                if (*name == '?') flags |= TLS_GROUP_OPTIONAL;
-                else if (*name == '*') flags |= TLS_GROUP_KEYSHARE;
-                else if (*name == '-') flags |= TLS_GROUP_REMOVAL;
-                else break;
-            }
-            ret = cb(name, flags, privdata);
-        }
-        sdsfreesplitres(tuple, tcount);
     }
-    sdsfreesplitres(entries, count);
-    return ret;
 }
 
-/* True if the linked OpenSSL accepts the name in a groups list. The DEFAULT
- * keyword is checked the same way: 3.5 accepts it, earlier versions do not. */
-static int tlsGroupNameKnown(SSL_CTX *probe, const char *name) {
-    int ok = redisTlsCtxSetGroupsList(probe, name);
+/* The groups a context would offer, by TLS codepoint, as OpenSSL resolved its
+ * list ('?', '-', DEFAULT and the enabled protocols already applied). */
+typedef struct tlsGroupsProbe {
+    int count;      /* -1 when unknown, 0 when nothing can be offered. */
+    uint16_t *ids;  /* count entries, zfree() when done. */
+} tlsGroupsProbe;
+
+#ifdef SSL_CLIENT_HELLO_ERROR
+static int tlsProbeHelloCb(SSL *ssl, int *al, void *arg) {
+    tlsGroupsProbe *probe = arg;
+    const unsigned char *ext;
+    size_t len;
+    UNUSED(al);
+    if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_supported_groups, &ext, &len) && len >= 2) {
+        size_t n = ((size_t)ext[0] << 8 | ext[1]) / 2;
+        if (n > (len - 2) / 2) n = (len - 2) / 2;
+        probe->ids = zmalloc(sizeof(uint16_t) * (n ? n : 1));
+        for (probe->count = 0; (size_t)probe->count < n; probe->count++)
+            probe->ids[probe->count] = ext[2 + 2 * probe->count] << 8 | ext[3 + 2 * probe->count];
+    }
+    return SSL_CLIENT_HELLO_ERROR; /* The ClientHello is all we need. */
+}
+#endif
+
+/* Builds a ClientHello with ctx into a memory BIO, then reads its
+ * supported_groups extension back with a throwaway server. With nothing to
+ * offer ("?bogus", "X25519:-X25519", or a TLSv1.2-only curve like secp224r1
+ * with TLSv1.3 enabled), OpenSSL 3.0 and later fail with
+ * SSL_R_NO_SUITABLE_GROUPS. Returns probe->count. */
+static int tlsProbeOfferedGroups(SSL_CTX *ctx, tlsGroupsProbe *probe) {
+    probe->count = -1;
+    probe->ids = NULL;
+    SSL *client = SSL_new(ctx);
+    BIO *rbio = BIO_new(BIO_s_mem()), *wbio = BIO_new(BIO_s_mem());
+    if (!client || !rbio || !wbio) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        SSL_free(client);
+        return probe->count;
+    }
+    SSL_set_bio(client, rbio, wbio); /* Freed with client. */
+    SSL_set_connect_state(client);
     ERR_clear_error();
-    return ok;
-}
-
-/* Explains a list OpenSSL refused, one entry per call: the first unknown
- * entry, whether one is empty, and whether any adds a known group. */
-typedef struct tlsGroupsCheck {
-    SSL_CTX *probe;
-    int usable;          /* An entry adds a group the linked OpenSSL knows. */
-    int empty;           /* An entry is empty, as with "a::b" or a trailing ':'. */
-    char unknown_buf[128]; /* First unprefixed entry OpenSSL does not know, "" if none. */
-} tlsGroupsCheck;
-
-static int tlsGroupEntryCheck(const char *name, int flags, void *privdata) {
-    tlsGroupsCheck *chk = privdata;
-    if (!*name) {
-        chk->empty = 1;
-    } else if (tlsGroupNameKnown(chk->probe, name)) {
-        if (!(flags & TLS_GROUP_REMOVAL)) chk->usable = 1;
-    } else if (!(flags & TLS_GROUP_OPTIONAL) && !chk->unknown_buf[0]) {
-        snprintf(chk->unknown_buf, sizeof(chk->unknown_buf), "%s", name);
+    int ret = SSL_do_handshake(client);
+    if (ret <= 0 && SSL_get_error(client, ret) == SSL_ERROR_SSL) {
+#ifdef SSL_R_NO_SUITABLE_GROUPS
+        if (ERR_GET_REASON(ERR_peek_error()) == SSL_R_NO_SUITABLE_GROUPS) probe->count = 0;
+#endif
+    } else {
+#ifdef SSL_CLIENT_HELLO_ERROR
+        char *hello;
+        long hello_len = BIO_get_mem_data(wbio, &hello);
+        SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+        if (sctx) SSL_CTX_set_client_hello_cb(sctx, tlsProbeHelloCb, probe);
+        SSL *server = sctx ? SSL_new(sctx) : NULL;
+        BIO *srbio = BIO_new_mem_buf(hello, (int)hello_len), *swbio = BIO_new(BIO_s_mem());
+        if (server && srbio && swbio) {
+            SSL_set_bio(server, srbio, swbio); /* Freed with server. */
+            srbio = swbio = NULL;
+            SSL_set_accept_state(server);
+            SSL_do_handshake(server);
+        }
+        BIO_free(srbio);
+        BIO_free(swbio);
+        SSL_free(server);
+        SSL_CTX_free(sctx);
+#endif
     }
-    return 0;
+    SSL_free(client);
+    ERR_clear_error();
+    return probe->count;
 }
 
 #define TLS_GROUPS_NONE_USABLE \
     "no group in the list can be offered with the enabled TLS protocols, so the server's own " \
     "replication and cluster connections would fail"
 
-/* Ask OpenSSL whether the configured groups leave anything to offer: a
- * throwaway client builds a ClientHello into a memory BIO and fails with
- * SSL_R_NO_SUITABLE_GROUPS when nothing is left ("?bogus", "X25519:-X25519")
- * or, with TLSv1.3 enabled, when no group can be used there (TLSv1.2-only
- * curves like secp224r1). The server's own replication and cluster
- * connections would fail the same way. */
+/* False only when OpenSSL says the configured groups leave nothing to offer;
+ * OpenSSL before 3.0 does not report this and the list is accepted. */
 static int tlsGroupsCanBeOffered(SSL_CTX *ctx) {
-    int usable = 1;
-#ifdef SSL_R_NO_SUITABLE_GROUPS
-    SSL *ssl = SSL_new(ctx);
-    BIO *rbio = BIO_new(BIO_s_mem()), *wbio = BIO_new(BIO_s_mem());
-    if (ssl && rbio && wbio) {
-        SSL_set_bio(ssl, rbio, wbio); /* Freed with ssl. */
-        SSL_set_connect_state(ssl);
-        ERR_clear_error();
-        int ret = SSL_do_handshake(ssl);
-        if (ret <= 0 && SSL_get_error(ssl, ret) == SSL_ERROR_SSL &&
-            ERR_GET_REASON(ERR_peek_error()) == SSL_R_NO_SUITABLE_GROUPS)
-            usable = 0;
-    } else {
-        BIO_free(rbio);
-        BIO_free(wbio);
-    }
-    SSL_free(ssl);
-    ERR_clear_error();
-#else
-    (void)ctx; /* OpenSSL before 3.0 has no such error and accepts the list. */
-#endif
+    tlsGroupsProbe probe;
+    int usable = tlsProbeOfferedGroups(ctx, &probe) != 0;
+    zfree(probe.ids);
     return usable;
 }
 
 #ifdef TLS1_3_VERSION
-/* The hybrid groups strict mode accepts, by OpenSSL name: classical key
+/* The hybrid groups strict mode accepts, by IANA codepoint: classical key
  * exchange combined with ML-KEM. Pure MLKEM* groups are left out on purpose. */
-static const char *tls_hybrid_groups[] = {
-    "X25519MLKEM768",
-    "SecP256r1MLKEM768",
-    "SecP384r1MLKEM1024",
-    NULL
+static const uint16_t tls_hybrid_group_ids[] = {
+    0x11EB, /* SecP256r1MLKEM768 */
+    0x11EC, /* X25519MLKEM768 */
+    0x11ED, /* SecP384r1MLKEM1024 */
 };
 
-static int tlsIsHybridGroupName(const char *name) {
-    for (int i = 0; tls_hybrid_groups[i]; i++)
-        if (!strcasecmp(name, tls_hybrid_groups[i])) return 1;
+static int tlsIsHybridGroupId(uint16_t id) {
+    for (size_t i = 0; i < sizeof(tls_hybrid_group_ids) / sizeof(tls_hybrid_group_ids[0]); i++)
+        if (id == tls_hybrid_group_ids[i]) return 1;
     return 0;
 }
 
-typedef struct tlsStrictCheck {
-    SSL_CTX *probe;
-    const char *why;    /* Set when a group was refused; bad_buf then holds its name. */
-    char bad_buf[128];  /* A copy: the walker frees the list it split. */
-} tlsStrictCheck;
-
-static int tlsStrictEntryCheck(const char *name, int flags, void *privdata) {
-    tlsStrictCheck *chk = privdata;
-    if (flags) {
-        chk->why = "the '?', '*', '-' and '/' modifiers are not allowed, list plain names";
-    } else if (!*name) {
-        chk->why = "empty entry";
-    } else if (!strcasecmp(name, "DEFAULT")) {
-        chk->why = "DEFAULT is not allowed, list the hybrid groups explicitly";
-    } else if (!tlsIsHybridGroupName(name)) {
-        chk->why = "not a hybrid post-quantum group";
-    } else if (!tlsGroupNameKnown(chk->probe, name)) {
-        chk->why = "not supported by the linked OpenSSL";
-    } else {
-        return 0;
-    }
-    snprintf(chk->bad_buf, sizeof(chk->bad_buf), "%s", name);
-    return 1;
+/* The name OpenSSL reports for a group codepoint (3.0 and later), or the
+ * codepoint in hex. */
+static void tlsGroupIdName(SSL_CTX *ctx, uint16_t id, char *buf, size_t len) {
+    const char *name = NULL;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && defined(TLSEXT_nid_unknown)
+    SSL *ssl = SSL_new(ctx);
+    if (ssl) name = SSL_group_to_name(ssl, TLSEXT_nid_unknown | id);
+    if (name) snprintf(buf, len, "%s", name);
+    SSL_free(ssl);
+#else
+    UNUSED(ctx);
+#endif
+    if (!name) snprintf(buf, len, "0x%04x", id);
 }
 #endif /* TLS1_3_VERSION */
 #endif
 
 /* Check the tls-groups settings without touching the live contexts. Only
- * strict mode has rules of its own: a non-empty list of plain names (no '?',
- * '*', '-', '/' or DEFAULT), each a hybrid post-quantum group the linked
- * OpenSSL knows, with TLS 1.3 available. Logs the reason and returns C_ERR. */
+ * strict mode has rules of its own: with only TLSv1.3 enabled, the list must
+ * leave OpenSSL something to offer, and every group it offers must be a
+ * hybrid post-quantum group. The list is judged by what OpenSSL makes of it,
+ * not by its syntax. Logs the reason and returns C_ERR. */
 static int tlsValidateConfig(void *priv) {
     redisTLSContextConfig *ctx_config = priv;
     if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) return C_OK;
@@ -375,17 +368,37 @@ static int tlsValidateConfig(void *priv) {
                   "post-quantum groups, for example X25519MLKEM768:SecP256r1MLKEM768");
         return C_ERR;
     }
-    tlsStrictCheck chk = {0};
-    chk.probe = SSL_CTX_new(SSLv23_method());
-    if (!chk.probe) {
-        serverLog(LL_WARNING, "tls-groups-mode strict: cannot create an SSL context to check tls-groups");
-        return C_ERR;
+    char why[384] = "";
+    tlsGroupsProbe probe = {0};
+    SSL_CTX *ctx = SSL_CTX_new(SSLv23_method());
+    if (!ctx) {
+        snprintf(why, sizeof(why), "cannot create an SSL context to check it");
+    } else if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
+        /* As tlsConfigure() does for strict mode. */
+        snprintf(why, sizeof(why), "cannot restrict the check to TLSv1.3");
+    } else if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
+        char err[256];
+        tlsGroupsListError(err, sizeof(err));
+        snprintf(why, sizeof(why), "OpenSSL refused the list%s%s%s",
+                 err[0] ? " (" : "", err, err[0] ? ")" : "");
+    } else {
+        int n = tlsProbeOfferedGroups(ctx, &probe);
+        if (n < 0) {
+            snprintf(why, sizeof(why), "cannot tell which groups the linked OpenSSL would offer");
+        } else if (n == 0) {
+            snprintf(why, sizeof(why), "%s", TLS_GROUPS_NONE_USABLE);
+        }
+        for (int i = 0; i < n && !why[0]; i++) {
+            if (tlsIsHybridGroupId(probe.ids[i])) continue;
+            char name[64];
+            tlsGroupIdName(ctx, probe.ids[i], name, sizeof(name));
+            snprintf(why, sizeof(why), "it offers %s, which is not a hybrid post-quantum group", name);
+        }
     }
-    tlsForEachGroupEntry(ctx_config->groups, tlsStrictEntryCheck, &chk);
-    SSL_CTX_free(chk.probe);
-    if (chk.why) {
-        serverLog(LL_WARNING, "tls-groups-mode strict refuses group '%s' in tls-groups '%s': %s",
-                  chk.bad_buf, ctx_config->groups, chk.why);
+    zfree(probe.ids);
+    SSL_CTX_free(ctx);
+    if (why[0]) {
+        serverLog(LL_WARNING, "tls-groups-mode strict refuses tls-groups '%s': %s", ctx_config->groups, why);
         return C_ERR;
     }
     return C_OK;
@@ -467,32 +480,12 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
 
     if (ctx_config->groups) {
 #if CONN_TLS_SUPPORTS_GROUPS
-        const char *why = NULL;
-        char why_buf[192];
+        /* OpenSSL's own reason names the entry it refused on 3.0 and later;
+         * TLS.md lists which list syntax needs which OpenSSL version. */
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
-            ERR_clear_error();
-            tlsGroupsCheck chk = {.probe = ctx}; /* ctx is freed at error anyway. */
-            tlsForEachGroupEntry(ctx_config->groups, tlsGroupEntryCheck, &chk);
-            if (chk.unknown_buf[0]) {
-                snprintf(why_buf, sizeof(why_buf), "unknown group '%s'%s", chk.unknown_buf,
-                         !strcasecmp(chk.unknown_buf, "DEFAULT") ? " (the DEFAULT keyword needs OpenSSL 3.5)" : "");
-                why = why_buf;
-            } else if (chk.empty) {
-                why = "the list has an empty entry";
-            } else if (!chk.usable) {
-                /* Some OpenSSL versions refuse a list that leaves no group
-                 * ("?bogus" on 3.3 and 3.4) instead of accepting it. */
-                why = TLS_GROUPS_NONE_USABLE;
-            } else {
-                /* Every name is known: '?' needs OpenSSL 3.3, '*', '-' and '/'
-                 * need 3.5, and before 3.3 a repeated group is refused too. */
-                why = "OpenSSL refused the list: the '?', '*', '-' and '/' modifiers need a "
-                      "newer OpenSSL, and before OpenSSL 3.3 a group may not be listed twice, "
-                      "even under two names";
-            }
-        }
-        if (why) {
-            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: %s", ctx_config->groups, why);
+            tlsGroupsListError(errbuf, sizeof(errbuf));
+            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: OpenSSL refused the list%s%s%s",
+                      ctx_config->groups, errbuf[0] ? " (" : "", errbuf, errbuf[0] ? ")" : "");
             goto error;
         }
 #else

@@ -301,17 +301,17 @@ the syntax supported by `SSL_CTX_set1_groups_list()` (or the older
 
     tls-groups X25519:prime256v1
 
-Redis does not filter the list, so any group name accepted by the linked
+Redis does not parse or filter the list, so any list accepted by the linked
 OpenSSL build can be used. A list is refused, with the reason in the log, when
-it names a group the linked OpenSSL does not know (`unknown group '<name>'`; an
-optional name, `?<name>`, is allowed next to a known one), when no group in it
-can be offered with the enabled protocols (OpenSSL 3.0 and later report this),
-such as `?bogus` alone or, with TLSv1.3 enabled, a TLSv1.2-only curve like
-`secp224r1`, which the server's own replication and cluster connections could
-not use, or when OpenSSL itself refuses it: for a modifier it does not have
-(`?` needs 3.3; `*`, `-`, `/` tuples and `DEFAULT` need 3.5) or, before 3.3,
-for a group listed twice, even under two names such as `prime256v1` and
-`P-256`.
+OpenSSL refuses it (the log carries OpenSSL's own reason, which on 3.0 and
+later names the entry, such as `group 'bogus' cannot be set`), or when no group
+in it can be offered with the enabled protocols (OpenSSL 3.0 and later report
+this), such as `?bogus` alone or, with TLSv1.3 enabled, a TLSv1.2-only curve
+like `secp224r1`, which the server's own replication and cluster connections
+could not use. OpenSSL refuses an unknown name (unless marked optional with
+`?`), an empty entry, a modifier it does not have (`?` needs 3.3; `*`, `-`, `/`
+tuples and `DEFAULT` need 3.5) and, before 3.3, a group listed twice, even
+under two names such as `prime256v1` and `P-256`.
 
 The setting applies to both the server context and Redis' client context used
 for replication, cluster, and other server-to-server TLS connections. The
@@ -359,7 +359,7 @@ exchange with ML-KEM so that the session keys stay secret even against an
 attacker who records the traffic now and breaks the classical part with a
 quantum computer later. They are plain group names, so an OpenSSL 3.5+ build
 accepts them in `tls-groups` with no Redis change. Strict mode, below, accepts
-exactly these three groups by name; the pure `MLKEM512`, `MLKEM768` and
+exactly these three groups, by their IANA codepoints; the pure `MLKEM512`, `MLKEM768` and
 `MLKEM1024` groups, with no classical part, are not hybrid and are refused. A
 hybrid group that a later OpenSSL ships is added to that list in a Redis
 release.
@@ -385,10 +385,13 @@ strict` does both:
   group still connects when the list also names a classical group, as the
   hybrid-first example above does, and is refused when it does not.
 * `strict`: only hybrid post-quantum key exchange is accepted. `tls-groups`
-  must list the allowed hybrid groups by plain name (no `?`, `*`, `-` or `/`
-  modifiers and no `DEFAULT`, so nothing can be dropped silently), every name
-  must be a hybrid group known to the linked OpenSSL, and the list may not be
-  empty. Only TLSv1.3 is enabled, whatever `tls-protocols` says: hybrid key
+  may not be empty, and every group OpenSSL would offer from it with TLSv1.3
+  must be one of the hybrid groups above. The check looks at the groups in the
+  ClientHello OpenSSL builds from the list, after it has applied `?`, `-` and
+  `DEFAULT`, so a modifier is allowed as long as only hybrid groups are left:
+  `?X25519MLKEM768` is accepted, while `DEFAULT` (which brings in classical
+  groups) and `X25519MLKEM768:-X25519MLKEM768` (which leaves nothing) are
+  refused. Only TLSv1.3 is enabled, whatever `tls-protocols` says: hybrid key
   exchange exists only in TLSv1.3, and a TLSv1.2 peer would otherwise still
   connect with a classical (or even static RSA) key exchange. A client that
   offers no hybrid group gets a `handshake failure` alert; the server log
@@ -515,8 +518,8 @@ groups: the client sees a `handshake failure` alert and the server log says
 | 3.5+ | yes, default when both ends have it | yes | yes | yes |
 
 Redis itself needs no newer OpenSSL than before. Strict mode on a server whose
-OpenSSL has no hybrid groups is refused at startup and on `CONFIG SET`, with the
-refused group named in the log.
+OpenSSL has no hybrid groups is refused at startup and on `CONFIG SET`, with
+OpenSSL's reason for refusing the list in the log.
 
 Connections
 -----------
