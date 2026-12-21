@@ -437,7 +437,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
     int class;
     unsigned long long hard, soft;
     int hard_err, soft_err;
-    int soft_seconds;
+    long long soft_seconds;
     char *soft_seconds_eptr;
     clientBufferLimitsConfig values[CLIENT_TYPE_OBUF_COUNT];
     int classes[CLIENT_TYPE_OBUF_COUNT] = {0};
@@ -462,9 +462,11 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
 
         hard = memtoull(args[j+1], &hard_err);
         soft = memtoull(args[j+2], &soft_err);
+        errno = 0;
         soft_seconds = strtoll(args[j+3], &soft_seconds_eptr, 10);
-        if (hard_err || soft_err ||
-            soft_seconds < 0 || *soft_seconds_eptr != '\0')
+        if (hard_err || soft_err || errno == ERANGE ||
+            soft_seconds < 0 || *soft_seconds_eptr != '\0' ||
+            (long long)(time_t)soft_seconds != soft_seconds)
         {
             if (err) *err = "Error in hard, soft or soft_seconds setting in "
                             "buffer limit configuration.";

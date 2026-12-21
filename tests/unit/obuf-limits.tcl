@@ -19,6 +19,17 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         catch {r config set client-output-buffer-limit "pubsub 10mb 10mb 60s"} e
         assert_match {*Error*soft_seconds*} $e
 
+        # soft_seconds above INT_MAX must not wrap around to a small value.
+        # 32-bit builds have a 32-bit time_t, so such values are rejected there.
+        if {[s arch_bits] == 64} {
+            r config set client-output-buffer-limit "pubsub 10mb 10mb 4294967297"
+            set res [lindex [r config get client-output-buffer-limit] 1]
+            assert_match {*pubsub 10485760 10485760 4294967297} $res
+        }
+
+        catch {r config set client-output-buffer-limit "pubsub 10mb 10mb 99999999999999999999"} e
+        assert_match {*Error*soft_seconds*} $e
+
         r config set client-output-buffer-limit "normal 1mb 2mb 60 replica 3mb 4mb 70 pubsub 5mb 6mb 80"
         set res [lindex [r config get client-output-buffer-limit] 1]
         assert_equal $res "normal 1048576 2097152 60 slave 3145728 4194304 70 pubsub 5242880 6291456 80"
