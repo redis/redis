@@ -1771,7 +1771,8 @@ void clientAcceptHandler(connection *conn) {
  * that may use the slots reserved by maxclients-reserved. */
 static int connIsPriority(connection *conn, int flags) {
     UNUSED(conn);
-    UNUSED(flags);
+    /* A unix socket is local to the machine, so it is trusted. */
+    if (flags & CLIENT_UNIX_SOCKET) return 1;
     return 0;
 }
 

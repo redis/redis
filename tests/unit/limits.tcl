@@ -44,4 +44,25 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
         foreach rd $clients {catch {$rd close}}
         set e
     } $expected_code
+
+    test {maxclients-reserved: unix socket clients can use the reserved slots} {
+        set clients {}
+        catch {
+            for {set c 0} {$c < 50} {incr c} {
+                set rd [redis_deferring_client]
+                lappend clients $rd
+                $rd ping
+                $rd read
+            }
+        }
+        # The TCP clients are now at their limit, a new one is rejected.
+        catch {
+            set rd [redis_deferring_client]
+            lappend clients $rd
+        } e
+        assert_match $expected_code $e
+        # A unix socket client still gets in, up to maxclients.
+        assert_equal PONG [exec {*}[rediscli_unixsocket [srv unixsocket]] PING]
+        foreach rd $clients {catch {$rd close}}
+    }
 }
