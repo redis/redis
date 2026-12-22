@@ -3789,13 +3789,16 @@ static int applyTLSPort(const char **err) {
     }
 
     /* Configure TLS in case it wasn't enabled, rebuilding a context left
-     * stale while it was off. */
-    int rebuild = tls_ctx_stale && server.tls_port;
-    if (connTypeConfigure(ct_tls, &server.tls_ctx_config, rebuild) == C_ERR) {
-        *err = "Unable to update TLS configuration. Check server logs.";
-        return 0;
+     * stale while it was off. With TLS now off there is nothing to configure
+     * for, and a tls-port restored to 0 must not retry a refused rebuild. */
+    if (tlsEnabled()) {
+        int rebuild = tls_ctx_stale && server.tls_port;
+        if (connTypeConfigure(ct_tls, &server.tls_ctx_config, rebuild) == C_ERR) {
+            *err = "Unable to update TLS configuration. Check server logs.";
+            return 0;
+        }
+        if (rebuild) tls_ctx_stale = 0;
     }
-    if (rebuild) tls_ctx_stale = 0;
 
     connListener *listener = listenerByType(CONN_TYPE_TLS);
     serverAssert(listener != NULL);

@@ -504,6 +504,9 @@ start_server {tags {"tls"}} {
                 assert_match {*Unable to update TLS configuration*} $e
                 verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'prime256v1'*" 0
                 assert_equal {0} [lindex [$rr CONFIG GET tls-port] 1]
+                # Restoring tls-port 0 has nothing to configure, so the
+                # rollback does not fail the same way again.
+                assert_equal 0 [count_log_message 0 "Failed applying restored CONFIG SET"]
                 # Once the setting is fixed, TLS comes up.
                 $rr CONFIG SET tls-groups-mode permissive
                 assert_equal {OK} [$rr CONFIG SET tls-port $port]
