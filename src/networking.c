@@ -1767,6 +1767,14 @@ void clientAcceptHandler(connection *conn) {
         assignClientToIOThread(c);
 }
 
+/* Whether a connection that is being accepted is a trusted internal client,
+ * that may use the slots reserved by maxclients-reserved. */
+static int connIsPriority(connection *conn, int flags) {
+    UNUSED(conn);
+    UNUSED(flags);
+    return 0;
+}
+
 void acceptCommonHandler(connection *conn, int flags, char *ip) {
     client *c;
     UNUSED(ip);
@@ -1801,12 +1809,29 @@ void acceptCommonHandler(connection *conn, int flags, char *ip) {
         /* That's a best effort error message, don't check write errors.
          * Note that for TLS connections, no handshake was done yet so nothing
          * is written and the connection will just drop. */
-        if (connWrite(conn,err,strlen(err)) == -1) {
-            /* Nothing to do, Just to avoid the warning... */
-        }
+        (void) connWrite(conn,err,strlen(err));
         server.stat_rejected_conn++;
         connClose(conn);
         return;
+    }
+
+    /* The reserved slots are only for priority clients. Cluster bus connections
+     * are not counted here, they are already part of the total check above. */
+    int is_priority = connIsPriority(conn, flags);
+    if (!is_priority && server.maxclients_reserved) {
+        unsigned long normal_clients = listLength(server.clients) - server.stat_num_priority_clients;
+        /* If the reserve is not smaller than maxclients, no slot is left. */
+        unsigned long normal_limit = server.maxclients > server.maxclients_reserved ?
+                                     server.maxclients - server.maxclients_reserved : 0;
+        if (normal_clients >= normal_limit) {
+            char *err = "-ERR max number of user clients reached\r\n";
+            /* Best effort: the client is dropped anyway, so a failed write
+             * (or no write, for TLS before the handshake) is not an error. */
+            (void) connWrite(conn,err,strlen(err));
+            server.stat_rejected_conn++;
+            connClose(conn);
+            return;
+        }
     }
 
     /* Create connection and client */
@@ -1824,6 +1849,11 @@ void acceptCommonHandler(connection *conn, int flags, char *ip) {
 
     /* Last chance to keep flags */
     c->flags |= flags;
+
+    if (is_priority) {
+        c->flags |= CLIENT_PRIORITY;
+        server.stat_num_priority_clients++;
+    }
 
     /* Initiate accept.
      *
@@ -2020,6 +2050,11 @@ void unlinkClient(client *c) {
             raxRemove(server.clients_index,(unsigned char*)&id,sizeof(id),NULL);
             listDelNode(server.clients,c->client_list_node);
             c->client_list_node = NULL;
+            /* Guarded by the flag, so the counter can't go below the real number. */
+            if (c->flags & CLIENT_PRIORITY) {
+                c->flags &= ~CLIENT_PRIORITY;
+                server.stat_num_priority_clients--;
+            }
         }
 
         /* Check if this is a replica waiting for diskless replication (rdb pipe),

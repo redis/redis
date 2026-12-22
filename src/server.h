@@ -494,6 +494,11 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
                                              provenance stamp (see pubsubStampCurrentUser). Fast-path
                                              hint: while unset, every subscription is owned by
                                              c->user, so ACL scans can skip the client in O(1). */
+#define CLIENT_PRIORITY (1ULL<<56) /* Trusted internal client: it may use the slots reserved by
+                                      maxclients-reserved. Decided once, when it is accepted.
+                                      This is the OSS counterpart of the reserved admin slots
+                                      (maxclients-reserved-admin) of Redis Enterprise, but it has
+                                      no client class and no command restrictions. */
 
 /* Any flag that does not let optimize FLUSH SYNC to run it in bg as blocking client ASYNC */
 #define CLIENT_AVOID_BLOCKING_ASYNC_FLUSH (CLIENT_DENY_BLOCKING|CLIENT_MULTI|CLIENT_LUA_DEBUG|CLIENT_LUA_DEBUG_SYNC|CLIENT_MODULE)
@@ -2297,6 +2302,7 @@ struct redisServer {
     time_t stat_starttime;          /* Server start time */
     long long stat_numcommands;     /* Number of processed commands */
     long long stat_numconnections;  /* Number of connections received */
+    unsigned long stat_num_priority_clients; /* Connected clients flagged CLIENT_PRIORITY */
     long long stat_expiredkeys;     /* Number of expired keys */
     long long stat_expiredkeys_active; /* Number of expired keys by active expire */
     long long stat_expired_subkeys; /* Number of expired subkeys (Currently only hash-fields) */
@@ -2654,6 +2660,7 @@ struct redisServer {
     time_t repl_total_disconnect_time;       /* The total cumulative time we've been disconnected as a replica, visible when the link is up too. */
     /* Limits */
     unsigned int maxclients;            /* Max number of simultaneous clients */
+    unsigned int maxclients_reserved;   /* Slots of maxclients kept for CLIENT_PRIORITY clients, 0 = off */
     unsigned long long maxmemory;   /* Max number of memory bytes to use */
     ssize_t maxmemory_clients;       /* Memory limit for total client buffers */
     int maxmemory_policy;           /* Policy for key eviction */

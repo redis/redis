@@ -3482,6 +3482,21 @@ static int updateSighandlerEnabled(const char **err) {
     return 1;
 }
 
+/* With maxclients-reserved >= maxclients no slot is left for normal clients, so
+ * all of them are rejected. It is allowed, but it is most likely a mistake. */
+static void warnIfReservedExceedsMaxclients(void) {
+    if (server.maxclients_reserved && server.maxclients_reserved >= server.maxclients)
+        serverLog(LL_WARNING, "maxclients-reserved (%u) is not smaller than maxclients (%u): "
+                  "all clients that are not priority will be rejected",
+                  server.maxclients_reserved, server.maxclients);
+}
+
+static int updateMaxclientsReserved(const char **err) {
+    UNUSED(err);
+    warnIfReservedExceedsMaxclients();
+    return 1;
+}
+
 static int updateMaxclients(const char **err) {
     unsigned int new_maxclients = server.maxclients;
     adjustOpenFilesLimit();
@@ -3500,6 +3515,7 @@ static int updateMaxclients(const char **err) {
             return 0;
         }
     }
+    warnIfReservedExceedsMaxclients();
     return 1;
 }
 
@@ -4355,6 +4371,7 @@ standardConfig static_configs[] = {
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
+    createUIntConfig("maxclients-reserved", NULL, MODIFIABLE_CONFIG, 0, UINT_MAX, server.maxclients_reserved, 0, INTEGER_CONFIG, NULL, updateMaxclientsReserved),
     createUIntConfig("unixsocketperm", NULL, IMMUTABLE_CONFIG, 0, 0777, server.unixsocketperm, 0, OCTAL_CONFIG, NULL, NULL),
     createUIntConfig("socket-mark-id", NULL, IMMUTABLE_CONFIG, 0, UINT_MAX, server.socket_mark_id, 0, INTEGER_CONFIG, NULL, NULL),
     createUIntConfig("max-new-connections-per-cycle", NULL, MODIFIABLE_CONFIG, 1, 1000, server.max_new_conns_per_cycle, 10, INTEGER_CONFIG, NULL, NULL),
