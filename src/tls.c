@@ -1262,6 +1262,7 @@ static void connTLSShutdown(connection *conn_) {
             SSL_shutdown(conn->ssl);
         SSL_free(conn->ssl);
         conn->ssl = NULL;
+        conn->kx_group = NULL;
     }
 
     connectionTypeTcp()->shutdown(conn_);
