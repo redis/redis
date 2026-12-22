@@ -518,8 +518,8 @@ groups: the client sees a `handshake failure` alert and the server log says
 | 3.5+ | yes, default when both ends have it | yes | yes | yes |
 
 Redis itself needs no newer OpenSSL than before. Strict mode on a server whose
-OpenSSL has no hybrid groups is refused at startup and on `CONFIG SET`, with
-OpenSSL's reason for refusing the list in the log.
+OpenSSL has no hybrid groups is refused at startup and on `CONFIG SET`: the
+log says OpenSSL refused the list.
 
 Connections
 -----------
