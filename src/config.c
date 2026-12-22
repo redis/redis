@@ -4035,12 +4035,12 @@ static int setConfigReplicaOfOption(standardConfig *config, sds* argv, int argc,
         server.repl_state = REPL_STATE_NONE;
         return 1;
     }
-    char *ptr;
-    server.masterport = strtol(argv[1], &ptr, 10);
-    if (server.masterport < 0 || server.masterport > 65535 || *ptr != '\0') {
+    long port;
+    if (!string2l(argv[1], sdslen(argv[1]), &port) || port < 0 || port > 65535) {
         *err = "Invalid master port";
         return 0;
     }
+    server.masterport = port;
     server.masterhost = sdsnew(argv[0]);
     server.repl_state = REPL_STATE_CONNECT;
     return 1;
