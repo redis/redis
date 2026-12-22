@@ -3013,39 +3013,26 @@ int zuiCompareByCardinality(const void *s1, const void *s2) {
     return 0;
 }
 
-typedef struct {
-    sds ele;
-    double score;
-} zsetUnionMember;
-
-/* Result array for ZUNION/ZINTER/ZDIFF. Owns the member sds strings;
- * dstdict (when used) only references them and stores array indices. */
-typedef struct {
-    zsetUnionMember *members;
-    size_t nmembers;
-    size_t memberscap;
-} zsetOpResult;
-
-static inline void zsetOpResultAppend(zsetOpResult *res, sds ele, double score,
+static inline void zsetOpResultAppend(zsetArray *res, sds ele, double score,
                                       size_t *maxelelen, size_t *totelelen)
 {
-    if (res->nmembers == res->memberscap) {
-        serverAssert(res->memberscap <= SIZE_MAX / sizeof(*res->members) / 2);
-        res->memberscap = res->memberscap ? res->memberscap * 2 : 16;
-        res->members = zrealloc(res->members, res->memberscap * sizeof(*res->members));
+    if (res->length == res->capacity) {
+        serverAssert(res->capacity <= SIZE_MAX / sizeof(*res->members) / 2);
+        res->capacity = res->capacity ? res->capacity * 2 : 16;
+        res->members = zrealloc(res->members, res->capacity * sizeof(*res->members));
     }
-    res->members[res->nmembers].ele = ele;
-    res->members[res->nmembers].score = score;
-    res->nmembers++;
+    res->members[res->length].ele = ele;
+    res->members[res->length].score = score;
+    res->length++;
     size_t elelen = sdslen(ele);
     *totelelen += elelen;
     if (elelen > *maxelelen) *maxelelen = elelen;
 }
 
-void zsetUnionMembersFree(void *members, size_t nmembers) {
-    zsetUnionMember *arr = members;
-    for (size_t i = 0; i < nmembers; i++) sdsfree(arr[i].ele);
-    zfree(arr);
+void freeZsetOpResult(zsetArray *res) {
+    if (res->dict) dictRelease(res->dict);
+    for (size_t i = 0; i < res->length; i++) sdsfree(res->members[i].ele);
+    zfree(res->members);
 }
 
 /* Sort by score, then by member (matching zbtCompareElements). */
@@ -3127,7 +3114,7 @@ inline static void zunionInterAggregate(double *target, double val, int aggregat
     }
 }
 
-static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetOpResult *res, size_t *maxelelen, size_t *totelelen) {
+static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetArray *res, size_t *maxelelen, size_t *totelelen) {
     /* DIFF Algorithm 1:
      *
      * We perform the diff by iterating all the elements of the first set,
@@ -3176,7 +3163,7 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetOpResult *res, size
 }
 
 
-static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpResult *res,
+static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zsetArray *res,
                             size_t *maxelelen, size_t *totelelen)
 {
     /* DIFF Algorithm 2:
@@ -3192,11 +3179,11 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpR
     zsetopval zval;
     unsigned long initlen = zuiLength(&src[0]);
     dict *d = dictCreate(&sdsReplyDictType);
-    *dstdict = d;
+    res->dict = d;
     dictExpand(d, initlen);
     serverAssert(initlen <= SIZE_MAX / sizeof(*res->members));
     res->members = zmalloc(initlen * sizeof(*res->members));
-    res->memberscap = initlen;
+    res->capacity = initlen;
 
     for (j = 0; j < setnum; j++) {
         if (zuiLength(&src[j]) == 0) continue;
@@ -3213,10 +3200,10 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpR
                 sds ele = zuiNewSdsFromValue(&zval);
                 dictEntry *de = dictAddRaw(d, ele, NULL);
                 if (de != NULL) {
-                    dictSetUnsignedIntegerVal(de, res->nmembers);
-                    res->members[res->nmembers].ele = ele;
-                    res->members[res->nmembers].score = zval.score;
-                    res->nmembers++;
+                    dictSetUnsignedIntegerVal(de, res->length);
+                    res->members[res->length].ele = ele;
+                    res->members[res->length].score = zval.score;
+                    res->length++;
                     cardinality++;
                 } else {
                     sdsfree(ele);
@@ -3248,13 +3235,13 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpR
     if (paused) dictResumeAutoResize(d);
 
     if (cardinality == 0) {
-        res->nmembers = 0;
+        res->length = 0;
         return;
     }
 
     /* Compact surviving members and compute length stats. */
     size_t out = 0;
-    for (size_t i = 0; i < res->nmembers; i++) {
+    for (size_t i = 0; i < res->length; i++) {
         sds ele = res->members[i].ele;
         if (ele == NULL) continue;
         size_t elelen = sdslen(ele);
@@ -3263,7 +3250,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, dict **dstdict, zsetOpR
         if (out != i) res->members[out] = res->members[i];
         out++;
     }
-    res->nmembers = out;
+    res->length = out;
 }
 
 static int zsetChooseDiffAlgorithm(zsetopsrc *src, long setnum) {
@@ -3299,7 +3286,7 @@ static int zsetChooseDiffAlgorithm(zsetopsrc *src, long setnum) {
     return (algo_one_work <= algo_two_work) ? 1 : 2;
 }
 
-static void zdiff(zsetopsrc *src, long setnum, dict **dstdict, zsetOpResult *res,
+static void zdiff(zsetopsrc *src, long setnum, zsetArray *res,
                   size_t *maxelelen, size_t *totelelen)
 {
     /* Skip everything if the smallest input is empty. */
@@ -3308,7 +3295,7 @@ static void zdiff(zsetopsrc *src, long setnum, dict **dstdict, zsetOpResult *res
         if (diff_algo == 1) {
             zdiffAlgorithm1(src, setnum, res, maxelelen, totelelen);
         } else if (diff_algo == 2) {
-            zdiffAlgorithm2(src, setnum, dstdict, res, maxelelen, totelelen);
+            zdiffAlgorithm2(src, setnum, res, maxelelen, totelelen);
         } else if (diff_algo != 0) {
             serverPanic("Unknown algorithm");
         }
@@ -3336,8 +3323,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     zsetopval zval;
     size_t maxelelen = 0, totelelen = 0;
     robj *dstobj = NULL;
-    dict *dstdict = NULL;
-    zsetOpResult res = {0};
+    zsetArray res = {0};
     int reverse_sorted = 0;
     int withscores = 0;
     unsigned long cardinality = 0;
@@ -3595,17 +3581,17 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         double score;
 
         memset(&zval, 0, sizeof(zval));
-        dstdict = dictCreate(&sdsReplyDictType);
+        res.dict = dictCreate(&sdsReplyDictType);
 
         if (setnum) {
             /* Our union is at least as large as the largest set.
              * Resize the dictionary and result array ASAP. */
             unsigned long minlen = zuiLength(&src[setnum-1]);
-            dictExpand(dstdict, minlen);
+            dictExpand(res.dict, minlen);
             if (minlen) {
                 serverAssert(minlen <= SIZE_MAX / sizeof(*res.members));
                 res.members = zmalloc(minlen * sizeof(*res.members));
-                res.memberscap = minlen;
+                res.capacity = minlen;
             }
         }
 
@@ -3621,12 +3607,12 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 /* Search for this element in the dict. */
                 sds elesds = zuiSdsFromValue(&zval);
                 dictEntry *existing = NULL;
-                de = dictAddRaw(dstdict, elesds, &existing);
+                de = dictAddRaw(res.dict, elesds, &existing);
 
                 if (de) {  /* if not exists */
                     sds ele = zuiNewSdsFromValue(&zval);
-                    dictSetKey(dstdict, de, ele);
-                    dictSetUnsignedIntegerVal(de, res.nmembers);
+                    dictSetKey(res.dict, de, ele);
+                    dictSetUnsignedIntegerVal(de, res.length);
                     zsetOpResultAppend(&res, ele, score, &maxelelen, &totelelen);
                 } else {
                     /* Aggregate score. */
@@ -3637,7 +3623,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             zuiClearIterator(&src[i]);
         }
     } else if (op == SET_OP_DIFF) {
-        zdiff(src, setnum, &dstdict, &res, &maxelelen, &totelelen);
+        zdiff(src, setnum, &res, &maxelelen, &totelelen);
         /* Both ZDIFF algorithms preserve the first input's iteration order.
          * For sorted sets, reverse the result array instead of sorting it. */
         reverse_sorted = (src[0].subject != NULL && src[0].type == OBJ_ZSET);
@@ -3653,24 +3639,24 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         }
     }
 
-    if (!cardinality_only && res.nmembers > 1) {
+    if (!cardinality_only && res.length > 1) {
         if (reverse_sorted) {
-            for (size_t l = 0, r = res.nmembers - 1; l < r; l++, r--) {
+            for (size_t l = 0, r = res.length - 1; l < r; l++, r--) {
                 zsetUnionMember tmp = res.members[l];
                 res.members[l] = res.members[r];
                 res.members[r] = tmp;
             }
         } else {
-            qsort(res.members, res.nmembers, sizeof(*res.members), zsetUnionMemberScoreCompare);
+            qsort(res.members, res.length, sizeof(*res.members), zsetUnionMemberScoreCompare);
         }
     }
 
     if (dstkey) {
         /* res.members holds the full result, so we can free the dict now to reduce peak memory */
-        if (dstdict) dictRelease(dstdict);
+        if (res.dict) dictRelease(res.dict);
 
-        if (res.nmembers) {
-            dstobj = zsetCreateObjectFromMembers(res.members, res.nmembers, maxelelen, totelelen);
+        if (res.length) {
+            dstobj = zsetCreateObjectFromMembers(res.members, res.length, maxelelen, totelelen);
             setKey(c, c->db, dstkey, &dstobj, 0);
             addReplyLongLong(c, zsetLength(dstobj));
             notifyKeyspaceEvent(NOTIFY_ZSET,
@@ -3690,7 +3676,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     } else if (cardinality_only) {
         addReplyLongLong(c, cardinality);
     } else {
-        unsigned long length = res.nmembers;
+        unsigned long length = res.length;
         /* In case of WITHSCORES, respond with a single array in RESP2, and
          * nested arrays in RESP3. We can't use a map response type since the
          * client library needs to know to respect the order. */
@@ -3699,7 +3685,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         else
             addReplyArrayLen(c, length);
 
-        for (size_t k = 0; k < res.nmembers; k++) {
+        for (size_t k = 0; k < res.length; k++) {
             if (withscores && c->resp > 2)
                 addReplyArrayLen(c, 2);
             sds ele = res.members[k].ele;
@@ -3708,12 +3694,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 addReplyDouble(c, res.members[k].score);
         }
 
-        if (server.lazyfree_lazy_server_del) {
-            freeZsetOpResultAsync(dstdict, res.members, res.nmembers);
-        } else {
-            if (dstdict) dictRelease(dstdict);
-            zsetUnionMembersFree(res.members, res.nmembers);
-        }
+        server.lazyfree_lazy_server_del ? freeZsetOpResultAsync(&res) : freeZsetOpResult(&res);
     }
     zfree(src);
 }

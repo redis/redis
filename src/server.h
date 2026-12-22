@@ -1940,6 +1940,20 @@ typedef struct zset {
     zskiplist *zsl;
 } zset;
 
+typedef struct {
+    sds ele;
+    double score;
+} zsetUnionMember;
+
+/* Result array for ZUNION/ZINTER/ZDIFF. The array owns the member SDS strings.
+ * The optional dict maps those strings to array indices during aggregation. */
+typedef struct {
+    dict *dict;
+    zsetUnionMember *members;
+    size_t length;
+    size_t capacity;
+} zsetArray;
+
 typedef struct clientBufferLimitsConfig {
     unsigned long long hard_limit_bytes;
     unsigned long long soft_limit_bytes;
@@ -3968,7 +3982,7 @@ typedef struct {
 
 zskiplist *zslCreate(void);
 void zslFree(zskiplist *zsl);
-void zsetUnionMembersFree(void *members, size_t nmembers);
+void freeZsetOpResult(zsetArray *res);
 size_t zslAllocSize(const zskiplist *zsl);
 sds zslGetNodeElement(const zskiplistNode *node);
 int zslCompareWithNode(double score, sds ele, const zskiplistNode *n);
@@ -4626,7 +4640,7 @@ void emptyDbDataAsync(kvstore *keys, kvstore *expires, ebuckets hexpires,
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
-void freeZsetOpResultAsync(dict *d, void *members, size_t nmembers);
+void freeZsetOpResultAsync(zsetArray *res);
 void freeObjAsync(robj *key, robj *obj, int dbid);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 
