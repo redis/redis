@@ -551,17 +551,21 @@ start_server {tags {"tls"}} {
             assert_equal x25519 $g
         }
 
-        test {TLS: tls-group is none for a handshake without a key exchange group} {
-            # A TLSv1.2 static RSA cipher has no (EC)DHE key exchange.
-            set h [openssl_s_client_open [srv 0 host] [srv 0 port] -tls1_2 -cipher AES256-GCM-SHA384 \
-                -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
-            wait_for_condition 50 100 {
-                [string match {*tls-group=none*} [r CLIENT LIST]]
-            } else {
+        # A TLSv1.2 static RSA cipher has no (EC)DHE key exchange. Skipped
+        # where the client or the server no longer offers one.
+        set rsa_client [list -tls1_2 -cipher AES256-GCM-SHA384 \
+            -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+        if {[openssl_s_client_result [openssl_s_client [srv 0 host] [srv 0 port] {*}$rsa_client] TLSv1.2] eq "ok"} {
+            test {TLS: tls-group is none for a handshake without a key exchange group} {
+                set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$rsa_client]
+                wait_for_condition 50 100 {
+                    [string match {*tls-group=none*} [r CLIENT LIST]]
+                } else {
+                    openssl_s_client_close $h
+                    fail "no client with tls-group=none in: [r CLIENT LIST]"
+                }
                 openssl_s_client_close $h
-                fail "no client with tls-group=none in: [r CLIENT LIST]"
             }
-            openssl_s_client_close $h
         }
 
         test {TLS: tls-group reports the key exchange group of a resumed session} {
