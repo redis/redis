@@ -4895,6 +4895,17 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    /* Validate the resolved command once, before queueing it in MULTI.
+     * Never reject an authoritative stream on behalf of a local module. */
+    if (c->cmd->request_validator && !client_reprocessing_command &&
+        !obey_client && !(c->flags & CLIENT_ASM_IMPORTING)) {
+        const char *err = c->cmd->request_validator(c->argv,c->argc);
+        if (err) {
+            rejectCommandFormat(c, "%s", err);
+            return C_OK;
+        }
+    }
+
     /* If cluster is enabled perform the cluster redirection here.
      * However we don't perform the redirection if:
      * 1) The sender of this command is our master.
