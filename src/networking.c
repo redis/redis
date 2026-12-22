@@ -1769,16 +1769,18 @@ void clientAcceptHandler(connection *conn) {
 
 /* Whether a connection that is being accepted is a trusted internal client,
  * that may use the slots reserved by maxclients-reserved. */
-static int connIsPriority(connection *conn, int flags) {
+static int connIsPriority(connection *conn, int flags, const char *ip) {
     UNUSED(conn);
     /* A unix socket is local to the machine, so it is trusted. */
     if (flags & CLIENT_UNIX_SOCKET) return 1;
+    for (int i = 0; i < server.priority_subnets_count; i++) {
+        if (anetMatchIpSubnet(ip, &server.priority_subnets_array[i])) return 1;
+    }
     return 0;
 }
 
 void acceptCommonHandler(connection *conn, int flags, char *ip) {
     client *c;
-    UNUSED(ip);
 
     if (connGetState(conn) != CONN_STATE_ACCEPTING) {
         char addr[NET_ADDR_STR_LEN] = {0};
@@ -1818,7 +1820,7 @@ void acceptCommonHandler(connection *conn, int flags, char *ip) {
 
     /* The reserved slots are only for priority clients. Cluster bus connections
      * are not counted here, they are already part of the total check above. */
-    int is_priority = connIsPriority(conn, flags);
+    int is_priority = connIsPriority(conn, flags, ip);
     if (!is_priority && server.maxclients_reserved) {
         unsigned long normal_clients = listLength(server.clients) - server.stat_num_priority_clients;
         /* If the reserve is not smaller than maxclients, no slot is left. */

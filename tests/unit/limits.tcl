@@ -66,3 +66,63 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
         foreach rd $clients {catch {$rd close}}
     }
 }
+
+start_server {tags {"limits network external:skip"} overrides {maxclients 20 maxclients-reserved 5 priority-subnets {10.0.0.0/8, 127.0.0.0/8}}} {
+    if {$::tls} {
+        set expected_code "*I/O error*"
+        set expected_total "*I/O error*"
+    } else {
+        set expected_code "*ERR max number of user clients reached*"
+        set expected_total "*ERR max number of clients reached*"
+    }
+
+    proc fill_clients {} {
+        set clients {}
+        catch {
+            for {set c 0} {$c < 50} {incr c} {
+                set rd [redis_deferring_client]
+                lappend clients $rd
+                $rd ping
+                $rd read
+            }
+        } e
+        return [list $clients $e]
+    }
+
+    test {priority-subnets: clients from a matching subnet can use the reserved slots} {
+        # Loopback matches, so the clients are not limited to 15. They stop at
+        # maxclients (20) with the error of the total limit.
+        lassign [fill_clients] clients e
+        assert {[llength $clients] > 16}
+        assert_match $expected_total $e
+        foreach rd $clients {catch {$rd close}}
+    }
+
+    test {priority-subnets: CONFIG SET affects new connections only} {
+        set before [redis_deferring_client]
+        $before ping
+        assert_equal PONG [$before read]
+        r config set priority-subnets 10.0.0.0/8
+        # Loopback is not priority any more, so new clients stop at 15 ...
+        lassign [fill_clients] clients e
+        assert_match $expected_code $e
+        # ... and the client that was accepted before the change still works.
+        $before ping
+        assert_equal PONG [$before read]
+        foreach rd $clients {catch {$rd close}}
+        $before close
+        r config set priority-subnets {10.0.0.0/8, 127.0.0.0/8}
+    }
+
+    test {priority-subnets: valid and invalid values} {
+        r config set priority-subnets "10.0.0.0/8,::1 192.168.1.1 2001:db8::/32"
+        assert_equal "10.0.0.0/8,::1 192.168.1.1 2001:db8::/32" [lindex [r config get priority-subnets] 1]
+        r config set priority-subnets ""
+        assert_equal "" [lindex [r config get priority-subnets] 1]
+        foreach bad {10.0.0.0/33 ::1/129 localhost 10.0.0.0/ /8 10.0.0.0/8x} {
+            catch {r config set priority-subnets $bad} e
+            assert_match {*invalid IP address or CIDR range*} $e
+        }
+        r config set priority-subnets {10.0.0.0/8, 127.0.0.0/8}
+    }
+}

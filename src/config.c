@@ -506,6 +506,7 @@ static int prev_tls_cluster;
 
 /* Defined with the TLS config hooks below; used by the post-load checks. */
 static void tlsWarnExpectedPeerNameScope(void);
+static int applyPrioritySubnets(const char **err);
 
 /* The cluster bus protocol has no authentication of its own: any host that can
  * reach the port can speak it and threaten the whole cluster - a MEET from an
@@ -785,6 +786,9 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
 
         clusterBusWarnIfUnprotected();
         tlsWarnExpectedPeerNameScope();
+        /* The apply callback does not run for a value read at startup. The value
+         * was already validated while it was read, so this can't fail. */
+        applyPrioritySubnets(NULL);
     }
 
     sdsfreesplitres(lines,totlines);
@@ -3482,6 +3486,57 @@ static int updateSighandlerEnabled(const char **err) {
     return 1;
 }
 
+/* Parses a priority-subnets value: IPs or CIDR ranges separated by spaces
+ * and/or commas. Returns a zmalloc'ed array and its length in 'count' (NULL
+ * and 0 for an empty value), or NULL with 'count' set to -1 and 'err' set if an
+ * entry is not valid. */
+static anetSubnet *parsePrioritySubnets(const char *val, int *count, const char **err) {
+    static char errbuf[NET_IP_STR_LEN + 64];
+    anetSubnet *array = NULL;
+    int n = 0;
+    char *copy = zstrdup(val), *save = NULL;
+
+    for (char *tok = strtok_r(copy, " ,", &save); tok; tok = strtok_r(NULL, " ,", &save)) {
+        anetSubnet subnet;
+        if (anetParseSubnet(tok, &subnet) == -1) {
+            snprintf(errbuf, sizeof(errbuf), "invalid IP address or CIDR range '%.*s' in priority-subnets",
+                     NET_IP_STR_LEN, tok);
+            *err = errbuf;
+            zfree(array);
+            zfree(copy);
+            *count = -1;
+            return NULL;
+        }
+        array = zrealloc(array, sizeof(anetSubnet) * (n + 1));
+        array[n++] = subnet;
+    }
+    zfree(copy);
+    *count = n;
+    return array;
+}
+
+static int isValidPrioritySubnets(char *val, const char **err) {
+    int count;
+    anetSubnet *array = parsePrioritySubnets(val, &count, err);
+    zfree(array);
+    return count >= 0;
+}
+
+/* Parses server.priority_subnets into server.priority_subnets_array. Only new
+ * connections use it, the clients that are connected keep their priority. */
+static int applyPrioritySubnets(const char **err) {
+    UNUSED(err);
+    int count = 0;
+    const char *parse_err;
+    anetSubnet *array = server.priority_subnets ?
+        parsePrioritySubnets(server.priority_subnets, &count, &parse_err) : NULL;
+
+    zfree(server.priority_subnets_array);
+    server.priority_subnets_array = array;
+    server.priority_subnets_count = count > 0 ? count : 0;
+    return 1;
+}
+
 /* With maxclients-reserved >= maxclients no slot is left for normal clients, so
  * all of them are rejected. It is allowed, but it is most likely a mistake. */
 static void warnIfReservedExceedsMaxclients(void) {
@@ -4371,6 +4426,7 @@ standardConfig static_configs[] = {
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
+    createStringConfig("priority-subnets", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.priority_subnets, NULL, isValidPrioritySubnets, applyPrioritySubnets),
     createUIntConfig("maxclients-reserved", NULL, MODIFIABLE_CONFIG, 0, UINT_MAX, server.maxclients_reserved, 0, INTEGER_CONFIG, NULL, updateMaxclientsReserved),
     createUIntConfig("unixsocketperm", NULL, IMMUTABLE_CONFIG, 0, 0777, server.unixsocketperm, 0, OCTAL_CONFIG, NULL, NULL),
     createUIntConfig("socket-mark-id", NULL, IMMUTABLE_CONFIG, 0, UINT_MAX, server.socket_mark_id, 0, INTEGER_CONFIG, NULL, NULL),

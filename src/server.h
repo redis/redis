@@ -2229,6 +2229,9 @@ struct redisServer {
     char *bindaddr[CONFIG_BINDADDR_MAX]; /* Addresses we should bind to */
     int bindaddr_count;         /* Number of addresses in server.bindaddr[] */
     char *bind_source_addr;     /* Source address to bind on for outgoing connections */
+    char *priority_subnets;     /* priority-subnets as configured, NULL if not set */
+    anetSubnet *priority_subnets_array; /* priority_subnets, parsed. Rebuilt when the config is applied */
+    int priority_subnets_count; /* Number of entries in priority_subnets_array */
     char *unixsocket;           /* UNIX socket path */
     unsigned int unixsocketperm; /* UNIX socket permission (see mode_t) */
     connListener listeners[CONN_TYPE_MAX]; /* TCP/Unix/TLS even more types */
