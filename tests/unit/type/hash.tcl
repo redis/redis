@@ -1072,4 +1072,108 @@ start_server {tags {"hash"}} {
             assert_equal 0 [r exists hfoo]
         }
     }
+
+    foreach {enc} {listpack hashtable} {
+        test "HDELEX basic and conditional behavior - $enc" {
+            r flushdb
+            if {$enc eq "hashtable"} {
+                r config set hash-max-listpack-entries 0
+            } else {
+                r config set hash-max-listpack-entries 512
+            }
+
+            # Missing key
+            assert_equal 0 [r hdelex nohash f]
+            assert_equal 0 [r hdelex nohash f ifeq v]
+            assert_equal 0 [r hdelex nohash f ifne v]
+
+            # Unconditional delete (same as HDEL)
+            r hset h f1 v1 f2 v2 f3 123 f4 ""
+            assert_equal 1 [r hdelex h f1]
+            assert_equal 0 [r hdelex h f1]
+            assert_equal 0 [r hexists h f1]
+
+            # IFEQ / IFNE on string values (case-insensitive condition)
+            assert_equal 0 [r hdelex h f2 IFEQ wrong]
+            assert_equal "v2" [r hget h f2]
+            assert_equal 1 [r hdelex h f2 ifeq v2]
+            assert_equal 0 [r hexists h f2]
+
+            # Integer-encoded vs string comparison (strict byte equality)
+            assert_equal 0 [r hdelex h f3 IFEQ "0123"]
+            assert_equal 0 [r hdelex h f3 IFEQ " 123"]
+            assert_equal 0 [r hdelex h f3 IFNE "123"]
+            assert_equal 1 [r hdelex h f3 IFEQ 123]
+            assert_equal 0 [r hexists h f3]
+
+            # Empty string and IFNE removing the last field deletes the key
+            assert_equal 0 [r hdelex h f4 IFNE ""]
+            assert_equal 1 [r hdelex h f4 ifne "nonempty"]
+            assert_equal 0 [r exists h]
+
+            # Expired field is treated as missing
+            r hset h exp val
+            r hpexpire h 1 fields 1 exp
+            after 10
+            assert_equal 0 [r hdelex h exp IFEQ val]
+            assert_equal 0 [r hdelex h exp IFNE other]
+            assert_equal 0 [r hexists h exp]
+            assert_equal 0 [r exists h]
+
+            # Errors
+            assert_error "ERR wrong number of arguments*" {r hdelex h}
+            assert_error "ERR wrong number of arguments*" {r hdelex h f IFEQ}
+            assert_error "ERR wrong number of arguments*" {r hdelex h f IFEQ v extra}
+            assert_error "ERR Invalid condition*" {r hdelex h f IFDEQ v}
+            r set strkey val
+            assert_error "WRONGTYPE*" {r hdelex strkey f IFEQ val}
+            assert_error "WRONGTYPE*" {r hdelex strkey f}
+        }
+    }
+    r config set hash-max-listpack-entries 512
+
+    test {HDELEX keyspace notifications} {
+        r select 9
+        r flushdb
+        r config set notify-keyspace-events Kgh
+        set rd [redis_deferring_client]
+        $rd subscribe __keyspace@9__:hk
+        assert_equal {subscribe __keyspace@9__:hk 1} [$rd read]
+
+        r hset hk f1 v1 f2 v2
+        assert_equal {message __keyspace@9__:hk hset} [$rd read]
+
+        # Non-matching condition fires no notification
+        assert_equal 0 [r hdelex hk f1 IFEQ wrong]
+
+        # Matching delete fires hdel
+        assert_equal 1 [r hdelex hk f1 IFEQ v1]
+        assert_equal {message __keyspace@9__:hk hdel} [$rd read]
+
+        # Deleting last field fires hdel and del
+        assert_equal 1 [r hdelex hk f2 IFNE other]
+        assert_equal {message __keyspace@9__:hk hdel} [$rd read]
+        assert_equal {message __keyspace@9__:hk del} [$rd read]
+
+        $rd unsubscribe
+        $rd close
+        r config set notify-keyspace-events ""
+    }
+
+    test {HDELEX propagates as HDEL} {
+        r flushdb
+        r hset hp f1 v1 f2 v2
+        set repl [attach_to_replication_stream]
+
+        assert_equal 0 [r hdelex hp f1 IFEQ wrong]
+        assert_equal 1 [r hdelex hp f1 IFEQ v1]
+        assert_equal 1 [r hdelex hp f2]
+
+        assert_replication_stream $repl {
+            {select *}
+            {hdel hp f1}
+            {hdel hp f2}
+        }
+        close_replication_stream $repl
+    } {} {needs:repl}
 }
