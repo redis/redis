@@ -302,12 +302,10 @@ the syntax supported by `SSL_CTX_set1_groups_list()` (or the older
     tls-groups X25519:prime256v1
 
 Redis does not parse or filter the list, so any list accepted by the linked
-OpenSSL build can be used. A list is refused, with the reason in the log, when
-OpenSSL refuses it (the log carries OpenSSL's own reason where it gives one;
-3.0 to 3.2 name the entry, as in `group 'bogus' cannot be set`, later versions
-mostly give none, and the log then says what to look for), or when no group
-in it can be offered with the enabled protocols (OpenSSL 3.0 and later report
-this), such as `?bogus` alone or, with TLSv1.3 enabled, a TLSv1.2-only curve
+OpenSSL build can be used. A list is refused, and the log names it, when
+OpenSSL refuses it, or when no group in it can be offered with the enabled
+protocols (OpenSSL 3.0 and later report this, and the log says so), such as
+`?bogus` alone or, with TLSv1.3 enabled, a TLSv1.2-only curve
 like `secp224r1`, which the server's own replication and cluster connections
 could not use. OpenSSL refuses an unknown name (unless marked optional with
 `?`), an empty entry, a modifier it does not have (`?` needs 3.3; `*`, `-`, `/`

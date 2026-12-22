@@ -207,8 +207,6 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-groups ""
         }
 
-        # OpenSSL's reason, when it gives one, is logged as is and differs by
-        # version, so only the list and the verdict are checked here.
         test {TLS: tls-groups logs the list OpenSSL refused} {
             # A removed name is checked too: a typo there is not a syntax problem.
             foreach list {"prime256v1:bogus-group" "prime256v1:-bogus-group"
@@ -216,7 +214,7 @@ start_server {tags {"tls"}} {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*Failed to configure TLS groups: $list: OpenSSL refused the list*" $loglines
+                verify_log_message 0 "*Failed to configure TLS groups: $list*" $loglines
             }
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
         }
@@ -253,14 +251,15 @@ start_server {tags {"tls"}} {
             if {![catch {r CONFIG SET tls-groups secp224r1}]} {
                 assert {![tls_group_readout_available]}
                 r CONFIG SET tls-groups ""
-            } elseif {![catch {verify_log_message 0 "*secp224r1: OpenSSL refused the list*" $loglines}]} {
-                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
-            } else {
-                verify_log_message 0 "*secp224r1: no group in the list can be offered*" $loglines
+            } elseif {![catch {verify_log_message 0 "*secp224r1: no group in the list can be offered*" $loglines}]} {
                 r CONFIG SET tls-protocols TLSv1.2
                 assert_equal {OK} [r CONFIG SET tls-groups secp224r1]
                 r CONFIG SET tls-groups ""
                 r CONFIG SET tls-protocols ""
+            } else {
+                # An OpenSSL that no longer knows the curve refuses the list.
+                verify_log_message 0 "*Failed to configure TLS groups: secp224r1*" $loglines
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
             }
         }
 
@@ -270,7 +269,7 @@ start_server {tags {"tls"}} {
             set loglines [count_log_lines 0]
             if {[catch {r CONFIG SET tls-groups "prime256v1:P-256"} e]} {
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*prime256v1:P-256: OpenSSL refused the list*" $loglines
+                verify_log_message 0 "*Failed to configure TLS groups: prime256v1:P-256*" $loglines
             } else {
                 assert_equal {prime256v1:P-256} [lindex [r CONFIG GET tls-groups] 1]
             }
@@ -288,7 +287,7 @@ start_server {tags {"tls"}} {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups "?bogus-group:prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*OpenSSL refused the list*" $loglines
+                verify_log_message 0 "*Failed to configure TLS groups: ?bogus-group:prime256v1*" $loglines
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
             }
         }
@@ -311,10 +310,10 @@ start_server {tags {"tls"}} {
             } else {
                 catch {r CONFIG SET tls-groups "DEFAULT:prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*DEFAULT:prime256v1: OpenSSL refused the list*" $loglines
+                verify_log_message 0 "*Failed to configure TLS groups: DEFAULT:prime256v1*" $loglines
                 catch {r CONFIG SET tls-groups "prime256v1:-prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*OpenSSL refused the list*" $loglines
+                verify_log_message 0 "*Failed to configure TLS groups: prime256v1:-prime256v1*" $loglines
             }
             r CONFIG SET tls-groups ""
         }
@@ -562,18 +561,19 @@ start_server {tags {"tls"}} {
             openssl_s_client_close $h
         }
 
-        test {TLS: tls-group marks a resumed session} {
+        test {TLS: tls-group reports the key exchange group of a resumed session} {
             set sess [file join [pwd] tests/tmp tls-group-resume.[pid].pem]
-            set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+            # P-256 tells this client from the suite's own, which use X25519.
+            set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key -groups prime256v1]
             file delete $sess
             set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -sess_out $sess]
             assert_match {*New, TLSv1*} $out
             set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -sess_in $sess]
             wait_for_condition 50 100 {
-                [string match {*tls-group=resumed:*} [r CLIENT LIST]]
+                [regexp {tls-group=(secp256r1|prime256v1)} [r CLIENT LIST]]
             } else {
                 openssl_s_client_close $h
-                fail "no client with a resumed tls-group in: [r CLIENT LIST]"
+                fail "no resumed P-256 client in: [r CLIENT LIST]"
             }
             set out [openssl_s_client_close $h]
             assert_match {*Reused, TLSv1*} $out

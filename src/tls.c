@@ -208,41 +208,6 @@ static int tlsPasswordCallback(char *buf, int size, int rwflag, void *u) {
 }
 
 #if CONN_TLS_SUPPORTS_GROUPS
-/* OpenSSL's reason for refusing a groups list, or "" when it gave none.
- * Drains the error queue. Only some versions name the entry (3.0 to 3.2:
- * "group 'bogus' cannot be set"); 3.3 and later mostly say nothing. */
-static void tlsGroupsListError(char *buf, size_t len) {
-    unsigned long e;
-    const char *data;
-    int flags, have_data = 0;
-    buf[0] = '\0';
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-    while ((e = ERR_get_error_all(NULL, NULL, NULL, &data, &flags)) != 0) {
-#else
-    while ((e = ERR_get_error_line_data(NULL, NULL, &data, &flags)) != 0) {
-#endif
-        if ((flags & ERR_TXT_STRING) && data && *data) {
-            if (!have_data) snprintf(buf, len, "%s", data);
-            have_data = 1;
-        } else if (!buf[0]) {
-            ERR_error_string_n(e, buf, len);
-        }
-    }
-}
-
-/* "OpenSSL refused the list (<its reason>)", or what to look for when it
- * gave none. The tests match on the first five words. */
-static void tlsGroupsRefused(char *buf, size_t len) {
-    char err[256];
-    tlsGroupsListError(err, sizeof(err));
-    if (err[0]) {
-        snprintf(buf, len, "OpenSSL refused the list (%s)", err);
-    } else {
-        snprintf(buf, len, "OpenSSL refused the list without saying why: a name it does not know, "
-                           "an empty entry or a modifier this OpenSSL lacks");
-    }
-}
-
 /* The groups a context would offer, by TLS codepoint, as OpenSSL resolved its
  * list ('?', '-', DEFAULT and the enabled protocols already applied). */
 typedef struct tlsGroupsProbe {
@@ -390,7 +355,8 @@ static int tlsValidateGroups(redisTLSContextConfig *ctx_config) {
         /* As tlsConfigure() does for strict mode. */
         snprintf(why, sizeof(why), "cannot restrict the check to TLSv1.3");
     } else if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
-        tlsGroupsRefused(why, sizeof(why));
+        ERR_clear_error();
+        snprintf(why, sizeof(why), "OpenSSL refused the list");
     } else {
         int n = tlsProbeOfferedGroups(ctx, &probe);
         if (n < 0) {
@@ -492,8 +458,8 @@ static SSL_CTX *createSSLContext(redisTLSContextConfig *ctx_config, int protocol
 #if CONN_TLS_SUPPORTS_GROUPS
         /* TLS.md lists which list syntax needs which OpenSSL version. */
         if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
-            tlsGroupsRefused(errbuf, sizeof(errbuf));
-            serverLog(LL_WARNING, "Failed to configure TLS groups: %s: %s", ctx_config->groups, errbuf);
+            ERR_clear_error();
+            serverLog(LL_WARNING, "Failed to configure TLS groups: %s", ctx_config->groups);
             goto error;
         }
 #else
@@ -607,7 +573,7 @@ static int tlsConfigure(void *priv, int reconfigure) {
               ctx_config->groups ? ctx_config->groups : "(OpenSSL default)",
               ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT ? "strict" : "permissive",
               ctx_config->groups_mode == TLS_GROUPS_MODE_STRICT ? "TLSv1.3 (strict)" :
-              ctx_config->protocols ? ctx_config->protocols : "(default)");
+                  (ctx_config->protocols ? ctx_config->protocols : "(default)"));
 
     return C_OK;
 
