@@ -19,7 +19,7 @@
 #include "ae.h"
 
 #define CONN_INFO_LEN   32
-/* Fits the longest group name with the "resumed:" prefix, see connGetKeyExchangeGroup. */
+/* Fits the longest group name, see connGetKeyExchangeGroup. */
 #define CONN_TLS_GROUP_LEN 64
 #define CONN_ADDR_STR_LEN 128 /* Similar to INET6_ADDRSTRLEN, hoping to handle other protocols. */
 

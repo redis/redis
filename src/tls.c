@@ -716,7 +716,6 @@ typedef struct tls_connection {
     int flags;
     /* Key exchange group, NULL until the handshake completes, set once. Points
      * into storage OpenSSL owns for as long as ssl lives, or at a literal. */
-    int kx_resumed;
     const char *kx_group;
     SSL *ssl;
     char *ssl_error;
@@ -729,7 +728,6 @@ typedef struct tls_connection {
  * (TLSv1.2 static RSA) or TLSEXT_nid_unknown-flagged for a group without one. */
 static void tlsRecordKeyExchangeGroup(tls_connection *conn) {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
-    conn->kx_resumed = SSL_session_reused(conn->ssl);
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
     conn->kx_group = SSL_get0_group_name(conn->ssl);
 #endif
@@ -1703,13 +1701,10 @@ static int tlsProcessPendingData(struct aeEventLoop *el) {
     return processed;
 }
 
-/* "" before the handshake completes, else the group name, with "resumed:"
- * first for a resumed session. */
+/* "" before the handshake completes, else the group name. */
 static const char *connTLSGetKeyExchangeGroup(connection *conn_, char *buf, size_t buflen) {
     tls_connection *conn = (tls_connection *) conn_;
-    buf[0] = '\0';
-    if (conn->kx_group)
-        snprintf(buf, buflen, "%s%s", conn->kx_resumed ? "resumed:" : "", conn->kx_group);
+    snprintf(buf, buflen, "%s", conn->kx_group ? conn->kx_group : "");
     return buf;
 }
 

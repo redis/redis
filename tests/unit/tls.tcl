@@ -659,7 +659,6 @@ start_server {tags {"tls"}} {
                     openssl_s_client_close $h
                     fail "no client with a hybrid tls-group in: [r CLIENT LIST]"
                 }
-                assert_no_match {*tls-group=resumed:*} [r CLIENT LIST]
                 set out [openssl_s_client_close $h]
                 assert_match {*New, TLSv1.3*} $out
 
@@ -694,7 +693,7 @@ start_server {tags {"tls"}} {
                 # session uses a hybrid group too, whichever the client offers.
                 set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -groups SecP256r1MLKEM768 -sess_in $sess]
                 wait_for_condition 50 100 {
-                    [string match {*tls-group=resumed:SecP256r1MLKEM768*} [r CLIENT LIST]]
+                    [string match {*tls-group=SecP256r1MLKEM768*} [r CLIENT LIST]]
                 } else {
                     openssl_s_client_close $h
                     fail "no resumed hybrid client in: [r CLIENT LIST]"

@@ -482,7 +482,6 @@ Values:
 | Value | Meaning |
 |---|---|
 | `X25519MLKEM768`, `x25519`, `secp256r1`, ... | the group OpenSSL reports, in OpenSSL's own spelling |
-| `resumed:<group>` | the same, on a resumed session |
 | `none` | no key exchange group, as with a TLSv1.2 static RSA cipher |
 | `unknown` | a group OpenSSL 3.0 or 3.1 has no name for, such as a provider group |
 | `unavailable` | the linked OpenSSL predates the readout APIs (3.0) |
