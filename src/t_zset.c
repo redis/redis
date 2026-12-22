@@ -3031,8 +3031,14 @@ static inline void zsetOpResultAppend(zsetArray *res, sds ele, double score,
 
 void freeZsetOpResult(zsetArray *res) {
     if (res->dict) dictRelease(res->dict);
-    for (size_t i = 0; i < res->length; i++) sdsfree(res->members[i].ele);
-    zfree(res->members);
+
+    zsetUnionMember *members = res->members;
+    size_t length = res->length;
+
+    for (size_t i = 0; i < length; i++)
+        sdsfree(members[i].ele);
+
+    zfree(members);
 }
 
 /* Sort by score, then by member (matching zbtCompareElements). */
