@@ -8458,6 +8458,7 @@ struct redisTest {
     {"lzf", lzfTest},
     {"setentry", sEntryTest},
     {"ae", aeTest},
+    {"anet", anetTest},
 };
 redisTestProc *getTestProcByName(const char *name) {
     int numtests = sizeof(redisTests)/sizeof(struct redisTest);
