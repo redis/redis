@@ -72,23 +72,21 @@ int connTypeInitialize(void) {
     return C_OK;
 }
 
-static ConnectionType *connTypeLookup(const char *typename) {
+ConnectionType *connectionByType(const char *typename) {
+    ConnectionType *ct;
+
     for (int type = 0; type < CONN_TYPE_MAX; type++) {
-        ConnectionType *ct = connTypes[type];
+        ct = connTypes[type];
         if (!ct)
             break;
 
         if (!strcasecmp(typename, ct->get_type(NULL)))
             return ct;
     }
-    return NULL;
-}
 
-ConnectionType *connectionByType(const char *typename) {
-    ConnectionType *ct = connTypeLookup(typename);
-    if (!ct)
-        serverLog(LL_WARNING, "Missing implement of connection type %s", typename);
-    return ct;
+    serverLog(LL_WARNING, "Missing implement of connection type %s", typename);
+
+    return NULL;
 }
 
 /* Cache TCP connection type, query it by string once */
