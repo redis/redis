@@ -843,6 +843,55 @@ start_server {tags {"introspection"}} {
             assert_equal [r config get save] {save {}}
         }
     } {} {external:skip}
+
+    test {CONFIG SET save clamps values above target bounds} {
+        set orig_save [lindex [r config get save] 1]
+
+        # Valid boundaries up to INT_MAX
+        assert_equal [r config set save "60 0"] "OK"
+        assert_equal [r config get save] {save {60 0}}
+        assert_equal [r config set save "60 2147483647"] "OK"
+        assert_equal [r config get save] {save {60 2147483647}}
+
+        # Values above INT_MAX or overflowing strtoll clamp to INT_MAX instead of truncating negative
+        foreach overflow_changes {
+            "60 2147483648"
+            "60 4294967297"
+            "60 99999999999999999999999999"
+        } {
+            assert_equal [r config set save $overflow_changes] "OK"
+            assert_equal [r config get save] {save {60 2147483647}}
+        }
+
+        # Overflowing seconds clamps to LONG_MAX
+        set long_max [expr {[s arch_bits] == 32 ? 2147483647 : 9223372036854775807}]
+        assert_equal [r config set save "99999999999999999999999999 1"] "OK"
+        assert_equal [r config get save] [list save [list $long_max 1]]
+
+        # Invalid negative or zero-second values must be rejected and preserve previous config
+        assert_equal [r config set save "60 100"] "OK"
+        foreach bad_val {
+            "60 -1"
+            "0 1"
+            "60 -99999999999999999999999999"
+            "-99999999999999999999999999 1"
+        } {
+            assert_error {*Invalid save parameters*} {r config set save $bad_val}
+            assert_equal [r config get save] {save {60 100}}
+        }
+
+        assert_equal [r config set save $orig_save] "OK"
+    }
+
+    test {CONFIG REWRITE preserves clamped save parameters} {
+        set orig_save [lindex [r config get save] 1]
+        assert_equal [r config set save "60 2147483648"] "OK"
+        assert_equal [r config rewrite] "OK"
+        restart_server 0 true false
+        assert_equal [r config get save] {save {60 2147483647}}
+        assert_equal [r config set save $orig_save] "OK"
+        assert_equal [r config rewrite] "OK"
+    } {} {external:skip}
     
     test {CONFIG SET with multiple args} {
         set some_configs {maxmemory 10000001 repl-backlog-size 10000002 save {3000 5} backup-sealed-ttl 10000003}
