@@ -467,22 +467,48 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: tls-groups-mode strict with a classical list refuses to start in either order} {
-            # With TLS as a module the check runs when the module loads.
+            # Checked when the TLS contexts are built, so TLS must be on:
+            # tls-replication enables it without a port to listen on, and a
+            # server that passed the check would exit for having none.
             set module_args {}
             if {$::tls_module} {
                 set module_args [list --loadmodule [file join [pwd] src/redis-tls.so]]
             }
+            set tls_args [list --tls-replication yes \
+                --tls-cert-file [file join [pwd] tests/tls/server.crt] \
+                --tls-key-file [file join [pwd] tests/tls/server.key] \
+                --tls-ca-cert-file [file join [pwd] tests/tls/ca.crt]]
             foreach args {
                 {--tls-groups-mode strict --tls-groups prime256v1}
                 {--tls-groups prime256v1 --tls-groups-mode strict}
             } {
-                # TLS is not even enabled here: strict mode is validated regardless.
-                assert_equal 1 [catch {exec src/redis-server --port 0 --save "" {*}$module_args {*}$args} err]
-                if {$::tls_module} {
-                    assert_match {*tls-groups-mode strict refuses tls-groups 'prime256v1'*} $err
+                assert_equal 1 [catch {exec src/redis-server --port 0 --save "" {*}$module_args {*}$tls_args {*}$args} err]
+                assert_match {*tls-groups-mode strict refuses tls-groups 'prime256v1'*} $err
+            }
+        }
+
+        test {TLS: tls-groups-mode strict is stored while TLS is off and checked when it is enabled} {
+            # Like every tls-* option. Boot with TLS fully disabled and talk
+            # over the plain port.
+            set overrides [list tls-port 0 tls-replication no tls-cluster no \
+                tls-groups-mode strict tls-groups prime256v1]
+            start_server [list overrides $overrides wait_ready false] {
+                wait_for_condition 50 100 {
+                    [count_log_message 0 "Ready to accept"] > 0
                 } else {
-                    assert_match {*tls-groups-mode strict requires tls-groups*} $err
+                    fail "Server did not start"
                 }
+                set rr [redis [srv 0 host] [srv 0 pport] 0 0]
+                assert_equal {strict} [lindex [$rr CONFIG GET tls-groups-mode] 1]
+                set port [find_available_port $::baseport $::portcount]
+                catch {$rr CONFIG SET tls-port $port} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'prime256v1'*" 0
+                assert_equal {0} [lindex [$rr CONFIG GET tls-port] 1]
+                # Once the setting is fixed, TLS comes up.
+                $rr CONFIG SET tls-groups-mode permissive
+                assert_equal {OK} [$rr CONFIG SET tls-port $port]
+                $rr close
             }
         }
 

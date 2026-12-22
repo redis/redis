@@ -496,22 +496,6 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
-/* tls-groups-mode strict spans two settings, so it is checked once both are
- * set: after a config file is fully parsed, and on CONFIG SET. */
-#define TLS_GROUPS_MODE_UNMET_ERR \
-    "tls-groups-mode strict requires tls-groups to list supported hybrid post-quantum " \
-    "groups only, such as X25519MLKEM768. Check server logs."
-
-static int tlsGroupsModeUnmet(void) {
-    if (server.tls_ctx_config.groups_mode != TLS_GROUPS_MODE_STRICT) return 0;
-    if (!connectionTypeIsRegistered(CONN_TYPE_TLS)) {
-        serverLog(LL_NOTICE, "tls-groups-mode strict: no TLS connection type is registered yet, "
-                  "the setting is checked if a TLS module loads");
-        return 0;
-    }
-    return connTypeValidateConfig(connectionTypeTls(), &server.tls_ctx_config) == C_ERR;
-}
-
 /* Nesting depth of loadServerConfigFromString(): "include" re-enters it, and
  * post-load advisories must run only when the outermost load finishes. */
 static int config_load_depth;
@@ -776,13 +760,6 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
                   "'cluster-bus-port-protected-mode no' to acknowledge that the "
                   "cluster bus port is reachable by trusted hosts only, for instance "
                   "because a firewall blocks it.";
-            goto loaderr;
-        }
-
-        /* Checked after the whole file so the directive order does not
-         * matter; with TLS enabled, configuring TLS at startup checks it. */
-        if (!tlsEnabled() && tlsGroupsModeUnmet()) {
-            err = TLS_GROUPS_MODE_UNMET_ERR;
             goto loaderr;
         }
 
@@ -3751,12 +3728,6 @@ static int applyTlsCfg(const char **err) {
         }
         tls_ctx_stale = 0;
     } else {
-        /* Configuring TLS validates tls-groups-mode; with TLS disabled only
-         * this check does, so that enabling TLS later cannot fail on it. */
-        if (tlsGroupsModeUnmet()) {
-            *err = "Unable to update TLS configuration: " TLS_GROUPS_MODE_UNMET_ERR;
-            return 0;
-        }
         tls_ctx_stale = 1;
     }
     return 1;

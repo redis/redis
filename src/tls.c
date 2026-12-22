@@ -361,13 +361,12 @@ static void tlsGroupIdName(SSL_CTX *ctx, uint16_t id, char *buf, size_t len) {
 #endif /* TLS1_3_VERSION */
 #endif
 
-/* Check the tls-groups settings without touching the live contexts. Only
- * strict mode has rules of its own: with only TLSv1.3 enabled, the list must
- * leave OpenSSL something to offer, and every group it offers must be a
- * hybrid post-quantum group. The list is judged by what OpenSSL makes of it,
- * not by its syntax. Logs the reason and returns C_ERR. */
-static int tlsValidateConfig(void *priv) {
-    redisTLSContextConfig *ctx_config = priv;
+/* Check the tls-groups settings on a throwaway context. Only strict mode has
+ * rules of its own: with only TLSv1.3 enabled, the list must leave OpenSSL
+ * something to offer, and every group it offers must be a hybrid post-quantum
+ * group. The list is judged by what OpenSSL makes of it, not by its syntax.
+ * Logs the reason and returns C_ERR. */
+static int tlsValidateGroups(redisTLSContextConfig *ctx_config) {
     if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) return C_OK;
 
 #if !defined(TLS1_3_VERSION)
@@ -547,7 +546,7 @@ static int tlsConfigure(void *priv, int reconfigure) {
         goto error;
     }
 
-    if (tlsValidateConfig(ctx_config) == C_ERR) goto error;
+    if (tlsValidateGroups(ctx_config) == C_ERR) goto error;
 
     int protocols = parseProtocolsConfig(ctx_config->protocols);
     if (protocols == -1) goto error;
@@ -1782,7 +1781,6 @@ static ConnectionType CT_TLS = {
     .init = tlsInit,
     .cleanup = tlsCleanup,
     .configure = tlsConfigure,
-    .validate_config = tlsValidateConfig,
 
     /* ae & accept & listen & error & address handler */
     .ae_handler = tlsEventHandler,
@@ -1865,12 +1863,6 @@ int RedisModule_OnLoad(void *ctx, RedisModuleString **argv, int argc) {
     }
 
     RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD);
-
-    /* The config file was parsed before this type existed, so its post-load
-     * check of tls-groups-mode strict could not run. Done before registering,
-     * as a failed load unregisters nothing. */
-    if (!tlsEnabled() && tlsValidateConfig(&server.tls_ctx_config) == C_ERR)
-        return REDISMODULE_ERR;
 
     if(connTypeRegister(&CT_TLS) != C_OK)
         return REDISMODULE_ERR;

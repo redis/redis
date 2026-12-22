@@ -104,12 +104,6 @@ ConnectionType *connectionTypeTcp(void) {
     return ct_tcp;
 }
 
-/* Whether a connection type is registered. Unlike connectionTypeTls() this
- * does not cache a miss, so it can be asked before a TLS module is loaded. */
-int connectionTypeIsRegistered(const char *typename) {
-    return connTypeLookup(typename) != NULL;
-}
-
 /* Cache TLS connection type, query it by string once */
 ConnectionType *connectionTypeTls(void) {
     static ConnectionType *ct_tls = NULL;

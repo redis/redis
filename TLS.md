@@ -398,8 +398,10 @@ strict` does both:
   offers no hybrid group gets a `handshake failure` alert; the server log
   says `no suitable key share`.
 
-The two directives are validated together, at startup in either order and on
-`CONFIG SET`, where a refused change is rolled back as a whole. Since strict
+The two directives are validated together when the TLS contexts are built: at
+startup in either directive order and on `CONFIG SET`, where a refused change
+is rolled back as a whole. Like every other `tls-*` option they are stored
+unchecked while TLS is disabled, and checked when TLS is enabled. Since strict
 mode needs a non-empty list, set the list first or in the same command:
 
     CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
