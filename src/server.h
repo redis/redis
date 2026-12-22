@@ -1948,10 +1948,10 @@ typedef struct {
 /* Result array for ZUNION/ZINTER/ZDIFF. The array owns the member SDS strings.
  * The optional dict maps those strings to array indices during aggregation. */
 typedef struct {
-    dict *dict;
     zsetUnionMember *members;
     size_t length;
     size_t capacity;
+    dict *dict;
 } zsetArray;
 
 typedef struct clientBufferLimitsConfig {
