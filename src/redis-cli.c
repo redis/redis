@@ -9899,6 +9899,8 @@ typeinfo type_hash = { "hash", "HLEN", "fields" };
 typeinfo type_zset = { "zset", "ZCARD", "members" };
 typeinfo type_stream = { "stream", "XLEN", "entries" };
 typeinfo type_bitmap = { "bitmap", "BITCOUNT", "set bits" };
+typeinfo type_array = { "array", "ARCOUNT", "elements" };
+typeinfo type_vectorset = { "vectorset", "VCARD", "elements" };
 typeinfo type_other = { "other", NULL, "?" };
 
 static typeinfo* typeinfo_add(dict *types, char* name, typeinfo* type_template) {
@@ -10077,6 +10079,8 @@ static void findBigKeys(int memkeys, long long memkeys_samples) {
     typeinfo_add(types_dict, "zset", &type_zset);
     typeinfo_add(types_dict, "stream", &type_stream);
     typeinfo_add(types_dict, "bitmap", &type_bitmap);
+    typeinfo_add(types_dict, "array", &type_array);
+    typeinfo_add(types_dict, "vectorset", &type_vectorset);
 
     signal(SIGINT, longStatLoopModeStop);
     /* Total keys pre scanning */
@@ -11269,6 +11273,8 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     typeinfo_add(memkeys_types_dict, "zset", &type_zset);
     typeinfo_add(memkeys_types_dict, "stream", &type_stream);
     typeinfo_add(memkeys_types_dict, "bitmap", &type_bitmap);
+    typeinfo_add(memkeys_types_dict, "array", &type_array);
+    typeinfo_add(memkeys_types_dict, "vectorset", &type_vectorset);
 
     /* We could use only one typeinfo dictionary if we add new fields to save
      * both memkey and bigkey info. Not sure it would make sense in findBigKeys(). */
@@ -11280,6 +11286,8 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     typeinfo_add(bigkeys_types_dict, "zset", &type_zset);
     typeinfo_add(bigkeys_types_dict, "stream", &type_stream);
     typeinfo_add(bigkeys_types_dict, "bitmap", &type_bitmap);
+    typeinfo_add(bigkeys_types_dict, "array", &type_array);
+    typeinfo_add(bigkeys_types_dict, "vectorset", &type_vectorset);
 
     size_dist key_length_dist;
     size_dist_entry distribution[] = {
