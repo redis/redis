@@ -1142,6 +1142,31 @@ start_server {tags {"acl external:skip"}} {
         set e
     } {*NOAUTH*}
 
+    test {CLIENT LIST reports only the authenticated ACL user} {
+        set rd [redis_client]
+        set id [$rd client id]
+        assert_match {* user=default *} [r client list id $id]
+
+        # RESET repeats connection initialization while keeping the same ID.
+        r ACL setuser list-user on >list-pass
+        r ACL setuser default off
+        $rd reset
+        assert_match {* user= *} [r client list id $id]
+        assert_error {WRONGPASS*} {$rd auth list-user wrong}
+        assert_match {* user= *} [r client list id $id]
+
+        $rd auth list-user list-pass
+        assert_match {* user=list-user *} [r client list id $id]
+        assert_error {WRONGPASS*} {$rd auth default wrong}
+        assert_match {* user=list-user *} [r client list id $id]
+
+        r ACL setuser default on
+        $rd auth default ""
+        assert_match {* user=default *} [r client list id $id]
+        $rd close
+        r ACL deluser list-user
+    }
+
     test {When default user has no command permission, hello command still works for other users} {
         r ACL setuser secure-user >supass on +@all
         r ACL setuser default -@all

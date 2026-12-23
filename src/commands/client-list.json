@@ -60,7 +60,7 @@
         ],
         "reply_schema": {
             "type": "string",
-            "description": "Information and statistics about client connections"
+            "description": "Information and statistics about client connections. The `user` field is empty for unauthenticated clients."
         },
         "arguments": [
             {
