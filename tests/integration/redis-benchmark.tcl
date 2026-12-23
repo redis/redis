@@ -1,5 +1,6 @@
 source tests/support/benchmark.tcl
 source tests/support/cli.tcl
+source tests/support/cluster_util.tcl
 
 proc cmdstat {cmd} {
     return [cmdrstat $cmd r]
@@ -148,6 +149,13 @@ tags {"benchmark network external:skip logreqres:skip"} {
             }
         }
 
+        test {benchmark: --cluster error cleanup against standalone server} {
+            set cmd [redisbenchmark $master_host $master_port "--cluster -c 1 -n 1 -t set"]
+            assert {[catch { exec {*}$cmd 2>@1 } output] != 0}
+            assert_match "*Failed to fetch cluster configuration*" $output
+            assert_no_match "*LeakSanitizer*" $output
+        }
+
         # tls specific tests
         if {$::tls} {
             test {benchmark: specific tls-ciphers} {
@@ -201,3 +209,38 @@ tags {"benchmark network external:skip logreqres:skip"} {
         }
     }
 }
+
+start_cluster 1 0 {tags {benchmark network cluster external:skip logreqres:skip}} {
+    test {benchmark: --cluster error cleanup on single-master cluster} {
+        set cmd [redisbenchmark [srv 0 host] [srv 0 port] "--cluster -c 1 -n 1 -t set"]
+        assert {[catch { exec {*}$cmd 2>@1 } output] != 0}
+        assert_match "*Invalid cluster: 1 node*" $output
+        assert_no_match "*LeakSanitizer*" $output
+    }
+}
+
+# 3 masters with slots (0..-2), 1 replica (-3), and 1 unassigned slotless master (-4)
+start_cluster 3 1 {tags {benchmark network cluster external:skip logreqres:skip}} {
+    test {benchmark: --cluster discovery with same-IP masters and slotless master} {
+        set cmd [redisbenchmark [srv 0 host] [srv 0 port] "--cluster -c 6 -n 30 -t set,get"]
+        set output [exec {*}$cmd 2>@1]
+        assert_match "*has no slots, skipping*" $output
+        assert_match "*Cluster has 3 master nodes*" $output
+        assert_no_match "*LeakSanitizer*" $output
+    }
+
+    test {benchmark: --cluster initial connection to replica node} {
+        set cmd [redisbenchmark [srv -3 host] [srv -3 port] "--cluster -c 6 -n 30 -t set,get"]
+        set output [exec {*}$cmd 2>@1]
+        assert_match "*Cluster has 3 master nodes*" $output
+        assert_no_match "*LeakSanitizer*" $output
+    }
+
+    test {benchmark: --cluster initial connection to slotless master and custom command} {
+        set cmd [redisbenchmark [srv -4 host] [srv -4 port] "--cluster -c 6 -n 30 SET benchkey:{tag} val"]
+        set output [exec {*}$cmd 2>@1]
+        assert_match "*has no slots, skipping*" $output
+        assert_match "*Cluster has 3 master nodes*" $output
+        assert_no_match "*LeakSanitizer*" $output
+    }
+} continuous_slot_allocation default_replica_allocation 5
