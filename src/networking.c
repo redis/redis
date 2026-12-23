@@ -5582,6 +5582,18 @@ static int obufLimitReached(unsigned long long used, unsigned long long hard_lim
     return soft || hard;
 }
 
+/* The tail node is the only one that usually has unused space (a new node is
+ * created only when the tail is full). Attribute that space to push when most
+ * of the node holds push data, otherwise it stays on the normal side. It is
+ * computed at check time from the node's current content, nothing is stored,
+ * so it cannot drift. The error is bounded by one node. */
+static size_t getTailPushSlack(client *c) {
+    listNode *ln = listLast(c->reply);
+    clientReplyBlock *o = ln ? listNodeValue(ln) : NULL; /* NULL for a deferred length placeholder */
+    if (!o || o->push_bytes * 2 <= o->used) return 0;
+    return o->size - o->used;
+}
+
 /* The function checks if the client reached output buffer soft or hard
  * limit, and also update the state needed to check the soft limit as
  * a side effect.
@@ -5606,7 +5618,7 @@ int checkClientOutputBufferLimits(client *c) {
     int check_push = c->resp >= 3 && !clientTypeIsSlave(c);
     if (check_push) {
         class = CLIENT_TYPE_NORMAL;
-        push_pending = c->push_pending;
+        push_pending = c->push_pending + getTailPushSlack(c);
         used_mem = used_mem > push_pending ? used_mem - push_pending : 0;
     }
 
