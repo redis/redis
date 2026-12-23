@@ -38,7 +38,6 @@ static inline int _writeToClientSlave(client *c, ssize_t *nwritten);
 static pendingCommand *acquirePendingCommand(void);
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd);
 static size_t getClientOutputBufferLogicalSize(client *c);
-static unsigned long long getClientPushPending(client *c);
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 __thread sds thread_reusable_qb = NULL;
@@ -4396,7 +4395,7 @@ sds catClientInfoString(sds s, client *client) {
         " omem=%U", (unsigned long long) obufmem, /* logical output buffer memory (includes shared memory; excludes client->buf so static clients show 0) */
         " omem-shared=%U", (unsigned long long) client->reply_bytes_shared, /* shared memory (not solely owned by this client) */
         " omem-unshared=%U", (unsigned long long) client->reply_bytes_unshared, /* unshared memory (solely owned by this client) */
-        " omem-push=%U", getClientPushPending(client),
+        " omem-push=%U", (unsigned long long) client->push_pending,
         " tot-mem=%U", (unsigned long long) total_mem, /* actual memory usage (includes unshared memory, excludes shared memory) */
         " events=%s", events,
         " cmd=%s", client->lastcmd ? client->lastcmd->fullname : "NULL",
@@ -5583,25 +5582,6 @@ static int obufLimitReached(unsigned long long used, unsigned long long hard_lim
     return soft || hard;
 }
 
-static unsigned long long getClientPushPending(client *c) {
-    size_t used, push_bytes;
-    if (c->push_pending == 0 || clientTypeIsSlave(c)) return 0;
-    if (c->bufpos > 0) {
-        if (c->buf_encoded) return c->push_pending;
-        used = c->bufpos;
-        push_bytes = c->buf_push_bytes;
-    } else {
-        listNode *ln = listFirst(c->reply);
-        clientReplyBlock *o = ln ? listNodeValue(ln) : NULL;
-        if (!o || o->buf_encoded) return c->push_pending;
-        used = o->used;
-        push_bytes = o->push_bytes;
-    }
-    size_t nonpush = used - push_bytes;
-    size_t sent_push = c->sentlen > nonpush ? c->sentlen - nonpush : 0;
-    return c->push_pending - sent_push;
-}
-
 /* The function checks if the client reached output buffer soft or hard
  * limit, and also update the state needed to check the soft limit as
  * a side effect.
@@ -5626,8 +5606,8 @@ int checkClientOutputBufferLimits(client *c) {
     int check_push = c->resp >= 3 && !clientTypeIsSlave(c);
     if (check_push) {
         class = CLIENT_TYPE_NORMAL;
-        push_pending = getClientPushPending(c);
-        used_mem = used_mem > c->push_pending ? used_mem - c->push_pending : 0;
+        push_pending = c->push_pending;
+        used_mem = used_mem > push_pending ? used_mem - push_pending : 0;
     }
 
     /* Note that neither the soft nor the hard output buffer limit for replica
