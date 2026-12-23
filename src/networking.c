@@ -4355,11 +4355,10 @@ sds catClientInfoString(sds s, client *client) {
         used_blocks_of_repl_buf = last->id - cur->id + 1;
     }
 
-    /* CLIENT LIST, CLIENT INFO and ACL LOG share this field. DefaultUser
-     * can be assigned before authentication. Keep the field empty in that
-     * case, even after a failed AUTH. */
+    /* DefaultUser is assigned before authentication. Enabling nopass later
+     * can allow access without setting the client's authenticated flag. */
     const char *username = "(superuser)";
-    if (client->user) username = client->authenticated ? client->user->name : "";
+    if (client->user) username = authRequired(client) ? "" : client->user->name;
 
     sds ret = sdscatfmt(s, FMTARGS(
         "id=%U", (unsigned long long) client->id,
