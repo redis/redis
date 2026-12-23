@@ -231,6 +231,38 @@ start_server {tags {"modules external:skip"}} {
         run_cmd_verify_hist {after 5} {} 50
     }
     
+    test {Module list insert into a missing key with an invalid index} {
+        r del nokey
+        # A missing key is empty, so only index 0 and -1 are valid and are
+        # served as pushes. Any other index is rejected as a non-list key
+        # instead of touching the missing value of the key handle.
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey 1 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey 5 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey -2 v}
+        assert_equal 0 [r exists nokey]
+
+        # Index 0 and -1 on a missing key keep working as pushes.
+        assert_equal {OK} [r list.insert nokey 0 v]
+        assert_equal {v} [r list.getall nokey]
+        r del nokey
+        assert_equal {OK} [r list.insert nokey -1 v]
+        assert_equal {v} [r list.getall nokey]
+
+        # A middle insert on an existing list still uses the normal path.
+        r del k
+        r rpush k a c
+        assert_equal {OK} [r list.insert k 1 b]
+        assert_equal {a b c} [r list.getall k]
+    }
+
+    test {Module list insert into a key of another type} {
+        r del strkey
+        r set strkey x
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert strkey 0 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert strkey 5 v}
+        assert_equal {x} [r get strkey]
+    }
+
     test "Unload the module - list" {
         assert_equal {OK} [r module unload list]
     }
