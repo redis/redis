@@ -3013,39 +3013,39 @@ int zuiCompareByCardinality(const void *s1, const void *s2) {
     return 0;
 }
 
-static inline void zsetOpResultAppend(zsetArray *res, sds ele, double score,
-                                      size_t *maxelelen, size_t *totelelen)
+static inline void zsetArrayAppend(zsetArray *za, sds ele, double score,
+                                   size_t *maxelelen, size_t *totelelen)
 {
-    if (res->length == res->capacity) {
-        serverAssert(res->capacity <= SIZE_MAX / sizeof(*res->members) / 2);
-        res->capacity = res->capacity ? res->capacity * 2 : 16;
-        res->members = zrealloc(res->members, res->capacity * sizeof(*res->members));
+    if (za->length == za->capacity) {
+        serverAssert(za->capacity <= SIZE_MAX / sizeof(*za->members) / 2);
+        za->capacity = za->capacity ? za->capacity * 2 : 16;
+        za->members = zrealloc(za->members, za->capacity * sizeof(*za->members));
     }
-    res->members[res->length].ele = ele;
-    res->members[res->length].score = score;
-    res->length++;
+    za->members[za->length].ele = ele;
+    za->members[za->length].score = score;
+    za->length++;
     size_t elelen = sdslen(ele);
     *totelelen += elelen;
     if (elelen > *maxelelen) *maxelelen = elelen;
 }
 
-void freeZsetOpResult(zsetArray *res) {
-    if (res->dict) dictRelease(res->dict);
-    for (size_t i = 0; i < res->length; i++) sdsfree(res->members[i].ele);
-    zfree(res->members);
+void freeZsetArray(zsetArray *za) {
+    if (za->dict) dictRelease(za->dict);
+    for (size_t i = 0; i < za->length; i++) sdsfree(za->members[i].ele);
+    zfree(za->members);
 }
 
 /* Sort by score, then by member (matching zbtCompareElements). */
-static int zsetUnionMemberScoreCompare(const void *a, const void *b) {
-    const zsetUnionMember *ea = a;
-    const zsetUnionMember *eb = b;
+static int zsetArrayEntryCompare(const void *a, const void *b) {
+    const zsetArrayEntry *ea = a;
+    const zsetArrayEntry *eb = b;
     if (ea->score < eb->score) return -1;
     if (ea->score > eb->score) return 1;
     return sdscmp(ea->ele, eb->ele);
 }
 
 /* Build a listpack or B+tree zset from sorted members, freeing them. */
-static robj *zsetCreateObjectFromMembers(zsetUnionMember *members, size_t nmembers,
+static robj *zsetCreateObjectFromMembers(zsetArrayEntry *members, size_t nmembers,
                                          size_t maxelelen, size_t totelelen)
 {
     robj *zobj;
@@ -3155,8 +3155,8 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zsetArray *res, size_t 
         }
 
         if (!exists) {
-            zsetOpResultAppend(res, zuiNewSdsFromValue(&zval), zval.score,
-                               maxelelen, totelelen);
+            zsetArrayAppend(res, zuiNewSdsFromValue(&zval), zval.score,
+                            maxelelen, totelelen);
         }
     }
     zuiClearIterator(&src[0]);
@@ -3521,8 +3521,8 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 } else {
                     for (unsigned int k = 0; k < n; k++) {
                         if (!(alive & (1U << k))) continue;
-                        zsetOpResultAppend(&res, zuiNewSdsFromValue(&batch[k]),
-                                           scores[k], &maxelelen, &totelelen);
+                        zsetArrayAppend(&res, zuiNewSdsFromValue(&batch[k]),
+                                        scores[k], &maxelelen, &totelelen);
                     }
                 }
             }
@@ -3569,8 +3569,8 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     /* Stop searching after reaching the limit. */
                     if (limit && cardinality >= (unsigned long)limit) break;
                 } else if (j == setnum) {
-                    zsetOpResultAppend(&res, zuiNewSdsFromValue(&zval), score,
-                                       &maxelelen, &totelelen);
+                    zsetArrayAppend(&res, zuiNewSdsFromValue(&zval), score,
+                                    &maxelelen, &totelelen);
                 }
             }
             zuiDiscardDirtyValue(&zval);
@@ -3613,7 +3613,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     sds ele = zuiNewSdsFromValue(&zval);
                     dictSetKey(res.dict, de, ele);
                     dictSetUnsignedIntegerVal(de, res.length);
-                    zsetOpResultAppend(&res, ele, score, &maxelelen, &totelelen);
+                    zsetArrayAppend(&res, ele, score, &maxelelen, &totelelen);
                 } else {
                     /* Aggregate score. */
                     size_t idx = dictGetUnsignedIntegerVal(existing);
@@ -3642,18 +3642,21 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
     if (!cardinality_only && res.length > 1) {
         if (reverse_sorted) {
             for (size_t l = 0, r = res.length - 1; l < r; l++, r--) {
-                zsetUnionMember tmp = res.members[l];
+                zsetArrayEntry tmp = res.members[l];
                 res.members[l] = res.members[r];
                 res.members[r] = tmp;
             }
         } else {
-            qsort(res.members, res.length, sizeof(*res.members), zsetUnionMemberScoreCompare);
+            qsort(res.members, res.length, sizeof(*res.members), zsetArrayEntryCompare);
         }
     }
 
     if (dstkey) {
         /* res.members holds the full result, so we can free the dict now to reduce peak memory */
-        if (res.dict) dictRelease(res.dict);
+        if (res.dict) {
+            dictRelease(res.dict);
+            res.dict = NULL;
+        }
 
         if (res.length) {
             dstobj = zsetCreateObjectFromMembers(res.members, res.length, maxelelen, totelelen);
@@ -3694,7 +3697,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 addReplyDouble(c, res.members[k].score);
         }
 
-        server.lazyfree_lazy_server_del ? freeZsetOpResultAsync(&res) : freeZsetOpResult(&res);
+        server.lazyfree_lazy_server_del ? freeZsetArrayAsync(&res) : freeZsetArray(&res);
     }
     zfree(src);
 }
