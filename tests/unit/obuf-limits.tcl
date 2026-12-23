@@ -464,10 +464,12 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd subscribe repliesnormal
         $rd read
 
+        # The server may close the connection while we are still sending, which
+        # is the expected outcome, so a write error here is not a failure.
         for {set i 0} {$i < 20} {incr i} {
-            $rd get bigkey
+            if {[catch {$rd get bigkey}]} break
         }
-        $rd flush
+        catch {$rd flush}
         wait_for_condition 100 50 {
             [obuf_client_field repliesnormal omem] == -1
         } else {
