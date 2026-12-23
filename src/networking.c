@@ -4355,7 +4355,9 @@ sds catClientInfoString(sds s, client *client) {
         used_blocks_of_repl_buf = last->id - cur->id + 1;
     }
 
-    /* New clients can have DefaultUser assigned before authentication. */
+    /* CLIENT LIST, CLIENT INFO and ACL LOG share this field. DefaultUser
+     * can be assigned before authentication. Keep the field empty in that
+     * case, even after a failed AUTH. */
     const char *username = "(superuser)";
     if (client->user) username = client->authenticated ? client->user->name : "";
 
