@@ -50,13 +50,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -93,13 +93,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -138,13 +138,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -180,13 +180,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -228,13 +228,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -267,13 +267,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -313,13 +313,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -353,13 +353,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -393,13 +393,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -439,13 +439,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -484,13 +484,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -529,13 +529,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -567,13 +567,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -617,13 +617,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -745,13 +745,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -787,13 +787,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -828,13 +828,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -867,13 +867,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -913,13 +913,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -960,13 +960,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1010,13 +1010,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1061,13 +1061,13 @@ jobs:
           echo "skiptests: ${{github.event.inputs.skiptests}}"
           echo "test_args: ${{github.event.inputs.test_args}}"
           echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           repository: ${{ env.GITHUB_REPOSITORY }}
           ref: ${{ env.GITHUB_HEAD_REF }}
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1106,13 +1106,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1151,13 +1151,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1199,13 +1199,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1246,13 +1246,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1281,13 +1281,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1310,7 +1310,7 @@ jobs:
       !contains(github.event.inputs.skipjobs, 'macos')
     timeout-minutes: 360
     steps:
-    - uses: maxim-lobanov/setup-xcode@v1
+    - uses: maxim-lobanov/setup-xcode@v1.7.0
       with:
         xcode-version: latest
     - name: prep
@@ -1322,13 +1322,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1350,13 +1350,13 @@ jobs:
       run: |
         echo "GITHUB_REPOSITORY=${{github.event.inputs.use_repo}}" >> $GITHUB_ENV
         echo "GITHUB_HEAD_REF=${{github.event.inputs.use_git_ref}}" >> $GITHUB_ENV
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1418,13 +1418,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1460,13 +1460,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1502,13 +1502,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1526,7 +1526,7 @@ jobs:
       if: true && !contains(github.event.inputs.skiptests, 'sentinel')
       run: ./runtest-sentinel --log-req-res --dont-clean --force-resp3 ${{github.event.inputs.cluster_test_args}}
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v6.3.0
       with:
         python-version: "3.x"
         cache: "pip"
@@ -1553,13 +1553,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1604,13 +1604,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1659,13 +1659,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1713,13 +1713,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -1750,13 +1750,13 @@ jobs:
         echo "skiptests: ${{github.event.inputs.skiptests}}"
         echo "test_args: ${{github.event.inputs.test_args}}"
         echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
       with:
         repository: ${{ env.GITHUB_REPOSITORY }}
         ref: ${{ env.GITHUB_HEAD_REF }}
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}

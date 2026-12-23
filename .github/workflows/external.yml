@@ -20,10 +20,10 @@ jobs:
     if: github.event_name != 'schedule' || github.repository == 'redis/redis'
     timeout-minutes: 360
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -44,7 +44,7 @@ jobs:
             --tags -slow
     - name: Archive redis log
       if: ${{ failure() }}
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: test-external-redis-log
         path: external-redis.log
@@ -54,10 +54,10 @@ jobs:
     if: github.event_name != 'schedule' || github.repository == 'redis/redis'
     timeout-minutes: 360
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -81,7 +81,7 @@ jobs:
             --tags -slow
     - name: Archive redis log
       if: ${{ failure() }}
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: test-external-cluster-log
         path: external-redis-cluster.log
@@ -91,10 +91,10 @@ jobs:
     if: github.event_name != 'schedule' || github.repository == 'redis/redis'
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        uses: tracebit-com/tracebit-community-action@v1.4.0
         with:
           customer-id: ${{ vars.TRACEBIT_CUST_ID }}
           api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -114,7 +114,7 @@ jobs:
             --tags "-slow -needs:debug"
       - name: Archive redis log
         if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: test-external-redis-nodebug-log
           path: external-redis-nodebug.log
