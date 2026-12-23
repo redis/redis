@@ -768,6 +768,28 @@ start_server {tags {"zset"}} {
             assert_equal {} [r zrevrangebylex zset + \[o LIMIT -1 5]
         }
 
+        test "ZRANGEBYLEX/ZLEXCOUNT/ZREMRANGEBYLEX with integer members - $encoding" {
+            # Members that look like integers are stored as integers in a
+            # listpack, but lex ranges must still compare them as strings.
+            create_zset zset {0 1 0 10 0 2 0 -5 0 007 0 1a
+                              0 9223372036854775807 0 -9223372036854775808}
+            assert_encoding $encoding zset
+            assert_equal {-5 -9223372036854775808 007 1 10 1a 2 9223372036854775807} [r zrange zset 0 -1]
+
+            assert_equal {1 10 1a 2} [r zrangebylex zset \[1 \[2]
+            assert_equal {10 1a} [r zrangebylex zset (1 (2]
+            assert_equal {2 1a 10 1} [r zrevrangebylex zset \[2 \[1]
+            assert_equal {-5 -9223372036854775808 007} [r zrangebylex zset - (1]
+            assert_equal {-5 -9223372036854775808} [r zrangebylex zset - (0]
+            assert_equal {9223372036854775807} [r zrangebylex zset \[9 +]
+            assert_equal {-9223372036854775808 007} [r zrangebylex zset \[-9223372036854775808 \[007]
+            assert_equal 4 [r zlexcount zset \[1 \[2]
+            assert_equal 6 [r zlexcount zset (-5 (9223372036854775807]
+
+            assert_equal 3 [r zremrangebylex zset \[10 \[2]
+            assert_equal {-5 -9223372036854775808 007 1 9223372036854775807} [r zrange zset 0 -1]
+        }
+
         test "ZRANGEBYLEX with invalid lex range specifiers - $encoding" {
             assert_error "*not*string*" {r zrangebylex fooz foo bar}
             assert_error "*not*string*" {r zrangebylex fooz \[foo bar}
@@ -1040,6 +1062,147 @@ start_server {tags {"zset"}} {
 
         test "ZINTER basics - $encoding" {
             assert_equal {b 3 c 5} [r zinter 2 zseta{t} zsetb{t} withscores]
+        }
+
+        test "ZINTER/ZINTERSTORE/ZINTERCARD in batches of members - $encoding" {
+            # The inputs after the first are large enough to be B+ trees.
+            # Use sizes around the lookup batch, misses in different inputs
+            # and LIMIT values inside and across batches.
+            foreach n {1 7 8 9 16 17 200} {
+                r del za{t} zb{t} zc{t} zout{t}
+                set expected {}
+                for {set i 0} {$i < $n} {incr i} {
+                    r zadd za{t} $i m$i
+                    if {$i % 2 == 0} {r zadd zb{t} [expr {$i * 10}] m$i}
+                    if {$i % 3 == 0} {r zadd zc{t} [expr {$i * 100}] m$i}
+                    if {$i % 6 == 0} {lappend expected m$i [expr {$i * 111}]}
+                }
+                # Members only in the larger inputs must not be reported.
+                set xs {}
+                set ys {}
+                for {set i 0} {$i < 300} {incr i} {
+                    lappend xs $i x$i
+                    lappend ys $i y$i
+                }
+                r zadd zb{t} {*}$xs
+                r zadd zc{t} {*}$ys
+                assert_encoding btree zb{t}
+                assert_encoding btree zc{t}
+                set card [expr {[llength $expected] / 2}]
+                assert_equal $card [r zintercard 3 za{t} zb{t} zc{t}]
+                assert_equal $card [r zintercard 3 za{t} zb{t} zc{t} limit 0]
+                assert_equal [expr {($n + 1) / 2}] [r zintercard 2 za{t} zb{t}]
+                foreach limit {1 2 7 8 9 16 17 33} {
+                    assert_equal [expr {min($card, $limit)}] \
+                        [r zintercard 3 za{t} zb{t} zc{t} limit $limit]
+                    assert_equal [expr {min(($n + 1) / 2, $limit)}] \
+                        [r zintercard 2 za{t} zb{t} limit $limit]
+                }
+                assert_equal $expected [r zinter 3 za{t} zb{t} zc{t} withscores]
+                assert_equal $card [r zinterstore zout{t} 3 za{t} zb{t} zc{t}]
+                assert_equal $expected [r zrange zout{t} 0 -1 withscores]
+
+                # The same input more than once, and a destination that is
+                # also an input.
+                assert_equal [r zinter 2 za{t} zb{t} withscores] \
+                    [r zinter 3 za{t} zb{t} zb{t} weights 1 1 0 withscores]
+                assert_equal [expr {($n + 1) / 2}] [r zintercard 3 za{t} zb{t} za{t}]
+                assert_equal $card [r zinterstore zc{t} 3 za{t} zb{t} zc{t}]
+                assert_equal $expected [r zrange zc{t} 0 -1 withscores]
+                assert_equal [expr {($n + 1) / 2}] \
+                    [r zinterstore za{t} 2 za{t} zb{t}]
+            }
+        }
+
+        test "ZINTER batches with a single member left - $encoding" {
+            # Each batch of the smallest input has one member in the second
+            # input, and the third input holds every other one of them.
+            r del za{t} zb{t} zc{t} zd{t}
+            set a {}; set b {}; set c {}; set d {}
+            set expected {}
+            for {set i 0} {$i < 400} {incr i} {
+                lappend a $i m$i
+                lappend d [expr {$i * 1000}] m$i
+                if {$i % 8 != 3} continue
+                lappend b [expr {$i * 10}] m$i
+                if {($i / 8) % 2} continue
+                lappend c [expr {$i * 100}] m$i
+                lappend expected m$i [expr {$i * 1111}]
+            }
+            for {set i 0} {$i < 500} {incr i} {
+                if {$i < 450} {lappend b $i x$i}
+                lappend c $i y$i
+                lappend d $i z$i
+            }
+            r zadd za{t} {*}$a
+            r zadd zb{t} {*}$b
+            r zadd zc{t} {*}$c
+            r zadd zd{t} {*}$d
+            foreach key {za{t} zb{t} zc{t} zd{t}} {assert_encoding btree $key}
+            set card [expr {[llength $expected] / 2}]
+            assert_equal $card [r zintercard 4 za{t} zb{t} zc{t} zd{t}]
+            assert_equal 50 [r zintercard 3 za{t} zb{t} zd{t}]
+            assert_equal 3 [r zintercard 4 za{t} zb{t} zc{t} zd{t} limit 3]
+            assert_equal $expected [r zinter 4 za{t} zb{t} zc{t} zd{t} withscores]
+        }
+
+        test "ZINTER batches with weights, aggregates and removed members - $encoding" {
+            r del za{t} zb{t} zc{t} sa{t}
+            for {set i 0} {$i < 400} {incr i} {
+                r zadd za{t} $i $i
+                r zadd zb{t} [expr {-$i}] $i
+                r zadd zc{t} 1 $i
+            }
+            # Removed members leave deleted entries in the member index.
+            for {set i 0} {$i < 400} {incr i 3} {r zrem zb{t} $i}
+            for {set i 0} {$i < 20} {incr i} {r sadd sa{t} [expr {$i * 2}]}
+            r zadd za{t} inf 397
+            r zadd zb{t} -inf 398
+
+            set sum {}
+            set min {}
+            set max {}
+            for {set i 0} {$i < 400} {incr i} {
+                if {$i % 3 == 0} continue
+                # za * 2 + zb * 1 + zc * 0.
+                if {$i == 397} {
+                    lappend sum [list $i inf]
+                    lappend min [list $i -397]
+                    lappend max [list $i inf]
+                } elseif {$i == 398} {
+                    lappend sum [list $i -inf]
+                    lappend min [list $i -inf]
+                    lappend max [list $i 796]
+                } else {
+                    lappend sum [list $i $i]
+                    lappend min [list $i [expr {-$i}]]
+                    lappend max [list $i [expr {$i * 2}]]
+                }
+            }
+            foreach {aggregate expected} [list sum $sum min $min max $max] {
+                set expected [lsort -command {apply {{x y} {
+                    set sx [lindex $x 1]; set sy [lindex $y 1]
+                    if {$sx != $sy} {return [expr {$sx < $sy ? -1 : 1}]}
+                    return [string compare [lindex $x 0] [lindex $y 0]]
+                }}} $expected]
+                set got {}
+                foreach {member score} [r zinter 3 za{t} zb{t} zc{t} \
+                        weights 2 1 0 aggregate $aggregate withscores] {
+                    lappend got [list $member $score]
+                }
+                assert_equal $expected $got
+            }
+
+            # A set as the first input, in front of B+ trees.
+            set card 0
+            for {set i 0} {$i < 20} {incr i} {
+                if {($i * 2) % 3 != 0} {incr card}
+            }
+            assert_equal $card [r zintercard 3 sa{t} za{t} zb{t}]
+            assert_equal $card [llength [r zinter 3 sa{t} za{t} zb{t}]]
+            # A set after the first input uses the member-by-member loop.
+            r sadd sa{t} {*}[r zrange zc{t} 0 -1]
+            assert_equal [r zcard zb{t}] [r zintercard 3 zb{t} sa{t} za{t}]
         }
 
         test "ZINTERCARD with illegal arguments" {
@@ -1401,6 +1564,22 @@ start_server {tags {"zset"}} {
             create_zset z1 {0 a 1 b 2 c 3 d}
             verify_zpop_response r $popmin z1 2 {a 0 b 1} {z1 {{a 0} {b 1}}}
             verify_zpop_response r $popmax z1 2 {d 3 c 2} {z1 {{d 3} {c 2}}}
+        }
+
+        test "$popmin/$popmax with integer members and a count above the length - $encoding" {
+            # Members that look like integers are stored as integers in a
+            # listpack, and must be replied with their original spelling.
+            create_zset z1 {0 -5 1 007 2 10 3 9223372036854775807 4 -9223372036854775808 5 a}
+            assert_encoding $encoding z1
+            verify_zpop_response r $popmin z1 2 {-5 0 007 1} {z1 {{-5 0} {007 1}}}
+            verify_zpop_response r $popmax z1 2 {a 5 -9223372036854775808 4} {z1 {{a 5} {-9223372036854775808 4}}}
+            assert_equal {10 2 9223372036854775807 3} [r zrange z1 0 -1 withscores]
+            verify_zpop_response r $popmax z1 10 {9223372036854775807 3 10 2} {z1 {{9223372036854775807 3} {10 2}}}
+            assert_equal 0 [r exists z1]
+
+            create_zset z1 {0 1 1 2 2 3}
+            verify_zpop_response r $popmin z1 10 {1 0 2 1 3 2} {z1 {{1 0} {2 1} {3 2}}}
+            assert_equal 0 [r exists z1]
         }
     }
 
@@ -2220,7 +2399,7 @@ start_server {tags {"zset"}} {
         assert_match {*ERR*wrong*number*arg*} $e
     }
 
-    test {ZMSCORE B+tree batches preserve order, duplicates and missing members} {
+    test {ZMSCORE B+tree batches with special and repeated members} {
         r del mscore-batches
         set batch_args {}
         for {set i 0} {$i < 300} {incr i} {
@@ -2228,6 +2407,13 @@ start_server {tags {"zset"}} {
         }
         r zadd mscore-batches {*}$batch_args
         assert_encoding btree mscore-batches
+        # Empty, binary, and long enough to be stored outside the leaf.
+        set special_members [list "" "a\x00b" "a\x00c" [string repeat x 400] \
+            [string repeat y 319] [string repeat y 320]]
+        for {set i 0} {$i < [llength $special_members]} {incr i} {
+            r zadd mscore-batches [expr {300 + $i}] [lindex $special_members $i]
+        }
+        set num_special [llength $special_members]
         foreach count {1 2 15 16 17 31 32 33 63 64 65 100} {
             set batch_members {}
             set batch_scores {}
@@ -2235,6 +2421,10 @@ start_server {tags {"zset"}} {
                 if {$i % 3 == 0} {
                     lappend batch_members missing:$i
                     lappend batch_scores {}
+                } elseif {$i % 5 == 0} {
+                    set special [expr {($i / 5 - 1) % $num_special}]
+                    lappend batch_members [lindex $special_members $special]
+                    lappend batch_scores [expr {300 + $special}]
                 } else {
                     set member [expr {($i * 37) % 23}]
                     lappend batch_members member:$member
@@ -2243,6 +2433,25 @@ start_server {tags {"zset"}} {
             }
             assert_equal $batch_scores [r zmscore mscore-batches {*}$batch_members]
         }
+        # A single member, and one alone after a full batch.
+        assert_equal {{}} [r zmscore mscore-batches missing]
+        for {set i 0} {$i < $num_special} {incr i} {
+            set member [lindex $special_members $i]
+            set score [expr {300 + $i}]
+            assert_equal $score [r zmscore mscore-batches $member]
+            set batch_members [lrepeat 16 missing]
+            lappend batch_members $member
+            assert_equal [list {*}[lrepeat 16 {}] $score] \
+                [r zmscore mscore-batches {*}$batch_members]
+        }
+        # The same member several times in one batch and across batches.
+        set batch_members {}
+        set batch_scores {}
+        for {set i 0} {$i < 6} {incr i} {
+            lappend batch_members member:0 member:0 missing "" missing ""
+            lappend batch_scores -150 -150 {} 300 {} 300
+        }
+        assert_equal $batch_scores [r zmscore mscore-batches {*}$batch_members]
         r del mscore-batches
     }
 
@@ -3506,6 +3715,39 @@ start_server {tags {"zset"}} {
             }
         }
         r config set zset-max-ziplist-value $original_max_value
+    }
+
+    foreach type {listpack btree} {
+        test "ZRANDMEMBER with a count of at least the size and integer members - $type" {
+            # Members that look like integers are stored as integers in a
+            # listpack, and must be replied with their original spelling.
+            set contents {0 -5 1 007 2 10 3 9223372036854775807 4 -9223372036854775808 5 a}
+            if {$type eq "btree"} {lappend contents 6 [string repeat x 100]}
+            create_zset myzset $contents
+            assert_encoding $type myzset
+            set size [r zcard myzset]
+
+            set members [lsort [r zrange myzset 0 -1]]
+            set pairs {}
+            foreach {m s} [r zrange myzset 0 -1 withscores] {lappend pairs [list $m $s]}
+            foreach count [list $size 100] {
+                assert_equal $members [lsort [r zrandmember myzset $count]]
+                set got {}
+                foreach {m s} [r zrandmember myzset $count withscores] {lappend got [list $m $s]}
+                assert_equal [lsort $pairs] [lsort $got]
+            }
+
+            # Use a separate client, so a failed assertion cannot leave the
+            # shared client in RESP3.
+            set rr [redis_client]
+            $rr hello 3
+            set pairs [lsort [$rr zrange myzset 0 -1 withscores]]
+            foreach count [list $size 100] {
+                assert_equal $members [lsort [$rr zrandmember myzset $count]]
+                assert_equal $pairs [lsort [$rr zrandmember myzset $count withscores]]
+            }
+            $rr close
+        }
     }
 
     test "ZRANDMEMBER count > size/3 - btree" {

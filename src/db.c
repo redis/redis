@@ -658,6 +658,11 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
          * need to incr to retain old */
         incrRefCount(old);
 
+        /* The hooks below may run module code that looks up or deletes keys in
+         * this dict. Keep rehashing paused, so that `link` stays valid. */
+        dict *keys = kvstoreGetDict(db->keys, slot);
+        dictPauseRehashing(keys);
+
         /* Free related metadata. Ignore builtin metadata (currently only expire) */
         if (getModuleMetaBits(old->metabits)) {
             keyMetaOnUnlink(db, key, old);
@@ -675,6 +680,7 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
          * looked up keys, which may move entries. */
         dbRefreshLink(db, key->ptr, &link, old);
         old = dictGetKV(*link);
+        dictResumeRehashing(keys);
     }
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(old);
@@ -1530,37 +1536,27 @@ void delexCommand(client *c) {
 
     char *condition = c->argv[2]->ptr;
     if (!strcasecmp("ifeq", condition)) {
-        robj *valueobj = getDecodedObject(o);
-        sds match_value = c->argv[3]->ptr;
-        if (sdscmp(valueobj->ptr, match_value) == 0)
+        if (equalStringObjects(o, c->argv[3]))
             should_delete = 1;
-
-        decrRefCount(valueobj);
     } else if (!strcasecmp("ifne", condition)) {
-        robj *valueobj = getDecodedObject(o);
-        sds match_value = c->argv[3]->ptr;
-        if (sdscmp(valueobj->ptr, match_value) != 0)
-           should_delete = 1;
-
-        decrRefCount(valueobj);
+        if (!equalStringObjects(o, c->argv[3]))
+            should_delete = 1;
     } else if (!strcasecmp("ifdeq", condition)) {
         if (validateHexDigest(c, c->argv[3]->ptr) != C_OK)
             return;
 
-        sds current_digest = stringDigest(o);
+        char current_digest[DIGEST_BUF_SIZE];
+        stringDigest(o, current_digest);
         if (strcasecmp(current_digest, c->argv[3]->ptr) == 0)
             should_delete = 1;
-
-        sdsfree(current_digest);
     } else if (!strcasecmp("ifdne", condition)) {
         if (validateHexDigest(c, c->argv[3]->ptr) != C_OK)
             return;
 
-        sds current_digest = stringDigest(o);
+        char current_digest[DIGEST_BUF_SIZE];
+        stringDigest(o, current_digest);
         if (strcasecmp(current_digest, c->argv[3]->ptr) != 0)
             should_delete = 1;
-
-        sdsfree(current_digest);
     } else {
         addReplyError(c, "Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE");
         return;
@@ -2782,6 +2778,8 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
+
+    trackingInvalidateKeysOnFlush(1);
     return C_OK;
 }
 
@@ -3727,17 +3725,17 @@ void getKeysFreeResult(getKeysResult *result) {
  * The commands using this function have a fully defined keyspec, so returning flags isn't needed. */
 int genericGetKeys(int storeKeyOfs, int keyCountOfs, int firstKeyOfs, int keyStep,
                     robj **argv, int argc, getKeysResult *result) {
-    int i, num;
+    int i;
+    long long num;
     keyReference *keys;
 
     if (keyCountOfs >= argc) {
         result->numkeys = 0;
         return 0;
     }
-    num = atoi(argv[keyCountOfs]->ptr);
     /* Sanity check. Don't return any key if the command is going to
      * reply with syntax error. (no input keys). */
-    if (num < 1 || num > (argc - firstKeyOfs)/keyStep) {
+    if (getLongLongFromObject(argv[keyCountOfs],&num) != C_OK || num < 1 || num > (argc - firstKeyOfs)/keyStep) {
         result->numkeys = 0;
         return 0;
     }

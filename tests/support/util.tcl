@@ -12,6 +12,12 @@
 # Portions of this file are available under BSD3 terms; see REDISCONTRIBUTIONS for more information.
 #
 
+# Number of entries in a dict bucket, which is one cache line on both
+# supported pointer widths.
+proc dict_bucket_slots {} {
+    expr {[s arch_bits] == 32 ? 12 : 7}
+}
+
 # Read and return the full contents of a file.
 proc read_file {path} {
     set fd [open $path r]
@@ -367,7 +373,7 @@ proc tls_client_versions {host port} {
     return {-tls1_2}
 }
 
-# verify pattern exists in server's sdtout after a certain line number
+# verify pattern exists in server's stdout after a certain line number
 proc verify_log_message {srv_idx pattern from_line} {
     incr from_line
     set result [exec tail -n +$from_line < [srv $srv_idx stdout]]

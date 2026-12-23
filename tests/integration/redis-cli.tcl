@@ -551,6 +551,16 @@ start_server {tags {"cli"}} {
         assert_equal "tab\tnewline" [run_cli get key]
     }
 
+    test_tty_cli "Big number reply" {
+        assert_equal "(big number) 1234567999999999999999999999999999999" [run_cli -3 eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+    }
+
+    test_nontty_cli "Big number reply" {
+        assert_equal "1234567999999999999999999999999999999" [run_cli -3 eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+        assert_equal "1234567999999999999999999999999999999" [run_cli -3 --csv eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+        assert_equal {"1234567999999999999999999999999999999"} [run_cli --json eval {return {big_number=ARGV[1]}} 0 1234567999999999999999999999999999999]
+    }
+
     test_nontty_cli "Multi-bulk reply" {
         r del list
         r rpush list foo
@@ -1224,6 +1234,8 @@ start_server {tags {"cli external:skip"}} {
     test "key analysis modes do not alter key LFU metadata" {
         r config set maxmemory-policy allkeys-lfu
         r config set lfu-log-factor 0
+        # Keep OBJECT FREQ stable across minute boundaries.
+        r config set lfu-decay-time 0
 
         foreach mode {--bigkeys --memkeys --keystats --hotkeys} {
             r set key value
@@ -1238,6 +1250,7 @@ start_server {tags {"cli external:skip"}} {
         r del key
         r config set maxmemory-policy noeviction
         r config set lfu-log-factor 10
+        r config set lfu-decay-time 1
     }
 
     test "key size analysis continues when CLIENT NO-TOUCH is unavailable" {
@@ -1386,8 +1399,13 @@ start_server {tags {"cli external:skip"}} {
     foreach interrupt {0 1} {
         foreach resumed {0 1} {
             test "keystats clears live no-match statistics (interrupted: $interrupt, resumed: $resumed)" {
-                # COUNT 1 and the interval ensure that a live refresh happens.
-                r debug populate 2000
+                # redis-cli redraws the live report once 300 ms have passed, and
+                # -i 0.1 makes it sleep 100 ms every 100 SCAN calls. SCAN COUNT 1
+                # returns a whole dict bucket per call, so the number of calls
+                # follows the number of buckets, not keys. 3000 keys give 512
+                # buckets with both 7-slot (64-bit) and 12-slot (32-bit) buckets,
+                # so the scan sleeps 500 ms and a live refresh always happens.
+                r debug populate 3000
                 set cursor 0
                 if {$resumed} {
                     set cursor [lindex [r scan 0 count 1] 0]

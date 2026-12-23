@@ -981,6 +981,7 @@ void clusterInit(void) {
     server.cluster->failover_auth_time = 0;
     server.cluster->failover_auth_count = 0;
     server.cluster->failover_auth_rank = 0;
+    server.cluster->failover_failed_primary_rank = 0;
     server.cluster->failover_auth_epoch = 0;
     server.cluster->cant_failover_reason = CLUSTER_CANT_FAILOVER_NONE;
     server.cluster->lastVoteEpoch = 0;
@@ -3065,6 +3066,7 @@ int clusterProcessPacket(clusterLink *link) {
     }
 
     sender = getNodeFromLinkAndMsg(link, hdr);
+    int sender_claims_to_be_master = !memcmp(hdr->slaveof, CLUSTER_NODE_NULL_NAME, CLUSTER_NAMELEN);
     if (sender && (hdr->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA)) {
         sender->flags |= CLUSTER_NODE_EXTENSIONS_SUPPORTED;
     }
@@ -3086,6 +3088,25 @@ int clusterProcessPacket(clusterLink *link) {
             sender->configEpoch = senderConfigEpoch;
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
                                  CLUSTER_TODO_FSYNC_CONFIG);
+
+            /* A master has claimed our election epoch or a later one. Retry
+             * promptly, but leave elections still waiting to request votes
+             * on their original schedule. Replicas report their master's epoch.
+             * Don't reset a manual failover. Votes may still be in flight and
+             * voters may not vote again before the manual failover times out. */
+            if (sender_claims_to_be_master && server.cluster->failover_auth_time &&
+                server.cluster->failover_auth_sent && server.cluster->mf_end == 0 &&
+                senderConfigEpoch >= server.cluster->failover_auth_epoch)
+            {
+                server.cluster->failover_auth_time = 0;
+                serverLog(LL_WARNING,
+                    "Failover election in progress for epoch %llu, but node %.40s (%s) "
+                    "claimed epoch %llu. Resetting the election.",
+                    (unsigned long long) server.cluster->failover_auth_epoch,
+                    sender->name, sender->human_nodename,
+                    (unsigned long long) senderConfigEpoch);
+                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_FAILOVER);
+            }
         }
         /* Update the replication offset info for this node. */
         sender->repl_offset = ntohu64(hdr->offset);
@@ -3268,9 +3289,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Check for role switch: slave -> master or master -> slave. */
         if (sender) {
-            if (!memcmp(hdr->slaveof,CLUSTER_NODE_NULL_NAME,
-                sizeof(hdr->slaveof)))
-            {
+            if (sender_claims_to_be_master) {
                 /* Node is a master. */
                 clusterSetNodeAsMaster(sender);
             } else {
@@ -4383,9 +4402,9 @@ void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request) {
  * other slaves for the same master that have a better replication offset
  * compared to the local one (better means, greater, so they claim more data).
  *
- * A slave with rank 0 is the one with the greatest (most up to date)
- * replication offset, and so forth. Note that because how the rank is computed
- * multiple slaves may have the same rank, in case they have the same offset.
+ * A slave with rank 0 has the greatest (most up to date) replication offset.
+ * If the replication offsets are the same, the slave with the lexicographically
+ * smaller node ID has a lower rank to avoid simultaneous elections.
  *
  * The slave rank is used to add a delay to start an election in order to
  * get voted and replace a failing master. Slaves with better replication
@@ -4400,10 +4419,53 @@ int clusterGetSlaveRank(void) {
     if (master == NULL) return 0; /* Never called by slaves without master. */
 
     myoffset = replicationGetSlaveOffset();
-    for (j = 0; j < master->numslaves; j++)
-        if (master->slaves[j] != myself &&
-            !nodeCantFailover(master->slaves[j]) &&
-            master->slaves[j]->repl_offset > myoffset) rank++;
+    for (j = 0; j < master->numslaves; j++) {
+        clusterNode *slave = master->slaves[j];
+        if (slave == myself || nodeCantFailover(slave)) continue;
+
+        if (slave->repl_offset > myoffset ||
+            (slave->repl_offset == myoffset &&
+             memcmp(slave->name, myself->name, CLUSTER_NAMELEN) < 0))
+        {
+            rank++;
+        }
+    }
+    return rank;
+}
+
+/* This function returns the "rank" of this instance's primary, in the context
+ * of all failed primary list. The primary node will be ignored if failed time
+ * exceeds cluster-node-timeout * cluster-replica-validity-factor.
+ *
+ * If multiple primary nodes go down at the same time, there is a certain
+ * probability that their replicas will initiate the elections at the same time,
+ * and lead to insufficient votes.
+ *
+ * The failed primary rank is used to add a delay to start an election in order
+ * to avoid simultaneous elections of replicas. */
+static int clusterGetFailedPrimaryRank(void) {
+    serverAssert(nodeIsSlave(myself));
+    serverAssert(myself->slaveof);
+
+    int rank = 0;
+    mstime_t now = mstime();
+    mstime_t validity = server.cluster_node_timeout * server.cluster_slave_validity_factor;
+    dictIterator di;
+    dictEntry *de;
+
+    dictInitIterator(&di, server.cluster->nodes);
+    while ((de = dictNext(&di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        /* Skip nodes that do not need to participate in the rank. */
+        if (!nodeFailed(node) || !clusterNodeIsMaster(node) ||
+            node->numslots == 0 || node->numslaves == 0) continue;
+
+        /* If cluster-replica-validity-factor is enabled, skip the invalid nodes. */
+        if (server.cluster_slave_validity_factor && now - node->fail_time > validity) continue;
+
+        if (memcmp(node->shard_id, myself->shard_id, CLUSTER_NAMELEN) < 0) rank++;
+    }
+    dictResetIterator(&di);
     return rank;
 }
 
@@ -4512,6 +4574,9 @@ void clusterFailoverReplaceYourMaster(void) {
 
     /* 5) If there was a manual failover in progress, clear the state. */
     resetManualFailover();
+    /* Since we have became a new primary node, we may rely on auth_time to
+     * determine whether a failover is in progress, so it is best to reset it. */
+    server.cluster->failover_auth_time = 0;
 
     /* 6) Handle the ASM task from previous master. */
     asmFinalizeMasterTask();
@@ -4609,17 +4674,24 @@ void clusterHandleSlaveFailover(void) {
          * less updated replication offset, are penalized. */
         server.cluster->failover_auth_time +=
             server.cluster->failover_auth_rank * 1000;
+        /* We add another delay that is proportional to the failed primary rank.
+         * Specifically 0.5 second * rank. This way those failed primaries will be
+         * elected in rank to avoid the vote conflicts. */
+        server.cluster->failover_failed_primary_rank = clusterGetFailedPrimaryRank();
+        server.cluster->failover_auth_time += server.cluster->failover_failed_primary_rank * 500LL;
         /* However if this is a manual failover, no delay is needed. */
         if (server.cluster->mf_end) {
             server.cluster->failover_auth_time = mstime();
             server.cluster->failover_auth_rank = 0;
+            server.cluster->failover_failed_primary_rank = 0;
             clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_FAILOVER);
         }
         serverLog(LL_NOTICE,
             "Start of election delayed for %lld milliseconds "
-            "(rank #%d, offset %lld).",
+            "(rank #%d, primary rank #%d, offset %lld).",
             server.cluster->failover_auth_time - mstime(),
             server.cluster->failover_auth_rank,
+            server.cluster->failover_failed_primary_rank,
             replicationGetSlaveOffset());
         /* Now that we have a scheduled election, broadcast our offset
          * to all the other slaves so that they'll updated their offsets
@@ -4632,12 +4704,15 @@ void clusterHandleSlaveFailover(void) {
      * slaves for the same master since we computed our election delay.
      * Update the delay if our rank changed.
      *
+     * It is also possible that we received the message that telling a
+     * shard is up. Update the delay if our failed_primary_rank changed.
+     *
      * Not performed if this is a manual failover. */
     if (server.cluster->failover_auth_sent == 0 &&
         server.cluster->mf_end == 0)
     {
         int newrank = clusterGetSlaveRank();
-        if (newrank > server.cluster->failover_auth_rank) {
+        if (newrank != server.cluster->failover_auth_rank) {
             long long added_delay =
                 (newrank - server.cluster->failover_auth_rank) * 1000;
             server.cluster->failover_auth_time += added_delay;
@@ -4645,6 +4720,17 @@ void clusterHandleSlaveFailover(void) {
             serverLog(LL_NOTICE,
                 "Replica rank updated to #%d, added %lld milliseconds of delay.",
                 newrank, added_delay);
+        }
+
+        int new_failed_primary_rank = clusterGetFailedPrimaryRank();
+        if (new_failed_primary_rank != server.cluster->failover_failed_primary_rank) {
+            long long added_delay =
+                (new_failed_primary_rank - server.cluster->failover_failed_primary_rank) * 500LL;
+            server.cluster->failover_auth_time += added_delay;
+            server.cluster->failover_failed_primary_rank = new_failed_primary_rank;
+            serverLog(LL_NOTICE,
+                "Failed primary rank updated to #%d, added %lld milliseconds of delay.",
+                new_failed_primary_rank, added_delay);
         }
     }
 

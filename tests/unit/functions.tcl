@@ -902,6 +902,24 @@ start_server {tags {"scripting"}} {
         set _ $e
     } {*redis.register_function must get a callback argument*}
 
+    test {LIBRARIES - named arguments, argument repeated in another case} {
+        r function flush
+        r function load {#!lua name=lib
+            redis.register_function{
+                function_name='f1',
+                FUNCTION_NAME='f2',
+                callback=function() return 'hello1' end,
+                CALLBACK=function() return 'hello2' end,
+                description='desc1',
+                DESCRIPTION='desc2'
+            }
+        }
+        # lua_next visits these keys in hash order.
+        assert_equal hello2 [r fcall f1 0]
+        set library [lindex [r function list libraryname lib] 0]
+        assert_equal {{name f1 description desc2 flags {}}} [dict get $library functions]
+    }
+
     test {FUNCTION - test function restore with function name collision} {
         r function flush
         r function load {#!lua name=lib1

@@ -1919,6 +1919,9 @@ static sds cliFormatReplyTTY(redisReply *r, char *prefix) {
     case REDIS_REPLY_DOUBLE:
         out = sdscatprintf(out,"(double) %s\n",r->str);
     break;
+    case REDIS_REPLY_BIGNUM:
+        out = sdscatprintf(out,"(big number) %s\n",r->str);
+    break;
     case REDIS_REPLY_STRING:
     case REDIS_REPLY_VERB:
         /* If you are producing output for the standard output we want
@@ -2125,6 +2128,7 @@ static sds cliFormatReplyRaw(redisReply *r) {
         out = sdscatprintf(out,"%lld",r->integer);
         break;
     case REDIS_REPLY_DOUBLE:
+    case REDIS_REPLY_BIGNUM:
         out = sdscatprintf(out,"%s",r->str);
         break;
     case REDIS_REPLY_SET:
@@ -2173,6 +2177,7 @@ static sds cliFormatReplyCSV(redisReply *r) {
         out = sdscatprintf(out,"%lld",r->integer);
     break;
     case REDIS_REPLY_DOUBLE:
+    case REDIS_REPLY_BIGNUM:
         out = sdscatprintf(out,"%s",r->str);
         break;
     case REDIS_REPLY_STRING:
@@ -2205,13 +2210,13 @@ static sds cliFormatReplyCSV(redisReply *r) {
 
 /* Append specified buffer to out and return it, using required JSON output
  * mode. */
-static sds jsonStringOutput(sds out, const char *p, int len, int mode) {
+static sds jsonStringOutput(sds out, const char *p, size_t len, int mode) {
     if (mode == OUTPUT_JSON) {
         return escapeJsonString(out, p, len);
     } else if (mode == OUTPUT_QUOTED_JSON) {
         /* Need to double-quote backslashes */
         sds tmp = sdscatrepr(sdsempty(), p, len);
-        int tmplen = sdslen(tmp);
+        size_t tmplen = sdslen(tmp);
         char *n = tmp;
         while (tmplen--) {
             if (*n == '\\') out = sdscatlen(out, "\\\\", 2);
@@ -2245,6 +2250,7 @@ static sds cliFormatReplyJson(sds out, redisReply *r, int mode) {
         break;
     case REDIS_REPLY_STRING:
     case REDIS_REPLY_VERB:
+    case REDIS_REPLY_BIGNUM:
         out = jsonStringOutput(out,r->str,r->len,mode);
         break;
     case REDIS_REPLY_NIL:
@@ -7434,6 +7440,16 @@ static void clusterManagerMode(clusterManagerCommandProc *proc) {
 
 static int clusterManagerCommandCreate(int argc, char **argv) {
     int i, j, success = 1;
+    int replicas = config.cluster_manager_command.replicas;
+    int masters_count = CLUSTER_MANAGER_MASTERS_COUNT(argc, replicas);
+    if (masters_count > CLUSTER_MANAGER_SLOTS) {
+        clusterManagerLogErr(
+            "*** ERROR: Invalid configuration for cluster creation.\n"
+            "*** Redis Cluster supports at most %d master nodes, "
+            "but %d nodes and %d replicas per node would create %d.\n",
+            CLUSTER_MANAGER_SLOTS, argc, replicas, masters_count);
+        return 0;
+    }
     cluster_manager.nodes = listCreate();
     for (i = 0; i < argc; i++) {
         char *addr = argv[i];
@@ -7475,8 +7491,6 @@ static int clusterManagerCommandCreate(int argc, char **argv) {
         listAddNodeTail(cluster_manager.nodes, node);
     }
     int node_len = cluster_manager.nodes->len;
-    int replicas = config.cluster_manager_command.replicas;
-    int masters_count = CLUSTER_MANAGER_MASTERS_COUNT(node_len, replicas);
     if (masters_count < 3) {
         clusterManagerLogErr(
             "*** ERROR: Invalid configuration for cluster creation.\n"
@@ -7527,9 +7541,9 @@ static int clusterManagerCommandCreate(int argc, char **argv) {
     clusterManagerNode **masters = interleaved;
     interleaved += masters_count;
     interleaved_len -= masters_count;
-    float slots_per_node = CLUSTER_MANAGER_SLOTS / (float) masters_count;
+    double slots_per_node = CLUSTER_MANAGER_SLOTS / (double) masters_count;
     long first = 0;
-    float cursor = 0.0f;
+    double cursor = 0.0;
     for (i = 0; i < masters_count; i++) {
         clusterManagerNode *master = masters[i];
         long last = lround(cursor + slots_per_node - 1);

@@ -125,7 +125,7 @@ int keyMetaClassRelease(KeyMetaClassId class_id);
 
 kvobj *keyMetaSetMetadata(struct redisDb *db, kvobj *kv, KeyMetaClassId kmcId, uint64_t metadata);
 int keyMetaGetMetadata(KeyMetaClassId kmcId, kvobj *kv, uint64_t *metadata);
-int keyMetaRemoveMetadata(KeyMetaClassId kmcId, RedisModuleKey *key);
+kvobj *keyMetaRemoveMetadata(struct redisDb *db, kvobj *kv, KeyMetaClassId kmcId);
 
 /* bit operations on metabits */
 static inline uint32_t getNumMeta(uint16_t metabits);

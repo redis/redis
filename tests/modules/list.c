@@ -171,6 +171,38 @@ int list_get(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     return REDISMODULE_OK;
 }
 
+/* LIST.GETEXPIRE key ABS|REL expire
+ *
+ * Get the first element, set an expire on the key and get the second element,
+ * all on the same key handle. Setting an expire might reallocate the key, so
+ * this verifies that the cached list iterator is not left dangling. */
+int list_getexpire(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 4) return RedisModule_WrongArity(ctx);
+    long long expire;
+    if (RedisModule_StringToLongLong(argv[3], &expire) != REDISMODULE_OK) {
+        return RedisModule_ReplyWithError(ctx, "ERR expire must be a number");
+    }
+    int abs = !strcasecmp(RedisModule_StringPtrLen(argv[2], NULL), "ABS");
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleString *first = RedisModule_ListGet(key, 0);
+    if (abs)
+        RedisModule_SetAbsExpire(key, expire);
+    else
+        RedisModule_SetExpire(key, expire);
+    RedisModuleString *second = RedisModule_ListGet(key, 1);
+    if (first && second) {
+        RedisModule_ReplyWithArray(ctx, 2);
+        RedisModule_ReplyWithString(ctx, first);
+        RedisModule_ReplyWithString(ctx, second);
+    } else {
+        replyByErrno(ctx);
+    }
+    if (first) RedisModule_FreeString(ctx, first);
+    if (second) RedisModule_FreeString(ctx, second);
+    RedisModule_CloseKey(key);
+    return REDISMODULE_OK;
+}
+
 /* LIST.SET key index value */
 int list_set(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     if (argc != 4) return RedisModule_WrongArity(ctx);
@@ -238,6 +270,8 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
         RedisModule_CreateCommand(ctx, "list.edit", list_edit, "write",
                                   1, 1, 1) == REDISMODULE_OK &&
         RedisModule_CreateCommand(ctx, "list.get", list_get, "write",
+                                  1, 1, 1) == REDISMODULE_OK &&
+        RedisModule_CreateCommand(ctx, "list.getexpire", list_getexpire, "write",
                                   1, 1, 1) == REDISMODULE_OK &&
         RedisModule_CreateCommand(ctx, "list.set", list_set, "write",
                                   1, 1, 1) == REDISMODULE_OK &&

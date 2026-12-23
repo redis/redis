@@ -782,6 +782,14 @@ static void moduleFreeKeyIterator(RedisModuleKey *key) {
     key->iter = NULL;
 }
 
+/* Updates key->kv after an operation that might have reallocated the kvobj.
+ * A cached iterator refers to the old kvobj, so it is freed as well. */
+static void moduleKeyUpdateKv(RedisModuleKey *key, kvobj *kv) {
+    if (kv == key->kv) return;
+    key->kv = kv;
+    if (key->iter) moduleFreeKeyIterator(key);
+}
+
 /* Callback for listTypeTryConversion().
  * Frees list iterator and sets it to NULL. */
 static void moduleFreeListIterator(void *data) {
@@ -889,6 +897,7 @@ void modulePostExecutionUnitOperations(void) {
         if (server.current_client)
             unprotectClient(server.current_client);
         unblockPostponedClients();
+        replicationResumeMasterClient();
     }
 }
 
@@ -4448,14 +4457,18 @@ mstime_t RM_GetExpire(RedisModuleKey *key) {
  * the number of milliseconds of TTL the key should have.
  *
  * The function returns REDISMODULE_OK on success or REDISMODULE_ERR if
- * the key was not open for writing or is an empty key. */
+ * the key was not open for writing or is an empty key.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_SetExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
     if (expire != REDISMODULE_NO_EXPIRE) {
         expire += commandTimeSnapshot();
-        /* setExpire() might realloc kvobj */ 
-        key->kv = setExpire(key->ctx->client,key->db,key->key,expire);
+        /* setExpire() might realloc kvobj */
+        moduleKeyUpdateKv(key, setExpire(key->ctx->client,key->db,key->key,expire));
     } else {
         removeExpire(key->db,key->key);
     }
@@ -4480,12 +4493,17 @@ mstime_t RM_GetAbsExpire(RedisModuleKey *key) {
  * the absolute Unix timestamp the key should have.
  *
  * The function returns REDISMODULE_OK on success or REDISMODULE_ERR if
- * the key was not open for writing or is an empty key. */
+ * the key was not open for writing or is an empty key.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
 int RM_SetAbsExpire(RedisModuleKey *key, mstime_t expire) {
     if (!(key->mode & REDISMODULE_WRITE) || key->kv == NULL || (expire < 0 && expire != REDISMODULE_NO_EXPIRE))
         return REDISMODULE_ERR;
     if (expire != REDISMODULE_NO_EXPIRE) {
-        key->kv = setExpire(key->ctx->client,key->db,key->key,expire);
+        /* setExpire() might realloc kvobj */
+        moduleKeyUpdateKv(key, setExpire(key->ctx->client,key->db,key->key,expire));
     } else {
         removeExpire(key->db,key->key);
     }
@@ -4740,7 +4758,10 @@ int RM_ReleaseKeyMetaClass(RedisModuleKeyMetaClassId id) {
 
 /* Set metadata of class id on an opened key. If metadata is already attached,
  * it will be overwritten. The caller is responsible for retrieving and freeing
- * any existing pointer-based metadata before setting a new value. */
+ * any existing pointer-based metadata before setting a new value.
+ *
+ * Note that attaching a class to a key for the first time may reallocate the
+ * key. Other open handles of the same key become invalid. */
 int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t metadata) {
     if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
         return REDISMODULE_ERR;
@@ -4750,7 +4771,7 @@ int RM_SetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t me
         return REDISMODULE_ERR;
 
     /* Update the key->kv pointer in case it was reallocated */
-    key->kv = new_kv;
+    moduleKeyUpdateKv(key, new_kv);
 
     return REDISMODULE_OK;
 }
@@ -4763,6 +4784,38 @@ int RM_GetKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key, uint64_t *m
     if (keyMetaGetMetadata(id, key->kv, metadata) == 0)
         return REDISMODULE_ERR;
     
+    return REDISMODULE_OK;
+}
+
+/* Detach metadata of class id from an opened key and release the 8-byte slot
+ * it occupies in the key. Unlike RM_SetKeyMeta() with the class `reset_value`,
+ * which keeps the slot allocated until the key is deleted, this reclaims the
+ * memory right away. After removal, RM_GetKeyMeta() returns REDISMODULE_ERR
+ * for this class and key until metadata is set again.
+ *
+ * Unlike RM_SetKeyMeta(), the removed value is released by Redis: the class
+ * `free` callback is invoked on it, unless it equals the class `reset_value`.
+ * The caller must not free it beforehand. To detach metadata while keeping
+ * ownership of the value, set it to `reset_value` with RM_SetKeyMeta() first.
+ *
+ * The key must be opened for writing and the class must not be released.
+ * Otherwise REDISMODULE_ERR is returned. If the class is not attached to the
+ * key, nothing is done and REDISMODULE_OK is returned.
+ *
+ * Note that this may reallocate the key. Other open handles of the same key
+ * become invalid, and it should not be called from a keyspace notification
+ * callback of that key (see RM_AddPostNotificationJob()). */
+int RM_RemoveKeyMeta(RedisModuleKeyMetaClassId id, RedisModuleKey *key) {
+    if ((!key) || !(key->mode & REDISMODULE_WRITE) || (key->kv == NULL))
+        return REDISMODULE_ERR;
+
+    kvobj *new_kv = keyMetaRemoveMetadata(key->db, key->kv, id);
+    if (new_kv == NULL)
+        return REDISMODULE_ERR;
+
+    /* Update the key->kv pointer in case it was reallocated */
+    moduleKeyUpdateKv(key, new_kv);
+
     return REDISMODULE_OK;
 }
 
@@ -5201,6 +5254,10 @@ int RM_ListInsert(RedisModuleKey *key, long index, RedisModuleString *value) {
         /* Insert before the first element => push head. */
         return RM_ListPush(key, REDISMODULE_LIST_HEAD, value);
     }
+    if (!key->kv || key->kv->type != OBJ_LIST) {
+        errno = ENOTSUP;
+        return REDISMODULE_ERR;
+    }
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(key->kv);
     listTypeTryConversionAppend(key->kv, &value, 0, 0, moduleFreeListIterator, key);
@@ -5610,10 +5667,8 @@ int zsetInitLexRange(RedisModuleKey *key, RedisModuleString *min, RedisModuleStr
             const unsigned char *ele;
             size_t len;
             serverAssert(moduleZsetBtreeElementAtRank(key, rank, &ele, &len, NULL));
-            sds value = sdsnewlen(ele, len);
-            int in_range = zslLexValueGteMin(value, zlrs) &&
-                           zslLexValueLteMax(value, zlrs);
-            sdsfree(value);
+            int in_range = zsetLexValueGteMin(ele, len, zlrs) &&
+                           zsetLexValueLteMax(ele, len, zlrs);
             if (in_range)
                 key->u.zset.current = (void *)(uintptr_t)(rank + 1);
         }
@@ -5757,10 +5812,7 @@ int RM_ZsetRangeNext(RedisModuleKey *key) {
         if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
             if (!zslValueLteMax(score, &key->u.zset.rs)) goto end;
         } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
-            sds value = sdsnewlen(ele, len);
-            int valid = zslLexValueLteMax(value, &key->u.zset.lrs);
-            sdsfree(value);
-            if (!valid) goto end;
+            if (!zsetLexValueLteMax(ele, len, &key->u.zset.lrs)) goto end;
         }
         key->u.zset.current = (void *)(uintptr_t)(rank + 1);
         return 1;
@@ -5844,10 +5896,7 @@ int RM_ZsetRangePrev(RedisModuleKey *key) {
         if (key->u.zset.type == REDISMODULE_ZSET_RANGE_SCORE) {
             if (!zslValueGteMin(score, &key->u.zset.rs)) goto end;
         } else if (key->u.zset.type == REDISMODULE_ZSET_RANGE_LEX) {
-            sds value = sdsnewlen(ele, len);
-            int valid = zslLexValueGteMin(value, &key->u.zset.lrs);
-            sdsfree(value);
-            if (!valid) goto end;
+            if (!zsetLexValueGteMin(ele, len, &key->u.zset.lrs)) goto end;
         }
         key->u.zset.current = (void *)(uintptr_t)(rank + 1);
         return 1;
@@ -10570,6 +10619,10 @@ long long aeTimer = -1; /* Main event loop (ae.c) timer identifier. */
 
 typedef void (*RedisModuleTimerProc)(RedisModuleCtx *ctx, void *data);
 
+/* A timer period is converted to microseconds, so cap it where that conversion
+ * still fits in a long long. That is about 292,000 years. */
+#define MODULE_TIMER_MAX_PERIOD_MS (LLONG_MAX / 1000)
+
 /* The timer descriptor, stored as value in the radix tree. */
 typedef struct RedisModuleTimer {
     RedisModule *module;                /* Module reference. */
@@ -10616,8 +10669,12 @@ int moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *client
     }
     raxStop(&ri);
 
-    /* Reschedule the next timer or cancel it. */
+    /* Reschedule the next timer or cancel it. An aeTimeProc returns an int, so
+     * a delay above INT_MAX would wrap to a negative value, which fires again
+     * at once and spins the event loop. Return at most INT_MAX instead. Firing
+     * early is harmless: no timer is due yet, so we come back here and re-arm. */
     if (next_period <= 0) next_period = 1;
+    if (next_period > INT_MAX) next_period = INT_MAX;
     if (raxSize(Timers) > 0) {
         return next_period;
     } else {
@@ -10644,6 +10701,10 @@ RedisModuleTimerID RM_CreateTimer(RedisModuleCtx *ctx, mstime_t period, RedisMod
     timer->callback = callback;
     timer->data = data;
     timer->dbid = ctx->client ? ctx->client->db->id : 0;
+    /* A negative period would wrap the unsigned expiry time, so treat it as 0:
+     * the timer fires at once. */
+    if (period < 0) period = 0;
+    if (period > MODULE_TIMER_MAX_PERIOD_MS) period = MODULE_TIMER_MAX_PERIOD_MS;
     uint64_t expiretime = getMonotonicUs() + period * 1000;
     uint64_t key;
 
@@ -11613,7 +11674,8 @@ void RM_DictIteratorStop(RedisModuleDictIter *di) {
  * or REDISMODULE_ERR in case it was not possible to seek the specified
  * element. It is possible to reseek an iterator as many times as you want. */
 int RM_DictIteratorReseekC(RedisModuleDictIter *di, const char *op, void *key, size_t keylen) {
-    return raxSeek(&di->ri,op,key,keylen);
+    if (!raxSeek(&di->ri,op,key,keylen) || raxEOF(&di->ri)) return REDISMODULE_ERR;
+    return REDISMODULE_OK;
 }
 
 /* Like RedisModule_DictIteratorReseekC() but takes the key as a
@@ -16155,6 +16217,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(CreateKeyMetaClass);
     REGISTER_API(SetKeyMeta);
     REGISTER_API(GetKeyMeta);
+    REGISTER_API(RemoveKeyMeta);
     REGISTER_API(ReplyWithCString);
     REGISTER_API(ReplyWithNull);
     REGISTER_API(ReplyWithBool);

@@ -2032,12 +2032,19 @@ start_server {tags {"external:skip needs:debug"}} {
             } {} {needs:debug}
 
             test {HPERSIST replayed from AOF after field expiry time must persist the field} {
-                r flushall
-                r hset h1 f1 v1 f2 v2
-                r hpexpire h1 50 FIELDS 1 f1
-                # Persisted before expiry on the live server
-                assert_equal [r hpersist h1 FIELDS 1 f1] {1}
-                after 100
+                # The server runs with appendfsync always, so the reply of
+                # HPEXPIRE is delayed by an fsync that may outlast a short TTL
+                # on a slow disk. Retry with a longer TTL (50, 100, 200 ms) so
+                # that HPERSIST gets to run while the field is still alive.
+                assert_with_retry 3 iter {
+                    set ttl [expr {50 << ($iter - 1)}]
+                    r flushall
+                    r hset h1 f1 v1 f2 v2
+                    r hpexpire h1 $ttl FIELDS 1 f1
+                    # Persisted before expiry on the live server
+                    set res [r hpersist h1 FIELDS 1 f1]
+                } {$res eq {1}}
+                after [expr {$ttl + 50}]
 
                 # On replay, HPEXPIREAT carries a timestamp in the past and the
                 # following HPERSIST must still be applied (the field was alive

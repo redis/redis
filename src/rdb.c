@@ -2737,8 +2737,7 @@ static sds *rdbLoadSdsArray(rio *rdb, uint64_t count, const char *ctx) {
 static dict *rdb_tmpls = NULL;
 
 static uint64_t rdbTmplIdHash(const void *key) {
-    uint64_t id = (uint64_t)(uintptr_t)key;
-    return dictGenHashFunction(&id, sizeof(id));
+    return dictIdHash((uint64_t)(uintptr_t)key);
 }
 
 static int rdbTmplIdCompare(dictCmpCache *cache, const void *k1, const void *k2) {
@@ -3569,6 +3568,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             }
             if (minExpire > EB_EXPIRE_TIME_INVALID) {
                 rdbReportCorruptRDB("Hash read invalid minExpire value");
+                return NULL;
             }
         }
 
@@ -3605,6 +3605,12 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 return NULL;
             }
 
+            if (ttl > EB_EXPIRE_TIME_MAX) {
+                rdbReportCorruptRDB("invalid TTL value: %llu", (unsigned long long) ttl);
+                decrRefCount(o);
+                if (dupSearchDict != NULL) dictRelease(dupSearchDict);
+                return NULL;
+            }
 
             if (rdbtype == RDB_TYPE_HASH_METADATA) {
                 /* Loaded TTL value:
@@ -3617,8 +3623,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             }
 
             if (expireAt > EB_EXPIRE_TIME_MAX) {
-                rdbReportCorruptRDB("invalid expireAt time: %llu",
-                                    (unsigned long long) expireAt);
+                rdbReportCorruptRDB("invalid expireAt time: %llu, minExpire: %llu, ttl: %llu",
+                                    (unsigned long long) expireAt, (unsigned long long)minExpire, (unsigned long long)ttl);
                 decrRefCount(o);
                 if (dupSearchDict != NULL) dictRelease(dupSearchDict);
                 return NULL;
@@ -4198,7 +4204,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             }
 
             long long lp_live;
-            if (!lpGetIntegerValue(first, &lp_live) || lp_live <= 0 ||
+            if (!lpGetIntegerValue(first, &lp_live) || lp_live < 0 ||
                 (uint64_t)lp_live > UINT64_MAX - live_entries)
             {
                 rdbReportCorruptRDB("Stream listpack bad entry count");
@@ -4206,6 +4212,15 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 decrRefCount(o);
                 zfree(lp);
                 return NULL;
+            }
+
+            /* XTRIM MINID before Redis 8.12 (#15815) could leave a node
+             * whose entries are all deleted. Nothing in it is visible, so
+             * silently discard it and continue loading. */
+            if (lp_live == 0) {
+                sdsfree(nodekey);
+                zfree(lp);
+                continue;
             }
             live_entries += lp_live;
 
@@ -4362,6 +4377,13 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     decrRefCount(o);
                     return NULL;
                 }
+                /* The server never sets a negative delivery time. */
+                if (nack->delivery_time < 0) {
+                    rdbReportCorruptRDB("Stream PEL entry with a negative delivery time");
+                    streamFreeNACK(s, nack);
+                    decrRefCount(o);
+                    return NULL;
+                }
                 if (!raxTryInsert(cgroup->pel,rawid,sizeof(rawid),nack,NULL)) {
                     rdbReportCorruptRDB("Duplicated global PEL entry "
                                             "loading stream consumer group");
@@ -4405,11 +4427,22 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     decrRefCount(o);
                     return NULL;
                 }
+                if (consumer->seen_time < 0) {
+                    rdbReportCorruptRDB("Stream consumer with a negative seen time");
+                    decrRefCount(o);
+                    return NULL;
+                }
 
                 if (rdbtype >= RDB_TYPE_STREAM_LISTPACKS_3) {
                     consumer->active_time = rdbLoadMillisecondTime(rdb,RDB_VERSION);
                     if (rioGetReadError(rdb)) {
                         rdbReportReadError("Stream short read reading active time.");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    /* -1 means the consumer was never active. */
+                    if (consumer->active_time < -1) {
+                        rdbReportCorruptRDB("Stream consumer with an invalid active time");
                         decrRefCount(o);
                         return NULL;
                     }

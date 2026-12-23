@@ -112,6 +112,20 @@ start_server {tags {"modules external:skip"}} {
         assert_equal [r list.getall k] {y z}
     }
 
+    test {Module list - cached iterator survives key realloc by SetExpire / SetAbsExpire} {
+        foreach mode {REL ABS} {
+            r del k
+            r rpush k a b c
+            set expire [expr {$mode eq "ABS" ? [clock milliseconds] + 100000 : 100000}]
+            # First expire on a key reallocates it to make room for the TTL
+            assert_equal {a b} [r list.getexpire k $mode $expire]
+            assert_range [r pttl k] 90000 100000
+            assert_equal {a b} [r list.getexpire k $mode $expire]
+            assert_equal {a b c} [r lrange k 0 -1]
+        }
+        r del k
+    }
+
     test {Module list - list entry and index should be updated when deletion} {
         set original_config [config_get_set list-max-listpack-size 1]
 
@@ -217,6 +231,38 @@ start_server {tags {"modules external:skip"}} {
         run_cmd_verify_hist {after 5} {} 50
     }
     
+    test {Module list insert into a missing key with an invalid index} {
+        r del nokey
+        # A missing key is empty, so only index 0 and -1 are valid and are
+        # served as pushes. Any other index is rejected as a non-list key
+        # instead of touching the missing value of the key handle.
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey 1 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey 5 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert nokey -2 v}
+        assert_equal 0 [r exists nokey]
+
+        # Index 0 and -1 on a missing key keep working as pushes.
+        assert_equal {OK} [r list.insert nokey 0 v]
+        assert_equal {v} [r list.getall nokey]
+        r del nokey
+        assert_equal {OK} [r list.insert nokey -1 v]
+        assert_equal {v} [r list.getall nokey]
+
+        # A middle insert on an existing list still uses the normal path.
+        r del k
+        r rpush k a c
+        assert_equal {OK} [r list.insert k 1 b]
+        assert_equal {a b c} [r list.getall k]
+    }
+
+    test {Module list insert into a key of another type} {
+        r del strkey
+        r set strkey x
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert strkey 0 v}
+        assert_error {WRONGTYPE Operation against a key holding the wrong kind of value*} {r list.insert strkey 5 v}
+        assert_equal {x} [r get strkey]
+    }
+
     test "Unload the module - list" {
         assert_equal {OK} [r module unload list]
     }
