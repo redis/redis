@@ -10586,13 +10586,14 @@ static void scanMode(void) {
     do {
         reply = sendScan(&cur);
         for (unsigned int j = 0; j < reply->element[1]->elements; j++) {
+            redisReply *key = reply->element[1]->element[j];
             if (config.output == OUTPUT_STANDARD) {
-                sds out = sdscatrepr(sdsempty(), reply->element[1]->element[j]->str,
-                                     reply->element[1]->element[j]->len);
+                sds out = sdscatrepr(sdsempty(), key->str, key->len);
                 printf("%s\n", out);
                 sdsfree(out);
             } else {
-                printf("%s\n", reply->element[1]->element[j]->str);
+                fwrite(key->str, 1, key->len, stdout);
+                putchar('\n');
             }
         }
         freeReplyObject(reply);
