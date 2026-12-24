@@ -63,6 +63,13 @@ start_server {tags {external:skip cluster} overrides {cluster-enabled yes cluste
         r cluster addslotsrange 0 16383
         assert_equal ok [CI 0 cluster_state]
 
+        # Losing one slot keeps its primary and quorum. There must be no
+        # remaining rejoin timer from the empty cluster at startup.
+        r cluster delslots 1
+        assert_equal fail [CI 0 cluster_state]
+        r cluster addslots 1
+        assert_equal ok [CI 0 cluster_state]
+
         # The same empty slot map after formation still triggers the rejoin delay.
         r cluster delslotsrange 0 16383
         assert_equal fail [CI 0 cluster_state]

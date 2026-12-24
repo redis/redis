@@ -66,6 +66,7 @@ void clusterDoBeforeSleep(int flags);
 void clusterSendUpdate(clusterLink *link, clusterNode *node);
 void resetManualFailover(void);
 void clusterCloseAllSlots(void);
+static void clusterResetLocalSlotState(void);
 void clusterSetNodeAsMaster(clusterNode *n);
 void clusterDelNode(clusterNode *delnode);
 sds representClusterNodeFlags(sds ci, uint16_t flags);
@@ -971,7 +972,6 @@ void clusterInit(void) {
     server.cluster->currentEpoch = 0;
     server.cluster->state = CLUSTER_FAIL;
     server.cluster->size = 0;
-    server.cluster->initial_formation = 0;
     server.cluster->todo_before_sleep = 0;
     server.cluster->nodes = dictCreate(&clusterNodesDictType);
     server.cluster->shards = dictCreate(&clusterSdsToListType);
@@ -995,6 +995,7 @@ void clusterInit(void) {
 
     memset(server.cluster->slots,0, sizeof(server.cluster->slots));
     clusterCloseAllSlots();
+    server.cluster->had_slot_map = 0;
 
     memset(server.cluster->owner_not_claiming_slot, 0, sizeof(server.cluster->owner_not_claiming_slot));
 
@@ -1005,7 +1006,8 @@ void clusterInit(void) {
         exit(1);
 
     /* Load or create a new nodes configuration. */
-    if (clusterLoadConfig(server.cluster_configfile) == C_ERR) {
+    server.cluster->fresh_boot = clusterLoadConfig(server.cluster_configfile) == C_ERR;
+    if (server.cluster->fresh_boot) {
         /* No configuration found. We will just use the random name provided
          * by the createClusterNode() function. */
         myself = server.cluster->myself =
@@ -1014,7 +1016,6 @@ void clusterInit(void) {
             myself->name);
         clusterAddNode(myself);
         clusterAddNodeToShard(myself->shard_id, myself);
-        server.cluster->initial_formation = 1;
         clusterSaveConfigOrDie(1);
     }
 
@@ -1087,8 +1088,6 @@ void clusterReset(int hard) {
     dictEntry *de;
     int j;
 
-    server.cluster->initial_formation = 0;
-
     /* Turn into master. */
     if (nodeIsSlave(myself)) {
         asmFinalizeMasterTask();
@@ -1105,7 +1104,7 @@ void clusterReset(int hard) {
     }
 
     /* Close slots, reset manual failover state. */
-    clusterCloseAllSlots();
+    clusterResetLocalSlotState();
     resetManualFailover();
 
     /* Cancel all ASM tasks */
@@ -5416,8 +5415,8 @@ int clusterDelSlot(int slot) {
 
     if (!n) return C_ERR;
 
-    /* Removing or reassigning an existing slot ends initial formation. */
-    server.cluster->initial_formation = 0;
+    /* Successful removals include transfers. An absent slot is a no-op. */
+    server.cluster->had_slot_map = 1;
 
     /* Clear the slot bit. */
     serverAssert(clusterNodeClearSlotBit(n,slot) == 1);
@@ -5458,8 +5457,12 @@ int clusterDelNodeSlots(clusterNode *node) {
     return deleted;
 }
 
-/* Clear the migrating / importing state for all the slots.
- * This is useful at initialization and when turning a master into slave. */
+/* A reset or demotion discards the local slot map, even if it was empty. */
+static void clusterResetLocalSlotState(void) {
+    server.cluster->had_slot_map = 1;
+    clusterCloseAllSlots();
+}
+
 void clusterCloseAllSlots(void) {
     memset(server.cluster->migrating_slots_to,0,
         sizeof(server.cluster->migrating_slots_to));
@@ -5483,7 +5486,9 @@ void clusterUpdateState(void) {
     int j, new_state;
     int reachable_masters = 0;
     static mstime_t among_minority_time;
+    static int minority_was_empty;
     static mstime_t first_call_time = 0;
+    int first_map = server.cluster->fresh_boot && !server.cluster->had_slot_map;
 
     server.cluster->todo_before_sleep &= ~CLUSTER_TODO_UPDATE_STATE;
 
@@ -5497,11 +5502,10 @@ void clusterUpdateState(void) {
     int startup_delay = clusterNodeIsMaster(myself) &&
                         server.cluster->state == CLUSTER_FAIL &&
                         mstime() - first_call_time < CLUSTER_WRITABLE_DELAY;
-    /* A new identity with no recovered slots has no old ownership to
-     * reconcile. Only allow an early start with a complete slot map. */
-    if (startup_delay && (!server.cluster->initial_formation ||
-                          !myself->numslots || !server.cluster_require_full_coverage))
-        return;
+    /* The first slot map can bypass either startup timer only if every
+     * slot is still claimed and every owner is directly reachable. */
+    int can_start_early = first_map && myself->numslots && server.cluster_require_full_coverage;
+    if (startup_delay && !can_start_early) return;
 
     /* Start assuming the state is OK. We'll turn it into FAIL if there
      * are the right conditions. */
@@ -5516,6 +5520,8 @@ void clusterUpdateState(void) {
                 new_state = CLUSTER_FAIL;
                 break;
             }
+            /* A withdrawn claim can leave the previous owner in slots[]. */
+            if (can_start_early && isSlotUnclaimed(j)) can_start_early = 0;
         }
     }
 
@@ -5540,10 +5546,10 @@ void clusterUpdateState(void) {
 
                 /* During early startup require direct contact with every
                  * other slot owner, even if a quorum is already reachable. */
-                if (startup_delay && node != myself &&
+                if (can_start_early && node != myself &&
                     (nodeTimedOut(node) || !node->data_received || !node->link ||
                      connGetState(node->link->conn) != CONN_STATE_CONNECTED))
-                    new_state = CLUSTER_FAIL;
+                    can_start_early = 0;
             }
         }
         dictResetIterator(&di);
@@ -5556,12 +5562,15 @@ void clusterUpdateState(void) {
 
         if (reachable_masters < needed_quorum) {
             new_state = CLUSTER_FAIL;
-            /* Before the first slot assignment there are no voters yet.
-             * Stay in FAIL without starting the partition rejoin timer. */
-            if (server.cluster->size || !server.cluster->initial_formation)
-                among_minority_time = mstime();
+            /* Preserve the timestamp even on an empty cluster. We may
+             * learn later that the first slot map is unsafe to fast-track. */
+            among_minority_time = mstime();
+            minority_was_empty = server.cluster->size == 0;
         }
     }
+
+    /* The scan can disqualify a fresh node. */
+    if (startup_delay && !can_start_early) return;
 
     /* Log a state change */
     if (new_state != server.cluster->state) {
@@ -5578,17 +5587,23 @@ void clusterUpdateState(void) {
 
         if (new_state == CLUSTER_OK &&
             clusterNodeIsMaster(myself) &&
-            mstime() - among_minority_time < rejoin_delay)
+            mstime() - among_minority_time < rejoin_delay &&
+            !(minority_was_empty && can_start_early))
         {
             return;
         }
+
+        /* An empty boot is no longer relevant after accepting the first
+         * map. A subsequent quorum loss records its own timestamp. */
+        if (new_state == CLUSTER_OK && can_start_early && minority_was_empty)
+            among_minority_time = 0;
 
         /* Change the state and log the event. */
         serverLog(new_state == CLUSTER_OK ? LL_NOTICE : LL_WARNING,
             "Cluster state changed: %s",
             new_state == CLUSTER_OK ? "ok" : "fail");
         server.cluster->state = new_state;
-        server.cluster->initial_formation = 0;
+        if (new_state == CLUSTER_OK) server.cluster->had_slot_map = 1;
 
         /* The OK/FAIL transition (in particular the first reach of OK, i.e. the
          * cluster becoming ready at startup) is itself a topology-change reason. */
@@ -5633,7 +5648,7 @@ void clusterClaimUnassignedSlots(void) {
     }
     if (update_config) {
         /* A missing nodes.conf does not imply an empty data set. */
-        server.cluster->initial_formation = 0;
+        server.cluster->fresh_boot = 0;
         clusterSaveConfigOrDie(1);
     }
 }
@@ -5648,15 +5663,13 @@ void clusterSetMaster(clusterNode *n) {
     serverAssert(n != myself);
     serverAssert(myself->numslots == 0);
 
-    server.cluster->initial_formation = 0;
-
     /* Capture a cross-shard move before updateShardId() adopts the new shard ID. */
     int shard_changed = memcmp(myself->shard_id, n->shard_id, CLUSTER_NAMELEN) != 0;
     int was_master = clusterNodeIsMaster(myself);
     if (was_master) {
         myself->flags &= ~(CLUSTER_NODE_MASTER|CLUSTER_NODE_MIGRATE_TO);
         myself->flags |= CLUSTER_NODE_SLAVE;
-        clusterCloseAllSlots();
+        clusterResetLocalSlotState();
     } else {
         if (myself->slaveof)
             clusterNodeRemoveSlave(myself->slaveof,myself);
