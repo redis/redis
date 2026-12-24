@@ -8877,7 +8877,7 @@ static void latencyModePrint(long long min, long long max, double avg,
         for (int j = 0; j < npct && histogram; j++)
             printf(" %.3f", hdr_value_at_percentile(histogram, config.latency_percentiles[j])/1000.0);
         printf("\n");
-    } else if (config.output == OUTPUT_JSON) {
+    } else if (config.output == OUTPUT_JSON || config.output == OUTPUT_QUOTED_JSON) {
         printf("{\"min\": %.3f, \"max\": %.3f, \"avg\": %.3f, \"count\": %lld",
                 min_ms, max_ms, avg_ms, count);
         if (npct > 0 && histogram) {
