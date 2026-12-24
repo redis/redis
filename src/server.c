@@ -3816,6 +3816,30 @@ int mustObeyClient(client *c) {
     return c->id == CLIENT_ID_AOF || c->flags & CLIENT_MASTER;
 }
 
+/* Administrative, security and persistence configuration commands are not
+ * part of the replication protocol. A replication master link is controlled
+ * by the remote master, so never let it rewrite credentials or persist
+ * configuration even though mustObeyClient() bypasses the regular checks. */
+static int commandForbiddenFromMasterLink(struct redisCommand *cmd) {
+    for (; cmd; cmd = cmd->parent) {
+        if (cmd->proc == configSetCommand ||
+            cmd->proc == configRewriteCommand ||
+            cmd->proc == configResetStatCommand ||
+            cmd->proc == aclCommand ||
+            cmd->proc == moduleCommand ||
+            cmd->proc == debugCommand ||
+            cmd->proc == shutdownCommand ||
+            cmd->proc == replicaofCommand ||
+            cmd->proc == saveCommand ||
+            cmd->proc == bgsaveCommand ||
+            cmd->proc == bgrewriteaofCommand)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Return true if any of the given targets can currently receive commands, that
  * is, if the AOF is enabled or if there is a replica (or a slot migration) to
  * feed.
@@ -4844,6 +4868,22 @@ int processCommand(client *c) {
 
             }
         }
+    }
+
+    /* Reject administrative/security/persistence commands arriving on the
+     * replication master stream. A hijacked master link must not be able to
+     * rewrite requirepass/masterauth, CONFIG REWRITE, ACLs, load modules,
+     * SHUTDOWN, change replication role or trigger RDB/AOF persistence. */
+    if ((c->flags & CLIENT_MASTER) && !(c->flags & CLIENT_ASM_IMPORTING) &&
+        commandForbiddenFromMasterLink(c->cmd))
+    {
+        serverLog(LL_WARNING,
+            "Rejecting command '%s' received on the replication master link",
+            c->cmd->fullname);
+        rejectCommandFormat(c,
+            "Command '%s' is not allowed from the replication master stream",
+            c->cmd->fullname);
+        return C_OK;
     }
 
     const uint64_t cmd_flags = getCommandFlags(c);
