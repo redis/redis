@@ -1226,7 +1226,7 @@ static sds addHintForRepeatedArgument(sds hint, cliCommandArg *arg) {
     }
     hint = sdscat(hint, "[");
 
-    if (arg->flags & CMD_ARG_MULTIPLE_TOKEN) {
+    if ((arg->flags & CMD_ARG_MULTIPLE_TOKEN) && arg->token != NULL) {
         hint = sdscat_orempty(hint, arg->token);
         if (arg->type != ARG_TYPE_PURE_TOKEN) {
             hint = sdscat(hint, " ");

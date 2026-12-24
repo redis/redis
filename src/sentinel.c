@@ -2749,10 +2749,17 @@ void sentinelRefreshInstanceInfo(sentinelRedisInstance *ri, const char *info) {
         }
 
         /* master_link_down_since_seconds:<seconds> */
-        if (sdslen(l) >= 32 &&
-            !memcmp(l,"master_link_down_since_seconds",30))
+        const char *link_down_prefix = "master_link_down_since_seconds:";
+        const size_t link_down_prefix_len = sizeof("master_link_down_since_seconds:") - 1;
+        if (sdslen(l) > link_down_prefix_len &&
+            !memcmp(l,link_down_prefix,link_down_prefix_len))
         {
-            ri->master_link_down_time = strtoll(l+31,NULL,10)*1000;
+            long long seconds;
+            if (string2ll(l+link_down_prefix_len,sdslen(l)-link_down_prefix_len,&seconds) &&
+                seconds >= -1 && seconds <= LLONG_MAX / 1000)
+            {
+                ri->master_link_down_time = seconds * 1000;
+            }
         }
 
         /* role:<role> */

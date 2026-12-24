@@ -439,8 +439,8 @@ static void freeCompletions(linenoiseCompletions *lc) {
  * structure as described in the structure definition. */
 static int completeLine(struct linenoiseState *ls) {
     linenoiseCompletions lc = { 0, NULL };
-    int nread, nwritten;
-    char c = 0;
+    int nread;
+    unsigned char c = 0;
 
     completionCallback(ls->buf,&lc);
     if (lc.len == 0) {
@@ -482,8 +482,12 @@ static int completeLine(struct linenoiseState *ls) {
                 default:
                     /* Update buffer and return */
                     if (i < lc.len) {
-                        nwritten = snprintf(ls->buf,ls->buflen,"%s",lc.cvec[i]);
-                        ls->len = ls->pos = nwritten;
+                        size_t len = strlen(lc.cvec[i]);
+                        /* buflen excludes the space reserved for the terminator. */
+                        if (len > ls->buflen) len = ls->buflen;
+                        memcpy(ls->buf,lc.cvec[i],len);
+                        ls->buf[len] = '\0';
+                        ls->len = ls->pos = len;
                     }
                     stop = 1;
                     break;
@@ -934,7 +938,7 @@ static int linenoiseEdit(int stdin_fd, int stdout_fd, char *buf, size_t buflen, 
 
     if (write(l.ofd,prompt,l.plen) == -1) return -1;
     while(1) {
-        char c;
+        unsigned char c;
         int nread;
         char seq[3];
 
@@ -945,11 +949,12 @@ static int linenoiseEdit(int stdin_fd, int stdout_fd, char *buf, size_t buflen, 
          * there was an error reading from fd. Otherwise it will return the
          * character that should be handled next. */
         if (c == TAB && completionCallback != NULL && !reverse_search_mode_enabled) {
-            c = completeLine(&l);
+            int completed = completeLine(&l);
             /* Return on errors */
-            if (c < 0) return l.len;
+            if (completed < 0) return l.len;
             /* Read next character when 0 */
-            if (c == 0) continue;
+            if (completed == 0) continue;
+            c = completed;
         }
 
         switch(c) {
