@@ -48,6 +48,7 @@ void clusterSendPing(clusterLink *link, int type);
 void clusterSendFail(char *nodename);
 void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request);
 void clusterUpdateState(void);
+static void clusterConnectNode(clusterNode *node);
 int clusterNodeCoversSlot(clusterNode *n, int slot);
 list *clusterGetNodesInMyShard(clusterNode *node);
 int clusterNodeAddSlave(clusterNode *master, clusterNode *slave);
@@ -2085,6 +2086,10 @@ int clusterStartHandshake(char *ip, int port, int cport) {
     }
     n->cport = cport;
     clusterAddNode(n);
+    /* With slots to advertise, start the handshake immediately. A slotless
+     * node may still be waiting for ADDSLOTS. Keep the usual cron schedule
+     * in that case so we do not exchange empty slot maps prematurely. */
+    if (myself->numslots) clusterConnectNode(n);
     return 1;
 }
 
@@ -3178,6 +3183,7 @@ int clusterProcessPacket(clusterLink *link) {
             getClientPortFromClusterMsg(hdr, &node->tls_port, &node->tcp_port);
             node->cport = ntohs(hdr->cport);
             clusterAddNode(node);
+            if (myself->numslots) clusterConnectNode(node);
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG);
         }
 
@@ -3198,6 +3204,7 @@ int clusterProcessPacket(clusterLink *link) {
         serverLog(LL_DEBUG,"%s packet received: %.40s",
             clusterGetMessageTypeString(type),
             link->node ? link->node->name : "NULL");
+        int completed_handshake = 0;
         if (!link->inbound) {
             if (nodeInHandshake(link->node)) {
                 /* If we already have this node, try to change the
@@ -3220,6 +3227,7 @@ int clusterProcessPacket(clusterLink *link) {
                 /* First thing to do is replacing the random name with the
                  * right node name if this was a handshake stage. */
                 clusterRenameNode(link->node, hdr->sender);
+                completed_handshake = 1;
                 serverLog(LL_DEBUG,"Handshake with node %.40s completed.",
                     link->node->name);
                 link->node->flags &= ~CLUSTER_NODE_HANDSHAKE;
@@ -3271,6 +3279,11 @@ int clusterProcessPacket(clusterLink *link) {
         if (!link->inbound && type == CLUSTERMSG_TYPE_PONG) {
             link->node->pong_received = now;
             link->node->ping_sent = 0;
+
+            /* The first PONG identified the peer. Request its slot map now
+             * that we can process it as a known sender. Record the new PING
+             * only after accounting for the PONG that completed the handshake. */
+            if (completed_handshake && myself->numslots) clusterSendPing(link, CLUSTERMSG_TYPE_PING);
 
             /* The PFAIL condition can be reversed without external
              * help if it is momentary (that is, if it does not
@@ -4996,27 +5009,29 @@ static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t handshake_
         return 1;
     }
 
-    if (node->link == NULL) {
-        clusterLink *link = createClusterLink(node);
-        link->conn = connCreate(server.el, connTypeOfCluster());
-        connSetPrivateData(link->conn, link);
-        if (connConnect(link->conn, node->ip, node->cport, server.bind_source_addr,
-                    clusterLinkConnectHandler) == C_ERR) {
-            /* We got a synchronous error from connect before
-             * clusterSendPing() had a chance to be called.
-             * If node->ping_sent is zero, failure detection can't work,
-             * so we claim we actually sent a ping now (that will
-             * be really sent as soon as the link is obtained). */
-            if (node->ping_sent == 0) node->ping_sent = mstime();
-            serverLog(LL_DEBUG, "Unable to connect to "
-                "Cluster Node [%s]:%d -> %s", node->ip,
-                node->cport, server.neterr);
-
-            freeClusterLink(link);
-            return 0;
-        }
-    }
+    if (node->link == NULL) clusterConnectNode(node);
     return 0;
+}
+
+/* Open the outgoing bus connection without waiting for a cron tick. */
+static void clusterConnectNode(clusterNode *node) {
+    clusterLink *link = createClusterLink(node);
+    link->conn = connCreate(server.el, connTypeOfCluster());
+    connSetPrivateData(link->conn, link);
+    if (connConnect(link->conn, node->ip, node->cport, server.bind_source_addr,
+                clusterLinkConnectHandler) == C_ERR) {
+        /* We got a synchronous error from connect before
+         * clusterSendPing() had a chance to be called.
+         * If node->ping_sent is zero, failure detection can't work,
+         * so we claim we actually sent a ping now (that will
+         * be really sent as soon as the link is obtained). */
+        if (node->ping_sent == 0) node->ping_sent = mstime();
+        serverLog(LL_DEBUG, "Unable to connect to "
+            "Cluster Node [%s]:%d -> %s", node->ip,
+            node->cport, server.neterr);
+
+        freeClusterLink(link);
+    }
 }
 
 static void freeClusterLinkOnBufferLimitReached(clusterLink *link) {
