@@ -971,3 +971,31 @@ tags {"aof external:skip"} {
         }
     }
 }
+
+tags {"aof external:skip"} {
+    # A panic while loading the RDB preamble of an AOF happens while the AOF
+    # fake client (argc == 0) is the current client. With hide-user-data-from-log
+    # enabled, printing that client in the crash report must not crash again.
+    test {Crash report with hide-user-data-from-log survives a panic in AOF RDB base loading} {
+        clean_aof_persistence $aof_dirpath
+        set rdb_base "$aof_dirpath/${aof_basename}.1$::base_aof_suffix$::rdb_format_suffix"
+        create_aof $aof_dirpath $rdb_base {
+            fconfigure $fp -translation binary
+            # RDB with the same string key twice and a zero (disabled) checksum.
+            set kv [binary format ccA3cA3 0 3 foo 3 bar]
+            append_to_aof "REDIS0011[binary format cc 0xfe 0]$kv$kv[binary format c 0xff][binary format x8]"
+        }
+        create_aof_manifest $aof_dirpath $aof_manifest_file {
+            append_to_manifest "file ${aof_basename}.1$::base_aof_suffix$::rdb_format_suffix seq 1 type b\n"
+        }
+
+        set ::aof_loglines [count_file_lines $aof_stdout]
+        set ::aof_stdout_path $aof_stdout
+        start_server_aof_ex [list dir $server_path hide-user-data-from-log yes crash-memcheck-enabled no] [list wait_ready false] {
+            wait_for_log_messages 0 {"*Duplicated key found in RDB file*"} $::aof_loglines 100 50
+            wait_for_log_messages 0 {"*argc: '0'*"} $::aof_loglines 100 50
+            wait_for_log_messages 0 {"*REDIS BUG REPORT END*"} $::aof_loglines 100 50
+            assert_equal 0 [count_message_lines $::aof_stdout_path "crashed by signal"]
+        }
+    }
+}
