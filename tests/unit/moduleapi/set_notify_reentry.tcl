@@ -162,3 +162,29 @@ start_server {tags {"modules external:skip"}} {
         r config set notify-keyspace-events ""
     }
 }
+
+start_server {tags {"modules external:skip needs:repl needs:debug"} overrides {appendonly yes}} {
+    r module load $testmodule
+
+    foreach {lazyfree deletion} {no del yes unlink} {
+        test "SPOP COUNT propagates $deletion before a callback recreates the key" {
+            r config set lazyfree-lazy-server-del $lazyfree
+            set key "set:$deletion"
+            set repl [attach_to_replication_stream]
+            r sadd $key a
+            r setreentry.arm spop sadd x
+            assert_equal a [r spop $key 10]
+            assert_equal 1 [r setreentry.count]
+            r setreentry.arm
+            assert_equal x [r smembers $key]
+
+            assert_replication_stream $repl [list \
+                {select *} [list sadd $key a] \
+                multi [list $deletion $key] [list sadd $key x] exec]
+            close_replication_stream $repl
+
+            r debug loadaof
+            assert_equal x [r smembers $key]
+        }
+    }
+}

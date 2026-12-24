@@ -52,7 +52,8 @@ static int onSetEvent(RedisModuleCtx *ctx, int type, const char *event, RedisMod
     in_callback = 1;
     if (last_reply) RedisModule_FreeCallReply(last_reply);
     const char *cmd = RedisModule_StringPtrLen(armed_argv[1], NULL);
-    last_reply = RedisModule_Call(ctx, cmd, "v", args, (size_t)nargs);
+    /* Propagate nested writes so tests can check their order against the outer command. */
+    last_reply = RedisModule_Call(ctx, cmd, "!v", args, (size_t)nargs);
     in_callback = 0;
     nested_count++;
     RedisModule_Free(args);

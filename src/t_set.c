@@ -2550,9 +2550,12 @@ void spopWithCountCommand(client *c) {
         /* Delete the set as it is now empty */
         dbDelete(c->db,c->argv[1]);
 
-        /* Propagate this command as a DEL or UNLINK operation */
+        /* Queue the deletion before a notification callback can recreate the
+         * key and propagate its own write. Don't propagate it again in call(). */
         robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
         rewriteClientCommandVector(c, 2, aux, c->argv[1]);
+        alsoPropagate(c->db->id,c->argv,c->argc,PROPAGATE_AOF|PROPAGATE_REPL);
+        preventCommandPropagation(c);
         keyModified(c,c->db,c->argv[1],NULL,1);
         notifyKeyspaceEvent(NOTIFY_SET,"spop",c->argv[1],c->db->id);
         notifyKeyspaceEvent(NOTIFY_GENERIC,"del",c->argv[1],c->db->id);
