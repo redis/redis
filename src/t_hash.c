@@ -2549,8 +2549,8 @@ SetExRes hashTypeSetExpiryHT(HashTypeSetEx *exInfo, sds field, uint64_t expireAt
                 (exInfo->expireSetCond == HFE_NX) )
                 return HSETEX_NO_CONDITION_MET;
 
-            /* If expiry time is the same, then nothing to do */
-            if (prevExpire == expireAt)
+            /* If expiry time is the same and not in the past, nothing to do */
+            if (prevExpire == expireAt && !checkAlreadyExpired(expireAt))
                 return HSETEX_OK;
 
             /* remove old expiry time from hash's private ebuckets */

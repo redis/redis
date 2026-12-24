@@ -1485,6 +1485,19 @@ start_server {tags {"external:skip needs:debug"}} {
             assert_equal [r hexists myhash field1] 0
         }
 
+        test "HSETEX - Same expired PXAT as the field's TTL deletes it ($type)" {
+            r debug set-active-expire 0
+            r del myhash
+            r hset myhash f1 v1 f2 v2
+            set ts [expr {[clock milliseconds] + 100}]
+            r hpexpireat myhash $ts FIELDS 1 f1
+            after 200
+            assert_equal [r hsetex myhash PXAT $ts FIELDS 1 f1 v1] 1
+            assert_equal [r hlen myhash] 1
+            assert_equal [r hkeys myhash] {f2}
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
         test "Hash field expire - test allow-access-expired parameter enabled" {
             r debug set-active-expire 0
             r debug set-allow-access-expired 1
