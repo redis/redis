@@ -991,7 +991,7 @@ tags {"aof external:skip"} {
 
         set ::aof_loglines [count_file_lines $aof_stdout]
         set ::aof_stdout_path $aof_stdout
-        start_server_aof_ex [list dir $server_path hide-user-data-from-log yes crash-memcheck-enabled no] [list wait_ready false] {
+        start_server_aof_ex [list dir $server_path hide-user-data-from-log yes use-exit-on-panic yes crash-memcheck-enabled no] [list wait_ready false] {
             wait_for_log_messages 0 {"*Duplicated key found in RDB file*"} $::aof_loglines 100 50
             wait_for_log_messages 0 {"*argc: '0'*"} $::aof_loglines 100 50
             wait_for_log_messages 0 {"*REDIS BUG REPORT END*"} $::aof_loglines 100 50
