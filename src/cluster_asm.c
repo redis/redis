@@ -89,6 +89,7 @@ typedef struct asmTask {
     long long replicas_check_offset;        /* Offset the replicas must ack before the handoff can start, -1 if none */
     mstime_t replicas_check_time;           /* The time when replicas_check_offset was recorded */
     int replicas_lag;                       /* The replicas lag behind the destination, the handoff should not start */
+    int handoff_delay_logged;               /* The delay of the handoff for the replicas is logged */
     replDataBuf sync_buffer;                /* Buffer for the stream */
     client *main_channel_client;            /* Client for the main channel on the source side */
     client *rdb_channel_client;             /* Client for the RDB channel on the source side */
@@ -417,6 +418,7 @@ void asmTaskReset(asmTask *task) {
     task->replicas_check_offset = -1;
     task->replicas_check_time = 0;
     task->replicas_lag = 0;
+    task->handoff_delay_logged = 0;
     task->cross_slot_during_propagating = 0;
     task->retry_postponed = 0;
     replDataBufInit(&task->sync_buffer);
@@ -1489,10 +1491,16 @@ static int asmImportCheckReplicas(asmTask *task) {
     int acked = asmImportReplicasAcked(task->replicas_check_offset);
     if (acked) task->replicas_check_offset = -1;
     if (late) task->replicas_lag = 1;
+    if (late && !task->handoff_delay_logged && asmImportWaitsForReplicas(task)) {
+        task->handoff_delay_logged = 1;
+        serverLog(LL_NOTICE, "Import task %s delays the handoff, its replicas lag behind", task->id);
+    }
     if (late || !acked || !task->replicas_lag) return 0;
 
     task->replicas_lag = 0;
-    serverLog(LL_VERBOSE, "Import task %s: a replica caught up with the imported data", task->id);
+    serverLog(task->handoff_delay_logged ? LL_NOTICE : LL_VERBOSE,
+              "Import task %s: a replica caught up with the imported data", task->id);
+    task->handoff_delay_logged = 0;
     return 1;
 }
 
@@ -3087,10 +3095,15 @@ void asmCron(void) {
              * back for the replicas may have nothing to send. */
             client *c = connGetPrivateData(task->main_channel_conn);
             serverAssert(c->task == task);
-            if (asmImportAckState(task) == ASM_WAIT_REPLICAS)
+            if (asmImportAckState(task) == ASM_WAIT_REPLICAS) {
                 c->lastinteraction = server.unixtime;
-            else if (server.unixtime - c->lastinteraction > server.repl_timeout)
+            } else if (server.unixtime - c->lastinteraction > server.repl_timeout) {
                 asmTaskSetFailed(task, "Main channel - Connection timeout");
+            } else if (task->handoff_delay_logged) {
+                task->handoff_delay_logged = 0;
+                serverLog(LL_NOTICE, "Import task %s stops delaying the handoff, no replica caught up "
+                                     "in time", task->id);
+            }
         } else if (task->state == ASM_ACCUMULATE_BUF &&
                    task->rdb_channel_state == ASM_RDBCHANNEL_TRANSFER)
         {

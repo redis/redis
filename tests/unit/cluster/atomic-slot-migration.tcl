@@ -4518,10 +4518,12 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal "send-stream" [migration_status 0 $task_id state]
         assert_equal OK [R 0 set [slot_key 0 extra] v]
         assert_equal 0 [count_log_message 0 "pausing writes for slot handoff"]
+        wait_for_log_messages -1 {"*delays the handoff*"} $loglines 1000 10
 
         # Node 1 stops holding the handoff after the timeout. It still waits
         # shortly for the replica while writes are paused, then the migration
         # completes without the replica.
+        wait_for_log_messages -1 {"*stops delaying the handoff*"} $loglines 1000 10
         wait_for_log_messages -1 {"*waits for a replica to acknowledge*"} $loglines 1000 10
         wait_for_log_messages -1 {"*no replica acknowledged the imported data*"} $loglines 1000 10
         wait_for_condition 1000 10 {
