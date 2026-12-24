@@ -24,6 +24,7 @@
 #include "cluster_slot_stats.h"
 #include "endianconv.h"
 #include "connection.h"
+#include "sha256.h"
 
 #include <ctype.h>
 #include <sys/types.h>
@@ -34,6 +35,14 @@
 #include <sys/stat.h>
 #include <math.h>
 #include <sys/file.h>
+
+/* Cluster bus authentication key captured when the cluster module is
+ * initialized (from requirepass, or masterauth for replicas). Authenticated
+ * peers append an HMAC-SHA256 trailer to every bus packet; unauthenticated
+ * packets must not be allowed to change a known node's address. */
+static sds cluster_bus_auth_key = NULL;
+#define CLUSTER_BUS_AUTH_TAG_LEN SHA256_BLOCK_SIZE
+#define CLUSTERMSG_FLAG0_AUTH_TAG (1<<3)
 
 /* A global reference to myself is handy to make code more clear.
  * Myself always points to server.cluster->myself, that is, the clusterNode
@@ -968,6 +977,16 @@ void clusterUpdateMyselfHumanNodename(void) {
 void clusterInit(void) {
     int saveconf = 0;
 
+    if (cluster_bus_auth_key) {
+        sdsfree(cluster_bus_auth_key);
+        cluster_bus_auth_key = NULL;
+    }
+    if (server.requirepass && sdslen(server.requirepass)) {
+        cluster_bus_auth_key = sdsnewlen(server.requirepass, sdslen(server.requirepass));
+    } else if (server.masterauth && sdslen(server.masterauth)) {
+        cluster_bus_auth_key = sdsnewlen(server.masterauth, sdslen(server.masterauth));
+    }
+
     server.cluster = zmalloc(sizeof(struct clusterState));
     server.cluster->myself = NULL;
     server.cluster->currentEpoch = 0;
@@ -1161,8 +1180,47 @@ void clusterReset(int hard) {
 /* -----------------------------------------------------------------------------
  * CLUSTER communication link
  * -------------------------------------------------------------------------- */
+static void clusterBusAuthSign(const unsigned char *payload, size_t len,
+                               unsigned char out[CLUSTER_BUS_AUTH_TAG_LEN]) {
+    unsigned char keyblock[64] = {0};
+    unsigned char ipad[64], opad[64];
+    SHA256_CTX ctx;
+    unsigned char inner[SHA256_BLOCK_SIZE];
+    size_t keylen = cluster_bus_auth_key ? sdslen(cluster_bus_auth_key) : 0;
+
+    if (keylen > sizeof(keyblock)) {
+        sha256_init(&ctx);
+        sha256_update(&ctx, (const BYTE *)cluster_bus_auth_key, keylen);
+        sha256_final(&ctx, keyblock);
+    } else if (keylen > 0) {
+        memcpy(keyblock, cluster_bus_auth_key, keylen);
+    }
+    for (size_t i = 0; i < sizeof(keyblock); i++) {
+        ipad[i] = keyblock[i] ^ 0x36;
+        opad[i] = keyblock[i] ^ 0x5c;
+    }
+    sha256_init(&ctx);
+    sha256_update(&ctx, ipad, sizeof(ipad));
+    sha256_update(&ctx, (const BYTE *)payload, len);
+    sha256_final(&ctx, inner);
+    sha256_init(&ctx);
+    sha256_update(&ctx, opad, sizeof(opad));
+    sha256_update(&ctx, inner, sizeof(inner));
+    sha256_final(&ctx, out);
+}
+
+static int clusterBusAuthVerify(const unsigned char *payload, size_t len,
+                                const unsigned char *tag) {
+    unsigned char expected[CLUSTER_BUS_AUTH_TAG_LEN];
+    if (!cluster_bus_auth_key || sdslen(cluster_bus_auth_key) == 0) return 1;
+    clusterBusAuthSign(payload, len, expected);
+    return memcmp(expected, tag, CLUSTER_BUS_AUTH_TAG_LEN) == 0;
+}
+
 static clusterMsgSendBlock *createClusterMsgSendBlock(int type, uint32_t msglen) {
-    uint32_t blocklen = msglen + sizeof(clusterMsgSendBlock);
+    uint32_t taglen = (cluster_bus_auth_key && sdslen(cluster_bus_auth_key)) ?
+                      CLUSTER_BUS_AUTH_TAG_LEN : 0;
+    uint32_t blocklen = msglen + taglen + sizeof(clusterMsgSendBlock);
     clusterMsgSendBlock *msgblock = zcalloc(blocklen);
     msgblock->refcount = 1;
     msgblock->totlen = blocklen;
@@ -2879,9 +2937,11 @@ static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) {
  * received from the wrong sender ID). */
 int clusterProcessPacket(clusterLink *link) {
     clusterMsg *hdr = (clusterMsg*) link->rcvbuf;
-    uint32_t totlen = ntohl(hdr->totlen);
+    uint32_t wire_totlen = ntohl(hdr->totlen);
+    uint32_t totlen = wire_totlen;
     uint16_t type = ntohs(hdr->type);
     mstime_t now = mstime();
+    int bus_auth_verified = 1;
 
     if (type < CLUSTERMSG_TYPE_COUNT)
         server.cluster->stats_bus_messages_received[type]++;
@@ -2890,7 +2950,20 @@ int clusterProcessPacket(clusterLink *link) {
 
     /* Perform sanity checks */
     if (totlen < 16) return 1; /* At least signature, version, totlen, count. */
-    if (totlen > link->rcvbuf_len) return 1;
+    if (wire_totlen > link->rcvbuf_len) return 1;
+    if (hdr->mflags[0] & CLUSTERMSG_FLAG0_AUTH_TAG) {
+        if (wire_totlen < CLUSTERMSG_MIN_LEN + CLUSTER_BUS_AUTH_TAG_LEN) return 1;
+        totlen = wire_totlen - CLUSTER_BUS_AUTH_TAG_LEN;
+        if (!clusterBusAuthVerify((const unsigned char *)hdr, totlen,
+                                  (const unsigned char *)hdr + totlen))
+        {
+            serverLog(LL_WARNING,
+                "Received cluster packet with invalid authentication tag from link");
+            return 1;
+        }
+    } else if (cluster_bus_auth_key && sdslen(cluster_bus_auth_key)) {
+        bus_auth_verified = 0;
+    }
 
     if (ntohs(hdr->ver) != CLUSTER_PROTO_VER) {
         /* Can't handle messages of different versions. */
@@ -3185,7 +3258,7 @@ int clusterProcessPacket(clusterLink *link) {
                     serverLog(LL_VERBOSE,
                         "Handshake: we already know node %.40s (%s), "
                         "updating the address if needed.", sender->name, sender->human_nodename);
-                    if (nodeUpdateAddressIfNeeded(sender,link,hdr))
+                    if (bus_auth_verified && nodeUpdateAddressIfNeeded(sender,link,hdr))
                     {
                         clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
                                              CLUSTER_TODO_UPDATE_STATE);
@@ -3239,11 +3312,18 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Update the node address if it changed. */
         if (sender && type == CLUSTERMSG_TYPE_PING &&
-            !nodeInHandshake(sender) &&
-            nodeUpdateAddressIfNeeded(sender,link,hdr))
+            !nodeInHandshake(sender))
         {
-            clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
-                                 CLUSTER_TODO_UPDATE_STATE);
+            if (bus_auth_verified) {
+                if (nodeUpdateAddressIfNeeded(sender,link,hdr)) {
+                    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|
+                                         CLUSTER_TODO_UPDATE_STATE);
+                }
+            } else {
+                serverLog(LL_WARNING,
+                    "Ignoring unauthenticated address update for node %.40s",
+                    sender->name);
+            }
         }
 
         /* Update our info about the node */
@@ -3778,6 +3858,16 @@ void clusterReadHandler(connection *conn) {
 void clusterSendMessage(clusterLink *link, clusterMsgSendBlock *msgblock) {
     if (!link) {
         return;
+    }
+    clusterMsg *authmsg = getMessageFromSendBlock(msgblock);
+    if (cluster_bus_auth_key && sdslen(cluster_bus_auth_key) &&
+        !(authmsg->mflags[0] & CLUSTERMSG_FLAG0_AUTH_TAG))
+    {
+        uint32_t payload_len = ntohl(authmsg->totlen);
+        unsigned char *tag = (unsigned char *)authmsg + payload_len;
+        authmsg->mflags[0] |= CLUSTERMSG_FLAG0_AUTH_TAG;
+        authmsg->totlen = htonl(payload_len + CLUSTER_BUS_AUTH_TAG_LEN);
+        clusterBusAuthSign((const unsigned char *)authmsg, payload_len, tag);
     }
     if (listLength(link->send_msg_queue) == 0 && getMessageFromSendBlock(msgblock)->totlen != 0)
         connSetWriteHandlerWithBarrier(link->conn, clusterWriteHandler, 1);
