@@ -4060,6 +4060,12 @@ static sds getConfigReplicaOfOption(standardConfig *config) {
 }
 
 int allowProtectedAction(int config, client *c) {
+    /* Commands arriving on the replication master link are driven by the
+     * remote master, not by the local operator. The peer address can be
+     * loopback (for example a master co-located on the same host), but the
+     * link must never be treated as a trusted local connection for
+     * protected configs, DEBUG or MODULE. */
+    if (c->flags & CLIENT_MASTER) return 0;
     return (config == PROTECTED_ACTION_ALLOWED_YES) ||
            (config == PROTECTED_ACTION_ALLOWED_LOCAL && (connIsLocal(c->conn) == 1));
 }
