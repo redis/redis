@@ -2827,6 +2827,8 @@ struct redisServer {
     dict *latency_events;
     /* ACLs */
     char *acl_filename;           /* ACL Users file. NULL if not configured. */
+    unsigned long acl_authlog_max_len;
+    sds acl_authlog_user;
     unsigned long acllog_max_len; /* Maximum length of the ACL LOG list. */
     sds requirepass;              /* Remember the cleartext password set with
                                      the old "requirepass" directive for
@@ -3864,6 +3866,7 @@ int isMutuallyExclusiveChildType(int type);
 extern rax *Users;
 extern user *DefaultUser;
 void ACLInit(void);
+void ACLTrimAuthLog(void);
 /* Return values for ACLCheckAllPerm(). */
 #define ACL_OK 0
 #define ACL_DENIED_CMD 1
