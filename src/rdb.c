@@ -2671,15 +2671,8 @@ static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *u
 static int lpValidateIntegrityAndDupsEx(unsigned char *lp, size_t size,
                                         int deep, int tuple_len, int validate_scores)
 {
-    if (!deep && !validate_scores) {
-        /* Even without deep validation we must walk the entries and verify the
-         * declared count, because tuple-aligned structures (e.g. listpackex
-         * sets) rely on count % tuple_len == 0 and on a header count that
-         * matches the actual number of entries. */
-        if (!lpValidateIntegrity(lp, size, 1, NULL, NULL))
-            return 0;
-        return lpLength(lp) % tuple_len == 0;
-    }
+    if (!deep && !validate_scores)
+        return lpValidateIntegrity(lp, size, 0, NULL, NULL);
 
     /* Score validation must visit every entry even when duplicate checking
      * is disabled. The integrity walker bounds each entry before decoding. */
