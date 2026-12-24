@@ -1440,13 +1440,13 @@ void asmImportTakeover(asmTask *task) {
 /* The destination waits for one of its replicas to have the imported data
  * before the handoff and before the takeover, so that a failover right after
  * the takeover does not lose it. This is best effort: there is nothing to wait
- * for without an online replica, and it stops waiting if the replicas lag
- * behind for too long. The source fails the task at the sync buffer drain
- * timeout, so give up at half of it. */
+ * for without an online replica, and both waits are limited. */
 static int asmImportHasReplicas(void) {
     return replicationCountAcksByOffset(0) > 0;
 }
 
+/* Returns 1 if the handoff is held for the replicas. The source fails the
+ * task at the sync buffer drain timeout, so stop holding at half of it. */
 static int asmImportWaitsForReplicas(asmTask *task) {
     if (task->replicas_lag &&
         server.mstime - task->dest_accum_applied_time > server.asm_sync_buffer_drain_timeout / 2)
@@ -1513,7 +1513,7 @@ static void asmImportTryTakeover(asmTask *task) {
      * after that would lose them, so do not wait long. The source paused on
      * one of our ACKs, so count from the last one: STREAM-EOF may be late. */
     int acked = asmImportReplicasAcked(task->takeover_offset);
-    if (!acked && asmImportWaitsForReplicas(task) &&
+    if (!acked && asmImportHasReplicas() &&
         server.mstime - task->handoff_ack_time < asmImportTakeoverMaxWait())
     {
         if (first) {

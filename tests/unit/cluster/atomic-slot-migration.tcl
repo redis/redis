@@ -4519,8 +4519,10 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal OK [R 0 set [slot_key 0 extra] v]
         assert_equal 0 [count_log_message 0 "pausing writes for slot handoff"]
 
-        # Node 1 stops waiting after the timeout and the migration completes
-        # without the replica.
+        # Node 1 stops holding the handoff after the timeout. It still waits
+        # shortly for the replica while writes are paused, then the migration
+        # completes without the replica.
+        wait_for_log_messages -1 {"*waits for a replica to acknowledge*"} $loglines 1000 10
         wait_for_log_messages -1 {"*no replica acknowledged the imported data*"} $loglines 1000 10
         wait_for_condition 1000 10 {
             [migration_status 1 $task_id state] eq "completed"
@@ -4529,7 +4531,6 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         }
         assert_equal 1 [node_owns_slots 1 0 0]
         assert_equal 101 [R 1 cluster countkeysinslot 0]
-        assert_equal 0 [count_log_message -1 "waits for a replica to acknowledge"]
 
         resume_process $replica_pid
         wait_for_asm_done
