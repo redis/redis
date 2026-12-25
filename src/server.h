@@ -1940,6 +1940,21 @@ typedef struct zset {
     zskiplist *zsl;
 } zset;
 
+typedef struct {
+    sds ele;
+    double score;
+} zsetArrayEntry;
+
+/* Lightweight flat-array zset for intermediate results */
+typedef struct {
+    zsetArrayEntry *members; /* Owns member SDS strings */
+    size_t length;
+    size_t capacity;
+    /* Optional member->index map for O(1) lookup while building;
+     * stale after compact/reorder, kept here for unified free. */
+    dict *dict;
+} zsetArray;
+
 typedef struct clientBufferLimitsConfig {
     unsigned long long hard_limit_bytes;
     unsigned long long soft_limit_bytes;
@@ -3968,6 +3983,7 @@ typedef struct {
 
 zskiplist *zslCreate(void);
 void zslFree(zskiplist *zsl);
+void freeZsetArray(zsetArray *za);
 size_t zslAllocSize(const zskiplist *zsl);
 sds zslGetNodeElement(const zskiplistNode *node);
 int zslCompareWithNode(double score, sds ele, const zskiplistNode *n);
@@ -4625,6 +4641,7 @@ void emptyDbDataAsync(kvstore *keys, kvstore *expires, ebuckets hexpires,
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
+void freeZsetArrayAsync(zsetArray *za);
 void freeObjAsync(robj *key, robj *obj, int dbid);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 

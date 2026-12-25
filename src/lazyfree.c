@@ -209,6 +209,29 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     }
 }
 
+static void lazyfreeFreeZsetArray(void *args[]) {
+    zsetArray za = {
+        .dict = args[0],
+        .members = args[1],
+        .length = (size_t)(uintptr_t)args[2],
+    };
+    freeZsetArray(&za);
+    atomicDecr(lazyfree_objects, 1);
+    atomicIncr(lazyfreed_objects, 1);
+}
+
+/* Free a zsetArray (and its optional dict), asynchronously if large. */
+void freeZsetArrayAsync(zsetArray *za) {
+    if (za->length > LAZYFREE_THRESHOLD) {
+        /* The zsetArray is on the caller's stack. Pass only its fields to BIO. */
+        atomicIncr(lazyfree_objects, 1);
+        bioCreateLazyFreeJob(lazyfreeFreeZsetArray, 3, (void *)za->dict,
+                             (void *)za->members, (void *)(uintptr_t)za->length);
+    } else {
+        freeZsetArray(za);
+    }
+}
+
 /* Free an object, if the object is huge enough, free it in async way. */
 void freeObjAsync(robj *key, robj *obj, int dbid) {
     size_t free_effort = lazyfreeGetFreeEffort(key,obj,dbid);
