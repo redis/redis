@@ -5482,6 +5482,21 @@ void sentinelFailoverReconfNextSlave(sentinelRedisInstance *master) {
     while((de = dictNext(&di)) != NULL) {
         sentinelRedisInstance *slave = dictGetVal(de);
 
+        /* If too much time elapsed without the slave moving forward to
+         * the next state, consider it reconfigured even if it is not.
+         * Sentinels will detect the slave as misconfigured and fix its
+         * configuration later. Check this before counting in_progress so
+         * an unresponsive replica does not stall parallel_syncs slots. */
+        if ((slave->flags & SRI_RECONF_SENT) &&
+            (mstime() - slave->slave_reconf_sent_time) >
+            sentinel_slave_reconf_timeout)
+        {
+            sentinelEvent(LL_NOTICE,"-slave-reconf-sent-timeout",slave,"%@");
+            slave->flags &= ~SRI_RECONF_SENT;
+            slave->flags |= SRI_RECONF_DONE;
+            continue;
+        }
+
         if (slave->flags & (SRI_RECONF_SENT|SRI_RECONF_INPROG))
             in_progress++;
     }
@@ -5496,19 +5511,6 @@ void sentinelFailoverReconfNextSlave(sentinelRedisInstance *master) {
 
         /* Skip the promoted slave, and already configured slaves. */
         if (slave->flags & (SRI_PROMOTED|SRI_RECONF_DONE)) continue;
-
-        /* If too much time elapsed without the slave moving forward to
-         * the next state, consider it reconfigured even if it is not.
-         * Sentinels will detect the slave as misconfigured and fix its
-         * configuration later. */
-        if ((slave->flags & SRI_RECONF_SENT) &&
-            (mstime() - slave->slave_reconf_sent_time) >
-            sentinel_slave_reconf_timeout)
-        {
-            sentinelEvent(LL_NOTICE,"-slave-reconf-sent-timeout",slave,"%@");
-            slave->flags &= ~SRI_RECONF_SENT;
-            slave->flags |= SRI_RECONF_DONE;
-        }
 
         /* Nothing to do for instances that are disconnected or already
          * in RECONF_SENT state. */
