@@ -25,17 +25,17 @@ unless this is not possible or feasible with a reasonable effort.
 
 ## Reporting a Vulnerability
 
-If you believe you have found a security vulnerability, to ensure proper review 
-and assessment, we kindly ask vulnerability reports be submitted through
-our [Redis Vulnerability Disclosure Program.](https://redis.io/redis-responsible-vulnerability-disclosure/)
+**Starting January 1, 2027, this repository will no longer accept new
+vulnerability reports through GitHub's private reporting feature.**
+
+Please submit new reports through the
+[Redis Vulnerability Disclosure Program](https://hackerone.com/redis-vdp)
+on HackerOne.
 
 We have found this path to be beneficial for both researchers and us for 
 a number of reasons. Including, offering fast response times to researchers and 
 opportunities for us to invite those with exceptional reports into closed paid 
 engagements.  
-
-For those averse to using our chosen platform, we will also accept reports directly
-via GitHub's "Report a Vulnerability".  
 
 To contact the security team directly with questions use: [security@redis.com](mailto:security@redis.com)
 
