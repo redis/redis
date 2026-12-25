@@ -1212,6 +1212,7 @@ typedef struct __attribute__((__packed__)) bulkStrRef {
  * which is actually a linked list of blocks like that, that is: client->reply. */
 typedef struct clientReplyBlock {
     size_t size, used;
+    size_t push_bytes; /* How many of the used bytes are push data. */
     char buf_encoded;
     char buf[];
 } clientReplyBlock;
@@ -1653,6 +1654,7 @@ typedef struct client {
                                 * it updates its `lastinteraction` value from
                                 * this. */
     time_t obuf_soft_limit_reached_time;
+    time_t push_soft_limit_reached_time;
     mstime_t io_last_client_cron;  /* Timestamp of last invocation of client
                                     * cron if client is running in IO thread */
     mstime_t io_last_repl_cron;    /* Timestamp of last invocation of replication
@@ -1774,6 +1776,15 @@ typedef struct client {
     mstime_t buf_peak_last_reset_time; /* keeps the last time the buffer peak value was reset */
     size_t bufpos;
     size_t buf_usable_size; /* Usable size of buffer. */
+    size_t buf_push_bytes; /* Push bytes (a subset of bufpos) held in c->buf. */
+    /* Push bytes (Pub/Sub, tracking invalidations) held in the output buffer.
+     * They are a subset of what reply_bytes already counts (except the part
+     * still in c->buf), so the limit check subtracts them from the logical size
+     * instead of adding. The unused space of the tail node is attributed to push
+     * only when most of that node is push (see getTailPushSlack). They are counted
+     * in used bytes and released only when the buffer or reply node holding them
+     * is freed, so the result is approximate (bounded by about one node). */
+    unsigned long long push_pending;
     char *buf;
     uint8_t buf_encoded; /* True if c->buf content is encoded (e.g. for copy avoidance) */
     payloadHeader *last_header; /* Pointer to the last header in a buffer when using copy avoidance */
