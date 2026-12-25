@@ -2563,7 +2563,9 @@ void logCurrentClient(client *cc, const char *title) {
     serverLog(LL_WARNING|LL_RAW,"%s\n", client);
     sdsfree(client);
     serverLog(LL_WARNING|LL_RAW,"argc: '%d'\n", cc->argc);
-    if (server.hide_user_data_from_log) {
+    /* A client may have no command, e.g. the fake client while loading the
+     * AOF, so there is no argv[0] to look up. */
+    if (server.hide_user_data_from_log && cc->argc > 0) {
         cmd = lookupCommand(cc->argv, cc->argc);
         if (cmd)
             cmdTokenGetFromCommand(&tokens, cmd);
