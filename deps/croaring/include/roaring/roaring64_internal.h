@@ -33,6 +33,11 @@ struct roaring64_bitmap_s {
     container_t **containers;
 };
 
+/* Local Redis patch for explicit wire metadata validation in BITIMPORT. */
+size_t roaring64_bitmap_portable_deserialize_size_checked(const char *buf,
+                                                          size_t maxbytes,
+                                                          bool check_metadata);
+
 /* Leaf type of the ART used to keep the high 48 bits of each entry.
  * Low 8 bits: typecode
  * High 56 bits: container index */

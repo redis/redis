@@ -2245,6 +2245,14 @@ size_t roaring64_bitmap_portable_serialize(const roaring64_bitmap_t *r,
 
 size_t roaring64_bitmap_portable_deserialize_size(const char *buf,
                                                   size_t maxbytes) {
+    return roaring64_bitmap_portable_deserialize_size_checked(buf, maxbytes, false);
+}
+
+// Local Redis patch: check each embedded 32-bit bitmap using the same
+// metadata policy as a standalone bitmap.
+size_t roaring64_bitmap_portable_deserialize_size_checked(const char *buf,
+                                                         size_t maxbytes,
+                                                         bool check_metadata) {
     // https://github.com/RoaringBitmap/RoaringFormatSpec#extension-for-64-bit-implementations
     if (buf == NULL) {
         return 0;
@@ -2279,8 +2287,8 @@ size_t roaring64_bitmap_portable_deserialize_size(const char *buf,
 
         // Read the 32-bit Roaring bitmaps representing the least
         // significant bits of a set of elements.
-        size_t bitmap32_size = roaring_bitmap_portable_deserialize_size(
-            buf, maxbytes - read_bytes);
+        size_t bitmap32_size = ra_portable_deserialize_size_checked(
+            buf, maxbytes - read_bytes, check_metadata);
         if (bitmap32_size == 0) {
             return 0;
         }
