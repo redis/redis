@@ -103,10 +103,12 @@ tre: .make-prerequisites
 .PHONY: tre
 
 
-XXHASH_CFLAGS = -fPIC $(DEPS_CFLAGS)
+# xxhash's Makefile only applies its own -O3 when CFLAGS is unset ("CFLAGS ?= -O3"),
+# so the optimization level must be given here. Only the static library is used.
+XXHASH_CFLAGS = -O3 -g $(DEPS_CFLAGS)
 xxhash: .make-prerequisites
 	@printf '%b %b\n' $(MAKECOLOR)MAKE$(ENDCOLOR) $(BINCOLOR)$@$(ENDCOLOR)
-	cd xxhash && $(MAKE) lib CFLAGS="$(XXHASH_CFLAGS)" LDFLAGS="$(DEPS_LDFLAGS)"
+	cd xxhash && $(MAKE) libxxhash.a CFLAGS="$(XXHASH_CFLAGS)" LDFLAGS="$(DEPS_LDFLAGS)"
 .PHONY: xxhash
 
 CROARING_CFLAGS = $(DEPS_CFLAGS) -DROARING_DISABLE_X64=1 -DDISABLENEON=1
