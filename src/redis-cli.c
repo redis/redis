@@ -77,7 +77,6 @@
     "address (ie. 120.0.0.1:7000 or [::1]:7000) or space " \
     "separated IP and port (ie. 120.0.0.1 7000)\n"
 #define CLUSTER_MANAGER_MODE() (config.cluster_manager_command.name != NULL)
-#define CLUSTER_MANAGER_MASTERS_COUNT(nodes, replicas) ((nodes)/((replicas) + 1))
 #define CLUSTER_MANAGER_COMMAND(n,...) \
         (redisCommand((n)->context, __VA_ARGS__))
 
@@ -3031,7 +3030,14 @@ static int parseOptions(int argc, char **argv) {
             config.cluster_manager_command.flags |=
                     CLUSTER_MANAGER_CMD_FLAG_SLAVES_ONLY;
         } else if (!strcmp(argv[i],"--cluster-replicas") && !lastarg) {
-            config.cluster_manager_command.replicas = atoi(argv[++i]);
+            char *endptr;
+            errno = 0;
+            long replicas = strtol(argv[++i], &endptr, 10);
+            if (endptr == argv[i] || *endptr || errno == ERANGE || replicas < 0 || replicas > INT_MAX) {
+                fprintf(stderr, "Invalid --cluster-replicas value. Expected an integer between 0 and %d.\n", INT_MAX);
+                exit(1);
+            }
+            config.cluster_manager_command.replicas = (int)replicas;
         } else if (!strcmp(argv[i],"--cluster-master-id") && !lastarg) {
             config.cluster_manager_command.master_id = argv[++i];
         } else if (!strcmp(argv[i],"--cluster-from") && !lastarg) {
@@ -7441,7 +7447,9 @@ static void clusterManagerMode(clusterManagerCommandProc *proc) {
 static int clusterManagerCommandCreate(int argc, char **argv) {
     int i, j, success = 1;
     int replicas = config.cluster_manager_command.replicas;
-    int masters_count = CLUSTER_MANAGER_MASTERS_COUNT(argc, replicas);
+    /* Both replicas + 1 and the minimum node count can exceed INT_MAX. */
+    long long nodes_per_master = replicas + 1LL;
+    int masters_count = argc / nodes_per_master;
     if (masters_count > CLUSTER_MANAGER_SLOTS) {
         clusterManagerLogErr(
             "*** ERROR: Invalid configuration for cluster creation.\n"
@@ -7497,8 +7505,8 @@ static int clusterManagerCommandCreate(int argc, char **argv) {
             "*** Redis Cluster requires at least 3 master nodes.\n"
             "*** This is not possible with %d nodes and %d replicas per node.",
             node_len, replicas);
-        clusterManagerLogErr("\n*** At least %d nodes are required.\n",
-                             3 * (replicas + 1));
+        clusterManagerLogErr("\n*** At least %lld nodes are required.\n",
+                             3 * nodes_per_master);
         return 0;
     }
     clusterManagerLogInfo(">>> Performing hash slots allocation "
