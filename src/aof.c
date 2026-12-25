@@ -599,13 +599,16 @@ static int writeAofManifestFileToDir(char *dirname, sds buf) {
         goto cleanup;
     }
 
-    /* Also sync the directory so the manifest rename is durable. */
+    /* Also sync the directory so the manifest rename is durable. The rename
+     * has already put the new manifest in place, so a failure here must not be
+     * reported as an error: callers would treat the manifest write as failed
+     * and roll back (e.g. deleting the newly created base file in
+     * backgroundRewriteDoneHandler()) while the new manifest is already on
+     * disk, leaving a manifest that names a missing file. Only the durability
+     * of the rename across a power loss is at stake, so log and continue. */
     if (fsyncFileDir(am_filepath) == -1) {
         serverLog(LL_WARNING, "Fail to fsync manifest directory %s: %s.",
             am_filepath, strerror(errno));
-
-        ret = C_ERR;
-        goto cleanup;
     }
 
 cleanup:
