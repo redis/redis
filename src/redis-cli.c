@@ -9138,7 +9138,8 @@ static void vsetRecallMode(void) {
     int ele_count = config.vset_recall_ele_count;
     int vsim_count = config.vset_recall_vsim_count;
     int vsim_ef = config.vset_recall_vsim_ef;
-    unsigned long long queries = 0, total_overlap = 0;
+    unsigned long long queries = 0;
+    double total_recall = 0;
     long long refresh_time = mstime();
     struct hdr_histogram *recall_histogram;
 
@@ -9237,7 +9238,8 @@ static void vsetRecallMode(void) {
                                       sizeof(float)*dim, vsim_count);
         zfree(query);
 
-        if (truth_reply == NULL || truth_reply->type != REDIS_REPLY_ARRAY) {
+        if (truth_reply == NULL || truth_reply->type != REDIS_REPLY_ARRAY ||
+            truth_reply->elements == 0) {
             freeReplyObject(vsim_reply);
             if (truth_reply) freeReplyObject(truth_reply);
             continue;
@@ -9265,18 +9267,18 @@ static void vsetRecallMode(void) {
             sdsfree(vsim_key);
         }
 
+        /* TRUTH returns fewer than COUNT neighbors for small vector sets. */
+        double recall = (double)overlap / truth_reply->elements * 100.0;
+
         dictRelease(truth_set);
         freeReplyObject(vsim_reply);
         freeReplyObject(truth_reply);
-
-        /* Calculate recall percentage (overlap / expected * 100). */
-        double recall = (double)overlap / vsim_count * 100.0;
 
         /* Cap at 100% against rounding errors. */
         if (recall > 100.0) recall = 100.0;
 
         queries++;
-        total_overlap += overlap;
+        total_recall += recall;
 
         /* Store in histogram: convert to integer by multiplying by 100,
          * then add 1 to shift into valid range [1, 10001] */
@@ -9287,8 +9289,7 @@ static void vsetRecallMode(void) {
         if (mstime() > refresh_time + REFRESH_INTERVAL || !IS_TTY_OR_FAKETTY())
         {
             refresh_time = mstime();
-            double avg_recall = (double)total_overlap / (queries * vsim_count)
-                                    * 100.0;
+            double avg_recall = total_recall / queries;
 
             if (IS_TTY_OR_FAKETTY()) printf("\x1b[0G\x1b[2K");
             printf("Queries: %llu | Avg recall: %.2f%%", queries, avg_recall);
@@ -9304,8 +9305,7 @@ static void vsetRecallMode(void) {
     printf("       Recall Test Results\n");
     printf("====================================\n\n");
     printf("Total queries:   %llu\n", queries);
-    printf("Average recall:  %.2f%%\n",
-           (double)total_overlap / (queries * vsim_count) * 100.0);
+    printf("Average recall:  %.2f%%\n", total_recall / queries);
 
     /* Convert histogram statistics back to percentages. */
     printf("Mean recall:     %.2f%%\n", (hdr_mean(recall_histogram)-1)/100.0);

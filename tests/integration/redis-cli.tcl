@@ -1070,6 +1070,26 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     } ;# foreach functions_only
 
+    if {[server_has_command vadd]} {
+        test "Vector recall uses the number of available neighbors" {
+            r vadd recall-test VALUES 2 1 0 member
+            set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --vset-recall recall-test --vset-recall-count 10 -i 0.01]]
+            set fd [open "|$cmd" r]
+            fconfigure $fd -blocking false -translation binary
+            set status [catch {
+                set out [read_cli_until $fd {Avg recall: [^\n]+%}]
+                exec kill -SIGINT {*}[pid $fd]
+                append out [read_cli_until $fd {Average recall: [^\n]+%}]
+            } err opts]
+            if {$status} {catch {exec kill -TERM {*}[pid $fd]}}
+            catch {close $fd}
+            r del recall-test
+            if {$status} {return -options $opts $err}
+            assert_match {*Avg recall: 100.00%*} $out
+            assert_match {*Average recall:  100.00%*} $out
+        }
+    }
+
     test "Scan mode" {
         r flushdb
         populate 1000 key: 1
