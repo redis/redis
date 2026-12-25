@@ -1416,4 +1416,56 @@ test {corrupt payload: hash with field TTLs rejects invalid minExpire and TTLs} 
     }
 }
 
+test {corrupt payload: stream listpack with negative counts} {
+    start_server [list overrides [list loglevel verbose use-exit-on-panic yes crash-memcheck-enabled no] ] {
+        r config set sanitize-dump-payload yes
+        r debug set-skip-checksum-validation 1
+        # Control: the payload every case below is derived from is valid.
+        assert_equal {OK} [r restore key 0 $::stream_nonminimal_flags]
+        assert_equal 6 [r xlen key]
+        r del key
+        # Derive each payload from $::stream_nonminimal_flags (6 entries,
+        # field f, values v0..v5) by storing -1 (the 13-bit listpack
+        # integer "\xdf\xff" with backlen 2) in one count element, fixing
+        # up the RDB blob length and listpack total bytes (and the
+        # listpack element count where elements are dropped). The
+        # master-fields and entry-fields payloads also drop the field
+        # name / values and set lp_count to 2, so that every other deep
+        # validation check passes and only the negative count is wrong.
+        set header "\x40\x62\x62\x00\x00\x00\x23\x00"
+        set master "\x06\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01"
+        set payloads {}
+        # entry_count = -1
+        lappend payloads [string map [list $header "\x40\x63\x63\x00\x00\x00\x23\x00" \
+            $master "\xdf\xff\x02\x00\x01\x01\x01\x81\x66\x02\x00\x01"] \
+            $::stream_nonminimal_flags]
+        # deleted = -1
+        lappend payloads [string map [list $header "\x40\x63\x63\x00\x00\x00\x23\x00" \
+            $master "\x06\x01\xdf\xff\x02\x01\x01\x81\x66\x02\x00\x01"] \
+            $::stream_nonminimal_flags]
+        # master_fields = -1, no field name, no values, lp_count = 2
+        set payload [string map [list $header "\x40\x48\x48\x00\x00\x00\x1c\x00" \
+            $master "\x06\x01\x00\x01\xdf\xff\x02\x00\x01"] \
+            $::stream_nonminimal_flags]
+        foreach value {v0 v1 v2 v3 v4 v5} {
+            set payload [string map [list "\x82$value\x03\x04\x01" "\x02\x01"] $payload]
+        }
+        lappend payloads $payload
+        # Entry fields = -1 in a non-same-fields first entry (flags 0),
+        # no value, lp_count = 2.
+        lappend payloads [string map [list $header "\x40\x61\x61\x00\x00\x00\x23\x00" \
+            "\xf4\x02\x00\x00\x00\x00\x00\x00\x00\x09\x00\x01\x00\x01\x82\x76\x30\x03\x04\x01" \
+            "\xf4\x00\x00\x00\x00\x00\x00\x00\x00\x09\x00\x01\x00\x01\xdf\xff\x02\x02\x01"] \
+            $::stream_nonminimal_flags]
+        foreach payload $payloads {
+            catch {r restore key 0 $payload} err
+            assert_match "*Bad data format*" $err
+            assert_equal 0 [r exists key]
+            r ping
+        }
+        verify_log_message 0 "*Stream listpack integrity check failed*" 0
+    }
+}
+
+
 } ;# tags
