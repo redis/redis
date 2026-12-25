@@ -189,6 +189,12 @@
 #include "atomicvar.h"
 #include "util.h"
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#elif defined(HAVE_AARCH64_NEON)
+#include <arm_neon.h>
+#endif
+
 /* Using dictSetResizeEnabled() we make possible to disable
  * resizing and rehashing of the hash table as needed. This is very important
  * for Redis, as we use copy-on-write and don't want to move too much memory
@@ -240,6 +246,9 @@ struct dictBucket {
 };
 
 static_assert(sizeof(dictBucket) == DICT_BUCKET_BYTES, "dictBucket must be one cache line");
+#if DICT_BUCKET_SLOTS == 7
+static_assert(offsetof(dictBucket, hashes) == 1, "SIMD matching expects tags at byte 1");
+#endif
 
 typedef BUCKET_BITS_TYPE bucketBits;
 
@@ -406,12 +415,27 @@ static inline int tableIsEmpty(dict *d, int htidx) {
     return d->ht_used[htidx] == 0 && d->child_buckets[htidx] == 0;
 }
 
-/* Returns the mask of the positions whose hash tag is `tag`. */
-static inline bucketBits findHashMatches(const uint8_t *hashes, uint8_t tag) {
+/* Returns the mask of occupied positions whose hash tag is `tag`.
+ * On 64-bit platforms the first eight bytes are the flags and seven tags.
+ * Load them together and discard the comparison for the flags byte. */
+static inline bucketBits findHashMatches(const dictBucket *b, uint8_t tag) {
+#if DICT_BUCKET_SLOTS == 7 && defined(__SSE2__)
+    /* All x86-64 CPUs support SSE2, so no runtime CPU check is needed. */
+    __m128i header = _mm_loadl_epi64((const __m128i *)b);
+    __m128i matches = _mm_cmpeq_epi8(header, _mm_set1_epi8((char)tag));
+    bucketBits m = _mm_movemask_epi8(matches) >> 1;
+#elif DICT_BUCKET_SLOTS == 7 && defined(HAVE_AARCH64_NEON)
+    /* Give each matching lane its slot bit, then sum the disjoint bits. */
+    static const uint8_t bits[8] = {0, 1, 2, 4, 8, 16, 32, 64};
+    uint8x8_t header = vld1_u8((const uint8_t *)b);
+    uint8x8_t matches = vceq_u8(header, vdup_n_u8(tag));
+    bucketBits m = vaddv_u8(vand_u8(matches, vld1_u8(bits)));
+#else
     bucketBits m = 0;
     for (int i = 0; i < DICT_BUCKET_SLOTS; i++)
-        m |= (bucketBits)((hashes[i] == tag) << i);
-    return m;
+        m |= (bucketBits)((b->hashes[i] == tag) << i);
+#endif
+    return m & b->presence;
 }
 
 /* Child buckets are allocated and freed with these functions, which keep
@@ -574,7 +598,7 @@ static dictBucket *findBucketForInsert(dict *d, uint64_t hash, int *pos_out, int
 static inline int bucketFindKey(dict *d, dictBucket *b, uint8_t tag, const void *key,
                                 keyCmpFunc cmp, dictCmpCache *cache)
 {
-    bucketBits candidates = b->presence & findHashMatches(b->hashes, tag);
+    bucketBits candidates = findHashMatches(b, tag);
     while (candidates) {
         int pos = __builtin_ctz(candidates);
         const void *visitedKey = dictStoredKey2Key(d, dictGetKey(b->slots[pos]));
@@ -1259,7 +1283,7 @@ dictEntry *dictFindByHashAndPtr(dict *d, const void *oldptr, const uint64_t hash
         idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[table]);
         if (table == 0 && (long)idx < d->rehashidx) continue;
         for (dictBucket *b = &d->ht_table[table][idx]; b; b = getChildBucket(b)) {
-            bucketBits candidates = b->presence & findHashMatches(b->hashes, tag);
+            bucketBits candidates = findHashMatches(b, tag);
             while (candidates) {
                 dictEntry *he = b->slots[__builtin_ctz(candidates)];
                 if (oldptr == dictGetKey(he))
@@ -2605,7 +2629,7 @@ void *dictPrefetchNext(dictPrefetchState *st) {
             }
             case PREFETCH_MATCH: {
                 dictBucket *b = st->bucket;
-                st->candidates = b->presence & findHashMatches(b->hashes, hashTag(st->hash));
+                st->candidates = findHashMatches(b, hashTag(st->hash));
                 st->lone = (st->candidates && (st->candidates & (st->candidates - 1)) == 0 &&
                             !b->chained && !dictIsRehashing(d));
                 st->stage = PREFETCH_CANDIDATE;
@@ -3183,7 +3207,7 @@ static int prefetchLookupReads(dict *d, uint64_t hash, const void *addr) {
         if (t == 0 && (long)idx < d->rehashidx) continue;
         for (dictBucket *b = &d->ht_table[t][idx]; b; b = getChildBucket(b)) {
             if (addr == b) return 1;
-            bucketBits m = b->presence & findHashMatches(b->hashes, hashTag(hash));
+            bucketBits m = findHashMatches(b, hashTag(hash));
             for (; m; m &= m - 1)
                 if (addr == b->slots[__builtin_ctz(m)]) return 1;
         }
@@ -3287,6 +3311,20 @@ int dictTest(int argc, char **argv, int flags) {
         }
     } else {
         count = 5000;
+    }
+
+    TEST("Hash tag matches respect slot order and presence") {
+        dictBucket b = {0};
+        const unsigned full = (1u << DICT_BUCKET_SLOTS) - 1;
+        for (unsigned mask = 0; mask <= full; mask++) {
+            for (int i = 0; i < DICT_BUCKET_SLOTS; i++)
+                b.hashes[i] = (mask & (1u << i)) ? 0xff : 0;
+            b.presence = full;
+            assert(findHashMatches(&b, 0xff) == mask);
+            assert(findHashMatches(&b, 0) == (full ^ mask));
+            b.presence = full ^ mask;
+            assert(findHashMatches(&b, 0xff) == 0);
+        }
     }
 
     TEST("Initial table is a single bucket") {
