@@ -176,9 +176,6 @@ void exprTokenRetain(exprtoken *t) {
 
 /* ============================== Stack handling ============================ */
 
-#include <stdlib.h>
-#include <string.h>
-
 #define EXPR_STACK_INITIAL_SIZE 16
 
 /* Initialize a new expression stack. */

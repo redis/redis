@@ -119,7 +119,7 @@ static int KeySpace_LazyExpireInsidePostNotificationJob(RedisModuleCtx *ctx, int
         return REDISMODULE_OK;
     }
 
-    RedisModuleString *new_key = RedisModule_CreateString(NULL, key_str + 5, strlen(key_str) - 5);;
+    RedisModuleString *new_key = RedisModule_CreateString(NULL, key_str + 5, strlen(key_str) - 5);
     int res = RedisModule_AddPostNotificationJob(ctx, KeySpace_PostNotificationReadKey, new_key, KeySpace_PostNotificationStringFreePD);
     if (res == REDISMODULE_ERR) KeySpace_PostNotificationStringFreePD(new_key);
     return REDISMODULE_OK;
@@ -138,7 +138,7 @@ static int KeySpace_NestedNotification(RedisModuleCtx *ctx, int type, const char
 
     /* This test was only meant to check REDISMODULE_OPTIONS_ALLOW_NESTED_KEYSPACE_NOTIFICATIONS.
      * In general it is wrong and discourage to perform any writes inside a notification callback.  */
-    RedisModuleString *new_key = RedisModule_CreateString(NULL, key_str + 11, strlen(key_str) - 11);;
+    RedisModuleString *new_key = RedisModule_CreateString(NULL, key_str + 11, strlen(key_str) - 11);
     RedisModuleCallReply* rep = RedisModule_Call(ctx, "set", "!sc", new_key, "1");
     RedisModule_FreeCallReply(rep);
     RedisModule_FreeString(NULL, new_key);
