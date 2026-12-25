@@ -134,6 +134,44 @@ tags {"wait aof network external:skip"} {
             assert_equal [$master waitaof 1 0 0] {1 0}
         }
 
+        test {WAITAOF does not acknowledge a failed background AOF fsync} {
+            r config set appendfsync everysec
+
+            # Make sure aof_last_fsync is at least 1s old, so the flush of the
+            # write below queues its background fsync job right away.
+            after 1100
+
+            # Fail the background fsync that covers the write below. Before the
+            # fix, the next successful-looking fsync (or the empty-buffer
+            # publish that ignores the bio status) let fsynced_reploff advance
+            # over the failed extent, and WAITAOF falsely acknowledged it.
+            r debug aof-flush-force bio-error 1
+            assert_equal [$master set key value] {OK}
+
+            # The fsync job fails with EIO and the error stays latched: the
+            # offset covering the failed bytes must not be acknowledged.
+            assert_equal [$master waitaof 1 0 200] {0 0}
+
+            # Writes are rejected until a covering rewrite succeeds.
+            assert_error {MISCONF*} {$master set key2 value2}
+
+            # A successful BGREWRITEAOF commits a durable BASE covering the
+            # failed extent and clears the latched error.
+            assert_equal {Background append only file rewriting started} [$master bgrewriteaof]
+            waitForBgrewriteaof r
+            wait_for_condition 100 20 {
+                [s aof_last_write_status] eq {ok}
+            } else {
+                fail "AOF fsync error was not cleared after a covering rewrite"
+            }
+            assert_equal [$master waitaof 1 0 10000] {1 0}
+
+            # After recovery, writes are accepted and acknowledged again, but
+            # only after their fsync really succeeds.
+            assert_equal [$master set key2 value2] {OK}
+            assert_equal [$master waitaof 1 0 10000] {1 0}
+        }
+
         test {WAITAOF local wait and then stop aof} {
             r config set appendfsync no
             set rd [redis_deferring_client]
