@@ -50,6 +50,19 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
                               uint64_t *bit_end, unsigned char *first_byte_neg_mask,
                               unsigned char *last_byte_neg_mask, long long strlen, int isbit);
 
+static int parseRoaringFormat(client *c, int index, int *format32) {
+    sds value = c->argv[index]->ptr;
+    if (!strcasecmp(value, "roaring32")) {
+        *format32 = 1;
+    } else if (!strcasecmp(value, "roaring64")) {
+        *format32 = 0;
+    } else {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return C_ERR;
+    }
+    return C_OK;
+}
+
 /* -----------------------------------------------------------------------------
  * Helpers and low level bit functions.
  * -------------------------------------------------------------------------- */
@@ -2325,6 +2338,70 @@ static void normalizeBitRange(long long *start, long long *end, uint64_t *bit_st
         *bit_start = (uint64_t)*start << 3;
         *bit_end = ((uint64_t)*end + 1) << 3;
     }
+}
+
+/* BITEXPORT key [RANGE start end [BYTE|BIT]] [FORMAT ROARING64|ROARING32]
+ * Range endpoints default to bytes. Exported offsets are always in bits. */
+void bitexportCommand(client *c) {
+    int range_given = 0, isbit = 0, format32 = -1;
+    long long start = 0, end = -1;
+
+    for (int j = 2; j < c->argc; j++) {
+        sds option = c->argv[j]->ptr;
+        int remaining = c->argc - j - 1;
+        if (!range_given && remaining >= 2 && !strcasecmp(option, "range")) {
+            if (getLongLongFromObjectOrReply(c, c->argv[++j], &start, NULL) != C_OK ||
+                getLongLongFromObjectOrReply(c, c->argv[++j], &end, NULL) != C_OK)
+                return;
+            range_given = 1;
+            if (remaining > 2) {
+                sds unit = c->argv[j + 1]->ptr;
+                if (!strcasecmp(unit, "byte")) {
+                    j++;
+                } else if (!strcasecmp(unit, "bit")) {
+                    isbit = 1;
+                    j++;
+                }
+            }
+        } else if (format32 == -1 && remaining >= 1 && !strcasecmp(option, "format")) {
+            if (parseRoaringFormat(c, ++j, &format32) != C_OK) return;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    kvobj *o = lookupKeyRead(c->db, c->argv[1]);
+    if (checkStringOrBitmapType(c, o)) return;
+    if (o == NULL) {
+        addReplyNull(c);
+        return;
+    }
+
+    const unsigned char *raw = NULL;
+    char llbuf[LONG_STR_SIZE];
+    long long byte_len;
+    if (o->type == OBJ_BITMAP) {
+        byte_len = bitroarLen(o);
+    } else {
+        long raw_len;
+        raw = getObjectReadOnlyString(o, &raw_len, llbuf);
+        byte_len = raw_len;
+    }
+
+    /* A range with both ends negative and reversed is empty even when both
+     * ends would clamp to the first byte or bit. An empty value needs no
+     * special case: normalization leaves it with an empty interval. */
+    uint64_t bit_start = 0, bit_end = 0;
+    if (!(start < 0 && end < 0 && start > end))
+        normalizeBitRange(&start, &end, &bit_start, &bit_end, NULL, NULL, byte_len, isbit);
+
+    sds payload = bitroarExportPortable(o, raw, bit_start, bit_end, format32 == 1);
+    if (payload == NULL) {
+        addReplyError(c, "bitmap contains offsets outside the ROARING32 range");
+        return;
+    }
+    addReplyBulkSds(c, payload);
 }
 
 /* BITCOUNT key [start end [BIT|BYTE]] */
