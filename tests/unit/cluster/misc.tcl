@@ -1,4 +1,14 @@
 start_cluster 2 2 {tags {external:skip cluster}} {
+    test {CLUSTER KEYSLOT matches the reference CRC16 for inputs of 1 to 80 bytes} {
+        set input [string repeat "0123456789abcdefghijklmnopqrstuvwxyz" 3]
+        for {set len 1} {$len <= 80} {incr len} {
+            set key [string range $input 0 [expr {$len - 1}]]
+            set slot [expr {[::redis_cluster::crc16 $key] & 16383}]
+            assert_equal $slot [R 0 CLUSTER KEYSLOT $key] "plain key length $len"
+            assert_equal $slot [R 0 CLUSTER KEYSLOT "prefix:{$key}:suffix"] "hash tag length $len"
+        }
+    }
+
     test {Key lazy expires during key migration} {
         R 0 DEBUG SET-ACTIVE-EXPIRE 0
 
