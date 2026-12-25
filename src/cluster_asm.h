@@ -22,6 +22,7 @@ struct slotRange;
 void asmInit(void);
 void asmBeforeSleep(void);
 void asmCron(void);
+void asmReplicaAckReceived(void);
 void asmSlotSnapshotAndStreamStart(struct asmTask *task);
 void asmSlotSnapshotSucceed(struct asmTask *task);
 void asmSlotSnapshotFailed(struct asmTask *task);

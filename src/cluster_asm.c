@@ -84,6 +84,12 @@ typedef struct asmTask {
     unsigned long long migrated_keys;       /* Already migrated keys */
     int cross_slot_during_propagating;      /* If cross-slot commands are encountered during propagating */
     int stream_eof_during_streaming;        /* If STREAM-EOF is received during streaming buffer */
+    mstime_t handoff_ack_time;              /* The time of the last ACK that lets the source start the handoff */
+    long long takeover_offset;              /* Offset the replicas must ack before the takeover, -1 if not waiting */
+    long long replicas_check_offset;        /* Offset the replicas must ack before the handoff can start, -1 if none */
+    mstime_t replicas_check_time;           /* The time when replicas_check_offset was recorded */
+    int replicas_lag;                       /* The replicas lag behind the destination, the handoff should not start */
+    int handoff_delay_logged;               /* The delay of the handoff for the replicas is logged */
     replDataBuf sync_buffer;                /* Buffer for the stream */
     client *main_channel_client;            /* Client for the main channel on the source side */
     client *rdb_channel_client;             /* Client for the RDB channel on the source side */
@@ -169,6 +175,7 @@ enum asmState {
     ASM_STREAMING_BUF,
     ASM_WAIT_STREAM_EOF,
     ASM_TAKEOVER,
+    ASM_WAIT_REPLICAS,  /* Only sent in ACKs, the source does not pause writes on it. */
 
     /* Migrate state */
     ASM_WAIT_RDBCHANNEL,
@@ -213,6 +220,7 @@ void createDumpPayload(rio *payload, robj *o, robj *key, int dbid, int flags, si
 static void asmStartImportTask(asmTask *task);
 static int asmTaskCancel(asmTask *task, const char *reason);
 static int asmCanFailTask(asmTask *task);
+int asmImportSendACK(asmTask *task);
 static void asmSyncBufferReadFromConn(connection *conn);
 static void propagateTrimSlots(slotRangeArray *slots);
 void asmTrimJobSchedule(slotRangeArray *slots);
@@ -263,6 +271,7 @@ char *asmTaskStateToString(int state) {
         case ASM_STREAMING_BUF: return "streaming-buffer";
         case ASM_WAIT_STREAM_EOF: return "wait-stream-eof";
         case ASM_TAKEOVER: return "takeover";
+        case ASM_WAIT_REPLICAS: return "wait-replicas";
     
         /* Migrate state */
         case ASM_WAIT_RDBCHANNEL: return "wait-rdbchannel";
@@ -404,6 +413,12 @@ void asmTaskReset(asmTask *task) {
     task->total_keys = 0;
     task->migrated_keys= 0;
     task->stream_eof_during_streaming = 0;
+    task->handoff_ack_time = 0;
+    task->takeover_offset = -1;
+    task->replicas_check_offset = -1;
+    task->replicas_check_time = 0;
+    task->replicas_lag = 0;
+    task->handoff_delay_logged = 0;
     task->cross_slot_during_propagating = 0;
     task->retry_postponed = 0;
     replDataBufInit(&task->sync_buffer);
@@ -1424,6 +1439,122 @@ void asmImportTakeover(asmTask *task) {
     clusterAsmOnEvent(task->id, ASM_EVENT_TAKEOVER, task->slots);
 }
 
+/* The destination waits for one of its replicas to have the imported data
+ * before the handoff and before the takeover, so that a failover right after
+ * the takeover does not lose it. This is best effort: there is nothing to wait
+ * for without an online replica, and both waits are limited. */
+static int asmImportHasReplicas(void) {
+    return replicationCountAcksByOffset(0) > 0;
+}
+
+/* Returns 1 if the handoff is held for the replicas. The source fails the
+ * task at the sync buffer drain timeout, so stop holding at half of it. */
+static int asmImportWaitsForReplicas(asmTask *task) {
+    if (task->replicas_lag &&
+        server.mstime - task->dest_accum_applied_time > server.asm_sync_buffer_drain_timeout / 2)
+        return 0;
+    return asmImportHasReplicas();
+}
+
+/* Returns 1 if a replica acknowledged the replication offset. */
+static int asmImportReplicasAcked(long long offset) {
+    return replicationCountAcksByOffset(offset) > 0;
+}
+
+/* How long the takeover waits for the replicas. The source writes are paused
+ * then, so it is a small part of the write pause timeout. */
+static mstime_t asmImportTakeoverMaxWait(void) {
+    return server.asm_write_pause_timeout / 10;
+}
+
+/* A replica keeps up if it acknowledges an offset within this time, which
+ * leaves a margin for the takeover wait. */
+static mstime_t asmImportReplicasMaxLag(void) {
+    return max(asmImportTakeoverMaxWait() / 2, 100);
+}
+
+/* Record the current offset and ask the replicas to acknowledge it, unless an
+ * earlier offset is still awaited. */
+static void asmImportStartReplicasCheck(asmTask *task) {
+    if (task->replicas_check_offset >= 0 || !asmImportHasReplicas()) return;
+    task->replicas_check_offset = server.master_repl_offset;
+    task->replicas_check_time = server.mstime;
+    replicationRequestAckFromSlaves();
+}
+
+/* A replica keeps up if it acknowledges the recorded offset soon enough.
+ * Returns 1 if the replicas lagged behind and one of them just caught up. */
+static int asmImportCheckReplicas(asmTask *task) {
+    if (task->replicas_check_offset < 0) return 0;
+
+    int late = server.mstime - task->replicas_check_time > asmImportReplicasMaxLag();
+    int acked = asmImportReplicasAcked(task->replicas_check_offset);
+    if (acked) task->replicas_check_offset = -1;
+    if (late) task->replicas_lag = 1;
+    if (late && !task->handoff_delay_logged && asmImportWaitsForReplicas(task)) {
+        task->handoff_delay_logged = 1;
+        serverLog(LL_NOTICE, "Import task %s delays the handoff, its replicas lag behind", task->id);
+    }
+    if (late || !acked || !task->replicas_lag) return 0;
+
+    task->replicas_lag = 0;
+    serverLog(task->handoff_delay_logged ? LL_NOTICE : LL_VERBOSE,
+              "Import task %s: a replica caught up with the imported data", task->id);
+    task->handoff_delay_logged = 0;
+    return 1;
+}
+
+/* State to report in ACKs. The source starts the handoff only on the real
+ * state, so hold it back while the replicas lag behind. */
+static int asmImportAckState(asmTask *task) {
+    if (task->replicas_lag && asmImportWaitsForReplicas(task)) return ASM_WAIT_REPLICAS;
+    return task->state;
+}
+
+/* STREAM-EOF is received and the stream is applied. Take over the slots once
+ * a replica acknowledged the imported data, or if it does not in time. */
+static void asmImportTryTakeover(asmTask *task) {
+    int first = task->takeover_offset < 0;
+    if (first) task->takeover_offset = server.master_repl_offset;
+
+    /* The source resumes writes at the write pause timeout, and a takeover
+     * after that would lose them, so do not wait long. The source paused on
+     * one of our ACKs, so count from the last one: STREAM-EOF may be late. */
+    int acked = asmImportReplicasAcked(task->takeover_offset);
+    if (!acked && asmImportHasReplicas() &&
+        server.mstime - task->handoff_ack_time < asmImportTakeoverMaxWait())
+    {
+        if (first) {
+            /* STREAM-EOF may have come during streaming buffer, watch the main
+             * channel again so that a close of it fails the task. */
+            task->state = ASM_WAIT_STREAM_EOF;
+            connSetReadHandler(task->main_channel_conn, readQueryFromClient);
+            replicationRequestAckFromSlaves();
+            serverLog(LL_NOTICE, "Import task %s waits for a replica to acknowledge offset %lld "
+                                 "before taking over the slots", task->id, task->takeover_offset);
+        }
+        return;
+    }
+
+    if (!acked && asmImportHasReplicas())
+        serverLog(LL_NOTICE, "Import task %s takes over the slots, no replica acknowledged "
+                             "the imported data in time", task->id);
+    task->takeover_offset = -1;
+    asmImportTakeover(task);
+}
+
+/* Called when a replica acknowledges its replication offset. */
+void asmReplicaAckReceived(void) {
+    if (listLength(asmManager->tasks) == 0) return;
+    asmTask *task = listNodeValue(listFirst(asmManager->tasks));
+    if (task->operation != ASM_IMPORT || task->state != ASM_WAIT_STREAM_EOF) return;
+
+    if (task->takeover_offset >= 0)
+        asmImportTryTakeover(task);
+    else if (asmImportCheckReplicas(task))
+        asmImportSendACK(task); /* Let the source start the handoff now. */
+}
+
 void asmCallbackOnFreeClient(client *c) {
     asmTask *task = c->task;
     if (!task) return;
@@ -1811,8 +1942,11 @@ int asmImportSendACK(asmTask *task) {
     char offset[64];
     ull2string(offset, sizeof(offset), task->dest_offset);
 
+    int state = asmImportAckState(task);
+    if (state == task->state) task->handoff_ack_time = server.mstime;
+
     char *err = sendCommand(task->main_channel_conn, "CLUSTER", "SYNCSLOTS", "ACK",
-                    asmTaskStateToString(task->state), offset, NULL);
+                    asmTaskStateToString(state), offset, NULL);
     if (err) {
         asmTaskSetFailed(task, "Main channel - Failed to send ACK: %s", err);
         sdsfree(err);
@@ -1943,8 +2077,8 @@ void clusterSyncSlotsStreamEOF(client *c) {
     }
     serverLog(LL_NOTICE, "CLUSTER SYNCSLOTS STREAM-EOF received when waiting for STREAM-EOF");
 
-    /* STREAM-EOF received, the source is ready to handoff, takeover now. */
-    asmImportTakeover(task);
+    /* STREAM-EOF received, the source is ready to handoff. */
+    asmImportTryTakeover(task);
 }
 
 /* Start the import task. */
@@ -2726,6 +2860,7 @@ static void asmSyncBufferStreamYieldCallback(void *ctx) {
     char offset[64];
     ull2string(offset, sizeof(offset), task->dest_offset);
 
+    task->handoff_ack_time = server.mstime;
     char *err = sendCommand(c->conn, "CLUSTER", "SYNCSLOTS", "ACK",
                     asmTaskStateToString(task->state), offset, NULL);
     if (err) {
@@ -2789,8 +2924,8 @@ void asmSyncBufferStreamToDb(asmTask *task) {
 
     if (ret == C_OK) {
         if (task->stream_eof_during_streaming) {
-            /* STREAM-EOF received during streaming, we can take over now. */
-            asmImportTakeover(task);
+            /* STREAM-EOF received during streaming, the source is ready to handoff. */
+            asmImportTryTakeover(task);
             return;
         }
 
@@ -2804,6 +2939,12 @@ void asmSyncBufferStreamToDb(asmTask *task) {
 
         if (unlikely(asmDebugIsFailPointActive(ASM_IMPORT_MAIN_CHANNEL, task->state)))
             shutdown(task->main_channel_conn->fd, SHUT_RDWR); /* Simulate a failure */
+
+        /* The replicas lag behind until one of them acknowledges the buffer. */
+        task->replicas_lag = 1;
+        task->dest_accum_applied_time = server.mstime;
+        asmImportStartReplicasCheck(task);
+        asmImportCheckReplicas(task);
 
         /* ACK offset after streaming buffer is done. */
         asmImportSendACK(task);
@@ -2942,14 +3083,27 @@ void asmCron(void) {
         if (task->state == ASM_FAILED) {
             /* Retry every 1 second */
             if (asm_cron_runs % 10 == 0) asmImportRetry(task);
+        } else if (task->state == ASM_WAIT_STREAM_EOF && task->takeover_offset >= 0) {
+            /* STREAM-EOF is received, stop waiting for the replicas in time. */
+            asmImportTryTakeover(task);
         } else if (task->state == ASM_WAIT_STREAM_EOF) {
+            asmImportCheckReplicas(task);
+            asmImportStartReplicasCheck(task);
             if (asmImportSendACK(task) == C_ERR) return;
 
-            /* Check if the main channel is timed out */
+            /* Check if the main channel is timed out. A source that is held
+             * back for the replicas may have nothing to send. */
             client *c = connGetPrivateData(task->main_channel_conn);
             serverAssert(c->task == task);
-            if (server.unixtime - c->lastinteraction > server.repl_timeout)
+            if (asmImportAckState(task) == ASM_WAIT_REPLICAS) {
+                c->lastinteraction = server.unixtime;
+            } else if (server.unixtime - c->lastinteraction > server.repl_timeout) {
                 asmTaskSetFailed(task, "Main channel - Connection timeout");
+            } else if (task->handoff_delay_logged) {
+                task->handoff_delay_logged = 0;
+                serverLog(LL_NOTICE, "Import task %s stops delaying the handoff, no replica caught up "
+                                     "in time", task->id);
+            }
         } else if (task->state == ASM_ACCUMULATE_BUF &&
                    task->rdb_channel_state == ASM_RDBCHANNEL_TRANSFER)
         {
