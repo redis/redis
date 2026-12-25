@@ -299,6 +299,16 @@ void exitFromChild(int retcode, int from_signal) {
     }
 #else
     UNUSED(from_signal);
+#ifdef PGO_TRAIN
+    /* PGO training build: _exit() does not write the profile, so write it
+     * here. Otherwise the profile of the code that runs in forked children
+     * (RDB save, AOF rewrite, full sync) is lost. __gcov_dump() is not safe
+     * to call from a signal handler, so skip it there. */
+    if (!from_signal) {
+        extern void __gcov_dump(void);
+        __gcov_dump();
+    }
+#endif
     _exit(retcode);
 #endif
 }
@@ -586,11 +596,15 @@ int dictResizeAllowed(size_t moreMem, double usedRatio) {
  * The main keyspace stores a kvobj as the entry's "stored key" (no_value=1),
  * so the bucket slots hold the kvobj pointers, and the entry prefetch of the
  * prefetch state machine (dictPrefetchNext() in dict.c) already brings the
- * kvobj head in. This hook brings kv->ptr into L1 when the value lives in its
- * own allocation (RAW strings, listpacks, ...), since the caller reads it next. */
+ * kvobj head in. This hook brings the value (kv->ptr) into L1, since the
+ * caller reads it next. */
 static void *dbDictPrefetchEntryValue(const dictEntry *de) {
     kvobj *kv = dictGetKey(de);
-    if (inlineEncodedObject(kv)) return NULL;
+    /* An integer is stored in the pointer itself, there is nothing to
+     * prefetch. Everything else is prefetched, including an embedded string:
+     * it is in the same allocation as the kvobj, but the allocation is not
+     * cache line aligned and the value is often on the next line. */
+    if (kv->encoding == OBJ_ENCODING_INT) return NULL;
     return kv->ptr;
 }
 

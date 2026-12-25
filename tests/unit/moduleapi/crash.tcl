@@ -53,9 +53,11 @@ if {!$::valgrind && !$::tsan} {
             assert_equal 1 [count_log_message 0 "Crashed running signal handler. Providing reduced version of recursive crash report"]
             if {$backtrace_supported} {
                 assert_equal 2 [count_log_message 0 "Crashed running the instruction at"]
-                # Make sure the crash trace is printed twice. There will be 3 instances of 
-                # modulesCollectInfo, 1 in the first stack trace and 2 in the second.
-                assert_equal 3 [count_log_message 0 "modulesCollectInfo"]
+                # Make sure the crash trace is printed twice. The module's info callback
+                # shows up 6 times: 2 in the first stack trace, 3 in the second and 1
+                # in the "Symbol:" line of the code dump. The callback is counted
+                # instead of a server function because the compiler may inline those.
+                assert_equal 6 [count_log_message 0 "segfaultCrash"]
             }
             assert_equal 1 [count_log_message 0 "=== REDIS BUG REPORT START: Cut & paste starting from here ==="]
         }
