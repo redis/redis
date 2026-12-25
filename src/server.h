@@ -3587,6 +3587,12 @@ size_t getClientMemoryUsage(client *c);
 void updateClientUnsharedReplyBytes(client *c);
 int freeClientsInAsyncFreeQueue(void);
 int closeClientOnOutputBufferLimitReached(client *c, int async);
+int closeClientIfOutputBufferWouldReachLimit(client *c, size_t bytes);
+/* Number of bytes a bulk string of 'len' bytes takes on the wire:
+ * "$<len>\r\n", the payload, "\r\n". */
+static inline size_t bulkReplyLen(size_t len) {
+    return 1 + digits10(len) + 2 + len + 2;
+}
 int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int class);

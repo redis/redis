@@ -338,3 +338,125 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rr close
     }
 }
+
+# In their own server: these tests reason about used_memory_peak, which is never
+# reset, so they must not run after tests that push memory up.
+start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
+    foreach {kind subcmd pubcmd} {channel subscribe publish
+                                   pattern psubscribe publish
+                                   shard ssubscribe spublish} {
+        test "Pub/Sub message over the hard limit is not buffered ($kind subscribers)" {
+            r config set client-output-buffer-limit {pubsub 100000 0 0}
+            set num_subscribers 20
+            set rds {}
+            for {set i 0} {$i < $num_subscribers} {incr i} {
+                set rd [redis_deferring_client]
+                $rd $subcmd foo
+                assert_equal "$subcmd foo 1" [$rd read]
+                lappend rds $rd
+            }
+            r config resetstat
+
+            # One message over the hard limit. No subscriber may receive it,
+            # so it must not be copied into any subscriber's output buffer.
+            set msglen 1000000
+            set used_before [s used_memory]
+            assert_equal $num_subscribers [r $pubcmd foo [string repeat x $msglen]]
+
+            # Every subscriber is disconnected for overcoming the limit...
+            wait_for_condition 50 100 {
+                [s client_output_buffer_limit_disconnections] == $num_subscribers &&
+                [s pubsub_clients] == 0
+            } else {
+                fail "subscribers over the output buffer limit were not disconnected"
+            }
+            foreach rd $rds {
+                catch {$rd read} e
+                assert_match "*I/O error*" $e
+                $rd close
+            }
+
+            # ...and memory never grew by one copy per subscriber.
+            set peak_growth [expr {[s used_memory_peak] - $used_before}]
+            assert_lessthan $peak_growth [expr {$num_subscribers * $msglen / 2}]
+        }
+    }
+
+    test "Pub/Sub message under the hard limit is still delivered" {
+        r config set client-output-buffer-limit {pubsub 100000 0 0}
+        set rd [redis_deferring_client]
+        $rd subscribe foo
+        assert_equal "subscribe foo 1" [$rd read]
+        set msg [string repeat x 50000]
+        assert_equal 1 [r publish foo $msg]
+        assert_equal [list message foo $msg] [$rd read]
+        $rd close
+    }
+
+    test "Pub/Sub pre-check counts only what grows the output buffer" {
+        # Bytes that fit in the subscriber's static buffer, or in the spare
+        # room of its last reply block, don't grow what the limit is measured
+        # on. The pre-check must leave them out, or it closes a subscriber
+        # whose output never reaches the limit.
+        #
+        # Two rounds, each a MULTI so nothing is written to the socket in
+        # between. Round 1 measures the state a first message leaves behind:
+        # a full static buffer (pinned at its size: no resizing) and a reply
+        # block that is mostly spare room. Round 2 repeats it and adds a
+        # second message sized from that state so that counting the whole
+        # message would reach the limit, while what really spills does not.
+        r config set client-output-buffer-limit {pubsub 100000 0 0}
+        r debug replybuffer resizing 0
+        set rd [redis_deferring_client]
+        $rd client setname tailsub
+        assert_equal OK [$rd read]
+        $rd subscribe foo
+        assert_equal "subscribe foo 1" [$rd read]
+
+        # Wire size of a "message foo <payload>" push.
+        proc push_wire_len {len} { expr {4 + 13 + 9 + 1 + [string length $len] + 2 + $len + 2} }
+        proc tailsub_info {clients} {
+            set line [lsearch -inline [split $clients "\r\n"] *name=tailsub*]
+            assert {$line ne ""}
+            assert {[regexp {flags=(\S+) .*obl=([0-9]+) oll=([0-9]+) omem=([0-9]+)} $line - flags obl oll omem]}
+            list $flags $obl $oll $omem
+        }
+
+        set first [string repeat x 20000]
+        r multi
+        r publish foo $first
+        r client list
+        lassign [tailsub_info [lindex [r exec] 1]] flags obl oll omem1
+        assert_equal [list message foo $first] [$rd read]
+        assert_equal 1 $oll
+        # The first message filled the static buffer (obl) and spilled the
+        # rest into one block of (omem1 - list node and block header) bytes.
+        set spilled1 [expr {[push_wire_len 20000] - $obl}]
+        set spare1 [expr {($omem1 - 48) - $spilled1}]
+        assert_morethan $spare1 2008
+
+        # The second message spills 40000 bytes past that spare room, for a
+        # block of at most 40960 bytes (allocator rounding). The limit sits
+        # above that, and below the whole message counted on top of omem1.
+        set limit [expr {$omem1 + 48 + 40960 + 1000}]
+        set second_len [expr {$spare1 + 40000 - ([push_wire_len 0] - 1)}]
+        set second [string repeat y $second_len]
+        assert_morethan_equal [expr {$omem1 + [push_wire_len $second_len]}] $limit
+        r config set client-output-buffer-limit "pubsub $limit 0 0"
+
+        r multi
+        r publish foo $first
+        r publish foo $second
+        r client list
+        lassign [tailsub_info [lindex [r exec] 2]] flags obl oll omem2
+        assert_lessthan $omem2 $limit
+        assert_no_match {*A*} $flags
+
+        # Delivered, in order, to a still connected client.
+        assert_equal [list message foo $first] [$rd read]
+        assert_equal [list message foo $second] [$rd read]
+        assert_equal 1 [s pubsub_clients]
+        $rd close
+        r debug replybuffer resizing 1
+    }
+}

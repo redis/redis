@@ -263,12 +263,35 @@ pubsubtype pubSubShardType = {
  * Pubsub client replies API
  *----------------------------------------------------------------------------*/
 
+/* Number of bytes the push delivering 'msg' on 'channel' takes on the wire:
+ * the array (or push) header, the type bulk ("message", "smessage" or
+ * "pmessage"), the pattern when there is one, the channel and the message.
+ * Used to check the subscriber's output buffer limit before the message is
+ * copied into its output buffer. */
+static size_t pubsubMessageLen(robj *type_bulk, robj *pat, robj *channel, robj *msg) {
+    size_t len = 4 + sdslen(type_bulk->ptr); /* "*N\r\n" or ">N\r\n", then "$7\r\nmessage\r\n" */
+    if (pat) len += bulkReplyLen(stringObjectLen(pat));
+    len += bulkReplyLen(stringObjectLen(channel));
+    len += bulkReplyLen(stringObjectLen(msg));
+    return len;
+}
+
 /* Send a pubsub message of type "message" to the client.
  * Normally 'msg' is a Redis object containing the string to send as
  * message. However if the caller sets 'msg' as NULL, it will be able
  * to send a special message (for instance an Array type) by using the
- * addReply*() API family. */
+ * addReply*() API family.
+ *
+ * A message that would take the client over its hard output buffer limit is
+ * never delivered: the client gets disconnected. That is decided before the
+ * message is copied into the client's output buffer, so that a PUBLISH fanned
+ * out to many subscribers doesn't allocate one copy per subscriber only to
+ * drop them all. With 'msg' NULL the size isn't known here, and the check is
+ * left to the addReply*() calls the caller makes. */
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk) {
+    if (msg && closeClientIfOutputBufferWouldReachLimit(c,
+            pubsubMessageLen(message_bulk, NULL, channel, msg))) return;
+
     uint64_t old_flags = c->flags;
     c->flags |= CLIENT_PUSHING;
     if (c->resp == 2)
@@ -285,6 +308,10 @@ void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bu
  * with the "message" type delivered by addReplyPubsubMessage() is that
  * this message format also includes the pattern that matched the message. */
 void addReplyPubsubPatMessage(client *c, robj *pat, robj *channel, robj *msg) {
+    /* See addReplyPubsubMessage(). */
+    if (closeClientIfOutputBufferWouldReachLimit(c,
+            pubsubMessageLen(shared.pmessagebulk, pat, channel, msg))) return;
+
     uint64_t old_flags = c->flags;
     c->flags |= CLIENT_PUSHING;
     if (c->resp == 2)
