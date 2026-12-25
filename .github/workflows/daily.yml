@@ -468,6 +468,64 @@ jobs:
       run: |
         ./runtest-sentinel --tls ${{github.event.inputs.cluster_test_args}}
 
+  # Like test-ubuntu-tls, but against an OpenSSL built from source so the
+  # hybrid post-quantum key exchange tests (tls-groups-mode strict, the
+  # X25519MLKEM768 family) run instead of skipping: Ubuntu's own OpenSSL 3.0
+  # has no hybrid groups. The build is cached; a cache miss adds a few minutes.
+  test-ubuntu-tls-openssl-3-5:
+    runs-on: ubuntu-latest
+    if: |
+      (github.event_name == 'workflow_dispatch' || (github.event_name != 'workflow_dispatch' && github.repository == 'redis/redis')) &&
+      !contains(github.event.inputs.skipjobs, 'tls')
+    timeout-minutes: 360
+    env:
+      OPENSSL_PREFIX: /opt/openssl-3.5.0
+    steps:
+    - name: prep
+      if: github.event_name == 'workflow_dispatch'
+      run: |
+        echo "GITHUB_REPOSITORY=${{github.event.inputs.use_repo}}" >> $GITHUB_ENV
+        echo "GITHUB_HEAD_REF=${{github.event.inputs.use_git_ref}}" >> $GITHUB_ENV
+        echo "skipjobs: ${{github.event.inputs.skipjobs}}"
+        echo "skiptests: ${{github.event.inputs.skiptests}}"
+        echo "test_args: ${{github.event.inputs.test_args}}"
+        echo "cluster_test_args: ${{github.event.inputs.cluster_test_args}}"
+    - uses: actions/checkout@v6
+      with:
+        repository: ${{ env.GITHUB_REPOSITORY }}
+        ref: ${{ env.GITHUB_HEAD_REF }}
+    - name: Configure credentials
+      if: env.TRACEBIT_ENABLED == 'true'
+      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      with:
+        customer-id: ${{ vars.TRACEBIT_CUST_ID }}
+        api-token: ${{ secrets.SECURITY_API_TOKEN }}
+        profile: ${{ vars.TRACEBIT_PROFILE }}
+        profile-region: ${{ vars.TRACEBIT_REGION }}
+        async: true
+    - name: build openssl
+      uses: ./.github/actions/build-openssl
+      with:
+        prefix: ${{ env.OPENSSL_PREFIX }}
+    - name: make
+      run: |
+        make BUILD_TLS=yes OPENSSL_PREFIX=$OPENSSL_PREFIX REDIS_CFLAGS='-Werror'
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ldd src/redis-server | grep -E 'libssl|libcrypto' | grep "$OPENSSL_PREFIX"
+    - name: testprep
+      run: |
+        sudo apt-get install tcl8.6 tclx tcl-tls
+        ./utils/gen-test-certs.sh
+    - name: test
+      if: true && !contains(github.event.inputs.skiptests, 'redis')
+      # LD_LIBRARY_PATH also makes the runner's tcl-tls and openssl binary load
+      # the 3.5 libraries, so the test clients can do hybrid key exchange too.
+      run: |
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest --accurate --verbose --dump-logs --tls ${{github.event.inputs.test_args}}
+    - name: sentinel tests
+      if: true && !contains(github.event.inputs.skiptests, 'sentinel')
+      run: |
+        LD_LIBRARY_PATH=$OPENSSL_PREFIX/lib ./runtest-sentinel --tls ${{github.event.inputs.cluster_test_args}}
+
   test-ubuntu-tls-no-tls:
     runs-on: ubuntu-latest
     if: |

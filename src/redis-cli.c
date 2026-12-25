@@ -3294,8 +3294,10 @@ static void usage(int err) {
 "                     and specifically for TLSv1.3 ciphersuites.\n"
 #endif
 #if CLI_TLS_SUPPORTS_GROUPS
-"  --tls-groups <list> Sets the list of preferred TLS groups\n"
+"  --tls-groups <list> Sets the list of preferred TLS key exchange groups\n"
 "                     in order of preference from highest to lowest separated by colon (\":\").\n"
+"                     Hybrid post-quantum groups such as X25519MLKEM768 need OpenSSL 3.5+;\n"
+"                     the server shows the negotiated group in CLIENT INFO (tls-group).\n"
 #endif
 #endif
 "";

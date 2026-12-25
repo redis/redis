@@ -68,7 +68,7 @@ start_server {tags {"tls"}} {
     if {$::tls} {
         package require tls
 
-        proc tls_redis_cli {host port groups} {
+        proc tls_redis_cli {host port groups {command PING}} {
             set tlsdir [file join [pwd] tests tls]
             set cmd [list src/redis-cli \
                 -h $host \
@@ -79,8 +79,24 @@ start_server {tags {"tls"}} {
                 --cacert [file join $tlsdir ca.crt] \
                 --tls-ciphers ECDHE-RSA-AES128-GCM-SHA256 \
                 --tls-groups $groups \
-                PING]
+                {*}$command]
             exec {*}$cmd 2>@1
+        }
+
+        # tls-group of CLIENT LIST / CLIENT INFO: the key exchange group of the
+        # connection.
+        proc client_tls_group {info} {
+            if {![regexp {tls-group=(\S*)} $info -> group]} {
+                fail "no tls-group field in client info: $info"
+            }
+            return $group
+        }
+
+        # OpenSSL 3.0 added the APIs the readout needs; an older OpenSSL
+        # reports "unavailable" for every TLS connection, and the tests that
+        # look at the group skip in favour of one that checks that value.
+        proc tls_group_readout_available {} {
+            expr {[client_tls_group [r CLIENT INFO]] ne "unavailable"}
         }
 
         test {TLS: Not accepting non-TLS connections on a TLS port} {
@@ -191,6 +207,517 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-groups ""
         }
 
+        test {TLS: tls-groups logs the list OpenSSL refused} {
+            # A removed name is checked too: a typo there is not a syntax problem.
+            foreach list {"prime256v1:bogus-group" "prime256v1:-bogus-group"
+                          "X25519:" ":X25519" "X25519::prime256v1"} {
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups $list} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*Failed to configure TLS groups: $list*" $loglines
+            }
+            assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+        }
+
+        # Whether the linked OpenSSL understands the "?" (optional group)
+        # prefix in a groups list. OpenSSL 3.3 added it; 3.0 rejects it.
+        proc tls_optional_prefix_supported {} {
+            set ok [expr {![catch {r CONFIG SET tls-groups "?prime256v1"}]}]
+            r CONFIG SET tls-groups ""
+            return $ok
+        }
+
+        # "?bogus" is refused by OpenSSL itself before 3.5 (3.0 to 3.2 refuse
+        # the prefix, 3.3 and 3.4 the empty result); 3.5 accepts it, and the
+        # server refuses it because its ClientHello offers no group.
+        test {TLS: tls-groups refuses a list with no usable group} {
+            foreach list {"?bogus-group" "?bogus-a:?bogus-b"} {
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups $list} e
+                assert_match {*Unable to update TLS configuration*} $e
+                if {[tls_server_knows_hybrid]} {
+                    verify_log_message 0 "*no group in the list can be offered*" $loglines
+                }
+            }
+            assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+        }
+
+        # secp224r1 is a TLSv1.2-only curve (OpenSSL 4.0 does not know it at
+        # all): with TLSv1.3 enabled the server could not offer it to a master
+        # or cluster peer, so the list is refused until only TLSv1.2 is enabled.
+        # OpenSSL before 3.0 does not report this and the list is accepted.
+        test {TLS: tls-groups refuses a TLSv1.2-only group unless tls-protocols is TLSv1.2} {
+            set loglines [count_log_lines 0]
+            if {![catch {r CONFIG SET tls-groups secp224r1}]} {
+                assert {![tls_group_readout_available]}
+                r CONFIG SET tls-groups ""
+            } elseif {![catch {verify_log_message 0 "*secp224r1: no group in the list can be offered*" $loglines}]} {
+                r CONFIG SET tls-protocols TLSv1.2
+                assert_equal {OK} [r CONFIG SET tls-groups secp224r1]
+                r CONFIG SET tls-groups ""
+                r CONFIG SET tls-protocols ""
+            } else {
+                # An OpenSSL that no longer knows the curve refuses the list.
+                verify_log_message 0 "*Failed to configure TLS groups: secp224r1*" $loglines
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+            }
+        }
+
+        test {TLS: tls-groups with a group listed twice is accepted or explained} {
+            # OpenSSL before 3.3 refuses a repeated group, also under two names;
+            # later versions ignore the repeat.
+            set loglines [count_log_lines 0]
+            if {[catch {r CONFIG SET tls-groups "prime256v1:P-256"} e]} {
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*Failed to configure TLS groups: prime256v1:P-256*" $loglines
+            } else {
+                assert_equal {prime256v1:P-256} [lindex [r CONFIG GET tls-groups] 1]
+            }
+            r CONFIG SET tls-groups ""
+        }
+
+        if {[tls_optional_prefix_supported]} {
+            test {TLS: tls-groups accepts an optional unknown name next to a known one} {
+                assert_equal {OK} [r CONFIG SET tls-groups "?bogus-group:prime256v1"]
+                assert_equal {OK} [r CONFIG SET tls-groups "prime256v1:?bogus-group"]
+                r CONFIG SET tls-groups ""
+            }
+        } else {
+            test {TLS: tls-groups explains an unsupported list syntax on old OpenSSL} {
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups "?bogus-group:prime256v1"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*Failed to configure TLS groups: ?bogus-group:prime256v1*" $loglines
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+            }
+        }
+
+        # The DEFAULT keyword and the '-' removal prefix are OpenSSL 3.5 list
+        # syntax, like '*' and '/'. The hybrid group probe below tells 3.5
+        # apart from earlier versions.
+        test {TLS: tls-groups DEFAULT and removal are accepted on OpenSSL 3.5 only} {
+            set loglines [count_log_lines 0]
+            if {[tls_server_knows_hybrid]} {
+                assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT"]
+                assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT:-prime256v1"]
+                assert_equal {OK} [r CONFIG SET tls-groups "X25519:prime256v1:-prime256v1"]
+                # OpenSSL accepts a list that removes every group it added, but
+                # it cannot build a ClientHello from it, so the server refuses it.
+                catch {r CONFIG SET tls-groups "X25519:-X25519"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*X25519:-X25519: no group in the list can be offered*" $loglines
+                assert_equal {X25519:prime256v1:-prime256v1} [lindex [r CONFIG GET tls-groups] 1]
+            } else {
+                catch {r CONFIG SET tls-groups "DEFAULT:prime256v1"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*Failed to configure TLS groups: DEFAULT:prime256v1*" $loglines
+                catch {r CONFIG SET tls-groups "prime256v1:-prime256v1"} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*Failed to configure TLS groups: prime256v1:-prime256v1*" $loglines
+            }
+            r CONFIG SET tls-groups ""
+        }
+
+        test {TLS: tls-groups-mode defaults to permissive} {
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+        }
+
+        test {TLS: tls-groups-mode strict refuses an empty or non-hybrid tls-groups} {
+            # Strict alone, with the empty default list, is refused.
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups-mode strict} e
+            assert_match {*Unable to update TLS configuration*} $e
+            assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+            verify_log_message 0 "*requires tls-groups to list*" $loglines
+
+            # Each list is set together with strict in one call, so the strict
+            # check is what refuses it. Strict mode judges what OpenSSL would
+            # offer with only TLSv1.3 enabled, so the reason depends on the
+            # OpenSSL version: a list it refuses (MLKEM768 and DEFAULT before
+            # 3.5, ':' everywhere) or a classical or pure ML-KEM group it offers.
+            foreach list {"prime256v1" "MLKEM768" "DEFAULT" ":" "P-256:X25519MLKEM768" "X25519MLKEM9999"} {
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
+                assert_match {*Unable to update TLS configuration*} $e
+                assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+                verify_log_message 0 "*tls-groups-mode strict refuses tls-groups '$list': *" $loglines
+            }
+            # A classical group is named as OpenSSL 3.0 and later report it.
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups prime256v1 tls-groups-mode strict} e
+            verify_log_message 0 "*it offers *, which is not a hybrid post-quantum group*" $loglines
+        }
+
+        if {[tls_server_knows_hybrid]} {
+            test {TLS: tls-groups-mode strict judges the groups OpenSSL offers, not the list syntax} {
+                # Modifiers and DEFAULT are fine as long as only hybrid groups
+                # are left to offer.
+                foreach list {"?X25519MLKEM768" "*X25519MLKEM768" "X25519MLKEM768/SecP256r1MLKEM768"
+                              "X25519MLKEM768:?bogus-group" "X25519MLKEM768:SecP256r1MLKEM768:-SecP256r1MLKEM768"} {
+                    assert_equal {OK} [r CONFIG SET tls-groups $list tls-groups-mode strict]
+                    assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                    r CONFIG SET tls-groups-mode permissive
+                    r CONFIG SET tls-groups ""
+                }
+                # A list that leaves nothing to offer is refused ...
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups "X25519MLKEM768:-X25519MLKEM768" tls-groups-mode strict} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*no group in the list can be offered*" $loglines
+                # ... and so is one whose DEFAULT expansion brings in classical groups.
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups "DEFAULT" tls-groups-mode strict} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'DEFAULT': it offers *" $loglines
+                assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+                assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
+            }
+        }
+
+        test {TLS: tls-groups tolerates spaces around separators, as OpenSSL does} {
+            assert_equal {OK} [r CONFIG SET tls-groups "X25519: prime256v1"]
+            r CONFIG SET tls-groups ""
+            set loglines [count_log_lines 0]
+            catch {r CONFIG SET tls-groups "P-256 : X25519MLKEM768" tls-groups-mode strict} e
+            assert_match {*Unable to update TLS configuration*} $e
+            verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'P-256 : X25519MLKEM768'*" $loglines
+            if {[tls_server_knows_hybrid]} {
+                assert_equal {OK} [r CONFIG SET tls-groups "X25519MLKEM768: SecP256r1MLKEM768" tls-groups-mode strict]
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+            }
+        }
+
+        if {![tls_server_knows_hybrid]} {
+            test {TLS: tls-groups-mode strict names a hybrid group this OpenSSL lacks} {
+                # A real hybrid group on an OpenSSL before 3.5.
+                set loglines [count_log_lines 0]
+                catch {r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*refuses tls-groups 'X25519MLKEM768': OpenSSL refused the list*" $loglines
+                assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
+            }
+        }
+
+        if {[tls_hybrid_supported]} {
+            test {TLS: tls-groups-mode strict needs the list set first, or both in one call} {
+                # Strict alone, with an empty list, is refused.
+                catch {r CONFIG SET tls-groups-mode strict} e
+                assert_match {*Unable to update TLS configuration*} $e
+                # Both parameters in one call succeed in either order.
+                assert_equal {OK} [r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict]
+                assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+                assert_equal {OK} [r CONFIG SET tls-groups-mode strict tls-groups X25519MLKEM768]
+                assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                # Changing the list to a classical group under strict is refused
+                # and the old list stays.
+                catch {r CONFIG SET tls-groups prime256v1} e
+                assert_match {*Unable to update TLS configuration*} $e
+                assert_equal {X25519MLKEM768} [lindex [r CONFIG GET tls-groups] 1]
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+            }
+
+            test {TLS: tls-groups-mode strict keeps existing connections and only accepts hybrid} {
+                # The test client connected before strict mode; it stays usable.
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+                assert_equal {PONG} [r PING]
+
+                # A client offering only a classical group is refused ...
+                assert_equal 1 [catch {tls_redis_cli [srv 0 host] [srv 0 port] X25519} e]
+                assert_match {*handshake failure*} $e
+                # ... and one offering the hybrid group connects.
+                assert_match {*PONG*} [tls_redis_cli [srv 0 host] [srv 0 port] X25519MLKEM768]
+
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+            }
+
+            test {TLS: tls-groups-mode strict refuses TLS 1.2 even when tls-protocols allows it} {
+                r CONFIG SET tls-protocols "TLSv1.2 TLSv1.3"
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+                # A TLS 1.2-only client gets a protocol version alert ...
+                set out [openssl_s_client [srv 0 host] [srv 0 port] -tls1_2]
+                assert_equal unsupported [openssl_s_client_result $out TLSv1.2]
+                # ... while a default client (TLS 1.3) can connect.
+                set s [redis [srv 0 host] [srv 0 port] 0 1]
+                assert_equal {PONG} [$s PING]
+                $s close
+
+                r CONFIG SET tls-groups-mode permissive
+                r CONFIG SET tls-groups ""
+                r CONFIG SET tls-protocols ""
+            }
+
+            test {TLS: tls-groups-mode strict in a config file works in either directive order} {
+                foreach overrides {
+                    {tls-groups-mode strict tls-groups X25519MLKEM768}
+                    {tls-groups X25519MLKEM768 tls-groups-mode strict}
+                } {
+                    start_server [list overrides $overrides] {
+                        assert_equal {strict} [lindex [r CONFIG GET tls-groups-mode] 1]
+                        assert_equal {X25519MLKEM768} [lindex [r CONFIG GET tls-groups] 1]
+                    }
+                }
+            }
+        }
+
+        test {TLS: tls-groups-mode strict with a classical list refuses to start in either order} {
+            # Checked when the TLS contexts are built, so TLS must be on:
+            # tls-replication enables it without a port to listen on, and a
+            # server that passed the check would exit for having none.
+            set module_args {}
+            if {$::tls_module} {
+                set module_args [list --loadmodule [file join [pwd] src/redis-tls.so]]
+            }
+            set tls_args [list --tls-replication yes \
+                --tls-cert-file [file join [pwd] tests/tls/server.crt] \
+                --tls-key-file [file join [pwd] tests/tls/server.key] \
+                --tls-ca-cert-file [file join [pwd] tests/tls/ca.crt]]
+            foreach args {
+                {--tls-groups-mode strict --tls-groups prime256v1}
+                {--tls-groups prime256v1 --tls-groups-mode strict}
+            } {
+                assert_equal 1 [catch {exec src/redis-server --port 0 --save "" {*}$module_args {*}$tls_args {*}$args} err]
+                assert_match {*tls-groups-mode strict refuses tls-groups 'prime256v1'*} $err
+            }
+        }
+
+        test {TLS: tls-groups-mode strict is stored while TLS is off and checked when it is enabled} {
+            # Like every tls-* option. Boot with TLS fully disabled and talk
+            # over the plain port.
+            set overrides [list tls-port 0 tls-replication no tls-cluster no \
+                tls-groups-mode strict tls-groups prime256v1]
+            start_server [list overrides $overrides wait_ready false] {
+                wait_for_condition 50 100 {
+                    [count_log_message 0 "Ready to accept"] > 0
+                } else {
+                    fail "Server did not start"
+                }
+                set rr [redis [srv 0 host] [srv 0 pport] 0 0]
+                assert_equal {strict} [lindex [$rr CONFIG GET tls-groups-mode] 1]
+                set port [find_available_port $::baseport $::portcount]
+                catch {$rr CONFIG SET tls-port $port} e
+                assert_match {*Unable to update TLS configuration*} $e
+                verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'prime256v1'*" 0
+                assert_equal {0} [lindex [$rr CONFIG GET tls-port] 1]
+                # Restoring tls-port 0 has nothing to configure, so the
+                # rollback does not fail the same way again.
+                assert_equal 0 [count_log_message 0 "Failed applying restored CONFIG SET"]
+                # Once the setting is fixed, TLS comes up.
+                $rr CONFIG SET tls-groups-mode permissive
+                assert_equal {OK} [$rr CONFIG SET tls-port $port]
+                $rr close
+            }
+        }
+
+        if {![tls_group_readout_available]} {
+            test {TLS: tls-group is unavailable on an OpenSSL without the readout APIs} {
+                assert_equal unavailable [client_tls_group [r CLIENT INFO]]
+                assert_equal unavailable [client_tls_group [tls_redis_cli [srv 0 host] [srv 0 port] prime256v1 "CLIENT INFO"]]
+                start_server {} {
+                    set replica [srv 0 client]
+                    $replica replicaof [srv -1 host] [srv -1 port]
+                    wait_for_condition 50 100 {
+                        [status $replica master_link_status] eq "up"
+                    } else {
+                        fail "replica did not connect"
+                    }
+                    assert_equal unavailable [status $replica master_link_tls_group]
+                    $replica replicaof no one
+                }
+            }
+        }
+
+        if {[tls_group_readout_available]} {
+        test {TLS: CLIENT INFO reports the key exchange group of the connection} {
+            set group [client_tls_group [r CLIENT INFO]]
+            # The test client negotiates a classical group; which one depends
+            # on its own TLS library, so only the shape is checked here.
+            assert {$group ne "" && $group ne "none" && $group ne "unavailable"}
+        }
+
+        test {TLS: tls-group names the group the client negotiated} {
+            # OpenSSL 3.2 and later report TLS group names (secp256r1, x25519);
+            # 3.0 and 3.1 have no name API, so the group's short name is used
+            # instead (prime256v1, X25519).
+            set host [srv 0 host]; set port [srv 0 port]
+            set g [string tolower [client_tls_group [tls_redis_cli $host $port prime256v1 "CLIENT INFO"]]]
+            assert {$g in {secp256r1 prime256v1}}
+            set g [string tolower [client_tls_group [tls_redis_cli $host $port X25519 "CLIENT INFO"]]]
+            assert_equal x25519 $g
+        }
+
+        # A TLSv1.2 static RSA cipher has no (EC)DHE key exchange. Skipped
+        # where the client or the server no longer offers one.
+        set rsa_client [list -tls1_2 -cipher AES256-GCM-SHA384 \
+            -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+        if {[openssl_s_client_result [openssl_s_client [srv 0 host] [srv 0 port] {*}$rsa_client] TLSv1.2] eq "ok"} {
+            test {TLS: tls-group is none for a handshake without a key exchange group} {
+                set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$rsa_client]
+                wait_for_condition 50 100 {
+                    [string match {*tls-group=none*} [r CLIENT LIST]]
+                } else {
+                    openssl_s_client_close $h
+                    fail "no client with tls-group=none in: [r CLIENT LIST]"
+                }
+                openssl_s_client_close $h
+            }
+        }
+
+        test {TLS: tls-group reports the key exchange group of a resumed session} {
+            set sess [file join [pwd] tests/tmp tls-group-resume.[pid].pem]
+            # P-256 tells this client from the suite's own, which use X25519.
+            set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key -groups prime256v1]
+            file delete $sess
+            set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -sess_out $sess]
+            assert_match {*New, TLSv1*} $out
+            set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -sess_in $sess]
+            wait_for_condition 50 100 {
+                [regexp {tls-group=(secp256r1|prime256v1)} [r CLIENT LIST]]
+            } else {
+                openssl_s_client_close $h
+                fail "no resumed P-256 client in: [r CLIENT LIST]"
+            }
+            set out [openssl_s_client_close $h]
+            assert_match {*Reused, TLSv1*} $out
+            file delete $sess
+        }
+
+        test {TLS: the log says which OpenSSL and groups the server runs with} {
+            set loglines [count_log_lines 0]
+            r CONFIG SET tls-groups X25519
+            verify_log_message 0 "*TLS configured: *; tls-groups: X25519; tls-groups-mode: permissive*" $loglines
+            r CONFIG SET tls-groups ""
+            verify_log_message 0 "*tls-groups: (OpenSSL default)*" $loglines
+        }
+
+        test {TLS: INFO replication reports the key exchange group of the master link} {
+            set master_host [srv 0 host]
+            set master_port [srv 0 port]
+            start_server {} {
+                set replica [srv 0 client]
+                $replica replicaof $master_host $master_port
+                wait_for_condition 50 100 {
+                    [status $replica master_link_status] eq "up"
+                } else {
+                    fail "replica did not connect"
+                }
+                set group [status $replica master_link_tls_group]
+                assert {$group ne "" && $group ne "none" && $group ne "unavailable"}
+                # The master sees the same group on its side of the link.
+                assert_equal $group [client_tls_group [r -1 CLIENT LIST TYPE replica]]
+                $replica replicaof no one
+                # The field belongs to the replica section, gone with it.
+                assert_no_match {*master_link_tls_group*} [$replica info replication]
+            }
+        }
+        } ;# tls_group_readout_available
+
+        if {[tls_hybrid_supported]} {
+            test {TLS: tls-group shows the hybrid group negotiated under strict mode} {
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+                set g [client_tls_group [tls_redis_cli [srv 0 host] [srv 0 port] X25519MLKEM768 "CLIENT INFO"]]
+                assert_equal X25519MLKEM768 $g
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
+
+            test {TLS: strict mode accepts every hybrid group the linked OpenSSL knows} {
+                # The three hybrid groups of OpenSSL 3.5. Each is accepted by
+                # the strict rules and negotiated when the client asks for it.
+                set host [srv 0 host]; set port [srv 0 port]
+                set hybrids {X25519MLKEM768 SecP256r1MLKEM768 SecP384r1MLKEM1024}
+                r CONFIG SET tls-groups [join $hybrids :] tls-groups-mode strict
+                foreach g $hybrids {
+                    assert_equal $g [client_tls_group [tls_redis_cli $host $port $g "CLIENT INFO"]]
+                }
+                # A pure ML-KEM group has no classical part and is not hybrid.
+                catch {r CONFIG SET tls-groups MLKEM1024} e
+                assert_match {*Unable to update TLS configuration*} $e
+                assert_equal [join $hybrids :] [lindex [r CONFIG GET tls-groups] 1]
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
+
+            test {TLS: a session ticket from before strict mode cannot resume into it} {
+                # A classical session, with its ticket saved, while permissive.
+                set sess [file join [pwd] tests/tmp tls-strict-resume.[pid].pem]
+                set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+                file delete $sess
+                set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -groups X25519 -sess_out $sess]
+                assert_match {*New, TLSv1.3*} $out
+                assert {[file exists $sess]}
+
+                r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+
+                # The ticket does not resume a classical session: a client that
+                # can only do classical key exchange fails outright ...
+                set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -groups X25519 -sess_in $sess]
+                assert_no_match {*Reused, TLSv1*} $out
+                assert_match {*alert*} $out
+                # ... and one that can do hybrid gets a full hybrid handshake,
+                # not a resumption of the classical one.
+                set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -groups X25519MLKEM768 -sess_in $sess]
+                wait_for_condition 50 100 {
+                    [string match {*tls-group=X25519MLKEM768*} [r CLIENT LIST]]
+                } else {
+                    openssl_s_client_close $h
+                    fail "no client with a hybrid tls-group in: [r CLIENT LIST]"
+                }
+                set out [openssl_s_client_close $h]
+                assert_match {*New, TLSv1.3*} $out
+
+                file delete $sess
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
+
+            test {TLS: strict mode negotiates only a hybrid group both sides list} {
+                set host [srv 0 host]; set port [srv 0 port]
+                r CONFIG SET tls-groups X25519MLKEM768:SecP256r1MLKEM768 tls-groups-mode strict
+                # A hybrid group outside the server's list is refused like a
+                # classical one ...
+                assert_equal 1 [catch {tls_redis_cli $host $port SecP384r1MLKEM1024} e]
+                assert_match {*handshake failure*} $e
+                # ... and any listed one is negotiated, even behind a classical group.
+                assert_equal SecP256r1MLKEM768 [client_tls_group [tls_redis_cli $host $port SecP256r1MLKEM768 "CLIENT INFO"]]
+                assert_equal SecP256r1MLKEM768 [client_tls_group [tls_redis_cli $host $port X25519:SecP256r1MLKEM768 "CLIENT INFO"]]
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
+
+            test {TLS: a session resumed under strict mode keeps a hybrid key exchange} {
+                set sess [file join [pwd] tests/tmp tls-strict-reuse.[pid].pem]
+                set client [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+                file delete $sess
+                r CONFIG SET tls-groups X25519MLKEM768:SecP256r1MLKEM768 tls-groups-mode strict
+
+                set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -groups X25519MLKEM768 -sess_out $sess]
+                assert_match {*New, TLSv1.3*} $out
+                assert {[file exists $sess]}
+
+                # TLS 1.3 resumption runs a fresh key share, so the resumed
+                # session uses a hybrid group too, whichever the client offers.
+                set h [openssl_s_client_open [srv 0 host] [srv 0 port] {*}$client -groups SecP256r1MLKEM768 -sess_in $sess]
+                wait_for_condition 50 100 {
+                    [string match {*tls-group=SecP256r1MLKEM768*} [r CLIENT LIST]]
+                } else {
+                    openssl_s_client_close $h
+                    fail "no resumed hybrid client in: [r CLIENT LIST]"
+                }
+                set out [openssl_s_client_close $h]
+                assert_match {*Reused, TLSv1.3*} $out
+
+                # The hybrid ticket does not let a classical-only client in.
+                set out [openssl_s_client [srv 0 host] [srv 0 port] {*}$client -groups X25519 -sess_in $sess]
+                assert_no_match {*Reused, TLSv1*} $out
+                assert_match {*alert*} $out
+
+                file delete $sess
+                r CONFIG SET tls-groups-mode permissive tls-groups ""
+            }
+        }
+
         test {TLS: Verify tls-groups with a common group} {
             set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
             r CONFIG SET tls-protocols TLSv1.2
@@ -200,6 +727,11 @@ start_server {tags {"tls"}} {
             # The client and server both allow prime256v1, so the handshake
             # should complete.
             assert_equal {PONG} [tls_redis_cli [srv 0 host] [srv 0 port] prime256v1]
+            # A TLSv1.2 ECDHE handshake has a named curve, which the readout shows.
+            if {[tls_group_readout_available]} {
+                set g [string tolower [client_tls_group [tls_redis_cli [srv 0 host] [srv 0 port] prime256v1 "CLIENT INFO"]]]
+                assert {$g in {secp256r1 prime256v1}}
+            }
 
             r CONFIG SET tls-groups ""
             r CONFIG SET tls-protocols ""
@@ -223,6 +755,19 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-groups ""
             r CONFIG SET tls-protocols ""
             r CONFIG SET tls-ciphers DEFAULT
+        }
+
+        # While no TLS port or link is enabled, CONFIG SET only checks the
+        # tls-* settings; the context is rebuilt when TLS comes back.
+        test {TLS: tls-groups set while TLS is disabled apply once tls-port is re-enabled} {
+            set port [srv 0 port]
+            r CONFIG SET tls-port 0 tls-replication no tls-cluster no
+            r CONFIG SET tls-groups prime256v1
+            r CONFIG SET tls-port $port
+            assert_equal 1 [catch {tls_redis_cli [srv 0 host] $port X25519} e]
+            assert_equal {PONG} [tls_redis_cli [srv 0 host] $port prime256v1]
+            r CONFIG SET tls-groups ""
+            r CONFIG SET tls-replication yes tls-cluster yes
         }
 
         test {TLS: Verify tls-prefer-server-ciphers behaves as expected} {

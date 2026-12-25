@@ -5892,7 +5892,7 @@ sds clusterGenNodesDescription(client *c, int filter, int tls_primary) {
 /* Add to the output buffer of the given client the description of the given cluster link.
  * The description is a map with each entry being an attribute of the link. */
 void addReplyClusterLinkDescription(client *c, clusterLink *link) {
-    addReplyMapLen(c, 6);
+    addReplyMapLen(c, 7);
 
     addReplyBulkCString(c, "direction");
     addReplyBulkCString(c, link->inbound ? "from" : "to");
@@ -5924,6 +5924,10 @@ void addReplyClusterLinkDescription(client *c, clusterLink *link) {
 
     addReplyBulkCString(c, "send-buffer-used");
     addReplyLongLong(c, link->send_msg_queue_mem);
+
+    char tls_group[CONN_TLS_GROUP_LEN];
+    addReplyBulkCString(c, "tls-group");
+    addReplyBulkCString(c, connGetKeyExchangeGroup(link->conn, tls_group, sizeof(tls_group)));
 }
 
 /* Add to the output buffer of the given client an array of cluster link descriptions,

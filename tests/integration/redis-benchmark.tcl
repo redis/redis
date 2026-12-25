@@ -168,6 +168,35 @@ tags {"benchmark network external:skip logreqres:skip"} {
                 assert_match  {} [cmdstat get]
             }
 
+            test {benchmark: unknown tls-groups name is refused} {
+                set cmd [redisbenchmark $master_host $master_port "-n 1 -t set --tls-groups bogus-group"]
+                catch {exec {*}$cmd} error
+                assert_match {*Error while configuring TLS groups*} $error
+            }
+
+            # Hybrid post-quantum groups need OpenSSL 3.5+ on both ends; the
+            # server and redis-benchmark share the same build here.
+            if {[tls_hybrid_supported]} {
+                test {benchmark: hybrid post-quantum tls-groups against a strict server} {
+                    r config set tls-groups X25519MLKEM768 tls-groups-mode strict
+                    # -k 0 opens a new connection per request, so every request
+                    # pays for a hybrid handshake. redis-benchmark then warns on
+                    # stderr about keepalive, which exec must not take as failure.
+                    set cmd [redisbenchmark $master_host $master_port "-c 5 -n 100 -k 0 -t set --tls-groups X25519MLKEM768"]
+                    r config resetstat
+                    r flushall
+                    if {[catch {exec -ignorestderr {*}$cmd} error]} {
+                        fail "redis-benchmark non zero code: $error"
+                    }
+                    assert_match {*calls=100,*} [cmdstat set]
+                    # A classical-only client is refused by the strict server.
+                    set cmd [redisbenchmark $master_host $master_port "-n 10 -t set --tls-groups X25519"]
+                    catch {exec {*}$cmd} error
+                    assert_match {*handshake failure*} $error
+                    r config set tls-groups-mode permissive tls-groups ""
+                }
+            }
+
             test {benchmark: tls connecting using URI with authentication set,get} {
                 r config set masterauth pass
                 set cmd [redisbenchmarkuriuserpass $master_host $master_port "default" pass "-c 5 -n 10 -t set,get"]

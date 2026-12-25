@@ -138,6 +138,12 @@ configEnum tls_client_auth_user_enum[] = {
     {NULL, 0}
 };
 
+configEnum tls_groups_mode_enum[] = {
+    {"permissive", TLS_GROUPS_MODE_PERMISSIVE},
+    {"strict", TLS_GROUPS_MODE_STRICT},
+    {NULL, 0}
+};
+
 configEnum oom_score_adj_enum[] = {
     {"no", OOM_SCORE_ADJ_NO},
     {"yes", OOM_SCORE_RELATIVE},
@@ -3703,9 +3709,13 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
     return 1;
 }
 
+/* A tls-* option changed while no TLS port or link was enabled, so the
+ * SSL_CTX was not rebuilt. */
+static int tls_ctx_stale = 0;
+
 static int applyTlsCfg(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (tlsEnabled()) {
         ConnectionType *ct_tls = connectionTypeTls();
         /* Refuse if no TLS support compiled in */
         if (!ct_tls) {
@@ -3716,6 +3726,9 @@ static int applyTlsCfg(const char **err) {
             *err = "Unable to update TLS configuration. Check server logs.";
             return 0;
         }
+        tls_ctx_stale = 0;
+    } else {
+        tls_ctx_stale = 1;
     }
     return 1;
 }
@@ -3775,10 +3788,16 @@ static int applyTLSPort(const char **err) {
         return 0;
     }
 
-    /* Configure TLS in case it wasn't enabled */
-    if (connTypeConfigure(ct_tls, &server.tls_ctx_config, 0) == C_ERR) {
-        *err = "Unable to update TLS configuration. Check server logs.";
-        return 0;
+    /* Configure TLS in case it wasn't enabled, rebuilding a context left
+     * stale while it was off. With TLS now off there is nothing to configure
+     * for, and a tls-port restored to 0 must not retry a refused rebuild. */
+    if (tlsEnabled()) {
+        int rebuild = tls_ctx_stale && server.tls_port;
+        if (connTypeConfigure(ct_tls, &server.tls_ctx_config, rebuild) == C_ERR) {
+            *err = "Unable to update TLS configuration. Check server logs.";
+            return 0;
+        }
+        if (rebuild) tls_ctx_stale = 0;
     }
 
     connListener *listener = listenerByType(CONN_TYPE_TLS);
@@ -4453,6 +4472,7 @@ standardConfig static_configs[] = {
     createStringConfig("tls-ciphers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphers, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-ciphersuites", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphersuites, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-groups", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.groups, NULL, NULL, applyTlsCfg),
+    createEnumConfig("tls-groups-mode", NULL, MODIFIABLE_CONFIG, tls_groups_mode_enum, server.tls_ctx_config.groups_mode, TLS_GROUPS_MODE_PERMISSIVE, NULL, applyTlsCfg),
     createStringConfig("tls-expected-peer-name", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.expected_peer_name, NULL, isValidTlsExpectedPeerName, applyTlsExpectedPeerName),
 
     /* Special configs */

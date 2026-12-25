@@ -19,6 +19,8 @@
 #include "ae.h"
 
 #define CONN_INFO_LEN   32
+/* Fits the longest group name, see connGetKeyExchangeGroup. */
+#define CONN_TLS_GROUP_LEN 64
 #define CONN_ADDR_STR_LEN 128 /* Similar to INET6_ADDRSTRLEN, hoping to handle other protocols. */
 
 struct aeEventLoop;
@@ -99,6 +101,10 @@ typedef struct ConnectionType {
     /* Set the expected peer certificate name(s) to verify during the handshake
      * (TLS only; may be NULL for connection types without certificate identity). */
     int (*set_verify_name)(struct connection *conn, const char *name);
+
+    /* Get the key exchange group negotiated on the connection.
+     * (TLS only; may be NULL for connection types without key exchange). */
+    const char *(*get_key_exchange_group)(struct connection *conn, char *buf, size_t buflen);
 } ConnectionType;
 
 struct connection {
@@ -399,6 +405,16 @@ static inline sds connGetPeerCert(connection *conn) {
     }
 
     return NULL;
+}
+
+/* Key exchange group of the connection ("" for plain TCP, a NULL connection,
+ * or a connection type that has no key exchange). See tls-group in CLIENT LIST. */
+static inline const char *connGetKeyExchangeGroup(connection *conn, char *buf, size_t buflen) {
+    if (conn && conn->type && conn->type->get_key_exchange_group) {
+        return conn->type->get_key_exchange_group(conn, buf, buflen);
+    }
+    buf[0] = '\0';
+    return buf;
 }
 
 /* Get Peer username based on connection type */
