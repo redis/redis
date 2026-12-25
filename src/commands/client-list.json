@@ -60,7 +60,7 @@
         ],
         "reply_schema": {
             "type": "string",
-            "description": "Information and statistics about client connections"
+            "description": "Information and statistics about client connections. The `user` field contains the effective ACL username and is empty while authentication is required. A failed AUTH leaves the field unchanged."
         },
         "arguments": [
             {

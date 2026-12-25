@@ -48,7 +48,8 @@
                                 "type": "number"
                             },
                             "client-info": {
-                                "type": "string"
+                                "type": "string",
+                                "description": "Client details in CLIENT LIST format. For failed authentication, the username field of the log entry identifies the attempted user."
                             },
                             "entry-id": {
                                 "type": "integer"
