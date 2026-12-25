@@ -219,6 +219,27 @@ tags {"aof external:skip"} {
         }
     }
 
+    ## XNACK/XCLAIM FORCE written by a regular client skip IDs without a
+    ## stream entry when the AOF is loaded, as they did when first executed.
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand xadd s 1-0 f v]
+        append_to_aof [formatCommand xgroup create s g 0]
+        append_to_aof [formatCommand xnack s g FAIL IDS 2 1-0 2-0 FORCE]
+        append_to_aof [formatCommand xclaim s g c 0 3-0 JUSTID FORCE]
+    }
+
+    create_aof_manifest $aof_dirpath $aof_manifest_file {
+        append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+    }
+
+    start_server_aof [list dir $server_path] {
+        test "AOF+XNACK/XCLAIM FORCE: IDs without a stream entry are skipped" {
+            set client [redis [srv host] [srv port] 0 $::tls]
+            wait_done_loading $client
+            assert_equal {{1-0 {} -1 0}} [$client xpending s g - + 10]
+        }
+    }
+
     start_server {overrides {appendonly {yes}}} {
         test {Redis should not try to convert DEL into EXPIREAT for EXPIRE -1} {
             r set x 10
