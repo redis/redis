@@ -28,6 +28,28 @@ start_multiple_servers 3 [list overrides $base_conf] {
     set node3_pid [srv -2 pid]
     set node3_rd [redis_deferring_client -2]
 
+    test {redis-cli --cluster create rejects invalid replica counts} {
+        foreach replicas {-1 -2 {} abc 1x 2147483648 4294967296 999999999999999999999} {
+            assert_error {*Invalid --cluster-replicas*} {
+                exec src/redis-cli --cluster create 127.0.0.1:[srv 0 port] --cluster-replicas $replicas 2>@1
+            }
+        }
+    }
+
+    test {redis-cli --cluster create reports the minimum node count without overflow} {
+        # The last two counts overflow 3 * (replicas + 1) and replicas + 1 respectively in int.
+        foreach {replicas required} {
+            0          3
+            1          6
+            715827882  2147483649
+            2147483647 6442450944
+        } {
+            assert_error "*At least $required nodes are required*" {
+                exec src/redis-cli --cluster create 127.0.0.1:[srv 0 port] --cluster-replicas $replicas 2>@1
+            }
+        }
+    }
+
     test {Create 3 node cluster} {
         exec src/redis-cli --cluster-yes --cluster create \
                            127.0.0.1:[srv 0 port] \
