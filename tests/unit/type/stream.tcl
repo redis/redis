@@ -820,6 +820,62 @@ start_server {
         assert_equal $id $id_dup2
     } {} {external:skip needs:debug}
 
+    # The IDMP record of a deleted entry keeps deduplicating retries. RDB
+    # keeps it; check that an AOF rewrite in plain-command form keeps it too.
+    foreach {what remove} {
+        XDEL {r XDEL mystream $id1}
+        trimming {r XTRIM mystream MAXLEN 1}
+    } {
+        test "XIDMPRECORD AOF rewrite keeps IDMP records of entries removed by $what" {
+            r DEL mystream
+            r config set appendonly yes
+            r config set aof-use-rdb-preamble no
+            waitForBgrewriteaof r
+
+            set id1 [r XADD mystream IDMP p1 "gone-1" * field "value1"]
+            set id2 [r XADD mystream IDMP p1 "kept-2" * field "value2"]
+            eval $remove
+            assert_equal 1 [r XLEN mystream]
+
+            r BGREWRITEAOF
+            waitForBgrewriteaof r
+            r DEBUG LOADAOF
+
+            assert_equal 1 [r XLEN mystream]
+            assert_equal $id1 [r XADD mystream IDMP p1 "gone-1" * field "retry"]
+            assert_equal $id2 [r XADD mystream IDMP p1 "kept-2" * field "retry"]
+            assert_equal 1 [r XLEN mystream]
+            r config set aof-use-rdb-preamble yes
+        } {OK} {external:skip needs:debug}
+    }
+
+    test {XIDMPRECORD AOF rewrite keeps IDMP records when every entry was deleted} {
+        r DEL mystream
+        r config set appendonly yes
+        r config set aof-use-rdb-preamble no
+        waitForBgrewriteaof r
+
+        set id1 [r XADD mystream IDMP p1 "only-1" * field "value1"]
+        r XDEL mystream $id1
+        assert_equal 0 [r XLEN mystream]
+
+        r BGREWRITEAOF
+        waitForBgrewriteaof r
+        r DEBUG LOADAOF
+
+        assert_equal $id1 [r XADD mystream IDMP p1 "only-1" * field "retry"]
+        assert_equal 0 [r XLEN mystream]
+        r config set aof-use-rdb-preamble yes
+    } {OK} {external:skip needs:debug}
+
+    test {XIDMPRECORD from a normal client rejects a deleted entry} {
+        r DEL mystream
+        set id1 [r XADD mystream * f v1]
+        r XADD mystream * f v2
+        r XDEL mystream $id1
+        assert_error {*No such message in stream*} {r XIDMPRECORD mystream p1 i1 $id1}
+    }
+
     test {XADD IDMP multiple producers have isolated namespaces} {
         r DEL mystream
         
