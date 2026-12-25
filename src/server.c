@@ -8431,6 +8431,45 @@ int zsetBtreeTest(int argc, char **argv, int flags);
 int vectorTest(int argc, char **argv, int flags);
 int lzfTest(int argc, char **argv, int flags);
 int aeTest(int argc, char **argv, int flags);
+#if defined(__x86_64__) && defined(__linux__)
+uint64_t monotonicTicksX86Test(uint64_t raw, uint64_t offset);
+void monotonicResetX86Test(void);
+
+int monotonicTest(int argc, char **argv, int flags) {
+    (void)argc;
+    (void)argv;
+    (void)flags;
+
+    monotonicResetX86Test();
+    test_cond("x86 TSC initial read", monotonicTicksX86Test(100, 0) == 100);
+    test_cond("x86 TSC moves forward", monotonicTicksX86Test(150, 0) == 150);
+    test_cond("x86 TSC rewind after suspend", monotonicTicksX86Test(10, 0) == 150);
+    test_cond("x86 TSC continues after rewind", monotonicTicksX86Test(40, 0) == 180);
+    test_cond("x86 TSC second rewind", monotonicTicksX86Test(5, 0) == 180);
+    test_cond("x86 TSC continues after second rewind", monotonicTicksX86Test(25, 0) == 200);
+    test_cond("x86 TSC stale offset", monotonicTicksX86Test(30, 0) == 205);
+
+    monotonicResetX86Test();
+    test_cond("x86 TSC reaches high tick", monotonicTicksX86Test(1000, 0) == 1000);
+    test_cond("x86 TSC rebases for larger thread clock", monotonicTicksX86Test(5, 0) == 1000);
+    test_cond("x86 TSC uses rebased offset", monotonicTicksX86Test(10, 0) == 1005);
+
+    monotonicResetX86Test();
+    test_cond("x86 TSC rewind before fork", monotonicTicksX86Test(500, 0) == 500);
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(monotonicTicksX86Test(10, 0) == 500 ? 0 : 1);
+    }
+    int status = -1;
+    if (pid > 0) waitpid(pid, &status, 0);
+    test_cond("x86 TSC rewind in forked child",
+              pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    test_cond("x86 TSC parent shares child rebase", monotonicTicksX86Test(20, 0) == 510);
+
+    monotonicResetX86Test();
+    return 0;
+}
+#endif
 struct redisTest {
     char *name;
     redisTestProc *proc;
@@ -8464,6 +8503,9 @@ struct redisTest {
     {"lzf", lzfTest},
     {"setentry", sEntryTest},
     {"ae", aeTest},
+#if defined(__x86_64__) && defined(__linux__)
+    {"monotonic", monotonicTest},
+#endif
 };
 redisTestProc *getTestProcByName(const char *name) {
     int numtests = sizeof(redisTests)/sizeof(struct redisTest);
