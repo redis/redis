@@ -1014,6 +1014,12 @@ aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetlen) {
     int argc = 0;
     sds trimmed = sdsnewlen(opset + 1, opsetlen - 2);
     sds *argv = sdssplitargs(trimmed, &argc);
+    if (argv == NULL) {
+        ACLFreeSelector(s);
+        s = NULL;
+        errno = EINVAL;
+        goto cleanup;
+    }
     for (int i = 0; i < argc; i++) {
         if (ACLSetSelector(s, argv[i], sdslen(argv[i])) == C_ERR) {
             ACLFreeSelector(s);

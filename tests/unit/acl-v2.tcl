@@ -59,6 +59,16 @@ start_server {tags {"acl external:skip"}} {
         assert_equal "" [r ACL GETUSER selector-syntax]
     }
 
+    test {Test selector syntax error on unbalanced quotes} {
+        catch {r ACL SETUSER selector-quotes on "(+@all 'unterminated)"} err
+        assert_match "*ERR Error in ACL SETUSER modifier '(*)*Syntax*" $err
+        assert_equal "" [r ACL GETUSER selector-quotes]
+
+        catch {r ACL SETUSER selector-quotes on "(+@all \"unterminated)"} err
+        assert_match "*ERR Error in ACL SETUSER modifier '(*)*Syntax*" $err
+        assert_equal "" [r ACL GETUSER selector-quotes]
+    }
+
     test {Test flexible selector definition} {
         # Test valid selectors
         r ACL SETUSER selector-2 "(~key1 +get )" "( ~key2 +get )" "( ~key3 +get)" "(~key4 +get)"
