@@ -1076,10 +1076,8 @@ static void freeClusterNode(clusterNode *node) {
         for (i = 0; i < node->importing_count; i++) sdsfree(node->importing[i]);
         zfree(node->importing);
     }
-    /* If the node is not the reference node, that uses the address from
-     * config.conn_info.hostip and config.conn_info.hostport, then the node ip has been
-     * allocated by fetchClusterConfiguration, so it must be freed. */
-    if (node->ip && strcmp(node->ip, config.conn_info.hostip) != 0) sdsfree(node->ip);
+    if (node->ip) sdsfree(node->ip);
+    if (node->updated_slots != NULL) zfree(node->updated_slots);
     if (node->redis_config != NULL) freeRedisConfig(node->redis_config);
     zfree(node->slots);
     zfree(node);
@@ -1093,13 +1091,15 @@ static void freeClusterNodes(void) {
     }
     zfree(config.cluster_nodes);
     config.cluster_nodes = NULL;
+    config.cluster_node_count = 0;
 }
 
 static clusterNode **addClusterNode(clusterNode *node) {
     int count = config.cluster_node_count + 1;
-    config.cluster_nodes = zrealloc(config.cluster_nodes,
-                                    count * sizeof(*node));
-    if (!config.cluster_nodes) return NULL;
+    clusterNode **nodes = zrealloc(config.cluster_nodes,
+                                   count * sizeof(*config.cluster_nodes));
+    if (!nodes) return NULL;
+    config.cluster_nodes = nodes;
     config.cluster_nodes[config.cluster_node_count++] = node;
     return config.cluster_nodes;
 }
@@ -1109,14 +1109,16 @@ static clusterNode **addClusterNode(clusterNode *node) {
  */
 static int fetchClusterConfiguration(void) {
     int success = 1;
+    int firstNodeAdded = 0;
     redisContext *ctx = NULL;
     redisReply *reply =  NULL;
     ctx = getRedisContext(config.conn_info.hostip, config.conn_info.hostport, config.hostsocket);
     if (ctx == NULL) {
         exit(1);
     }
-    clusterNode *firstNode = createClusterNode((char *) config.conn_info.hostip,
-                                               config.conn_info.hostport);
+    clusterNode *firstNode = createClusterNode(
+        config.conn_info.hostip ? sdsdup(config.conn_info.hostip) : NULL,
+        config.conn_info.hostport);
     if (!firstNode) {success = 0; goto cleanup;}
     reply = redisCommand(ctx, "CLUSTER NODES");
     success = (reply != NULL);
@@ -1179,18 +1181,24 @@ static int fetchClusterConfiguration(void) {
         }
         if (myself) {
             node = firstNode;
-            if (ip != NULL && strcmp(node->ip, ip) != 0) {
+            if (ip != NULL && (node->ip == NULL || strcmp(node->ip, ip) != 0)) {
+                sdsfree(node->ip);
                 node->ip = sdsnew(ip);
                 node->port = port;
             }
         } else {
-            node = createClusterNode(sdsnew(ip), port);
+            sds node_ip = ip ? sdsnew(ip) : NULL;
+            node = createClusterNode(node_ip, port);
+            if (node == NULL) {
+                sdsfree(node_ip);
+                success = 0;
+                goto cleanup;
+            }
         }
-        if (node == NULL) {
-            success = 0;
-            goto cleanup;
+        if (name != NULL) {
+            sdsfree(node->name);
+            node->name = sdsnew(name);
         }
-        if (name != NULL) node->name = sdsnew(name);
         if (i == 8) {
             int remaining = strlen(line);
             while (remaining > 0) {
@@ -1257,14 +1265,18 @@ static int fetchClusterConfiguration(void) {
             fprintf(stderr,
                     "WARNING: Master node %s:%d has no slots, skipping...\n",
                     node->ip, node->port);
+            if (node != firstNode) freeClusterNode(node);
             continue;
         }
         if (!addClusterNode(node)) {
+            if (node != firstNode) freeClusterNode(node);
             success = 0;
             goto cleanup;
         }
+        if (node == firstNode) firstNodeAdded = 1;
     }
 cleanup:
+    if (!firstNodeAdded && firstNode) freeClusterNode(firstNode);
     if (ctx) redisFree(ctx);
     if (!success) {
         if (config.cluster_nodes) freeClusterNodes();
@@ -1855,6 +1867,7 @@ int main(int argc, char **argv) {
         if (config.cluster_node_count <= 1) {
             fprintf(stderr, "Invalid cluster: %d node(s).\n",
                     config.cluster_node_count);
+            freeClusterNodes();
             exit(1);
         }
         printf("Cluster has %d master nodes:\n\n", config.cluster_node_count);
@@ -1949,7 +1962,9 @@ int main(int argc, char **argv) {
         sdsfreesplitres(sds_args, argc);
 
         sdsfree(title);
+        freeCliConnInfo(config.conn_info);
         if (config.redis_config != NULL) freeRedisConfig(config.redis_config);
+        if (config.cluster_nodes) freeClusterNodes();
         zfree(argvlen);
         return 0;
     }
@@ -2107,6 +2122,7 @@ int main(int argc, char **argv) {
     zfree(data);
     freeCliConnInfo(config.conn_info);
     if (config.redis_config != NULL) freeRedisConfig(config.redis_config);
+    if (config.cluster_nodes) freeClusterNodes();
 
     return 0;
 }
