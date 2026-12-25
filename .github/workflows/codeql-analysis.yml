@@ -27,10 +27,10 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@v6.1.0
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
@@ -39,12 +39,12 @@ jobs:
         async: true
 
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4
+      uses: github/codeql-action/init@v4.39.7
       with:
         languages: ${{ matrix.language }}
 
     - name: Autobuild
-      uses: github/codeql-action/autobuild@v4
+      uses: github/codeql-action/autobuild@v4.39.7
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4
+      uses: github/codeql-action/analyze@v4.39.7
