@@ -1453,6 +1453,81 @@ user *ACLCreateDefaultUser(void) {
     return new;
 }
 
+/* Keep explicit authentication successes separate from ACL violations.
+ * Copy only the resulting identity and endpoint, never the command arguments. */
+typedef struct ACLAuthLogEntry {
+    uint64_t id;
+    mstime_t timestamp;
+    uint64_t client_id;
+    sds username;
+    sds addr;
+    int hello;
+} ACLAuthLogEntry;
+
+static list *ACLAuthLog;
+
+static void ACLFreeAuthLogEntry(void *ptr) {
+    ACLAuthLogEntry *entry = ptr;
+    sdsfree(entry->username);
+    sdsfree(entry->addr);
+    zfree(entry);
+}
+
+void ACLTrimAuthLog(void) {
+    while (listLength(ACLAuthLog) > server.acl_authlog_max_len)
+        listDelNode(ACLAuthLog,listLast(ACLAuthLog));
+}
+
+static void ACLAddAuthLogEntry(client *c) {
+    static uint64_t next_id = 0;
+    if (!c->user || !c->conn) return;
+    if (server.acl_authlog_user && sdscmp(server.acl_authlog_user,c->user->name)) return;
+
+    ACLAuthLogEntry *entry = zmalloc(sizeof(*entry));
+    entry->id = ++next_id;
+    entry->timestamp = commandTimeSnapshot();
+    entry->client_id = c->id;
+    entry->username = sdsdup(c->user->name);
+    entry->addr = sdsnew(getClientPeerId(c));
+    entry->hello = c->cmd->proc == helloCommand;
+    listAddNodeHead(ACLAuthLog,entry);
+    ACLTrimAuthLog();
+}
+
+static void ACLAuthLogCommand(client *c) {
+    long count = 10;
+    if (c->argc == 3) {
+        if (!strcasecmp(c->argv[2]->ptr,"reset")) {
+            listEmpty(ACLAuthLog);
+            addReply(c,shared.ok);
+            return;
+        }
+        if (getLongFromObjectOrReply(c,c->argv[2],&count,NULL) != C_OK) return;
+        if (count < 0) count = 0;
+    }
+
+    if ((unsigned long)count > listLength(ACLAuthLog)) count = listLength(ACLAuthLog);
+    addReplyArrayLen(c,count);
+    listNode *node = listFirst(ACLAuthLog);
+    while (count--) {
+        ACLAuthLogEntry *entry = listNodeValue(node);
+        addReplyMapLen(c,6);
+        addReplyBulkCString(c,"entry-id");
+        addReplyLongLong(c,entry->id);
+        addReplyBulkCString(c,"timestamp-created");
+        addReplyLongLong(c,entry->timestamp);
+        addReplyBulkCString(c,"username");
+        addReplyBulkCBuffer(c,entry->username,sdslen(entry->username));
+        addReplyBulkCString(c,"client-id");
+        addReplyLongLong(c,entry->client_id);
+        addReplyBulkCString(c,"addr");
+        addReplyBulkCString(c,entry->addr);
+        addReplyBulkCString(c,"command");
+        addReplyBulkCString(c,entry->hello ? "hello" : "auth");
+        node = listNextNode(node);
+    }
+}
+
 /* Initialization of the ACL subsystem. */
 void ACLInit(void) {
     Users = raxNew();
@@ -1460,6 +1535,8 @@ void ACLInit(void) {
     ACLInitCommandCategories();
     listSetMatchMethod(UsersToLoad, ACLListMatchLoadedUser);
     ACLLog = listCreate();
+    ACLAuthLog = listCreate();
+    listSetFreeMethod(ACLAuthLog,ACLFreeAuthLogEntry);
     DefaultUser = ACLCreateDefaultUser();
 }
 
@@ -1546,6 +1623,7 @@ int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err) {
     if (result == AUTH_NOT_HANDLED) {
         result = checkPasswordBasedAuth(c, username, password);
     }
+    if (result == AUTH_OK && server.acl_authlog_max_len) ACLAddAuthLogEntry(c);
     return result;
 }
 
@@ -2989,6 +3067,7 @@ int aclAddReplySelectorDescription(client *c, aclSelector *s) {
  * ACL GETUSER <username>
  * ACL GENPASS [<bits>]
  * ACL WHOAMI
+ * ACL AUTHLOG [<count> | RESET]
  * ACL LOG [<count> | RESET]
  */
 void aclCommand(client *c) {
@@ -3181,6 +3260,8 @@ void aclCommand(client *c) {
         long chars = (bits+3)/4; /* Round to number of characters to emit. */
         getRandomHexChars(pass,chars);
         addReplyBulkCBuffer(c,pass,chars);
+    } else if (!strcasecmp(sub,"authlog") && (c->argc == 2 || c->argc == 3)) {
+        ACLAuthLogCommand(c);
     } else if (!strcasecmp(sub,"log") && (c->argc == 2 || c->argc ==3)) {
         long count = 10; /* Number of entries to emit by default. */
 
@@ -3303,6 +3384,8 @@ void aclCommand(client *c) {
 "    Show users details in config file format.",
 "LOAD",
 "    Reload users from the ACL file.",
+"AUTHLOG [<count> | RESET]",
+"    Show or clear recent successful explicit authentications.",
 "LOG [<count> | RESET]",
 "    Show the ACL log entries.",
 "SAVE",

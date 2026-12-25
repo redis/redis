@@ -7479,6 +7479,34 @@ struct COMMAND_STRUCT SENTINEL_Subcommands[] = {
 #define SENTINEL_Keyspecs NULL
 #endif
 
+/********** ACL AUTHLOG ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* ACL AUTHLOG history */
+#define ACL_AUTHLOG_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* ACL AUTHLOG tips */
+#define ACL_AUTHLOG_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* ACL AUTHLOG key specs */
+#define ACL_AUTHLOG_Keyspecs NULL
+#endif
+
+/* ACL AUTHLOG operation argument table */
+struct COMMAND_ARG ACL_AUTHLOG_operation_Subargs[] = {
+{MAKE_ARG("count",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("reset",ARG_TYPE_PURE_TOKEN,-1,"RESET",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* ACL AUTHLOG argument table */
+struct COMMAND_ARG ACL_AUTHLOG_Args[] = {
+{MAKE_ARG("operation",ARG_TYPE_ONEOF,-1,NULL,NULL,NULL,CMD_ARG_OPTIONAL,2,NULL),.subargs=ACL_AUTHLOG_operation_Subargs},
+};
+
 /********** ACL CAT ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -7763,6 +7791,7 @@ struct COMMAND_ARG ACL_SETUSER_Args[] = {
 
 /* ACL command table */
 struct COMMAND_STRUCT ACL_Subcommands[] = {
+{MAKE_CMD("authlog","Lists or clears recent successful explicit authentications.","O(N) with N being the number of entries shown.","8.12.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,ACL_AUTHLOG_History,0,ACL_AUTHLOG_Tips,0,aclCommand,-2,CMD_ADMIN|CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_SENTINEL,0,ACL_AUTHLOG_Keyspecs,0,NULL,1),.args=ACL_AUTHLOG_Args},
 {MAKE_CMD("cat","Lists the ACL categories, or the commands inside a category.","O(1) since the categories and commands are a fixed set.","6.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,ACL_CAT_History,0,ACL_CAT_Tips,0,aclCommand,-2,CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_SENTINEL,0,ACL_CAT_Keyspecs,0,NULL,1),.args=ACL_CAT_Args},
 {MAKE_CMD("deluser","Deletes ACL users, and terminates their connections.","O(1) amortized time considering the typical user.","6.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,ACL_DELUSER_History,0,ACL_DELUSER_Tips,2,aclCommand,-3,CMD_ADMIN|CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_SENTINEL,0,ACL_DELUSER_Keyspecs,0,NULL,1),.args=ACL_DELUSER_Args},
 {MAKE_CMD("dryrun","Simulates the execution of a command by a user, without executing the command.","O(1).","7.0.0",CMD_DOC_NONE,NULL,NULL,"server",COMMAND_GROUP_SERVER,ACL_DRYRUN_History,0,ACL_DRYRUN_Tips,0,aclCommand,-4,CMD_ADMIN|CMD_NOSCRIPT|CMD_LOADING|CMD_STALE|CMD_SENTINEL,0,ACL_DRYRUN_Keyspecs,0,NULL,3),.args=ACL_DRYRUN_Args},
