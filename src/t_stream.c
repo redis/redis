@@ -4319,7 +4319,14 @@ void xidmprecordCommand(client *c) {
     if (kv == NULL || checkType(c, kv, OBJ_STREAM)) return;
     stream *s = kv->ptr;
 
-    if (!streamEntryExists(s, &id)) {
+    /* An IDMP record outlives its entry: after XDEL or trimming it still
+     * deduplicates retries, so the AOF rewrite and atomic slot migration
+     * emit it too. Accept a record for a missing entry only from a master or
+     * the AOF (slot import clients are masters too), and only for an ID the
+     * stream has already issued. */
+    if (!streamEntryExists(s, &id) &&
+        (!mustObeyClient(c) || streamCompareID(&id, &s->last_id) > 0))
+    {
         addReplyError(c, "No such message in stream");
         return;
     }
