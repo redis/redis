@@ -139,6 +139,14 @@ tags {"benchmark network external:skip logreqres:skip"} {
             r get key
         } {arg}
 
+        test {benchmark: csv output escapes quotes in the command} {
+            set cmd [redisbenchmark $master_host $master_port "--csv -c 5 -n 10"]
+            lappend cmd set mykey {a","b}
+            set row [lindex [split [exec {*}$cmd] "\n"] end]
+            assert_match {"set mykey a"",""b","*} $row
+            assert_equal {a","b} [r get mykey]
+        }
+
         test {benchmark: no NaN or Inf in latency report with fast requests} {
             # With -n 1 on localhost, totlatency can round to 0 ms. Verify showLatencyReport() handles this gracefully.
             set cmd [redisbenchmark $master_host $master_port "-c 1 -n 1 -t set"]

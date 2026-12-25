@@ -842,10 +842,21 @@ static void createMissingClients(client c) {
     }
 }
 
+/* Print a quoted CSV field. Quotes inside it are doubled, as per RFC 4180. */
+static void printCsvField(const char *s) {
+    putchar('"');
+    for (; *s; s++) {
+        if (*s == '"') putchar('"');
+        putchar(*s);
+    }
+    putchar('"');
+}
+
 static void showLatencyReport(void) {
     if (config.latency_histogram->total_count == 0) {
         if (config.csv) {
-            printf("\"%s\",\"0.00\",\"0.000\",\"0.000\",\"0.000\",\"0.000\",\"0.000\",\"0.000\"\n", config.title);
+            printCsvField(config.title);
+            printf(",\"0.00\",\"0.000\",\"0.000\",\"0.000\",\"0.000\",\"0.000\",\"0.000\"\n");
         } else if (config.quiet) {
             printf("%*s\r", config.last_printed_bytes, " "); // ensure there is a clean line
             printf("%s: 0.00 requests per second, p50=0.000 msec\n", config.title);
@@ -941,7 +952,8 @@ static void showLatencyReport(void) {
         printf("    %9s %9s %9s %9s %9s %9s\n", "avg", "min", "p50", "p95", "p99", "max");
         printf("    %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", avg, p0, p50, p95, p99, p100);
     } else if (config.csv) {
-        printf("\"%s\",\"%.2f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\"\n", config.title, reqpersec, avg, p0, p50, p95, p99, p100);
+        printCsvField(config.title);
+        printf(",\"%.2f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\"\n", reqpersec, avg, p0, p50, p95, p99, p100);
     } else {
         printf("%*s\r", config.last_printed_bytes, " "); // ensure there is a clean line
         printf("%s: %.2f requests per second, p50=%.3f msec\n", config.title, reqpersec, p50);
