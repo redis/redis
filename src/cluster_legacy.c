@@ -66,6 +66,7 @@ void clusterDoBeforeSleep(int flags);
 void clusterSendUpdate(clusterLink *link, clusterNode *node);
 void resetManualFailover(void);
 void clusterCloseAllSlots(void);
+static void clusterResetLocalSlotState(void);
 void clusterSetNodeAsMaster(clusterNode *n);
 void clusterDelNode(clusterNode *delnode);
 sds representClusterNodeFlags(sds ci, uint16_t flags);
@@ -966,8 +967,6 @@ void clusterUpdateMyselfHumanNodename(void) {
 }
 
 void clusterInit(void) {
-    int saveconf = 0;
-
     server.cluster = zmalloc(sizeof(struct clusterState));
     server.cluster->myself = NULL;
     server.cluster->currentEpoch = 0;
@@ -996,6 +995,7 @@ void clusterInit(void) {
 
     memset(server.cluster->slots,0, sizeof(server.cluster->slots));
     clusterCloseAllSlots();
+    server.cluster->had_slot_map = 0;
 
     memset(server.cluster->owner_not_claiming_slot, 0, sizeof(server.cluster->owner_not_claiming_slot));
 
@@ -1006,7 +1006,8 @@ void clusterInit(void) {
         exit(1);
 
     /* Load or create a new nodes configuration. */
-    if (clusterLoadConfig(server.cluster_configfile) == C_ERR) {
+    server.cluster->fresh_boot = clusterLoadConfig(server.cluster_configfile) == C_ERR;
+    if (server.cluster->fresh_boot) {
         /* No configuration found. We will just use the random name provided
          * by the createClusterNode() function. */
         myself = server.cluster->myself =
@@ -1015,9 +1016,8 @@ void clusterInit(void) {
             myself->name);
         clusterAddNode(myself);
         clusterAddNodeToShard(myself->shard_id, myself);
-        saveconf = 1;
+        clusterSaveConfigOrDie(1);
     }
-    if (saveconf) clusterSaveConfigOrDie(1);
 
     /* Port sanity check II
      * The other handshake port check is triggered too late to stop
@@ -1104,7 +1104,7 @@ void clusterReset(int hard) {
     }
 
     /* Close slots, reset manual failover state. */
-    clusterCloseAllSlots();
+    clusterResetLocalSlotState();
     resetManualFailover();
 
     /* Cancel all ASM tasks */
@@ -5412,6 +5412,9 @@ int clusterDelSlot(int slot) {
 
     if (!n) return C_ERR;
 
+    /* Successful removals include transfers. An absent slot is a no-op. */
+    server.cluster->had_slot_map = 1;
+
     /* Clear the slot bit. */
     serverAssert(clusterNodeClearSlotBit(n,slot) == 1);
     server.cluster->slots[slot] = NULL;
@@ -5451,8 +5454,12 @@ int clusterDelNodeSlots(clusterNode *node) {
     return deleted;
 }
 
-/* Clear the migrating / importing state for all the slots.
- * This is useful at initialization and when turning a master into slave. */
+/* A reset or demotion discards the local slot map, even if it was empty. */
+static void clusterResetLocalSlotState(void) {
+    server.cluster->had_slot_map = 1;
+    clusterCloseAllSlots();
+}
+
 void clusterCloseAllSlots(void) {
     memset(server.cluster->migrating_slots_to,0,
         sizeof(server.cluster->migrating_slots_to));
@@ -5476,7 +5483,9 @@ void clusterUpdateState(void) {
     int j, new_state;
     int reachable_masters = 0;
     static mstime_t among_minority_time;
+    static int minority_was_empty;
     static mstime_t first_call_time = 0;
+    int first_map = server.cluster->fresh_boot && !server.cluster->had_slot_map;
 
     server.cluster->todo_before_sleep &= ~CLUSTER_TODO_UPDATE_STATE;
 
@@ -5487,9 +5496,13 @@ void clusterUpdateState(void) {
      * the first call to this function and not since the server start, in order
      * to not count the DB loading time. */
     if (first_call_time == 0) first_call_time = mstime();
-    if (clusterNodeIsMaster(myself) &&
-        server.cluster->state == CLUSTER_FAIL &&
-        mstime() - first_call_time < CLUSTER_WRITABLE_DELAY) return;
+    int startup_delay = clusterNodeIsMaster(myself) &&
+                        server.cluster->state == CLUSTER_FAIL &&
+                        mstime() - first_call_time < CLUSTER_WRITABLE_DELAY;
+    /* The first slot map can bypass either startup timer only if every
+     * slot is still claimed and every owner is directly reachable. */
+    int can_start_early = first_map && myself->numslots && server.cluster_require_full_coverage;
+    if (startup_delay && !can_start_early) return;
 
     /* Start assuming the state is OK. We'll turn it into FAIL if there
      * are the right conditions. */
@@ -5504,6 +5517,8 @@ void clusterUpdateState(void) {
                 new_state = CLUSTER_FAIL;
                 break;
             }
+            /* A withdrawn claim can leave the previous owner in slots[]. */
+            if (can_start_early && isSlotUnclaimed(j)) can_start_early = 0;
         }
     }
 
@@ -5525,6 +5540,13 @@ void clusterUpdateState(void) {
                 server.cluster->size++;
                 if ((node->flags & (CLUSTER_NODE_FAIL|CLUSTER_NODE_PFAIL)) == 0)
                     reachable_masters++;
+
+                /* During early startup require direct contact with every
+                 * other slot owner, even if a quorum is already reachable. */
+                if (can_start_early && node != myself &&
+                    (nodeTimedOut(node) || !node->data_received || !node->link ||
+                     connGetState(node->link->conn) != CONN_STATE_CONNECTED))
+                    can_start_early = 0;
             }
         }
         dictResetIterator(&di);
@@ -5537,9 +5559,15 @@ void clusterUpdateState(void) {
 
         if (reachable_masters < needed_quorum) {
             new_state = CLUSTER_FAIL;
+            /* Preserve the timestamp even on an empty cluster. We may
+             * learn later that the first slot map is unsafe to fast-track. */
             among_minority_time = mstime();
+            minority_was_empty = server.cluster->size == 0;
         }
     }
+
+    /* The scan can disqualify a fresh node. */
+    if (startup_delay && !can_start_early) return;
 
     /* Log a state change */
     if (new_state != server.cluster->state) {
@@ -5556,16 +5584,23 @@ void clusterUpdateState(void) {
 
         if (new_state == CLUSTER_OK &&
             clusterNodeIsMaster(myself) &&
-            mstime() - among_minority_time < rejoin_delay)
+            mstime() - among_minority_time < rejoin_delay &&
+            !(minority_was_empty && can_start_early))
         {
             return;
         }
+
+        /* An empty boot is no longer relevant after accepting the first
+         * map. A subsequent quorum loss records its own timestamp. */
+        if (new_state == CLUSTER_OK && can_start_early && minority_was_empty)
+            among_minority_time = 0;
 
         /* Change the state and log the event. */
         serverLog(new_state == CLUSTER_OK ? LL_NOTICE : LL_WARNING,
             "Cluster state changed: %s",
             new_state == CLUSTER_OK ? "ok" : "fail");
         server.cluster->state = new_state;
+        if (new_state == CLUSTER_OK) server.cluster->had_slot_map = 1;
 
         /* The OK/FAIL transition (in particular the first reach of OK, i.e. the
          * cluster becoming ready at startup) is itself a topology-change reason. */
@@ -5608,7 +5643,11 @@ void clusterClaimUnassignedSlots(void) {
                              "Taking responsibility for it.", i);
         clusterAddSlot(myself, i);
     }
-    if (update_config) clusterSaveConfigOrDie(1);
+    if (update_config) {
+        /* A missing nodes.conf does not imply an empty data set. */
+        server.cluster->fresh_boot = 0;
+        clusterSaveConfigOrDie(1);
+    }
 }
 
 /* -----------------------------------------------------------------------------
@@ -5627,7 +5666,7 @@ void clusterSetMaster(clusterNode *n) {
     if (was_master) {
         myself->flags &= ~(CLUSTER_NODE_MASTER|CLUSTER_NODE_MIGRATE_TO);
         myself->flags |= CLUSTER_NODE_SLAVE;
-        clusterCloseAllSlots();
+        clusterResetLocalSlotState();
     } else {
         if (myself->slaveof)
             clusterNodeRemoveSlave(myself->slaveof,myself);
