@@ -2409,6 +2409,7 @@ void RM_SetModuleAttribs(RedisModuleCtx *ctx, const char *name, int ver, int api
     module->types = listCreate();
     module->usedby = listCreate();
     module->using = listCreate();
+    module->validators = listCreate();
     module->filters = listCreate();
     module->module_configs = listCreate();
     listSetMatchMethod(module->module_configs, moduleListConfigMatch);
@@ -12320,6 +12321,43 @@ RedisModuleCommandFilter *RM_RegisterCommandFilter(RedisModuleCtx *ctx, RedisMod
     return filter;
 }
 
+/* Register one synchronous validator for a built-in command by its current
+ * name (use "command|subcommand" for a leaf). Returns REDISMODULE_ERR for
+ * invalid arguments, unsupported commands or an existing registration.
+ *
+ * On initial client command admission, after filters and ACL checks, the
+ * callback receives borrowed arguments which must not be modified or retained.
+ * Return NULL to allow the request or a static, single-line error message to
+ * reject it. Do not call Redis commands or change registrations in the callback.
+ *
+ * MULTI commands are checked when queued. This hook does not cover nested
+ * calls from scripts or modules, replay, slot imports or blocked retries.
+ * It is not a general authorization mechanism. */
+int RM_RegisterRequestValidator(RedisModuleCtx *ctx, const char *name, RedisModuleRequestValidatorFunc callback) {
+    if (!ctx || !ctx->module || !name || !callback) return REDISMODULE_ERR;
+    struct redisCommand *cmd = lookupCommandByCString(name);
+    if (!cmd || cmd->module_cmd || cmd->subcommands_dict || cmd->request_validator)
+        return REDISMODULE_ERR;
+
+    listAddNodeTail(ctx->module->validators,cmd);
+    cmd->request_validator = callback;
+    return REDISMODULE_OK;
+}
+
+/* Remove a validator registered by this module. Returns REDISMODULE_ERR
+ * when the command does not exist or the caller does not own the validator. */
+int RM_UnregisterRequestValidator(RedisModuleCtx *ctx, const char *name) {
+    if (!ctx || !ctx->module || !name) return REDISMODULE_ERR;
+    struct redisCommand *cmd = lookupCommandByCString(name);
+    if (!cmd) return REDISMODULE_ERR;
+    listNode *ln = listSearchKey(ctx->module->validators,cmd);
+    if (!ln) return REDISMODULE_ERR;
+
+    cmd->request_validator = NULL;
+    listDelNode(ctx->module->validators,ln);
+    return REDISMODULE_OK;
+}
+
 /* Unregister a command filter.
  */
 int RM_UnregisterCommandFilter(RedisModuleCtx *ctx, RedisModuleCommandFilter *filter) {
@@ -13983,6 +14021,7 @@ void moduleLoadFromQueue(void) {
 
 void moduleFreeModuleStructure(struct RedisModule *module) {
     listRelease(module->types);
+    listRelease(module->validators);
     listRelease(module->filters);
     listRelease(module->usedby);
     listRelease(module->using);
@@ -14132,6 +14171,13 @@ int parseLoadexArguments(RedisModuleString ***module_argv, int *module_argc) {
 
 /* Unregister module-related things, called when moduleLoad fails or moduleUnload. */
 void moduleUnregisterCleanup(RedisModule *module) {
+    listIter li;
+    listNode *ln;
+    listRewind(module->validators,&li);
+    while ((ln = listNext(&li))) {
+        struct redisCommand *cmd = listNodeValue(ln);
+        cmd->request_validator = NULL;
+    }
     moduleFreeAuthenticatedClients(module);
     moduleUnregisterCommands(module);
     moduleUnsubscribeNotifications(module);
@@ -16457,6 +16503,8 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(DictCompare);
     REGISTER_API(ExportSharedAPI);
     REGISTER_API(GetSharedAPI);
+    REGISTER_API(RegisterRequestValidator);
+    REGISTER_API(UnregisterRequestValidator);
     REGISTER_API(RegisterCommandFilter);
     REGISTER_API(UnregisterCommandFilter);
     REGISTER_API(CommandFilterArgsCount);

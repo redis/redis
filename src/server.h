@@ -1072,6 +1072,7 @@ struct RedisModule {
     list *types;    /* Module data types. */
     list *usedby;   /* List of modules using APIs from this one. */
     list *using;    /* List of modules we use some APIs of. */
+    list *validators; /* Built-in commands validated by this module. */
     list *filters;  /* List of filters the module has registered. */
     list *module_configs; /* List of configurations the module has registered */
     ModuleConfigsApplied configs_initialized; /* Have the module configurations been initialized? */
@@ -3117,6 +3118,7 @@ typedef enum {
 #endif
 } redisCommandGroup;
 
+typedef const char *(*RedisModuleRequestValidatorFunc)(RedisModuleString *const *argv, int argc);
 typedef void redisCommandProc(client *c);
 typedef int redisGetKeysProc(struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
@@ -3267,6 +3269,7 @@ struct redisCommand {
     dict *subcommands_dict; /* A dictionary that holds the subcommands, the key is the subcommand sds name
                              * (not the fullname), and the value is the redisCommand structure pointer. */
     struct redisCommand *parent;
+    RedisModuleRequestValidatorFunc request_validator; /* Optional admission check. */
     struct RedisModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
 };
 
