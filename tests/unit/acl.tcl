@@ -691,6 +691,16 @@ start_server {tags {"acl external:skip"}} {
         r XINFO STREAM key
     }
 
+    test {ACLs reject whitespace and control characters in a first-arg} {
+        r ACL setuser fauser reset
+        foreach bad [list "+select|0\nuser pwn on nopass ~* +@all" "+select|0 1" "+select|0\t1" "+select|0\r"] {
+            catch {r ACL setuser fauser $bad} e
+            assert_match {*Syntax error*} $e
+        }
+        assert_equal {-@all} [dict get [r ACL getuser fauser] commands]
+        r ACL deluser fauser
+    }
+
     test {ACLs can block SELECT of all but a specific DB} {
         r ACL setuser newuser -@all +acl +select|0
         set cmdstr [dict get [r ACL getuser newuser] commands]
