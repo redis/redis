@@ -537,8 +537,8 @@ typedef struct replySegment {
  * _addReplyPayloadToBuffer short-circuits to 0 (list non-empty) for the remaining
  * segments, routing the whole tail to the list in order.
  *
- * always_inline so the single-segment wrapper below scalarizes its on-stack segment
- * and stays branch-for-branch identical to a direct append on the hot reply path. */
+ * always_inline so callers' on-stack segments scalarize and constant or bounded
+ * segment lengths fold into the fast-path copies below. */
 static inline __attribute__((always_inline))
 void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nseg) {
     if (c->flags & CLIENT_CLOSE_AFTER_REPLY) return;
@@ -554,7 +554,9 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
         return;
     }
 
-    for (int i = 0; i < nseg; i++) c->net_output_bytes_curr_cmd += seg[i].len;
+    size_t total_len = 0;
+    for (int i = 0; i < nseg; i++) total_len += seg[i].len;
+    c->net_output_bytes_curr_cmd += total_len;
     /* We call it here because this may affect the reply buffer offset (see the
      * reqres function comment); it is idempotent per request. */
     reqresSaveClientReplyOffset(c);
@@ -572,6 +574,39 @@ void _addReplySegmentsToBufferOrList(client *c, const replySegment *seg, int nse
             if (seg[i].len)
                 _addReplyPayloadToList(c, server.pending_push_messages,
                                        seg[i].ptr, seg[i].len, PLAIN_REPLY);
+        return;
+    }
+
+    /* Fast path: the whole reply fits in the current plain buffer, i.e. c->buf
+     * while the reply list is empty, otherwise the list tail (which may be a
+     * NULL addReplyDeferredLen() placeholder). Mirrors the plain-append rules
+     * of _addReplyPayloadToBuffer / _addReplyPayloadToList; never allocates, so
+     * the output-buffer-limit check stays on the slow path below. */
+    char *dst = NULL;
+    if (listLength(c->reply) == 0) {
+        if (likely(!c->buf_encoded && c->buf_usable_size - c->bufpos >= total_len)) {
+            dst = c->buf + c->bufpos;
+            c->bufpos += total_len;
+            if (c->buf_peak < c->bufpos) c->buf_peak = c->bufpos;
+        }
+    } else {
+        clientReplyBlock *tail = listNodeValue(listLast(c->reply));
+        if (likely(tail && !tail->buf_encoded && tail->size - tail->used >= total_len)) {
+            dst = tail->buf + tail->used;
+            tail->used += total_len;
+        }
+    }
+    if (likely(dst)) {
+        for (int i = 0; i < nseg; dst += seg[i].len, i++) {
+            /* Fixed-size copies of 4/5-byte "$<len>\r\n" headers inline instead
+             * of calling memcpy for a tiny variable length. */
+            if (nseg > 1 && seg[i].len >= 4 && seg[i].len <= 5) {
+                memcpy(dst, seg[i].ptr, 4);
+                if (seg[i].len == 5) dst[4] = seg[i].ptr[4];
+            } else if (seg[i].len) {
+                memcpy(dst, seg[i].ptr, seg[i].len);
+            }
+        }
         return;
     }
 
@@ -1381,6 +1416,32 @@ static int tryAvoidBulkStrCopyToReply(client *c, robj *obj, size_t len) {
     return C_OK;
 }
 
+/* Out of line so the common short-bulk path below has no stack buffer. */
+static __attribute__((noinline)) void _addReplyBulkCBufferLong(client *c, const void *p, size_t len) {
+    /* '$' + up to 20 digits (64-bit) + "\r\n"; LONG_STR_SIZE already budgets the NUL. */
+    char hdrbuf[LONG_STR_SIZE + 3];
+    char *h = hdrbuf;
+    *h++ = '$';
+    /* Room left after '$', reserving the 2 trailing bytes for "\r\n". */
+    h += ll2string(h, sizeof(hdrbuf) - (size_t)(h - hdrbuf) - 2, (long long)len);
+    *h++ = '\r';
+    *h++ = '\n';
+    replySegment seg[3] = {{hdrbuf, (size_t)(h - hdrbuf)}, {p, len}, {"\r\n", 2}};
+    _addReplySegmentsToBufferOrList(c, seg, 3);
+}
+
+/* Emit "$<len>\r\n<payload>\r\n" as one batched append, the payload handed over
+ * by reference. The caller must have already called _prepareClientToWrite(). */
+static inline __attribute__((always_inline))
+void _addReplyBulkCBuffer(client *c, const void *p, size_t len) {
+    if (unlikely(len >= OBJ_SHARED_BULKHDR_LEN)) {
+        _addReplyBulkCBufferLong(c, p, len);
+        return;
+    }
+    replySegment seg[3] = {{shared.bulkhdr[len]->ptr, OBJ_SHARED_HDR_STRLEN(len)}, {p, len}, {"\r\n", 2}};
+    _addReplySegmentsToBufferOrList(c, seg, 3);
+}
+
 /* Add a Redis Object as a bulk reply.
  * If avoid_copy is non-zero, attempt to use copy avoidance optimization. */
 void addReplyBulkWithFlag(client *c, robj *obj, int avoid_copy) {
@@ -1390,19 +1451,13 @@ void addReplyBulkWithFlag(client *c, robj *obj, int avoid_copy) {
         const size_t len = sdslen(obj->ptr);
         if (avoid_copy && tryAvoidBulkStrCopyToReply(c, obj, len) == C_OK)
             return;
-        _addReplyLongLongBulk(c, len);
-        _addReplyToBufferOrList(c,obj->ptr,len);
-        _addReplyToBufferOrList(c,"\r\n",2);
+        _addReplyBulkCBuffer(c, obj->ptr, len);
     } else if (obj->encoding == OBJ_ENCODING_INT) {
         /* For integer encoded strings we just convert it into a string
          * using our optimized function, and attach the resulting string
          * to the output buffer. */
-        char buf[34];
-        size_t len = ll2string(buf,sizeof(buf),(long)obj->ptr);
-        buf[len] = '\r';
-        buf[len+1] = '\n';
-        _addReplyLongLongBulk(c, len);
-        _addReplyToBufferOrList(c,buf,len+2);
+        char buf[LONG_STR_SIZE];
+        _addReplyBulkCBuffer(c, buf, ll2string(buf, sizeof(buf), (long)obj->ptr));
     } else {
         serverPanic("Wrong obj->encoding in addReply()");
     }
@@ -1421,30 +1476,7 @@ void addReplyBulk(client *c, robj *obj) {
  * three per-call passes into one for payloads of any size. */
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (_prepareClientToWrite(c) != C_OK) return;
-    const char *hdr;
-    size_t hdr_len;
-    /* '$' + up to 20 digits (64-bit) + "\r\n"; LONG_STR_SIZE already budgets the NUL. */
-    char hdrbuf[LONG_STR_SIZE + 3];
-    if (likely(len < OBJ_SHARED_BULKHDR_LEN)) {
-        /* Point straight at the shared "$<len>\r\n" object — no copy needed. */
-        hdr = shared.bulkhdr[len]->ptr;
-        hdr_len = OBJ_SHARED_HDR_STRLEN(len);
-    } else {
-        char *h = hdrbuf;
-        *h++ = '$';
-        /* Room left after '$', reserving the 2 trailing bytes for "\r\n". */
-        h += ll2string(h, sizeof(hdrbuf) - (size_t)(h - hdrbuf) - 2, (long long)len);
-        *h++ = '\r';
-        *h++ = '\n';
-        hdr = hdrbuf;
-        hdr_len = (size_t)(h - hdrbuf);
-    }
-    replySegment seg[3] = {
-        { hdr,    hdr_len },
-        { p,      len },
-        { "\r\n", 2 },
-    };
-    _addReplySegmentsToBufferOrList(c, seg, sizeof(seg) / sizeof(seg[0]));
+    _addReplyBulkCBuffer(c, p, len);
 }
 
 /* Add sds to reply (takes ownership of sds and frees it) */
