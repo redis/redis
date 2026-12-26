@@ -617,6 +617,11 @@ uint64_t fcallGetCommandFlags(client *c, uint64_t cmd_flags) {
 }
 
 static void fcallCommandGeneric(client *c, int ro) {
+    if (!server.lua_enabled) {
+        addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+        return;
+    }
+
     /* Functions need to be fed to monitors before the commands they execute. */
     replicationFeedMonitors(c,server.monitors,c->db->id,c->argv,c->argc);
 
@@ -725,6 +730,11 @@ void functionDumpCommand(client *c) {
  *   On collision, replace the old libraries with the new libraries.
  */
 void functionRestoreCommand(client *c) {
+    if (!server.lua_enabled) {
+        addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+        return;
+    }
+
     if (c->argc > 4) {
         addReplySubcommandSyntaxError(c);
         return;
@@ -1051,6 +1061,11 @@ error:
  * LIBRARY CODE    - library code to pass to the engine
  */
 void functionLoadCommand(client *c) {
+    if (!server.lua_enabled) {
+        addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+        return;
+    }
+
     int replace = 0;
     int argc_pos = 2;
     while (argc_pos < c->argc - 1) {
@@ -1136,7 +1151,7 @@ size_t functionsLibCtxFunctionsLen(functionsLibCtx *functions_ctx) {
 int functionsInit(void) {
     engines = dictCreate(&engineDictType);
 
-    if (luaEngineInitEngine() != C_OK) {
+    if (server.lua_enabled && luaEngineInitEngine() != C_OK) {
         return C_ERR;
     }
 
