@@ -1630,52 +1630,44 @@ void randomkeyCommand(client *c) {
 }
 
 void keysCommand(client *c) {
-    dictEntry *de;
     sds pattern = c->argv[1]->ptr;
-    int plen = sdslen(pattern), allkeys, pslot = -1;
+    int plen = sdslen(pattern), allkeys, pslot = -1, didx;
     unsigned long numkeys = 0;
+    kvstoreDictIterator kvs_di;
+    dictEntry *de;
     void *replylen = addReplyDeferredLen(c);
     allkeys = (pattern[0] == '*' && plen == 1);
     if (server.cluster_enabled && !allkeys) {
         pslot = patternHashSlot(pattern, plen);
     }
-    int has_slot = pslot != -1;
-    union {
-        kvstoreDictIterator kvs_di;
-        kvstoreIterator kvs_it;
-    } it;
-    if (has_slot) {
-        if (!kvstoreDictSize(c->db->keys, pslot) || accessKeysShouldSkipDictIndex(pslot)) {
-            /* Requested slot is empty */
-            setDeferredArrayLen(c,replylen,0);
-            return;
-        }
-        kvstoreInitDictSafeIterator(&it.kvs_di, c->db->keys, pslot);
-    } else {
-        kvstoreIteratorInit(&it.kvs_it, c->db->keys);
-    }
-
-    while ((de = has_slot ? kvstoreDictIteratorNext(&it.kvs_di) : kvstoreIteratorNext(&it.kvs_it)) != NULL) {
-        if (!has_slot && accessKeysShouldSkipDictIndex(kvstoreIteratorGetCurrentDictIndex(&it.kvs_it))) {
-            continue;
-        }
-
-        kvobj *kv = dictGetKV(de);
-        sds key = kvobjGetKey(kv);
-
-        if (allkeys || stringmatchlen(pattern,plen,key,sdslen(key),0)) {
-            if (!keyIsExpired(c->db, NULL, kv)) {
-                addReplyBulkCBuffer(c, key, sdslen(key));
-                numkeys++;
-            }
-        }
-        if (c->flags & CLIENT_CLOSE_ASAP)
-            break;
-    }
-    if (has_slot)
-        kvstoreResetDictIterator(&it.kvs_di);
+    /* A tagged pattern can only match keys in its slot, so it visits just
+     * that slot. Access is decided once per slot, before opening its
+     * iterator, so the keys of inaccessible slots are never traversed. */
+    if (pslot != -1)
+        didx = kvstoreDictSize(c->db->keys, pslot) ? pslot : -1;
     else
-        kvstoreIteratorReset(&it.kvs_it);
+        didx = kvstoreGetFirstNonEmptyDictIndex(c->db->keys);
+    while (didx != -1) {
+        if (!accessKeysShouldSkipDictIndex(didx)) {
+            kvstoreInitDictSafeIterator(&kvs_di, c->db->keys, didx);
+            while ((de = kvstoreDictIteratorNext(&kvs_di)) != NULL) {
+                kvobj *kv = dictGetKV(de);
+                sds key = kvobjGetKey(kv);
+
+                if (allkeys || stringmatchlen(pattern,plen,key,sdslen(key),0)) {
+                    if (!keyIsExpired(c->db, NULL, kv)) {
+                        addReplyBulkCBuffer(c, key, sdslen(key));
+                        numkeys++;
+                    }
+                }
+                if (c->flags & CLIENT_CLOSE_ASAP)
+                    break;
+            }
+            kvstoreResetDictIterator(&kvs_di);
+            if (c->flags & CLIENT_CLOSE_ASAP) break;
+        }
+        didx = pslot != -1 ? -1 : kvstoreGetNextNonEmptyDictIndex(c->db->keys, didx);
+    }
     setDeferredArrayLen(c,replylen,numkeys);
 }
 
