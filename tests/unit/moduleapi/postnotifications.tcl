@@ -172,6 +172,37 @@ tags "modules external:skip" {
     }
 }
 
+tags "modules repl external:skip" {
+    start_server {} {
+        r module load $testmodule
+
+        start_server [list overrides [list loadmodule "$testmodule"]] {
+            set master [srv -1 client]
+            set replica [srv 0 client]
+
+            test {Post notification job respects OOM when triggered by a command from the master} {
+                # Jobs are only allowed on writable replicas.
+                $replica config set replica-read-only no
+                $replica replicaof [srv -1 host] [srv -1 port]
+                wait_for_sync $replica
+                $replica config set replica-ignore-maxmemory no
+                $replica config set maxmemory-policy noeviction
+                $replica config set maxmemory 1
+
+                $master set deny_oom_trigger 1
+                wait_for_ofs_sync $master $replica
+
+                # The write from the master is applied, but not the deny-oom write
+                # of the job, which is local to the replica.
+                assert_equal 1 [$replica get deny_oom_trigger]
+                assert_equal 1 [$replica get deny_oom_job_ran]
+                assert_equal 1 [$master get deny_oom_job]
+                assert_equal {} [$replica get deny_oom_job]
+            }
+        }
+    }
+}
+
 set testmodule2 [file normalize tests/modules/keyspace_events.so]
 
 tags "modules external:skip" {
