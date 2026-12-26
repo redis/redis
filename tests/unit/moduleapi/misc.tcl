@@ -20,6 +20,17 @@ start_server {overrides {save {900 1}} tags {"modules external:skip"}} {
         assert { [string match "*cmdstat_module*" $info] }
     }
 
+    test {RM_Call without K runs VSIM without blocking the client} {
+        r del vsim_rmcall
+        r vadd vsim_rmcall VALUES 3 1 0 0 a
+        r vadd vsim_rmcall VALUES 3 0 1 0 b
+        # VSIM runs on a thread by default and blocks the caller, but
+        # RM_Call without K denies blocking, so it must run in place.
+        assert_equal {a b} [r test.rm_call vsim vsim_rmcall ELE a]
+        assert_equal PONG [r ping]
+        r del vsim_rmcall
+    }
+
     test {RM_Call: outer command keeps the off-CPU time of a slow inner command} {
         r config set slowlog-log-slower-than 10000
         r slowlog reset
