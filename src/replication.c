@@ -3662,19 +3662,29 @@ int cancelReplicationHandshake(int reconnect) {
 /* Set replication to the specified master address and port. */
 void replicationSetMaster(char *ip, int port) {
     int was_master = server.masterhost == NULL;
-    /* Cluster bus messages are processed while loading the RDB of a full sync,
-     * so the master can change in the middle of it. We can't start another sync
-     * until the load returns. If the RDB is still being received, this is another
-     * load, like DEBUG RELOAD, and the sync can be canceled as usual. */
+    /* Cluster bus messages are processed while loading the RDB of a full sync
+     * and while streaming the accumulated buffer into the db, so the master can
+     * change in the middle of it. We can't start another sync until the load
+     * returns, and dropping the buffer could cost another full sync.
+     *
+     * - If the RDB is still being received, this is another load, like DEBUG
+     *   RELOAD, and the sync can be canceled as usual.
+     * - REPLICAOF is an explicit request, it still drops the buffer.
+     * - A blocked master client must be freed as usual. If not,
+     *   disconnectAllBlockedClients() below would send an error to it. */
     connection *rdb_conn = server.repl_rdb_transfer_s ? server.repl_rdb_transfer_s :
                                                         server.repl_transfer_s;
-    int applying_full_sync = server.loading &&
-                             server.repl_state == REPL_STATE_TRANSFER &&
-                             !connHasReadHandler(rdb_conn);
+    int loading_rdb = server.loading &&
+                      server.repl_state == REPL_STATE_TRANSFER &&
+                      !connHasReadHandler(rdb_conn);
+    int streaming_buf = server.cluster_enabled &&
+                        (server.repl_main_ch_state & REPL_MAIN_CH_STREAMING_BUF) &&
+                        !(server.master->flags & CLIENT_BLOCKED);
+    int applying_full_sync = loading_rdb || streaming_buf;
 
     sdsfree(server.masterhost);
     server.masterhost = NULL;
-    if (server.master) {
+    if (server.master && !applying_full_sync) {
         freeClient(server.master);
     }
     disconnectAllBlockedClients(); /* Clients blocked in master, now slave. */

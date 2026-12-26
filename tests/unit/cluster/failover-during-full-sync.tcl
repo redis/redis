@@ -3,9 +3,10 @@
 # and then connect to the new primary.
 
 # Start a full sync of node $replica with node 0, and return while the replica
-# is loading the RDB. Each of the 50 keys takes 100ms until the test changes
+# is loading the RDB, or streaming the accumulated buffer to the db. Each of the
+# 50 keys, and then each 16kb of the buffer, takes 100ms until the test changes
 # key-load-delay.
-proc start_slow_full_sync {replica rdbchannel diskless_load} {
+proc start_slow_full_sync {replica rdbchannel diskless_load phase} {
     populate 50 "{06S}key" 1000
     R $replica config set repl-diskless-load $diskless_load
     R $replica config set key-load-delay 100000
@@ -25,6 +26,10 @@ proc start_slow_full_sync {replica rdbchannel diskless_load} {
         } else {
             fail "Replica didn't receive the writes"
         }
+    }
+
+    if {$phase eq "streaming the buffer"} {
+        wait_for_log_messages -$replica {"*Starting to stream replication buffer*"} 0 1000 10
     }
 }
 
@@ -48,9 +53,9 @@ proc wait_for_sync_with_new_primary {} {
     assert_equal [R 1 debug digest] [R 2 debug digest]
 }
 
-proc test_primary_change {rdbchannel} {
-    test "Primary changes while loading the RDB - rdbchannel=$rdbchannel" {
-        start_slow_full_sync 2 $rdbchannel disabled
+proc test_primary_change {rdbchannel phase} {
+    test "Primary changes while $phase - rdbchannel=$rdbchannel" {
+        start_slow_full_sync 2 $rdbchannel disabled $phase
         wait_for_ofs_sync [Rn 0] [Rn 1]
 
         # Node 0 forgets node 1, so it doesn't notice the change and still
@@ -63,16 +68,26 @@ proc test_primary_change {rdbchannel} {
         R 0 set "{06S}lost" 1
 
         # Node 2 isn't connected to node 1 until it has applied everything.
-        if {$rdbchannel} {
+        if {$rdbchannel && $phase eq "loading the RDB"} {
             R 2 config set key-load-delay 20000
             wait_for_log_messages -2 {"*Starting to stream replication buffer*"} 0 1000 10
         }
         assert_equal down [s -2 master_link_status]
         assert_equal {} [s -2 master_link_up_since_seconds]
         assert_not_equal connected [lindex [R 2 role] 3]
+        if {$phase eq "streaming the buffer"} {
+            wait_for_condition 100 50 {
+                [s -2 master_link_down_since_seconds] >= 2
+            } else {
+                fail "Node 2 didn't count the link down time"
+            }
+        }
         R 2 config set key-load-delay 0
 
         wait_for_sync_with_new_primary
+        if {$phase eq "streaming the buffer"} {
+            assert_morethan_equal [s -2 total_disconnect_time_sec] 2
+        }
         assert_equal 0 [s -1 sync_full]
         assert_equal 1 [s -2 master_total_sync_attempts]
         verify_log_message -2 "*Will connect to MASTER*" 0
@@ -81,7 +96,7 @@ proc test_primary_change {rdbchannel} {
 
 proc test_diskless_load {rdbchannel diskless_load} {
     test "Primary changes during a diskless load - rdbchannel=$rdbchannel, diskless-load=$diskless_load" {
-        start_slow_full_sync 2 $rdbchannel $diskless_load
+        start_slow_full_sync 2 $rdbchannel $diskless_load "loading the RDB"
         wait_for_ofs_sync [Rn 0] [Rn 1]
         pause_process [srv 0 pid]
         change_primary
@@ -227,9 +242,9 @@ proc test_debug_reload {} {
     }
 }
 
-proc test_shard_change {rdbchannel} {
-    test "Replica moved to another shard while loading the RDB drops the old data - rdbchannel=$rdbchannel" {
-        start_slow_full_sync 4 $rdbchannel disabled
+proc test_shard_change {rdbchannel phase} {
+    test "Replica moved to another shard while $phase drops the old data - rdbchannel=$rdbchannel" {
+        start_slow_full_sync 4 $rdbchannel disabled $phase
 
         # Node 1 takes the only slot of node 0, so nodes 0 and 4 become replicas
         # of node 1. It doesn't start a full sync with them for now.
@@ -277,10 +292,14 @@ set options {tags {external:skip cluster} overrides {
     repl-backlog-size 256kb rdbcompression no loading-process-events-interval-bytes 1024
 }}
 
-foreach rdbchannel {no yes} {
+foreach {rdbchannel phase} {
+    no  "loading the RDB"
+    yes "loading the RDB"
+    yes "streaming the buffer"
+} {
     dict set options overrides repl-rdb-channel $rdbchannel
     # Node 2 is an empty primary until the test makes it a replica.
-    start_cluster 1 1 $options [list test_primary_change $rdbchannel] \
+    start_cluster 1 1 $options [list test_primary_change $rdbchannel $phase] \
         continuous_slot_allocation default_replica_allocation 3
 }
 
@@ -299,9 +318,13 @@ foreach test {test_diskless_load_hung_primary test_link_down_time test_debug_rel
 }
 
 dict set options overrides cluster-node-timeout 1000
-foreach rdbchannel {no yes} {
+foreach {rdbchannel phase} {
+    no  "loading the RDB"
+    yes "loading the RDB"
+    yes "streaming the buffer"
+} {
     dict set options overrides repl-rdb-channel $rdbchannel
     # Node 4 is an empty primary until the test makes it a replica.
-    start_cluster 4 0 $options [list test_shard_change $rdbchannel] \
+    start_cluster 4 0 $options [list test_shard_change $rdbchannel $phase] \
         one_slot_allocation default_replica_allocation 5
 }
