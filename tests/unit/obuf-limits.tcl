@@ -2,20 +2,18 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     test {CONFIG SET client-output-buffer-limit handles large soft seconds} {
         set oldval [lindex [r config get client-output-buffer-limit] 1]
 
-        foreach seconds {2147483648 4294967296 4294967297} {
-            if {[s arch_bits] == 64} {
-                assert_equal OK [r config set client-output-buffer-limit "normal 0 0 $seconds"]
-                set res [lindex [r config get client-output-buffer-limit] 1]
-                assert_equal "normal 0 0 $seconds" [lrange $res 0 3]
-            } else {
-                catch {r config set client-output-buffer-limit "normal 0 0 $seconds"} e
-                assert_match {*Error*soft_seconds*} $e
-            }
+        set max_seconds [expr {[s arch_bits] == 64 ? 9223372036854775807 : 2147483647}]
+
+        foreach seconds {0 60 2147483647 2147483648 4294967296 4294967297 9223372036854775807 9223372036854775808} {
+            set expected [expr {min($seconds, $max_seconds)}]
+            assert_equal OK [r config set client-output-buffer-limit "normal 0 0 $seconds"]
+            set res [lindex [r config get client-output-buffer-limit] 1]
+            assert_equal "normal 0 0 $expected" [lrange $res 0 3]
         }
 
         set current [lindex [r config get client-output-buffer-limit] 1]
 
-        foreach seconds {-1 -4294967295 9223372036854775808 abc} {
+        foreach seconds {-1 -4294967295 -9223372036854775808 -9223372036854775809 abc 12abc} {
             catch {r config set client-output-buffer-limit "normal 0 0 $seconds"} e
             assert_match {*Error*soft_seconds*} $e
             assert_equal $current [lindex [r config get client-output-buffer-limit] 1]
