@@ -23,6 +23,7 @@
 #include "fast_float_strtod.h"
 #include "cluster.h"
 #include "zset_btree.h"
+#include "hashpack.h"
 #include "threads_mngr.h"
 #include "script.h"
 #include "cluster_asm.h"
@@ -304,7 +305,23 @@ void xorObjectDigest(redisDb *db, robj *keyobj, unsigned char *digest, robj *o) 
     } else if (o->type == OBJ_ZSET) {
         unsigned char eledigest[20];
         if (zsetLength(o) == 0) return;
-        if (o->encoding == OBJ_ENCODING_LISTPACK) {
+        if (o->encoding == OBJ_ENCODING_HASHPACK) {
+            unsigned char *zp = o->ptr;
+            unsigned int n = hashpackCount(zp);
+            hashpackPos pos = {0, 0};
+            for (unsigned int i = 0; i < n; i++) {
+                unsigned char mbuf[HASHPACK_ENTRY_BUF];
+                size_t mlen;
+                const unsigned char *m = hashpackKeyString(HASHPACK_ZSET, zp, i, pos.off, mbuf, &mlen);
+                hashpackPosNext(HASHPACK_ZSET, zp, &pos);
+                memset(eledigest,0,20);
+                mixDigest(eledigest,m,mlen);
+                const int len = fpconv_dtoa(hashpackScoreAt(zp, i), buf);
+                buf[len] = '\0';
+                mixDigest(eledigest,buf,strlen(buf));
+                xorDigest(digest,eledigest,20);
+            }
+        } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
             unsigned char *zl = o->ptr;
             unsigned char *eptr, *sptr;
             unsigned char *vstr;
@@ -900,6 +917,14 @@ NULL
             used = snprintf(nextra, remaining, " ql_uncompressed_size:%lu", sz);
             nextra += used;
             remaining -= used;
+        } else if (kv->type == OBJ_ZSET && kv->encoding == OBJ_ENCODING_HASHPACK) {
+            unsigned int tier = hashpackScoreTier(kv->ptr);
+            if (tier & HASHPACK_TIER_TEXT)
+                snprintf(extra, sizeof(extra), " hashpack_tier:text%u", hashpackTierWidth(tier));
+            else
+                snprintf(extra, sizeof(extra), " hashpack_tier:%s",
+                         tier == 1 ? "int8" : tier == 2 ? "int16" : tier == 3 ? "int24" :
+                         tier == 4 ? "int32" : tier == 6 ? "int48" : "int64");
         }
 
         addReplyStatusFormat(c,

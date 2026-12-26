@@ -1161,6 +1161,33 @@ void addReplyDouble(client *c, double d) {
     }
 }
 
+/* Add a double given as its d2string() text, sending exactly the bytes
+ * addReplyDouble() sends for that double. A sorted set that keeps its scores
+ * as text replies with it, without formatting. */
+void addReplyDoubleText(client *c, const char *s, size_t len) {
+    char dbuf[MAX_D2STRING_CHARS+8];
+    serverAssert(len < 100);
+    if (c->resp == 3) {
+        dbuf[0] = ',';
+        memcpy(dbuf+1,s,len);
+        dbuf[len+1] = '\r';
+        dbuf[len+2] = '\n';
+        addReplyProto(c,dbuf,len+3);
+    } else {
+        size_t p = 0;
+        dbuf[p++] = '$';
+        if (len >= 10) dbuf[p++] = '0' + len / 10;
+        dbuf[p++] = '0' + len % 10;
+        dbuf[p++] = '\r';
+        dbuf[p++] = '\n';
+        memcpy(dbuf+p,s,len);
+        p += len;
+        dbuf[p++] = '\r';
+        dbuf[p++] = '\n';
+        addReplyProto(c,dbuf,p);
+    }
+}
+
 void addReplyBigNum(client *c, const char* num, size_t len) {
     if (c->resp == 2) {
         addReplyBulkCBuffer(c, num, len);

@@ -20,6 +20,7 @@
 #include "latency.h"
 #include "script.h"
 #include "functions.h"
+#include "hashpack.h"
 #include "cluster_asm.h"
 #include "redisassert.h"
 
@@ -2093,6 +2094,43 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
             setDeferredArrayLen(c,replylen,cur_length);
         else
             serverAssert(cur_length == array_reply_len); /* fail on corrupt data */
+        return;
+    } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_HASHPACK) {
+        unsigned char *zp = o->ptr;
+        unsigned int n = hashpackCount(zp);
+        unsigned long array_reply_len = 0, cur_length = 0;
+        void *replylen = NULL;
+        hashpackPos pos = {0, 0};
+        vecRelease(&keys);
+
+        /* Reply like the listpack branch below, the whole set at once with
+         * cursor 0. A score is sent as the text the listpack would store. */
+        addReplyArrayLen(c, 2);
+        addReplyBulkLongLong(c,0);
+        if (use_pattern) {
+            replylen = addReplyDeferredLen(c);
+        } else {
+            array_reply_len = (unsigned long)n * 2;
+            addReplyArrayLen(c, array_reply_len);
+        }
+        for (unsigned int i = 0; i < n; i++) {
+            unsigned char buf[HASHPACK_ENTRY_BUF];
+            size_t len;
+            const unsigned char *s = hashpackKeyString(HASHPACK_ZSET, zp, i, pos.off, buf, &len);
+            hashpackPosNext(HASHPACK_ZSET, zp, &pos);
+            if (use_pattern && !stringmatchlen(pat, patlen, (char *)s, len, 0))
+                continue;
+            addReplyBulkCBuffer(c, s, len);
+            char sbuf[HASHPACK_SCORE_BUF];
+            size_t slen;
+            const char *t = hashpackScoreString(zp, i, sbuf, &slen);
+            addReplyBulkCBuffer(c, t, slen);
+            cur_length += 2;
+        }
+        if (use_pattern)
+            setDeferredArrayLen(c,replylen,cur_length);
+        else
+            serverAssert(cur_length == array_reply_len);
         return;
     } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_BTREE) {
         vecRelease(&keys);

@@ -11,6 +11,7 @@
 #include "fast_float_strtod.h"
 #include "server.h"
 #include "zset_btree.h"
+#include "hashpack.h"
 #include "pqsort.h" /* Partial qsort for SORT+LIMIT */
 #include <math.h> /* isnan() */
 #include "cluster.h"
@@ -466,6 +467,44 @@ void sortCommandGeneric(client *c, int readonly) {
         setTypeResetIterator(&si);
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), sortval, oldsize, kvobjAllocSize(sortval));
+    } else if (sortval->type == OBJ_ZSET && sortval->encoding == OBJ_ENCODING_HASHPACK) {
+        unsigned char *zp = sortval->ptr;
+        unsigned int n = hashpackCount(zp);
+        unsigned char *vstr;
+        unsigned int vlen = 0;
+        long long vlong = 0;
+        hashpackPos pos;
+
+        if (dontsort) {
+            /* Load only the requested range, in the set's order. */
+            int rangelen = vectorlen;
+            if (rangelen) hashpackPosSeek(HASHPACK_ZSET, zp, desc ? n - 1 - start : (unsigned int)start, &pos);
+            while (rangelen--) {
+                hashpackGetKey(HASHPACK_ZSET, zp, pos.idx, pos.off, &vstr, &vlen, &vlong);
+                vector[j].obj = createSortElement((char *)vstr,vlen,vlong,alpha && !sortby);
+                vector[j].u.score = 0;
+                vector[j].u.cmpobj = NULL;
+                j++;
+                if (rangelen) {
+                    if (desc) hashpackPosPrev(HASHPACK_ZSET, zp, &pos);
+                    else hashpackPosNext(HASHPACK_ZSET, zp, &pos);
+                }
+            }
+            /* Fix start/end: output code is not aware of this optimization. */
+            end -= start;
+            start = 0;
+        } else {
+            pos.idx = 0;
+            pos.off = 0;
+            for (unsigned int i = 0; i < n; i++) {
+                hashpackGetKey(HASHPACK_ZSET, zp, i, pos.off, &vstr, &vlen, &vlong);
+                hashpackPosNext(HASHPACK_ZSET, zp, &pos);
+                vector[j].obj = createSortElement((char *)vstr,vlen,vlong,alpha && !sortby);
+                vector[j].u.score = 0;
+                vector[j].u.cmpobj = NULL;
+                j++;
+            }
+        }
     } else if (sortval->type == OBJ_ZSET && sortval->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = sortval->ptr;
         unsigned char *eptr = NULL, *sptr = NULL;
@@ -542,6 +581,8 @@ void sortCommandGeneric(client *c, int readonly) {
                 j++;
             }
         } else {
+            /* Small encodings are handled above: only a skiplist is left. */
+            serverAssertWithInfo(c,sortval,sortval->encoding == OBJ_ENCODING_SKIPLIST);
             zset *zs = sortval->ptr;
             zskiplist *zsl = zs->zsl;
             zskiplistNode *ln;
@@ -584,6 +625,7 @@ void sortCommandGeneric(client *c, int readonly) {
                 j++;
             }
         } else {
+            serverAssertWithInfo(c,sortval,sortval->encoding == OBJ_ENCODING_SKIPLIST);
             dict *set = ((zset*)sortval->ptr)->dict;
             dictIterator di;
             dictEntry *setele;
