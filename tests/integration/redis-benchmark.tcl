@@ -139,6 +139,15 @@ tags {"benchmark network external:skip logreqres:skip"} {
             r get key
         } {arg}
 
+        test {benchmark: randomize pipelined keys after binary stdin data} {
+            r flushall
+            # With -r 1 every placeholder must expand to twelve zeroes.
+            set cmd [redisbenchmark $master_host $master_port "-x -r 1 -c 1 -n 2 -P 2 rpush key:__rand_int__"]
+            set value "a\x00b"
+            exec {*}$cmd << $value
+            assert_equal [list $value $value] [r lrange key:000000000000 0 -1]
+        }
+
         test {benchmark: no NaN or Inf in latency report with fast requests} {
             # With -n 1 on localhost, totlatency can round to 0 ms. Verify showLatencyReport() handles this gracefully.
             set cmd [redisbenchmark $master_host $master_port "-c 1 -n 1 -t set"]

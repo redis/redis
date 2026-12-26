@@ -612,6 +612,18 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
     }
 }
 
+/* An argument read with -x can contain NUL bytes before a placeholder
+ * in the same command or a later command in the pipeline. */
+static char *findPlaceholder(char *p, const char *end, const char *token) {
+    size_t len = strlen(token);
+    while ((size_t)(end - p) >= len) {
+        p = memchr(p, token[0], end - p - len + 1);
+        if (p == NULL || memcmp(p, token, len) == 0) return p;
+        p++;
+    }
+    return NULL;
+}
+
 /* Create a benchmark client, configured to send the command passed as 'cmd' of
  * 'len' bytes.
  *
@@ -762,19 +774,20 @@ static client createClient(char *cmd, size_t len, client from, int thread_id) {
                 c->randptr[j] += c->prefixlen - from->prefixlen;
             }
         } else {
-            char *p = c->obuf;
+            char *p = c->obuf + c->prefixlen;
+            const char *end = c->obuf + sdslen(c->obuf);
 
             c->randlen = 0;
             c->randfree = RANDPTR_INITIAL_SIZE;
             c->randptr = zmalloc(sizeof(char*)*c->randfree);
-            while ((p = strstr(p,"__rand_int__")) != NULL) {
+            while ((p = findPlaceholder(p, end, "__rand_int__")) != NULL) {
                 if (c->randfree == 0) {
                     c->randptr = zrealloc(c->randptr,sizeof(char*)*c->randlen*2);
                     c->randfree += c->randlen;
                 }
                 c->randptr[c->randlen++] = p;
                 c->randfree--;
-                p += 12; /* 12 is strlen("__rand_int__). */
+                p += strlen("__rand_int__");
             }
         }
     }
@@ -791,12 +804,13 @@ static client createClient(char *cmd, size_t len, client from, int thread_id) {
                 c->stagptr[j] += c->prefixlen - from->prefixlen;
             }
         } else {
-            char *p = c->obuf;
+            char *p = c->obuf + c->prefixlen;
+            const char *end = c->obuf + sdslen(c->obuf);
 
             c->staglen = 0;
             c->stagfree = RANDPTR_INITIAL_SIZE;
             c->stagptr = zmalloc(sizeof(char*)*c->stagfree);
-            while ((p = strstr(p,"{tag}")) != NULL) {
+            while ((p = findPlaceholder(p, end, "{tag}")) != NULL) {
                 if (c->stagfree == 0) {
                     c->stagptr = zrealloc(c->stagptr,
                                           sizeof(char*) * c->staglen*2);
@@ -804,7 +818,7 @@ static client createClient(char *cmd, size_t len, client from, int thread_id) {
                 }
                 c->stagptr[c->staglen++] = p;
                 c->stagfree--;
-                p += 5; /* 5 is strlen("{tag}"). */
+                p += strlen("{tag}");
             }
         }
     }
