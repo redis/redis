@@ -9561,10 +9561,10 @@ static void getRDB(clusterManagerNode *node) {
     static int usemark = 0;
     unsigned long long payload = sendSync(s, 1, eofmark, NULL);
     char buf[4096];
+    size_t pending_len = 0;
 
     if (payload == 0) {
         payload = ULLONG_MAX;
-        memset(lastbytes,0,RDB_EOF_MARK_SIZE);
         usemark = 1;
         fprintf(stderr,"SYNC sent to master, writing bytes of bulk transfer "
                 "until EOF marker to '%s'\n", filename);
@@ -9594,25 +9594,38 @@ static void getRDB(clusterManagerNode *node) {
             fprintf(stderr,"I/O Error reading RDB payload from socket\n");
             exit(1);
         }
-        nwritten = write(fd, buf, nread);
-        if (nwritten != nread) {
-            fprintf(stderr,"Error writing data to file: %s\n",
-                (nwritten == -1) ? strerror(errno) : "short write");
-            exit(1);
-        }
         payload -= nread;
 
         if (usemark) {
-            /* Update the last bytes array, and check if it matches our delimiter.*/
-            if (nread >= RDB_EOF_MARK_SIZE) {
-                memcpy(lastbytes,buf+nread-RDB_EOF_MARK_SIZE,RDB_EOF_MARK_SIZE);
-            } else {
-                int rem = RDB_EOF_MARK_SIZE-nread;
-                memmove(lastbytes,lastbytes+nread,rem);
-                memcpy(lastbytes+rem,buf,nread);
+            /* Hold back the last RDB_EOF_MARK_SIZE bytes until we know they
+             * are not the EOF marker, so the marker is never written out. */
+            char combined[RDB_EOF_MARK_SIZE + sizeof(buf)];
+            size_t total, writable;
+
+            memcpy(combined, lastbytes, pending_len);
+            memcpy(combined + pending_len, buf, nread);
+            total = pending_len + nread;
+            writable = total > RDB_EOF_MARK_SIZE ? total - RDB_EOF_MARK_SIZE : 0;
+            if (writable) {
+                nwritten = write(fd, combined, writable);
+                if (nwritten != (ssize_t)writable) {
+                    fprintf(stderr,"Error writing data to file: %s\n",
+                        (nwritten == -1) ? strerror(errno) : "short write");
+                    exit(1);
+                }
             }
-            if (memcmp(lastbytes,eofmark,RDB_EOF_MARK_SIZE) == 0)
+            pending_len = total - writable;
+            memcpy(lastbytes, combined + writable, pending_len);
+            if (pending_len == RDB_EOF_MARK_SIZE &&
+                memcmp(lastbytes, eofmark, RDB_EOF_MARK_SIZE) == 0)
                 break;
+        } else {
+            nwritten = write(fd, buf, nread);
+            if (nwritten != nread) {
+                fprintf(stderr,"Error writing data to file: %s\n",
+                    (nwritten == -1) ? strerror(errno) : "short write");
+                exit(1);
+            }
         }
     }
     if (usemark) {
