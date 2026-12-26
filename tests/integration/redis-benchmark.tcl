@@ -117,6 +117,16 @@ tags {"benchmark network external:skip logreqres:skip"} {
             # ensure the keyspace has the desired size
             assert_match  {50} [scan [regexp -inline {keys\=([\d]*)} [r info keyspace]] keys=%d]
         }
+
+        test {benchmark: SADD includes the configured payload on random members} {
+            set cmd [redisbenchmark $master_host $master_port "-c 1 -n 10 -r 1 -t sadd -d 64"]
+            common_bench_setup $cmd
+            set members [r smembers myset]
+            assert_equal 1 [llength $members]
+            set prefix "element:000000000000:"
+            assert_match "$prefix*" [lindex $members 0]
+            assert_equal [expr {[string length $prefix] + 64}] [string length [lindex $members 0]]
+        }
         
         test {benchmark: clients idle mode should return error when reached maxclients limit} {
             set cmd [redisbenchmark $master_host $master_port "-c 10 -I"]
