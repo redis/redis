@@ -390,6 +390,19 @@ void setcpuaffinity(const char *cpulist);
 #endif
 #endif
 
+/* Check if we can compile AArch64 PMULL (carry-less multiply) code */
+#if defined(__AARCH64EL__) && (defined(__linux__) || defined(__APPLE__)) && \
+    ((defined(__GNUC__) && __GNUC__ >= 8) || (defined(__clang__) && __clang_major__ >= 10))
+#if defined(__has_attribute) && __has_attribute(target)
+#define HAVE_PMULL
+#ifdef __clang__
+#define ATTRIBUTE_TARGET_PMULL __attribute__((target("aes")))
+#else
+#define ATTRIBUTE_TARGET_PMULL __attribute__((target("+crypto")))
+#endif
+#endif
+#endif
+
 /* Check for AArch64 (ARM v8) specific optimizations */
 #if defined(__aarch64__) && ((defined(__GNUC__) && __GNUC__ >= 5) || defined(__clang__))
 #if defined(__has_attribute) && __has_attribute(target)
