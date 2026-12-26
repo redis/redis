@@ -138,7 +138,11 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
 
 /******************** END GENERATED PYCRC FUNCTIONS ********************/
 
-#ifdef HAVE_PCLMUL
+#if defined(HAVE_PCLMUL) || defined(HAVE_PMULL)
+#define HAVE_CRC64_CLMUL
+#endif
+
+#ifdef HAVE_CRC64_CLMUL
 /* PCLMULQDQ-accelerated CRC64 (reflected, poly 0xad93d23594c935a9).
  *
  * Folding scheme (Gopal et al., "Fast CRC Computation for Generic
@@ -161,9 +165,21 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
  * through the table implementation (16 bytes), which also handles the tail.
  *
  * The fold constants x^e mod P are derived at init time by
- * crc64_xpow_mod() and stored bit-reflected, ready for PCLMULQDQ. */
+ * crc64_xpow_mod() and stored bit-reflected, ready for PCLMULQDQ.
+ *
+ * AArch64 has the same 64x64 -> 128 bit multiply as PMULL/PMULL2. Only the
+ * CPU check and crc64_pclmul() are written twice, the rest is shared. */
 
+#ifdef HAVE_PCLMUL
 #include <immintrin.h>
+#else
+#include <arm_neon.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#else
+#include <sys/auxv.h>
+#endif
+#endif
 
 #define CRC64_PCLMUL_CUTOFF 64
 
@@ -180,6 +196,11 @@ static uint64_t crc64_xpow_mod(unsigned int e) {
     for (unsigned int i = 64; i < e; i++)
         r = (r << 1) ^ ((r & UINT64_C(0x8000000000000000)) ? POLY : 0);
     return r;
+}
+
+#ifdef HAVE_PCLMUL
+static int crc64_pclmul_cpu_support(void) {
+    return __builtin_cpu_supports("pclmul") != 0;
 }
 
 ATTRIBUTE_TARGET_PCLMUL
@@ -233,6 +254,69 @@ static uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
     if (l) crc = crcspeed64native(crc64_table, crc, (void *)s, l);
     return crc;
 }
+#else /* HAVE_PMULL */
+static int crc64_pclmul_cpu_support(void) {
+#ifdef __APPLE__
+    int pmull = 0;
+    size_t len = sizeof(pmull);
+    return sysctlbyname("hw.optional.arm.FEAT_PMULL", &pmull, &len, NULL, 0) == 0 && pmull;
+#else
+    return (getauxval(AT_HWCAP) & HWCAP_PMULL) != 0;
+#endif
+}
+
+ATTRIBUTE_TARGET_PMULL
+static inline uint8x16_t crc64_fold128(uint8x16_t x, poly64x2_t k) {
+    poly64x2_t p = vreinterpretq_p64_u8(x);
+    poly128_t lo = vmull_p64(vgetq_lane_p64(p, 0), vgetq_lane_p64(k, 0));
+    poly128_t hi = vmull_high_p64(p, k);
+    return veorq_u8(vreinterpretq_u8_p128(lo), vreinterpretq_u8_p128(hi));
+}
+
+ATTRIBUTE_TARGET_PMULL
+static uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
+    const poly64x2_t k512 = vreinterpretq_p64_u64(vld1q_u64(crc64_pclmul_consts));
+    const poly64x2_t k384 = vreinterpretq_p64_u64(vld1q_u64(crc64_pclmul_consts + 2));
+    const poly64x2_t k256 = vreinterpretq_p64_u64(vld1q_u64(crc64_pclmul_consts + 4));
+    const poly64x2_t k128 = vreinterpretq_p64_u64(vld1q_u64(crc64_pclmul_consts + 6));
+    uint8x16_t x0, x1, x2, x3, acc;
+    unsigned char rem[16];
+
+    /* Seed with the initial CRC, see the x86 version. */
+    x0 = veorq_u8(vld1q_u8(s), vreinterpretq_u8_u64(vsetq_lane_u64(crc, vdupq_n_u64(0), 0)));
+    x1 = vld1q_u8(s + 16);
+    x2 = vld1q_u8(s + 32);
+    x3 = vld1q_u8(s + 48);
+    s += 64;
+    l -= 64;
+
+    while (l >= 64) {
+        x0 = veorq_u8(crc64_fold128(x0, k512), vld1q_u8(s));
+        x1 = veorq_u8(crc64_fold128(x1, k512), vld1q_u8(s + 16));
+        x2 = veorq_u8(crc64_fold128(x2, k512), vld1q_u8(s + 32));
+        x3 = veorq_u8(crc64_fold128(x3, k512), vld1q_u8(s + 48));
+        s += 64;
+        l -= 64;
+    }
+
+    acc = veorq_u8(crc64_fold128(x0, k384), crc64_fold128(x1, k256));
+    acc = veorq_u8(acc, crc64_fold128(x2, k128));
+    acc = veorq_u8(acc, x3);
+
+    while (l >= 16) {
+        acc = veorq_u8(crc64_fold128(acc, k128), vld1q_u8(s));
+        s += 16;
+        l -= 16;
+    }
+
+    /* Reduce the 128-bit remainder (and up to 15 tail bytes) with the
+     * table implementation. */
+    vst1q_u8(rem, acc);
+    crc = crcspeed64native(crc64_table, 0, rem, sizeof(rem));
+    if (l) crc = crcspeed64native(crc64_table, crc, (void *)s, l);
+    return crc;
+}
+#endif
 
 static void crc64_pclmul_init(void) {
     static const unsigned int exps[8] = {575, 511, 447, 383, 319, 255, 191, 127};
@@ -241,7 +325,7 @@ static void crc64_pclmul_init(void) {
     static const uint64_t lens[] = {64, 65, 127, 128, 129, 250, 448, 509};
 
     crc64_pclmul_supported = crc64_pclmul_enabled = 0;
-    if (!__builtin_cpu_supports("pclmul")) return;
+    if (!crc64_pclmul_cpu_support()) return;
     for (int i = 0; i < 8; i++)
         crc64_pclmul_consts[i] = crc_reflect(crc64_xpow_mod(exps[i]), 64);
 
@@ -260,21 +344,21 @@ static void crc64_pclmul_init(void) {
     }
     crc64_pclmul_supported = crc64_pclmul_enabled = 1;
 }
-#endif /* HAVE_PCLMUL */
+#endif /* HAVE_CRC64_CLMUL */
 
 int crc64_pclmul_available(void) {
-#ifdef HAVE_PCLMUL
+#ifdef HAVE_CRC64_CLMUL
     return crc64_pclmul_supported;
 #else
     return 0;
 #endif
 }
 
-/* Toggle PCLMUL dispatch, mainly so tests/benchmarks can measure the table
- * implementation on machines where PCLMUL is available. Enabling has no
+/* Toggle PCLMUL/PMULL dispatch, mainly so tests/benchmarks can measure the table
+ * implementation on machines where it is available. Enabling has no
  * effect if support wasn't verified at init time. */
 void crc64_pclmul_enable(int enable) {
-#ifdef HAVE_PCLMUL
+#ifdef HAVE_CRC64_CLMUL
     crc64_pclmul_enabled = enable && crc64_pclmul_supported;
 #else
     (void) enable;
@@ -284,14 +368,14 @@ void crc64_pclmul_enable(int enable) {
 /* Initializes the 16KB lookup tables. */
 void crc64_init(void) {
     crcspeed64native_init(_crc64, crc64_table);
-#ifdef HAVE_PCLMUL
+#ifdef HAVE_CRC64_CLMUL
     crc64_pclmul_init();
 #endif
 }
 
 /* Compute crc64 */
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l) {
-#ifdef HAVE_PCLMUL
+#ifdef HAVE_CRC64_CLMUL
     if (crc64_pclmul_enabled && l >= CRC64_PCLMUL_CUTOFF)
         return crc64_pclmul(crc, s, l);
 #endif
@@ -435,16 +519,16 @@ again:
         printf("[64speed]: c7794709e69683b3 == %016" PRIx64 "\n",
             (uint64_t)crc64(0, (unsigned char*)li, sizeof(li)));
 
-        /* Cross-validate the dispatched implementation (PCLMUL when
-         * available) against the table implementation over a range of
-         * lengths, alignments and seed values. */
+        /* Cross-validate the dispatched implementation (PCLMUL/PMULL
+         * when available) against the table implementation over every length
+         * up to 4096, all 16 alignments and changing seed values. */
         {
             unsigned char *cross = zmalloc(4200);
             uint64_t seed = 0;
             genBenchmarkRandomData((char*)cross, 4200);
             crc64_pclmul_enable(0);
-            for (uint64_t len = 0; len <= 4096; len += (len < 96 ? 1 : 37)) {
-                for (int off = 0; off < 3; off++) {
+            for (uint64_t len = 0; len <= 4096; len++) {
+                for (int off = 0; off < 16; off++) {
                     uint64_t expected = crc64(seed, cross + off, len);
                     crc64_pclmul_enable(1);
                     uint64_t got = crc64(seed, cross + off, len);
@@ -455,7 +539,11 @@ again:
             }
             crc64_pclmul_enable(1);
 
-#ifdef HAVE_PCLMUL
+#ifdef HAVE_CRC64_CLMUL
+            /* A fold that fails the self check at init is disabled, and the
+             * checks here would then only compare the table with itself. */
+            assert(crc64_pclmul_available() == crc64_pclmul_cpu_support());
+
             /* Chained/continuation check: a CRC seeded from one dispatch
              * path (table, below the cutoff) must continue correctly
              * through the other (PCLMUL, at/above the cutoff), matching
@@ -469,7 +557,7 @@ again:
                     assert(chained == whole);
                 }
             }
-#endif /* HAVE_PCLMUL */
+#endif /* HAVE_CRC64_CLMUL */
 
             /* Degenerate content: all-zero and all-one-bit buffers are
              * the classic carry-less-multiply corner cases and are not
