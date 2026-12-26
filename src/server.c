@@ -2581,6 +2581,7 @@ void initServerConfig(void) {
     server.repl_syncio_timeout = CONFIG_REPL_SYNCIO_TIMEOUT;
     server.repl_down_since = 0; /* Never connected, repl is down since EVER. */
     server.repl_up_since = 0;
+    server.repl_new_master_since = 0;
     server.master_repl_offset = 0;
     server.repl_last_flush_offset = 0;
     server.fsynced_reploff_pending = 0;
@@ -7249,6 +7250,12 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             long long slave_read_repl_offset = 1;
             time_t current_disconnect_time = server.repl_down_since ?
                 server.unixtime - server.repl_down_since : 0 ;
+            /* The link that is up may be the one with the previous master, if
+             * the master was changed while applying a full sync. */
+            int link_up = server.repl_state == REPL_STATE_CONNECTED &&
+                !server.repl_new_master_since;
+            time_t down_since = server.repl_down_since ?
+                server.repl_down_since : server.repl_new_master_since;
 
             if (server.master) {
                 slave_repl_offset = server.master->reploff;
@@ -7261,7 +7268,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             info = sdscatprintf(info, FMTARGS(
                 "master_host:%s\r\n", server.masterhost,
                 "master_port:%d\r\n", server.masterport,
-                "master_link_status:%s\r\n", (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down",
+                "master_link_status:%s\r\n", link_up ? "up" : "down",
                 "master_last_io_seconds_ago:%d\r\n", server.master ? ((int)(server.unixtime-server.master->lastinteraction)) : -1,
                 "master_sync_in_progress:%d\r\n", server.repl_state == REPL_STATE_TRANSFER,
                 "slave_read_repl_offset:%lld\r\n", slave_read_repl_offset,
@@ -7283,11 +7290,10 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
                     "master_sync_last_io_seconds_ago:%d\r\n", (int)(server.unixtime-server.repl_transfer_lastio)));
             }
 
-            if (server.repl_state != REPL_STATE_CONNECTED) {
+            if (!link_up) {
                 info = sdscatprintf(info,
                     "master_link_down_since_seconds:%jd\r\n",
-                    server.repl_down_since ?
-                    (intmax_t)(server.unixtime-server.repl_down_since) : -1);
+                    down_since ? (intmax_t)(server.unixtime-down_since) : -1);
             } else {
                 info = sdscatprintf(info, FMTARGS(
                     "master_link_up_since_seconds:%jd\r\n",

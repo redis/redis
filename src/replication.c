@@ -2758,13 +2758,19 @@ void readSyncBulkPayload(connection *conn) {
         server.repl_transfer_tmpfile = NULL;
     }
 
+    /* We moved to another shard while loading, so this data is unrelated to our
+     * new master. Start a full sync with it. */
+    if (server.repl_main_ch_state & REPL_MAIN_CH_DISCARD_RDB) goto error;
+
     /* Final setup of the connected slave <- master link */
     replicationCreateMasterClient(server.repl_transfer_s,rsi.repl_stream_db);
     server.repl_state = REPL_STATE_CONNECTED;
     server.repl_down_since = 0;
     server.repl_up_since = server.unixtime;
 
-    if (server.repl_disconnect_start_time != 0) {
+    /* If the master was changed during the load, the link with the new one is
+     * still down, so keep counting. */
+    if (server.repl_disconnect_start_time != 0 && !server.repl_new_master_since) {
         server.repl_total_disconnect_time += server.unixtime - server.repl_disconnect_start_time;
         server.repl_disconnect_start_time = 0;
     }
@@ -2816,6 +2822,9 @@ void readSyncBulkPayload(connection *conn) {
             server.repl_rdb_transfer_s = NULL;
         }
         rdbChannelStreamReplDataToDb();
+    } else if (server.repl_main_ch_state & REPL_MAIN_CH_CLOSE_ASAP) {
+        /* The master changed while loading, connect to the new one. */
+        freeClient(server.master);
     }
 
     return;
@@ -3569,6 +3578,8 @@ write_error: /* Handle sendCommand() errors. */
 int connectWithMaster(void) {
     server.repl_current_sync_attempts++;
     server.repl_total_sync_attempts++;
+    server.repl_main_ch_state = REPL_MAIN_CH_NONE;
+    server.repl_new_master_since = 0;
     server.repl_transfer_s = connCreate(server.el, connTypeOfReplication());
     if (connConnect(server.repl_transfer_s, server.masterhost, server.masterport,
                 server.bind_source_addr, syncWithMaster) == C_ERR) {
@@ -3651,6 +3662,15 @@ int cancelReplicationHandshake(int reconnect) {
 /* Set replication to the specified master address and port. */
 void replicationSetMaster(char *ip, int port) {
     int was_master = server.masterhost == NULL;
+    /* Cluster bus messages are processed while loading the RDB of a full sync,
+     * so the master can change in the middle of it. We can't start another sync
+     * until the load returns. If the RDB is still being received, this is another
+     * load, like DEBUG RELOAD, and the sync can be canceled as usual. */
+    connection *rdb_conn = server.repl_rdb_transfer_s ? server.repl_rdb_transfer_s :
+                                                        server.repl_transfer_s;
+    int applying_full_sync = server.loading &&
+                             server.repl_state == REPL_STATE_TRANSFER &&
+                             !connHasReadHandler(rdb_conn);
 
     sdsfree(server.masterhost);
     server.masterhost = NULL;
@@ -3674,7 +3694,7 @@ void replicationSetMaster(char *ip, int port) {
      * master, or finishing transferring RDB and preparing loading DB on full
      * sync with new master. */
 
-    cancelReplicationHandshake(0);
+    if (!applying_full_sync) cancelReplicationHandshake(0);
     /* Before destroying our master state, create a cached master using
      * our own parameters, to later PSYNC with the new master. */
     if (was_master) {
@@ -3686,6 +3706,23 @@ void replicationSetMaster(char *ip, int port) {
     moduleFireServerEvent(REDISMODULE_EVENT_REPLICATION_ROLE_CHANGED,
                           REDISMODULE_EVENT_REPLROLECHANGED_NOW_REPLICA,
                           NULL);
+
+    if (applying_full_sync) {
+        /* Stop reading from the old master and close its link once the RDB and
+         * the accumulated buffer are applied. Then we'll try to PSYNC with the
+         * new one. A diskless load still needs the old master, which may not
+         * respond anymore, so abort it as rdbChannelAbort() does. */
+        connSetReadHandler(server.repl_transfer_s, NULL);
+        if (disklessLoadingRio) rioAbort(disklessLoadingRio);
+        server.repl_main_ch_state |= REPL_MAIN_CH_CLOSE_ASAP;
+        if (!server.repl_new_master_since)
+            server.repl_new_master_since = server.unixtime;
+        server.repl_current_sync_attempts = 0;
+        server.repl_total_sync_attempts = 0;
+        serverLog(LL_NOTICE,"Will connect to MASTER %s:%d when the current full sync ends",
+            server.masterhost, server.masterport);
+        return;
+    }
 
     /* Fire the master link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
@@ -3776,7 +3813,10 @@ void replicationHandleMasterDisconnection(void) {
     if (server.repl_state == REPL_STATE_CONNECTED)
         server.repl_current_sync_attempts = 0;
     server.repl_state = REPL_STATE_CONNECT;
-    server.repl_down_since = server.unixtime;
+    /* If the master was changed while applying a full sync, we stopped
+     * receiving data at that time. */
+    server.repl_down_since = server.repl_new_master_since ?
+                             server.repl_new_master_since : server.unixtime;
     server.repl_up_since = 0;
     server.repl_num_master_disconnection++;
 
@@ -3788,7 +3828,7 @@ void replicationHandleMasterDisconnection(void) {
         rdbChannelCleanup();
 
     if (server.repl_disconnect_start_time == 0)
-        server.repl_disconnect_start_time = server.unixtime;
+        server.repl_disconnect_start_time = server.repl_down_since;
     /* We lost connection with our master, don't disconnect slaves yet,
      * maybe we'll be able to PSYNC with our master later. We'll disconnect
      * the slaves only if we'll have to do a full resync with our master. */
@@ -4435,8 +4475,10 @@ static void rdbChannelStreamReplDataToDb(void) {
     /* Mark the peek buffer block count. We'll use it to verify we consume
      * faster than we read from the master. */
     server.repl_full_sync_buffer.last_num_blocks = listLength(server.repl_full_sync_buffer.blocks);
-    /* Set read handler to continue accumulating during streaming */
-    connSetReadHandler(c->conn, rdbChannelBufferReplData);
+    /* Set read handler to continue accumulating during streaming, unless the
+     * master was changed and we don't want more data from the old one. */
+    connSetReadHandler(c->conn, server.repl_new_master_since ?
+                                NULL : rdbChannelBufferReplData);
 
     replDataBufToDbCtx ctx = {
         .client = c,
@@ -4449,10 +4491,10 @@ static void rdbChannelStreamReplDataToDb(void) {
 
 out:
     /* If main channel state is CLOSE_ASAP, it means main channel faced a
-     * problem while RDB is being loaded or while we are applying the
-     * accumulated buffer. It stopped replication stream buffering. It's okay
-     * though. We streamed whatever we have into the db, now we can free master
-     * client and replica can try psync. */
+     * problem or the master was changed, while RDB is being loaded or while we
+     * are applying the accumulated buffer. It stopped replication stream
+     * buffering. It's okay though. We streamed whatever we have into the db,
+     * now we can free master client and replica can try psync. */
     close_asap = (server.repl_main_ch_state & REPL_MAIN_CH_CLOSE_ASAP);
 
     if (ret == C_OK) {
@@ -4663,7 +4705,9 @@ void roleCommand(client *c) {
             case REPL_STATE_CONNECT: slavestate = "connect"; break;
             case REPL_STATE_CONNECTING: slavestate = "connecting"; break;
             case REPL_STATE_TRANSFER: slavestate = "sync"; break;
-            case REPL_STATE_CONNECTED: slavestate = "connected"; break;
+            case REPL_STATE_CONNECTED:
+                slavestate = server.repl_new_master_since ? "connect" : "connected";
+                break;
             default: slavestate = "unknown"; break;
             }
         }

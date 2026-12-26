@@ -606,6 +606,7 @@ typedef enum {
 #define REPL_MAIN_CH_ACCUMULATE_BUF (1 << 1)
 #define REPL_MAIN_CH_STREAMING_BUF  (1 << 2)
 #define REPL_MAIN_CH_CLOSE_ASAP     (1 << 3)
+#define REPL_MAIN_CH_DISCARD_RDB    (1 << 4)
 
 /* Replication debug flags for testing. */
 #define REPL_DEBUG_PAUSE_NONE             (1 << 0)
@@ -2621,7 +2622,7 @@ struct redisServer {
     int repl_syncio_timeout; /* Timeout for synchronous I/O calls */
     int repl_state;          /* Replication status if the instance is a slave */
     int repl_rdb_ch_state; /* State of the replica's rdb channel during rdb channel replication */
-    int repl_main_ch_state; /* State of the replica's main channel during rdb channel replication */
+    int repl_main_ch_state; /* State of the replica's main channel during a full sync */
     uint64_t repl_num_master_disconnection; /* Number of master connection was disconnected */
     uint64_t repl_main_ch_client_id; /* Main channel client id received in +RDBCHANNELSYNC reply. */
     off_t repl_transfer_size; /* Size of RDB to read from master during sync. */
@@ -2637,6 +2638,7 @@ struct redisServer {
     int repl_slave_ignore_maxmemory;    /* If true slaves do not evict. */
     time_t repl_down_since; /* Unix time at which link with master went down */
     time_t repl_up_since;   /* Unix time that master link is fully up and healthy */
+    time_t repl_new_master_since; /* Unix time at which the master was changed while applying a full sync */
     int repl_disable_tcp_nodelay;   /* Disable TCP_NODELAY after SYNC? */
     int slave_priority;             /* Reported in INFO and used by Sentinel. */
     int replica_announced;          /* If true, replica is announced by Sentinel */
