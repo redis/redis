@@ -86,6 +86,17 @@ start_server [list overrides [list save ""] ] {
         r object encoding H1
     } {hashtable} {large-memory}
 }
+
+# LCS of a 1 byte string and a nearly 4GB string
+# This uncovers the 32-bit overflow in the row size of lcsCommand
+start_server [list overrides [list save ""] ] {
+    test {LCS with a nearly 4GB string} {
+        r config set proto-max-bulk-len 64000000000 ;#64gb
+        r set S1 x
+        r setrange S2 4294967232 x
+        r lcs S1 S2 len
+    } {1} {large-memory}
+}
 } ;# run_solo
 
 # SORT which stores an integer encoded element into a list.

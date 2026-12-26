@@ -1482,59 +1482,85 @@ void lcsCommand(client *c) {
         goto cleanup;
     }
 
-    /* Compute the LCS using the vanilla dynamic programming technique of
-     * building a table of LCS(x,y) substrings. */
+    /* Compute the LCS with the bit-parallel form of the dynamic programming
+     * table (Crochemore et al., "A fast and practical bit-vector algorithm
+     * for the longest common subsequence problem", 2001), where LCS(i,j) is
+     * the length of the LCS of A0..i-1 and B0..j-1. Along a row
+     * LCS(i,j) - LCS(i,j-1) is always 0 or 1, so row i is stored as a bit
+     * vector V where bit j-1 is 0 when LCS(i,j) == LCS(i,j-1)+1. Row i is
+     * computed from row i-1, 64 cells at a time, as
+     * V' = (V + (V & M)) | (V & ~M), where bit j-1 of M is set when
+     * B[j-1] == A[i-1]. */
     uint32_t alen = sdslen(a);
     uint32_t blen = sdslen(b);
+    size_t words = ((size_t)blen+63)/64; /* 64-bit words in a row. */
 
-    /* Setup an uint32_t array to store at LCS[i,j] the length of the
-     * LCS A0..i-1, B0..j-1. Note that we have a linear array here, so
-     * we index it as LCS[j+(blen+1)*i] */
-    #define LCS(A,B) lcs[(B)+((A)*(blen+1))]
+    /* Do we need to compute the actual LCS string? Walking back to find it
+     * needs every row, while the length alone needs only the last two. */
+    int computelcs = getidx || !getlen;
+    uint32_t rowcount = computelcs ? alen+1 : 2;
+    #define LCSROW(I) (rows + (size_t)(computelcs ? (I) : (I)&1)*words)
 
-    /* Try to allocate the LCS table, and abort on overflow or insufficient memory. */
+    /* Only the bytes found in A need a match mask. */
+    int16_t maskidx[256];
+    uint32_t maskcount = 0;
+    memset(maskidx, -1, sizeof(maskidx));
+    for (i = 0; i < alen && maskcount < 256; i++) {
+        unsigned char ch = a[i];
+        if (maskidx[ch] < 0) maskidx[ch] = maskcount++;
+    }
+
+    /* Allocate the rows and the masks, and abort on overflow or insufficient
+     * memory. The limit is checked against the size of a table of
+     * (alen+1)*(blen+1) uint32_t cells, which older versions allocated, so
+     * the same string sizes are still accepted although the bit rows need
+     * up to 32 times less memory. */
     unsigned long long lcssize = (unsigned long long)(alen+1)*(blen+1); /* Can't overflow due to the size limits above. */
     unsigned long long lcsalloc = lcssize * sizeof(uint32_t);
-    uint32_t *lcs = NULL;
-    if (lcsalloc < SIZE_MAX && lcsalloc / lcssize == sizeof(uint32_t)) {
+    unsigned long long bitsalloc = ((unsigned long long)rowcount+maskcount)*words*sizeof(uint64_t);
+    uint64_t *rows = NULL;
+    if (lcsalloc < SIZE_MAX && lcsalloc / lcssize == sizeof(uint32_t) && bitsalloc < SIZE_MAX) {
         if (lcsalloc > (size_t)server.proto_max_bulk_len) {
             addReplyError(c, "Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
             goto cleanup;
         }
-        lcs = ztrymalloc(lcsalloc);
+        rows = ztrymalloc(bitsalloc);
     }
-    if (!lcs) {
+    if (!rows) {
         addReplyError(c, "Insufficient memory, failed allocating transient memory for LCS");
         goto cleanup;
     }
+    uint64_t *masks = rows + (size_t)rowcount*words;
+    memset(masks, 0, (size_t)maskcount*words*sizeof(uint64_t));
+    for (j = 0; j < blen; j++) {
+        int k = maskidx[(unsigned char)b[j]];
+        if (k >= 0) masks[(size_t)k*words + j/64] |= 1ULL << (j%64);
+    }
 
-    /* Start building the LCS table. */
-    for (uint32_t i = 0; i <= alen; i++) {
-        for (uint32_t j = 0; j <= blen; j++) {
-            if (i == 0 || j == 0) {
-                /* If one substring has length of zero, the
-                 * LCS length is zero. */
-                LCS(i,j) = 0;
-            } else if (a[i-1] == b[j-1]) {
-                /* The len LCS (and the LCS itself) of two
-                 * sequences with the same final character, is the
-                 * LCS of the two sequences without the last char
-                 * plus that last char. */
-                LCS(i,j) = LCS(i-1,j-1)+1;
-            } else {
-                /* If the last character is different, take the longest
-                 * between the LCS of the first string and the second
-                 * minus the last char, and the reverse. */
-                uint32_t lcs1 = LCS(i-1,j);
-                uint32_t lcs2 = LCS(i,j-1);
-                LCS(i,j) = lcs1 > lcs2 ? lcs1 : lcs2;
-            }
+    /* Row 0 is all ones since LCS(0,j) is 0. The unused bits above blen in
+     * the last word start as 1 and stay 1, since their mask bits are 0. */
+    memset(rows, 0xff, words*sizeof(uint64_t));
+    for (i = 1; i <= alen; i++) {
+        const uint64_t *prev = LCSROW(i-1);
+        const uint64_t *m = masks + (size_t)maskidx[(unsigned char)a[i-1]]*words;
+        uint64_t *row = LCSROW(i);
+        uint64_t carry = 0;
+        for (size_t w = 0; w < words; w++) {
+            uint64_t v = prev[w], mw = m[w];
+            uint64_t sum = v + (v & mw);
+            uint64_t overflow = sum < v;
+            sum += carry;
+            carry = overflow | (sum < carry);
+            row[w] = sum | (v & ~mw);
         }
     }
 
+    /* The LCS length is the number of zero bits in the last row. */
+    uint32_t lcslen = words*64 - redisPopcount(LCSROW(alen), words*sizeof(uint64_t));
+
     /* Store the actual LCS string in "result" if needed. We create
      * it backward, but the length is already known, we store it into idx. */
-    uint32_t idx = LCS(alen,blen);
+    uint32_t idx = lcslen;
     sds result = NULL;        /* Resulting LCS string. */
     void *arraylenptr = NULL; /* Deferred length of the array for IDX. */
     uint32_t arange_start = alen, /* alen signals that values are not set. */
@@ -1542,8 +1568,7 @@ void lcsCommand(client *c) {
              brange_start = 0,
              brange_end = 0;
 
-    /* Do we need to compute the actual LCS string? Allocate it in that case. */
-    int computelcs = getidx || !getlen;
+    /* Allocate the LCS string if we need to compute it. */
     if (computelcs) result = sdsnewlen(SDS_NOINIT,idx);
 
     /* Start with a deferred array if we have to emit the ranges. */
@@ -1583,14 +1608,14 @@ void lcsCommand(client *c) {
             if (arange_start == 0 || brange_start == 0) emit_range = 1;
             idx--; i--; j--;
         } else {
-            /* Otherwise reduce i and j depending on the largest
-             * LCS between, to understand what direction we need to go. */
-            uint32_t lcs1 = LCS(i-1,j);
-            uint32_t lcs2 = LCS(i,j-1);
-            if (lcs1 > lcs2)
-                i--;
-            else
+            /* Otherwise move towards the larger of LCS(i-1,j) and
+             * LCS(i,j-1). When bit j-1 of row i is 0, LCS(i,j-1) is
+             * LCS(i,j)-1, so LCS(i-1,j) is the larger one. Otherwise
+             * LCS(i,j-1) is LCS(i,j) and wins, also on a tie. */
+            if ((LCSROW(i)[(j-1)/64] >> ((j-1)%64)) & 1)
                 j--;
+            else
+                i--;
             if (arange_start != alen) emit_range = 1;
         }
 
@@ -1619,10 +1644,10 @@ void lcsCommand(client *c) {
     /* Reply depending on the given options. */
     if (arraylenptr) {
         addReplyBulkCString(c,"len");
-        addReplyLongLong(c,LCS(alen,blen));
+        addReplyLongLong(c,lcslen);
         setDeferredArrayLen(c,arraylenptr,arraylen);
     } else if (getlen) {
-        addReplyLongLong(c,LCS(alen,blen));
+        addReplyLongLong(c,lcslen);
     } else {
         addReplyBulkSds(c,result);
         result = NULL;
@@ -1630,7 +1655,8 @@ void lcsCommand(client *c) {
 
     /* Cleanup. */
     sdsfree(result);
-    zfree(lcs);
+    zfree(rows);
+    #undef LCSROW
 
 cleanup:
     if (obja) decrRefCount(obja);
