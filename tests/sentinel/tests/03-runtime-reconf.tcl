@@ -189,6 +189,10 @@ test "Set parameters in normal case with bad format" {
 
     assert_error "ERR Invalid argument '-20' for SENTINEL SET 'down-after-milliseconds'*" {S 0 SENTINEL SET mymaster down-after-milliseconds -20}
     assert_error "ERR Invalid argument 'abc' for SENTINEL SET 'down-after-milliseconds'*" {S 0 SENTINEL SET mymaster down-after-milliseconds "abc"}
+    assert_error "ERR Invalid argument '4294967297' for SENTINEL SET 'parallel-syncs'*" {S 0 SENTINEL SET mymaster parallel-syncs 4294967297}
+    assert_error "ERR Invalid argument '4294967297' for SENTINEL SET 'quorum'*" {S 0 SENTINEL SET mymaster quorum 4294967297}
+    assert_error "ERR Invalid argument '2147483648' for SENTINEL SET 'parallel-syncs'*" {S 0 SENTINEL SET mymaster parallel-syncs 2147483648}
+    assert_error "ERR Invalid argument '2147483648' for SENTINEL SET 'quorum'*" {S 0 SENTINEL SET mymaster quorum 2147483648}
 
     set current_info [S 0 SENTINEL master mymaster]
     assert {[dict get $current_info down-after-milliseconds] == $origin_down_after_milliseconds}
