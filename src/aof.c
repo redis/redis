@@ -1869,7 +1869,7 @@ static int truncateAppendOnlyFile(char *filename, off_t valid_up_to) {
  * AOF_NOT_EXIST: AOF file doesn't exist.
  * AOF_EMPTY: The AOF file is empty (nothing to load).
  * AOF_FAILED: Failed to load the AOF file. */
-int loadSingleAppendOnlyFile(char *filename) {
+int loadSingleAppendOnlyFile(char *filename, int last_file) {
     struct client *fakeClient;
     struct redis_stat sb;
     int old_aof_state = server.aof_state;
@@ -1899,6 +1899,23 @@ int loadSingleAppendOnlyFile(char *filename) {
         fclose(fp);
         sdsfree(aof_filepath);
         return AOF_EMPTY;
+    }
+
+    /* Load what is really on the disk. When an fsync fails, Linux keeps the new contents in the page cache but marks them clean, so
+     * a later fsync succeeds without writing them and a read can't tell. With appendfsync always the server exits on such a
+     * failure. Restarted without a reboot, it would load the part that never reached the disk, append after it, and everything
+     * acknowledged from then on would be behind a hole in the file at the next reboot. The fsync keeps what is still dirty. */
+    if (last_file && server.aof_fsync != AOF_FSYNC_NO) {
+        if (redis_fsync(fileno(fp)) == -1 && !(errno == EBADF || errno == EINVAL)) {
+            serverLog(LL_WARNING,"Fatal error: can't fsync the append log file %s before loading it: %s", filename, strerror(errno));
+            fclose(fp);
+            sdsfree(aof_filepath);
+            return AOF_OPEN_ERR;
+        }
+        if (reclaimFilePageCache(fileno(fp), 0, 0) == -1) {
+            /* A minor error. Just log to know what happens */
+            serverLog(LL_NOTICE,"Unable to reclaim page cache: %s", strerror(errno));
+        }
     }
 
 #ifdef HAVE_FADVISE
@@ -2221,7 +2238,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
         base_size = getAppendOnlyFileSize(aof_name, NULL);
         last_file = ++aof_num == total_num;
         start = ustime();
-        ret = loadSingleAppendOnlyFile(aof_name);
+        ret = loadSingleAppendOnlyFile(aof_name, last_file);
         if (ret == AOF_OK || ((ret == AOF_TRUNCATED || ret == AOF_BROKEN_RECOVERED) && last_file)) {
             serverLog(LL_NOTICE, "DB loaded from base file %s: %.3f seconds",
                 aof_name, (float)(ustime()-start)/1000000);
@@ -2251,7 +2268,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
             updateLoadingFileName(aof_name);
             last_file = ++aof_num == total_num;
             start = ustime();
-            ret = loadSingleAppendOnlyFile(aof_name);
+            ret = loadSingleAppendOnlyFile(aof_name, last_file);
             if (ret == AOF_OK || ((ret == AOF_TRUNCATED || ret == AOF_BROKEN_RECOVERED) && last_file)) {
                 serverLog(LL_NOTICE, "DB loaded from incr file %s: %.3f seconds",
                     aof_name, (float)(ustime()-start)/1000000);
