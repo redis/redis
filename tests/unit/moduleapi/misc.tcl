@@ -20,6 +20,8 @@ start_server {overrides {save {900 1}} tags {"modules external:skip"}} {
         assert { [string match "*cmdstat_module*" $info] }
     }
 
+    # Builds with SKIP_VEC_SETS=yes have no VADD/VSIM.
+    if {[server_has_command vsim]} {
     test {RM_Call without K runs VSIM without blocking the client} {
         r del vsim_rmcall
         r vadd vsim_rmcall VALUES 3 1 0 0 a
@@ -29,6 +31,7 @@ start_server {overrides {save {900 1}} tags {"modules external:skip"}} {
         assert_equal {a b} [r test.rm_call vsim vsim_rmcall ELE a]
         assert_equal PONG [r ping]
         r del vsim_rmcall
+    }
     }
 
     test {RM_Call: outer command keeps the off-CPU time of a slow inner command} {
