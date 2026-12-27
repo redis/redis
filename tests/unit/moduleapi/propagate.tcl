@@ -624,9 +624,7 @@ tags "modules external:skip" {
                         fail "Failed to wait for set to be replicated"
                     }
 
-                    # Currently the `del` command comes after the notification.
-                    # When we fix spop to fire notification at the end (like all other commands),
-                    # the `del` will come first.
+                    # SPOP fires its notifications at the end, so the `del` comes first.
                     assert_replication_stream $repl {
                         {multi}
                         {select *}
@@ -634,9 +632,9 @@ tags "modules external:skip" {
                         {sadd s foo}
                         {exec}
                         {multi}
-                        {incr notifications}
-                        {incr notifications}
                         {del s}
+                        {incr notifications}
+                        {incr notifications}
                         {exec}
                     }
                     close_replication_stream $repl
