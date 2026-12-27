@@ -386,7 +386,8 @@ strict` does both:
   hybrid-first example above does, and is refused when it does not.
 * `strict`: only hybrid post-quantum key exchange is accepted. `tls-groups`
   may not be empty, and every group OpenSSL would offer from it with TLSv1.3
-  must be one of the hybrid groups above. The check looks at the groups in the
+  must be `X25519MLKEM768`, `SecP256r1MLKEM768` or `SecP384r1MLKEM1024`, the
+  three hybrid groups above. The check looks at the groups in the
   ClientHello OpenSSL builds from the list, after it has applied `?`, `-` and
   `DEFAULT`, so a modifier is allowed as long as only hybrid groups are left:
   `?X25519MLKEM768` is accepted, while `DEFAULT` (which brings in classical
