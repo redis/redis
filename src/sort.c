@@ -334,6 +334,14 @@ void sortCommandGeneric(client *c, int readonly) {
     if (sortval && sortval->type == OBJ_ZSET && zsetLength(sortval) == 0)
         sortval = NULL;
 
+    /* The result of a STORE is written as a list, so remove the logically
+     * expired members of the set first, with the SREM of each propagated: the
+     * replica, and the AOF on load, must not decide on their own which ones
+     * count, as SUNIONSTORE and the other commands that store do. */
+    if (storekey && sortval && sortval->type == OBJ_SET &&
+        setTypeExpireIfNeeded(c->db, sortval))
+        sortval = NULL;
+
     /* Now we need to protect sortval incrementing its count, in the future
      * SORT may have options able to overwrite/delete keys during the sorting
      * and the sorted key itself may get destroyed */
