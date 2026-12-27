@@ -396,16 +396,18 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     test "Pub/Sub limit check counts only what grows the output buffer" {
         # Bytes that fit in the subscriber's static buffer, or in the spare
         # room of its last reply block, don't grow what the limit is measured
-        # on. Only the part that needs a new block may count, or a subscriber
-        # whose output never reaches the limit gets closed.
+        # on. Only the block that really gets allocated may count, or a
+        # subscriber whose output never reaches the limit gets closed.
         #
-        # Two rounds, each a MULTI so nothing is written to the socket in
+        # Three rounds, each a MULTI so nothing is written to the socket in
         # between. Round 1 measures the state a first message leaves behind:
         # a full static buffer (pinned at its size: no resizing) and a reply
-        # block that is mostly spare room. Round 2 repeats it and adds a
-        # second message sized from that state so that counting the whole
-        # message would reach the limit, while what really spills does not.
-        r config set client-output-buffer-limit {pubsub 100000 0 0}
+        # block that is mostly spare room. Round 2 adds a second message
+        # sized from that state, with the limit far away, to measure what the
+        # two really cost. Round 3 repeats it under a limit between that cost
+        # and what counting the whole second message on top of the first
+        # would give.
+        r config set client-output-buffer-limit {pubsub 10000000 0 0}
         r debug replybuffer resizing 0
         set rd [redis_deferring_client]
         $rd client setname tailsub
@@ -421,43 +423,57 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
             assert {[regexp {flags=(\S+) .*obl=([0-9]+) oll=([0-9]+) omem=([0-9]+)} $line - flags obl oll omem]}
             list $flags $obl $oll $omem
         }
+        # Publish the messages in one MULTI and return tailsub's CLIENT LIST
+        # fields as they are right after, before anything is written out.
+        proc publish_and_list {msgs} {
+            r multi
+            foreach m $msgs { r publish foo $m }
+            r client list
+            tailsub_info [lindex [r exec] [llength $msgs]]
+        }
 
-        set first [string repeat x 20000]
-        r multi
-        r publish foo $first
-        r client list
-        lassign [tailsub_info [lindex [r exec] 1]] flags obl oll omem1
+        # Round 1: a message a little larger than the static buffer, so that
+        # the block it spills into is almost all spare room.
+        set first [string repeat x 16500]
+        lassign [publish_and_list [list $first]] flags obl oll omem1
         assert_equal [list message foo $first] [$rd read]
         assert_equal 1 $oll
-        # The first message filled the static buffer (obl) and spilled the
-        # rest into one block of (omem1 - list node and block header) bytes.
-        set spilled1 [expr {[push_wire_len 20000] - $obl}]
+        # obl is the filled static buffer; the rest went to one block of
+        # (omem1 - overhead) bytes, the overhead being the block's list node
+        # and header: 48 bytes on 64-bit builds. (On 32-bit it is 24, which
+        # only makes the second message below 24 bytes shorter: harmless.)
+        set spilled1 [expr {[push_wire_len 16500] - $obl}]
         set spare1 [expr {($omem1 - 48) - $spilled1}]
-        assert_morethan $spare1 2008
+        assert_morethan $spare1 12000
 
-        # The second message spills 40000 bytes past that spare room, for a
-        # block of at most 40960 bytes (allocator rounding). The limit sits
-        # above that, and below the whole message counted on top of omem1.
-        set limit [expr {$omem1 + 48 + 40960 + 1000}]
+        # The second message fills that spare room and spills 40000 bytes
+        # more, into one new block.
         set second_len [expr {$spare1 + 40000 - ([push_wire_len 0] - 1)}]
         set second [string repeat y $second_len]
-        assert_morethan_equal [expr {$omem1 + [push_wire_len $second_len]}] $limit
-        r config set client-output-buffer-limit "pubsub $limit 0 0"
 
-        r multi
-        r publish foo $first
-        r publish foo $second
-        r client list
-        lassign [tailsub_info [lindex [r exec] 2]] flags obl oll omem2
-        assert_lessthan $omem2 $limit
+        # Round 2: what the two messages really cost, limit far away.
+        lassign [publish_and_list [list $first $second]] flags obl oll omem2
+        assert_equal [list message foo $first] [$rd read]
+        assert_equal [list message foo $second] [$rd read]
+        assert_equal 2 $oll
+
+        # Round 3: a limit above that cost (so it includes however the
+        # allocator rounded the new block) and below the whole second
+        # message counted on top of the first.
+        set limit [expr {$omem2 + 1000}]
+        assert_morethan_equal [expr {$omem1 + 48 + [push_wire_len $second_len]}] $limit
+        r config set client-output-buffer-limit "pubsub $limit 0 0"
+        lassign [publish_and_list [list $first $second]] flags obl oll omem3
+        r debug replybuffer resizing 1
         assert_no_match {*A*} $flags
+        assert_equal $omem2 $omem3
+        assert_lessthan $omem3 $limit
 
         # Delivered, in order, to a still connected client.
         assert_equal [list message foo $first] [$rd read]
         assert_equal [list message foo $second] [$rd read]
         assert_equal 1 [s pubsub_clients]
         $rd close
-        r debug replybuffer resizing 1
     }
 
     test "Pub/Sub messages a client publishes to itself are still delivered and limited" {

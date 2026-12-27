@@ -40,6 +40,10 @@ static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd);
 static size_t getClientOutputBufferLogicalSize(client *c);
 static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size);
 
+/* What a reply block costs on top of its buffer, as counted against the
+ * output buffer limits: its list node and its header. */
+#define REPLY_BLOCK_OVERHEAD (sizeof(listNode) + sizeof(clientReplyBlock))
+
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 __thread sds thread_reusable_qb = NULL;
 __thread int thread_reusable_qb_used = 0; /* Avoid multiple clients using reusable query
@@ -5463,8 +5467,7 @@ static size_t getClientOutputBufferAllocSize(client *c) {
         }
         return repl_buf_size + (repl_node_size*repl_node_num);
     } else { 
-        size_t list_item_size = sizeof(listNode) + sizeof(clientReplyBlock);
-        return c->reply_bytes + (list_item_size*listLength(c->reply));
+        return c->reply_bytes + (REPLY_BLOCK_OVERHEAD*listLength(c->reply));
     }
 }
 
@@ -5689,26 +5692,28 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
  * output buffer to its hard limit, the client is scheduled to be closed and
  * 1 is returned, so that the caller skips the allocation.
  *
- * closeClientOnOutputBufferLimitReached() would close the client right after
- * that allocation anyway, and nothing of a client flagged CLIENT_CLOSE_ASAP is
- * written to its socket (see handleClientsWithPendingWrites()), so the only
- * difference is that the block is never allocated and the reply never copied
- * into it. That matters when one reply is fanned out to many clients inside a
- * single command (Pub/Sub): a message that no subscriber may receive would
- * otherwise be copied once per subscriber, and all the copies would stay
- * allocated until the clients are freed in beforeSleep().
+ * closeClientOnOutputBufferLimitReached() would close the client the same
+ * way right after that allocation, so the only difference is that the block
+ * is never allocated and the reply never copied into it. That matters when
+ * one reply is fanned out to many clients inside a single command (Pub/Sub):
+ * otherwise every subscriber gets its own copy of a message none of them may
+ * receive, and all the copies live until the clients are freed in
+ * beforeSleep(). For a client owned by the main thread, which every client
+ * reached by such a fan-out is, nothing of a reply is written to the socket
+ * once CLIENT_CLOSE_ASAP is set (see handleClientsWithPendingWrites()), so
+ * the refused block is never missed; the request/response log skips the
+ * command (see reqresAppendResponse()).
  *
  * The block's real size is at least 'size' (the allocator may round it up),
  * so this never closes a client that the check after the allocation would
  * have let through; a client whose block rounds up to the limit is still
  * closed there, after the copy. Replicas, which write to the shared
- * replication buffer, and the time based soft limit are left to that check.
- *
- * A command whose reply is refused at its first byte logs no response in
- * the request/response log, see reqresAppendResponse(). */
+ * replication buffer, and the time based soft limit are left to that check. */
 static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
     if (!c->conn) return 0; /* It is unsafe to free fake clients. */
-    if (c->flags & CLIENT_CLOSE_ASAP) return 1; /* Nothing of it gets written anyway. */
+    /* Not reached today, _prepareClientToWrite() drops the write first; if it
+     * ever is, don't log and count the client a second time. */
+    if (c->flags & CLIENT_CLOSE_ASAP) return 1;
     if (clientTypeIsSlave(c)) return 0;
 
     unsigned long long hard_limit_bytes =
@@ -5716,8 +5721,8 @@ static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
     if (!hard_limit_bytes) return 0;
 
     /* What getClientOutputBufferAllocSize() will count for the new block. */
-    size_t block_mem = size + sizeof(listNode) + sizeof(clientReplyBlock);
-    if (getClientOutputBufferLogicalSize(c) + block_mem < hard_limit_bytes) return 0;
+    if (getClientOutputBufferLogicalSize(c) + size + REPLY_BLOCK_OVERHEAD < hard_limit_bytes)
+        return 0;
 
     /* The client info is taken before the block, so the log says both what
      * the client holds and how large the block it was refused is. */
@@ -5725,7 +5730,7 @@ static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
     freeClientAsync(c);
     serverLog(LL_WARNING,
               "Client %s scheduled to be closed ASAP for overcoming of output buffer limits "
-              "(a %zu bytes reply block would reach the hard limit).",
+              "(a %zu-byte reply block would reach the hard limit).",
               client, size);
     sdsfree(client);
     server.stat_client_outbuf_limit_disconnections++;
