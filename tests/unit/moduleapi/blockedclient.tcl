@@ -420,9 +420,44 @@ start_server {tags {"modules external:skip"}} {
                 assert_error "*SHUTDOWN without NOW or ABORT*" {$rd read}
                 assert_error "*No shutdown in progress*" {$master shutdown abort}
 
+                # While another client's SHUTDOWN is pending, NOW from a module
+                # gets an error at once instead of joining the wait.
+                $master module load [file normalize tests/modules/misc.so]
+                set waiter [redis_deferring_client -1]
+                $waiter shutdown
+                wait_for_blocked_clients_count 1 100 10 -1
+                assert_error "*Errors trying to SHUTDOWN*" {$master test.rm_call_flags K shutdown nosave now}
+                assert_equal {OK} [$master shutdown abort]
+                assert_error "*Errors trying to SHUTDOWN*" {$waiter read}
+                $waiter close
+
                 resume_process $replica_pid
                 $rd close
             }
         }
     } {} {repl}
+}
+
+start_server {tags {"modules external:skip"} overrides {save ""}} {
+    r module load $testmodule
+
+    test {SHUTDOWN NOW from RM_Call gets an error when the save fails} {
+        # A directory in place of the RDB file makes the final save fail.
+        set rdb [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]]
+        file delete $rdb
+        file mkdir $rdb
+
+        # Without the K flag
+        assert_error "*Errors trying to SHUTDOWN*" {r do_rm_call shutdown save now}
+
+        # With the K flag
+        set rd [redis_deferring_client]
+        $rd do_rm_call_async shutdown save now
+        assert_error "*Errors trying to SHUTDOWN*" {$rd read}
+        $rd close
+
+        assert_equal 0 [s blocked_clients]
+        assert_equal {PONG} [r ping]
+        file delete $rdb
+    }
 }

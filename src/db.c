@@ -2361,10 +2361,15 @@ void shutdownCommand(client *c) {
         return;
     }
 
-    blockClientShutdown(c);
+    /* A temporary module client (RM_Call) can only get here with NOW. Never
+     * block it, see above. */
+    if (!(c->flags & CLIENT_MODULE)) blockClientShutdown(c);
     if (prepareForShutdown(flags) == C_OK) exit(0);
     /* If we're here, then shutdown is ongoing (the client is still blocked) or
-     * failed (the client has received an error). */
+     * failed (the client has received an error). A module client isn't blocked,
+     * so it needs its error here. */
+    if (c->flags & CLIENT_MODULE)
+        addReplyError(c, "Errors trying to SHUTDOWN. Check logs.");
 }
 
 void renameGenericCommand(client *c, int nx) {
