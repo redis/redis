@@ -2425,6 +2425,11 @@ void smoveCommand(client *c) {
         updateSlotAllocSize(c->db, getKeySlot(c->argv[2]->ptr), dstset, oldDstAllocSize, kvobjAllocSize(dstset));
     addReply(c,shared.cone);
 
+    /* Queue SMOVE before a notification callback can propagate its own writes
+     * to these keys. Don't propagate it again in call(). */
+    alsoPropagate(c->db->id,c->argv,c->argc,PROPAGATE_AOF|PROPAGATE_REPL);
+    preventCommandPropagation(c);
+
     /* Notify now that the keyspace is consistent. The set objects are not used
      * from here on. */
     notifyKeyspaceEvent(NOTIFY_SET,"srem",c->argv[1],c->db->id);
@@ -2811,6 +2816,11 @@ void spopCommand(client *c) {
     /* Set has been modified */
     keyModified(c, c->db, c->argv[1], deleted ? NULL : kv, 1);
     server.dirty++;
+
+    /* Queue the SREM before a notification callback can propagate its own
+     * writes to the key. Don't propagate it again in call(). */
+    alsoPropagate(c->db->id,c->argv,c->argc,PROPAGATE_AOF|PROPAGATE_REPL);
+    preventCommandPropagation(c);
 
     /* Notify only after the keyspace is consistent and 'kv' is not used any
      * more: the notification can run module code that accesses or changes the

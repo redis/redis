@@ -187,4 +187,66 @@ start_server {tags {"modules external:skip needs:repl needs:debug"} overrides {a
             assert_equal x [r smembers $key]
         }
     }
+
+    test "SPOP propagates SREM before a callback adds the member back" {
+        r del k
+        set repl [attach_to_replication_stream]
+        r sadd k a
+        r setreentry.arm spop sadd a
+        assert_equal a [r spop k]
+        assert_equal 1 [r setreentry.count]
+        r setreentry.arm
+        assert_equal a [r smembers k]
+
+        assert_replication_stream $repl {
+            {select *} {sadd k a}
+            multi {srem k a} {sadd k a} exec
+        }
+        close_replication_stream $repl
+
+        r debug loadaof
+        assert_equal a [r smembers k]
+    }
+
+    test "SMOVE propagates before a callback recreates the source" {
+        r del src dst
+        set repl [attach_to_replication_stream]
+        r sadd src a
+        r setreentry.arm srem sadd a
+        assert_equal 1 [r smove src dst a]
+        assert_equal 1 [r setreentry.count]
+        r setreentry.arm
+        assert_equal a [r smembers src]
+        assert_equal a [r smembers dst]
+
+        assert_replication_stream $repl {
+            {select *} {sadd src a}
+            multi {smove src dst a} {sadd src a} exec
+        }
+        close_replication_stream $repl
+
+        r debug loadaof
+        assert_equal a [r smembers src]
+        assert_equal a [r smembers dst]
+    }
+
+    test "SMOVE propagates before a callback deletes the destination" {
+        r del src dst
+        set repl [attach_to_replication_stream]
+        r sadd src a
+        r setreentry.arm sadd del
+        assert_equal 1 [r smove src dst a]
+        assert_equal 1 [r setreentry.count]
+        r setreentry.arm
+        assert_equal 0 [r exists src dst]
+
+        assert_replication_stream $repl {
+            {select *} {sadd src a}
+            multi {smove src dst a} {del dst} exec
+        }
+        close_replication_stream $repl
+
+        r debug loadaof
+        assert_equal 0 [r exists src dst]
+    }
 }
