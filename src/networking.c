@@ -5565,12 +5565,6 @@ char *getClientTypeName(int class) {
     }
 }
 
-/* The function checks if the client reached output buffer soft or hard
- * limit, and also update the state needed to check the soft limit as
- * a side effect.
- *
- * Return value: non-zero if the client reached the soft or the hard limit.
- *               Otherwise zero is returned. */
 /* The client-output-buffer-limit class of the client: its type, except that
  * for the purpose of output buffer limiting masters are handled like normal
  * clients. */
@@ -5580,6 +5574,12 @@ static int getClientOutputBufferLimitClass(client *c) {
     return class;
 }
 
+/* The function checks if the client reached output buffer soft or hard
+ * limit, and also update the state needed to check the soft limit as
+ * a side effect.
+ *
+ * Return value: non-zero if the client reached the soft or the hard limit.
+ *               Otherwise zero is returned. */
 int checkClientOutputBufferLimits(client *c) {
     int soft = 0, hard = 0, class;
     unsigned long used_mem = getClientOutputBufferLogicalSize(c);
@@ -5718,11 +5718,13 @@ int closeClientIfOutputBufferWouldReachLimit(client *c, size_t bytes) {
     /* Leave out what doesn't spill into a new reply block, see above. */
     size_t avail = 0;
     if (listLength(c->reply) == 0) {
-        avail = c->buf_usable_size - c->bufpos;
+        /* An encoded buffer (holding a bulk string reference) takes plain
+         * bytes only with a header, so no room is counted on there: the
+         * safe side, see _addReplyPayloadToBuffer(). */
+        if (!c->buf_encoded) avail = c->buf_usable_size - c->bufpos;
     } else {
-        /* The tail may be NULL (addReplyDeferredLen() placeholder), and an
-         * encoded tail takes plain bytes only with a header: in both cases
-         * not counting on any room there is the safe side. */
+        /* Same for an encoded tail, and the tail may also be NULL (the
+         * addReplyDeferredLen() placeholder). */
         clientReplyBlock *tail = listNodeValue(listLast(c->reply));
         if (tail && !tail->buf_encoded) avail = tail->size - tail->used;
     }
