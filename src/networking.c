@@ -448,8 +448,12 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         /* A block that takes the client to its hard limit gets it closed
          * right below, and nothing more of its output is ever written, so
          * don't allocate (and copy) it in the first place. Referenced bulk
-         * strings are left out: their block is tiny and already copy-free. */
-        if (!encoded && closeClientIfReplyBlockWouldReachLimit(c, size)) return;
+         * strings are left out: their block is tiny and already copy-free.
+         * So are pushes held in server.pending_push_messages: their nodes
+         * are not counted against the limit until the list joins c->reply,
+         * which the check below would not know about. */
+        if (!encoded && reply_list == c->reply &&
+            closeClientIfReplyBlockWouldReachLimit(c, size)) return;
         tail = zmalloc_usable(size + sizeof(clientReplyBlock), &usable_size);
         /* take over the allocation's internal fragmentation */
         tail->size = usable_size - sizeof(clientReplyBlock);
@@ -5698,7 +5702,10 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
  * so this never closes a client that the check after the allocation would
  * have let through; a client whose block rounds up to the limit is still
  * closed there, after the copy. Replicas, which write to the shared
- * replication buffer, and the time based soft limit are left to that check. */
+ * replication buffer, and the time based soft limit are left to that check.
+ *
+ * A command whose reply is refused at its first byte logs no response in
+ * the request/response log, see reqresAppendResponse(). */
 static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
     if (!c->conn) return 0; /* It is unsafe to free fake clients. */
     if (c->flags & CLIENT_CLOSE_ASAP) return 1; /* Nothing of it gets written anyway. */

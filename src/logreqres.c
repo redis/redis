@@ -311,6 +311,11 @@ size_t reqresAppendResponse(client *c) {
             i++;
         }
     }
+    /* A client closed for overcoming its output buffer limit may have had
+     * this command's reply refused before a byte of it was buffered (see
+     * closeClientIfReplyBlockWouldReachLimit()): there is no response to log,
+     * and nothing of it will reach the client either. */
+    if (!ret && (c->flags & CLIENT_CLOSE_ASAP)) return 0;
     serverAssert(ret);
 
     /* Flush both request and response to file */

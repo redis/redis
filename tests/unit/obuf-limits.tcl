@@ -460,11 +460,12 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r debug replybuffer resizing 1
     }
 
-    test "Pub/Sub messages a client publishes to itself are checked where they are buffered" {
+    test "Pub/Sub messages a client publishes to itself are still delivered and limited" {
         # A push to the client executing the command is held back in
         # server.pending_push_messages until the command's reply is out, and
-        # a second push may share a block with the first. The limit check
-        # must look at those blocks, not at the client's reply list.
+        # a second push may share a block with the first. Those blocks are
+        # not what the check before allocating looks at, so this client is
+        # limited by the check after buffering, like before.
         r config set client-output-buffer-limit {pubsub 200000 0 0}
         set rd [redis_deferring_client]
         $rd hello 3
