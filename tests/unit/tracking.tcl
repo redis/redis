@@ -464,6 +464,11 @@ start_server {tags {"tracking network logreqres:skip"}} {
         # A collision later in the list is also detected.
         catch {r CLIENT TRACKING ON BCAST PREFIX user:2: PREFIX user:4: PREFIX zzz1} output
         assert_match {ERR Prefix 'zzz1' overlaps with an existing prefix 'zzz'*} $output
+        # The first collision in the order of the arguments is reported.
+        catch {r CLIENT TRACKING ON BCAST PREFIX zzz1 PREFIX a PREFIX a1} output
+        assert_match {ERR Prefix 'zzz1' overlaps with an existing prefix 'zzz'*} $output
+        catch {r CLIENT TRACKING ON BCAST PREFIX a PREFIX a1 PREFIX zzz1} output
+        assert_match {ERR Prefix 'a' overlaps with another provided prefix 'a1'*} $output
         # Prefixes that fall between and around the existing ones are fine.
         r CLIENT TRACKING ON BCAST PREFIX user:2: PREFIX user:4: PREFIX user:6: PREFIX a PREFIX zzy
         assert_equal 9 [llength [dict get [r CLIENT TRACKINGINFO] prefixes]]
