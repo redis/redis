@@ -393,11 +393,11 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd close
     }
 
-    test "Pub/Sub pre-check counts only what grows the output buffer" {
+    test "Pub/Sub limit check counts only what grows the output buffer" {
         # Bytes that fit in the subscriber's static buffer, or in the spare
         # room of its last reply block, don't grow what the limit is measured
-        # on. The pre-check must leave them out, or it closes a subscriber
-        # whose output never reaches the limit.
+        # on. Only the part that needs a new block may count, or a subscriber
+        # whose output never reaches the limit gets closed.
         #
         # Two rounds, each a MULTI so nothing is written to the socket in
         # between. Round 1 measures the state a first message leaves behind:
@@ -458,5 +458,48 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         assert_equal 1 [s pubsub_clients]
         $rd close
         r debug replybuffer resizing 1
+    }
+
+    test "Pub/Sub messages a client publishes to itself are checked where they are buffered" {
+        # A push to the client executing the command is held back in
+        # server.pending_push_messages until the command's reply is out, and
+        # a second push may share a block with the first. The limit check
+        # must look at those blocks, not at the client's reply list.
+        r config set client-output-buffer-limit {pubsub 200000 0 0}
+        set rd [redis_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd subscribe foo
+        assert_equal "subscribe foo 1" [$rd read]
+        $rd psubscribe f*
+        assert_equal "psubscribe f* 2" [$rd read]
+
+        # Two publishes, four pushes of ~23 KB each: well under the limit
+        # together, so all of them must arrive and the client must stay.
+        set msg [string repeat z 23000]
+        $rd multi
+        assert_equal OK [$rd read]
+        $rd publish foo $msg
+        assert_equal QUEUED [$rd read]
+        $rd publish foo $msg
+        assert_equal QUEUED [$rd read]
+        $rd exec
+        assert_equal {2 2} [$rd read]
+        for {set i 0} {$i < 2} {incr i} {
+            assert_equal [list message foo $msg] [$rd read]
+            assert_equal [list pmessage f* foo $msg] [$rd read]
+        }
+        assert_equal 1 [s pubsub_clients]
+
+        # One more publish that does take it over the limit closes it. The
+        # limit sits below the raw bytes of its two pushes (~46 KB), so the
+        # outcome doesn't depend on how the allocator rounds reply blocks.
+        r config set client-output-buffer-limit {pubsub 40000 0 0}
+        $rd publish foo $msg
+        catch {$rd read} e
+        wait_for_condition 50 100 {[s pubsub_clients] == 0} else {
+            fail "self-publishing client over the limit was not disconnected"
+        }
+        $rd close
     }
 }

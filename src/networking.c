@@ -38,6 +38,7 @@ static inline int _writeToClientSlave(client *c, ssize_t *nwritten);
 static pendingCommand *acquirePendingCommand(client *c);
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd);
 static size_t getClientOutputBufferLogicalSize(client *c);
+static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size);
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 __thread sds thread_reusable_qb = NULL;
@@ -444,6 +445,11 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         size_t usable_size;
         size_t required_size = encoded ? len + sizeof(payloadHeader) : len;
         size_t size = required_size < PROTO_REPLY_CHUNK_BYTES ? PROTO_REPLY_CHUNK_BYTES : required_size;
+        /* A block that takes the client to its hard limit gets it closed
+         * right below, and nothing more of its output is ever written, so
+         * don't allocate (and copy) it in the first place. Referenced bulk
+         * strings are left out: their block is tiny and already copy-free. */
+        if (!encoded && closeClientIfReplyBlockWouldReachLimit(c, size)) return;
         tail = zmalloc_usable(size + sizeof(clientReplyBlock), &usable_size);
         /* take over the allocation's internal fragmentation */
         tail->size = usable_size - sizeof(clientReplyBlock);
@@ -624,7 +630,7 @@ static void _addBulkStrRefToBufferOrList(client *c, robj *obj, size_t len) {
     str_ref.crlf[1] = '\n';
 
     /* Track output bytes: bulk string prefix + content + trailing CRLF */
-    c->net_output_bytes_curr_cmd += bulkReplyLen(len);
+    c->net_output_bytes_curr_cmd += digits10(len) + 3 + len + 2;
 
     /* We call it here because this function may affect the reply
      * buffer offset (see function comment) */
@@ -5674,71 +5680,46 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     return 0;
 }
 
-/* Like closeClientOnOutputBufferLimitReached(), but asked *before* a reply
- * of 'bytes' bytes is added to the client's output buffer: if that would
- * reach the hard limit, the client is scheduled to be closed and 1 is
- * returned. Nothing is buffered, so the caller must skip the write. 1 is
- * also returned when the client is going away anyway (CLIENT_CLOSE_ASAP or
- * CLIENT_CLOSE_AFTER_REPLY), for which the addReply*() functions drop the
- * write as well.
+/* Called by _addReplyPayloadToList() before it allocates a new reply block
+ * of 'size' bytes for the client: if that block would take the client's
+ * output buffer to its hard limit, the client is scheduled to be closed and
+ * 1 is returned, so that the caller skips the allocation.
  *
- * Only the hard limit is considered. The soft limit is time based, and is
- * evaluated by closeClientOnOutputBufferLimitReached() on the data that
- * actually gets buffered. Replicas are not handled here: they write to the
- * shared replication buffer, where this check has nothing to save.
+ * closeClientOnOutputBufferLimitReached() would close the client right after
+ * that allocation anyway, and nothing of a client flagged CLIENT_CLOSE_ASAP is
+ * written to its socket (see handleClientsWithPendingWrites()), so the only
+ * difference is that the block is never allocated and the reply never copied
+ * into it. That matters when one reply is fanned out to many clients inside a
+ * single command (Pub/Sub): a message that no subscriber may receive would
+ * otherwise be copied once per subscriber, and all the copies would stay
+ * allocated until the clients are freed in beforeSleep().
  *
- * This is for replies fanned out to many clients at once (Pub/Sub): a message
- * that no client is allowed to receive would otherwise be copied into every
- * client's output buffer, once per client, before the limit check drops it.
- *
- * The estimate stays at or below what the post-check would see after the
- * copy, so no client gets closed here that closeClientOnOutputBufferLimitReached()
- * would have let through: the bytes that fit in the static buffer, or in
- * the spare room of the last reply block, are left out since they don't
- * grow what the limit is measured on (see getClientOutputBufferAllocSize()
- * and _addReplyPayloadToList()), and the bytes that do spill end up in a
- * new block at least as large as themselves. When the client is the one
- * executing the command (a publisher subscribed to its own channel), the push
- * is buffered in server.pending_push_messages rather than in c->reply, in a
- * block of its own that is still at least as large as the spill, so the bound
- * holds there too.
- *
- * There is no window between this check and the write: both happen on the
- * main thread inside the same call, and Pub/Sub clients are never handed to
- * an IO thread (see isClientMustHandledByMainThread()). */
-int closeClientIfOutputBufferWouldReachLimit(client *c, size_t bytes) {
+ * The block's real size is at least 'size' (the allocator may round it up),
+ * so this never closes a client that the check after the allocation would
+ * have let through; a client whose block rounds up to the limit is still
+ * closed there, after the copy. Replicas, which write to the shared
+ * replication buffer, and the time based soft limit are left to that check. */
+static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
     if (!c->conn) return 0; /* It is unsafe to free fake clients. */
-    if (c->flags & (CLIENT_CLOSE_ASAP|CLIENT_CLOSE_AFTER_REPLY)) return 1;
+    if (c->flags & CLIENT_CLOSE_ASAP) return 1; /* Nothing of it gets written anyway. */
     if (clientTypeIsSlave(c)) return 0;
 
     unsigned long long hard_limit_bytes =
         server.client_obuf_limits[getClientOutputBufferLimitClass(c)].hard_limit_bytes;
     if (!hard_limit_bytes) return 0;
 
-    /* Leave out what doesn't spill into a new reply block, see above. */
-    size_t avail = 0;
-    if (listLength(c->reply) == 0) {
-        /* An encoded buffer (holding a bulk string reference) takes plain
-         * bytes only with a header, so no room is counted on there: the
-         * safe side, see _addReplyPayloadToBuffer(). */
-        if (!c->buf_encoded) avail = c->buf_usable_size - c->bufpos;
-    } else {
-        /* Same for an encoded tail, and the tail may also be NULL (the
-         * addReplyDeferredLen() placeholder). */
-        clientReplyBlock *tail = listNodeValue(listLast(c->reply));
-        if (tail && !tail->buf_encoded) avail = tail->size - tail->used;
-    }
-    size_t spill = bytes > avail ? bytes - avail : 0;
-    if (getClientOutputBufferLogicalSize(c) + spill < hard_limit_bytes) return 0;
+    /* What getClientOutputBufferAllocSize() will count for the new block. */
+    size_t block_mem = size + sizeof(listNode) + sizeof(clientReplyBlock);
+    if (getClientOutputBufferLogicalSize(c) + block_mem < hard_limit_bytes) return 0;
 
-    /* The client info is taken before the reply, so the log says both what
-     * the client holds and how large the reply it was refused is. */
+    /* The client info is taken before the block, so the log says both what
+     * the client holds and how large the block it was refused is. */
     sds client = catClientInfoString(sdsempty(),c);
     freeClientAsync(c);
     serverLog(LL_WARNING,
               "Client %s scheduled to be closed ASAP for overcoming of output buffer limits "
-              "(a %zu bytes reply would reach the hard limit).",
-              client, bytes);
+              "(a %zu bytes reply block would reach the hard limit).",
+              client, size);
     sdsfree(client);
     server.stat_client_outbuf_limit_disconnections++;
     return 1;
