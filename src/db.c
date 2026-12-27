@@ -2338,8 +2338,11 @@ void shutdownCommand(client *c) {
         return;
     }
 
-    if (!(flags & SHUTDOWN_NOW) && c->flags & CLIENT_DENY_BLOCKING) {
-        addReplyError(c, "SHUTDOWN without NOW or ABORT isn't allowed for DENY BLOCKING client");
+    /* A temporary module client (RM_Call) must not block here either, even with
+     * the K flag: it isn't in server.clients, so it could never be unblocked if
+     * the shutdown fails or is aborted. */
+    if (!(flags & SHUTDOWN_NOW) && c->flags & (CLIENT_DENY_BLOCKING|CLIENT_MODULE)) {
+        addReplyError(c, "SHUTDOWN without NOW or ABORT isn't allowed for DENY BLOCKING or module client");
         return;
     }
 
