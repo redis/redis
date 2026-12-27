@@ -1841,6 +1841,7 @@ void acceptCommonHandler(connection *conn, int flags, char *ip) {
              * (or no write, for TLS before the handshake) is not an error. */
             (void) connWrite(conn,err,strlen(err));
             server.stat_rejected_conn++;
+            server.stat_rejected_user_conn++;
             connClose(conn);
             return;
         }

@@ -159,3 +159,41 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
         }
     }
 }
+
+start_server {tags {"limits network external:skip"} overrides {maxclients 20 maxclients-reserved 5}} {
+    test {maxclients-reserved: INFO counts priority clients} {
+        # The test client is a normal TCP client.
+        assert_equal 0 [s connected_priority_clients]
+        r config set priority-subnets 127.0.0.0/8
+        set rd [redis_deferring_client]
+        $rd ping
+        $rd read
+        assert_equal 1 [s connected_priority_clients]
+        $rd close
+        wait_for_condition 50 100 {
+            [s connected_priority_clients] == 0
+        } else {
+            fail "connected_priority_clients was not decremented"
+        }
+        r config set priority-subnets ""
+    }
+
+    test {maxclients-reserved: INFO counts rejected user connections} {
+        r config resetstat
+        lassign [fill_clients] clients e
+        foreach rd $clients {catch {$rd close}}
+        assert_equal 1 [s rejected_user_connections]
+        assert_equal 1 [s rejected_connections]
+        r config resetstat
+        assert_equal 0 [s rejected_user_connections]
+    }
+
+    # With TLS the error is not received, it is written before the handshake.
+    if {!$::tls} {
+        test {maxclients-reserved: exact error text} {
+            lassign [fill_clients] clients e
+            foreach rd $clients {catch {$rd close}}
+            assert_equal {ERR max number of user clients reached} $e
+        }
+    }
+}
