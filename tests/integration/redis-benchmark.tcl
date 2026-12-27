@@ -139,6 +139,14 @@ tags {"benchmark network external:skip logreqres:skip"} {
             r get key
         } {arg}
 
+        test {benchmark: precision below one uses the default} {
+            foreach precision {0 -1} {
+                set cmd [redisbenchmark $master_host $master_port "--precision $precision -c 5 -n 10 -t set,get"]
+                common_bench_setup $cmd
+                default_set_get_checks
+            }
+        }
+
         test {benchmark: no NaN or Inf in latency report with fast requests} {
             # With -n 1 on localhost, totlatency can round to 0 ms. Verify showLatencyReport() handles this gracefully.
             set cmd [redisbenchmark $master_host $master_port "-c 1 -n 1 -t set"]
