@@ -529,11 +529,11 @@ static int tlsConfigure(void *priv, int reconfigure) {
     if (!ctx) goto error;
 #if CONN_TLS_SUPPORTS_GROUPS
     /* OpenSSL accepts "?bogus" or "X25519:-X25519", which leave nothing to
-     * offer. Every context gets the same list, so one probe will do. */
-    if (ctx_config->groups && !tlsGroupsCanBeOffered(ctx)) {
-        serverLog(LL_WARNING, "Failed to configure TLS groups: %s: %s", ctx_config->groups, TLS_GROUPS_NONE_USABLE);
-        goto error;
-    }
+     * offer. Permissive mode keeps such a list, as before this option existed,
+     * and warns, since every handshake would fail; strict mode has refused it
+     * already. Every context gets the same list, so one probe will do. */
+    if (ctx_config->groups && !tlsGroupsCanBeOffered(ctx))
+        serverLog(LL_WARNING, "tls-groups '%s' is accepted, but %s", ctx_config->groups, TLS_GROUPS_NONE_USABLE);
 #endif
     if (configureServerSSLContext(ctx, ctx_config, "redis",
                                   sizeof("redis") - 1) == C_ERR)

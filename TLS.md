@@ -302,15 +302,16 @@ the syntax supported by `SSL_CTX_set1_groups_list()` (or the older
     tls-groups X25519:prime256v1
 
 Redis does not parse or filter the list, so any list accepted by the linked
-OpenSSL build can be used. A list is refused, and the log names it, when
-OpenSSL refuses it, or when no group in it can be offered with the enabled
-protocols (OpenSSL 3.0 and later report this, and the log says so), such as
-`?bogus` alone or, with TLSv1.3 enabled, a TLSv1.2-only curve
-like `secp224r1`, which the server's own replication and cluster connections
-could not use. OpenSSL refuses an unknown name (unless marked optional with
+OpenSSL build can be used, and a list OpenSSL refuses is refused, the log
+naming it. OpenSSL refuses an unknown name (unless marked optional with
 `?`), an empty entry, a modifier it does not have (`?` needs 3.3; `*`, `-`, `/`
 tuples and `DEFAULT` need 3.5) and, before 3.3, a group listed twice, even
-under two names such as `prime256v1` and `P-256`.
+under two names such as `prime256v1` and `P-256`. A list OpenSSL accepts but
+that leaves no group to offer with the enabled protocols, such as `?bogus`
+alone or, with TLSv1.3 enabled, a TLSv1.2-only curve like `secp224r1`, is
+kept, but the log warns that every handshake, the server's own replication
+and cluster connections included, would fail (OpenSSL 3.0 and later report
+this; older versions accept the list silently).
 
 The setting applies to both the server context and Redis' client context used
 for replication, cluster, and other server-to-server TLS connections. The

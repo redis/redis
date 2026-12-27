@@ -228,15 +228,21 @@ start_server {tags {"tls"}} {
         }
 
         # "?bogus" is refused by OpenSSL itself before 3.5 (3.0 to 3.2 refuse
-        # the prefix, 3.3 and 3.4 the empty result); 3.5 accepts it, and the
-        # server refuses it because its ClientHello offers no group.
-        test {TLS: tls-groups refuses a list with no usable group} {
+        # the prefix, 3.3 and 3.4 the empty result); 3.5 accepts it, and so
+        # does the server, as before tls-groups-mode existed, with a warning
+        # that its ClientHello would offer no group.
+        test {TLS: tls-groups keeps a list with no usable group and warns} {
             foreach list {"?bogus-group" "?bogus-a:?bogus-b"} {
                 set loglines [count_log_lines 0]
-                catch {r CONFIG SET tls-groups $list} e
-                assert_match {*Unable to update TLS configuration*} $e
                 if {[tls_server_knows_hybrid]} {
-                    verify_log_message 0 "*no group in the list can be offered*" $loglines
+                    assert_equal {OK} [r CONFIG SET tls-groups $list]
+                    verify_log_message 0 "*tls-groups '$list' is accepted, but no group in the list can be offered*" $loglines
+                    assert_equal $list [lindex [r CONFIG GET tls-groups] 1]
+                    r CONFIG SET tls-groups ""
+                } else {
+                    catch {r CONFIG SET tls-groups $list} e
+                    assert_match {*Unable to update TLS configuration*} $e
+                    verify_log_message 0 "*Failed to configure TLS groups: $list*" $loglines
                 }
             }
             assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
@@ -244,16 +250,20 @@ start_server {tags {"tls"}} {
 
         # secp224r1 is a TLSv1.2-only curve (OpenSSL 4.0 does not know it at
         # all): with TLSv1.3 enabled the server could not offer it to a master
-        # or cluster peer, so the list is refused until only TLSv1.2 is enabled.
-        # OpenSSL before 3.0 does not report this and the list is accepted.
-        test {TLS: tls-groups refuses a TLSv1.2-only group unless tls-protocols is TLSv1.2} {
+        # or cluster peer. OpenSSL 3.0 and later report this, and the list is
+        # kept with a warning until only TLSv1.2 is enabled; older versions
+        # accept it silently.
+        test {TLS: tls-groups warns about a TLSv1.2-only group unless tls-protocols is TLSv1.2} {
             set loglines [count_log_lines 0]
             if {![catch {r CONFIG SET tls-groups secp224r1}]} {
-                assert {![tls_group_readout_available]}
+                if {[tls_group_readout_available]} {
+                    verify_log_message 0 "*tls-groups 'secp224r1' is accepted, but no group in the list can be offered*" $loglines
+                }
                 r CONFIG SET tls-groups ""
-            } elseif {![catch {verify_log_message 0 "*secp224r1: no group in the list can be offered*" $loglines}]} {
                 r CONFIG SET tls-protocols TLSv1.2
+                set warnings [count_log_message 0 "no group in the list can be offered"]
                 assert_equal {OK} [r CONFIG SET tls-groups secp224r1]
+                assert_equal $warnings [count_log_message 0 "no group in the list can be offered"]
                 r CONFIG SET tls-groups ""
                 r CONFIG SET tls-protocols ""
             } else {
@@ -302,11 +312,10 @@ start_server {tags {"tls"}} {
                 assert_equal {OK} [r CONFIG SET tls-groups "DEFAULT:-prime256v1"]
                 assert_equal {OK} [r CONFIG SET tls-groups "X25519:prime256v1:-prime256v1"]
                 # OpenSSL accepts a list that removes every group it added, but
-                # it cannot build a ClientHello from it, so the server refuses it.
-                catch {r CONFIG SET tls-groups "X25519:-X25519"} e
-                assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*X25519:-X25519: no group in the list can be offered*" $loglines
-                assert_equal {X25519:prime256v1:-prime256v1} [lindex [r CONFIG GET tls-groups] 1]
+                # it cannot build a ClientHello from it, so the server warns.
+                assert_equal {OK} [r CONFIG SET tls-groups "X25519:-X25519"]
+                verify_log_message 0 "*tls-groups 'X25519:-X25519' is accepted, but no group in the list can be offered*" $loglines
+                assert_equal {X25519:-X25519} [lindex [r CONFIG GET tls-groups] 1]
             } else {
                 catch {r CONFIG SET tls-groups "DEFAULT:prime256v1"} e
                 assert_match {*Unable to update TLS configuration*} $e
