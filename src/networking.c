@@ -5571,6 +5571,15 @@ char *getClientTypeName(int class) {
  *
  * Return value: non-zero if the client reached the soft or the hard limit.
  *               Otherwise zero is returned. */
+/* The client-output-buffer-limit class of the client: its type, except that
+ * for the purpose of output buffer limiting masters are handled like normal
+ * clients. */
+static int getClientOutputBufferLimitClass(client *c) {
+    int class = getClientType(c);
+    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
+    return class;
+}
+
 int checkClientOutputBufferLimits(client *c) {
     int soft = 0, hard = 0, class;
     unsigned long used_mem = getClientOutputBufferLogicalSize(c);
@@ -5580,10 +5589,7 @@ int checkClientOutputBufferLimits(client *c) {
     if (used_mem > 1024 && authRequired(c))
         return 1;
 
-    class = getClientType(c);
-    /* For the purpose of output buffer limiting, masters are handled
-     * like normal clients. */
-    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
+    class = getClientOutputBufferLimitClass(c);
 
     /* Note that neither the soft nor the hard output buffer limit for replica
      * clients should be set below repl-backlog-size. Otherwise, the replica may
@@ -5629,37 +5635,6 @@ int checkClientOutputBufferLimits(client *c) {
     return soft || hard;
 }
 
-/* Close (or schedule to close, when 'async' is set) a client that overcame
- * its output buffer limits, log it and account for it in the stats.
- * 'pending_bytes' is non-zero when the client is closed ahead of a reply of
- * that many bytes, which was not buffered (see
- * closeClientIfOutputBufferWouldReachLimit()). The client info in the log is
- * taken before that reply, so the log also says how large it was. */
-static void closeClientForOutputBufferLimit(client *c, int async, size_t pending_bytes) {
-    sds client = catClientInfoString(sdsempty(),c);
-
-    if (pending_bytes) {
-        serverAssert(async);
-        freeClientAsync(c);
-        serverLog(LL_WARNING,
-                  "Client %s scheduled to be closed ASAP for overcoming of output buffer limits "
-                  "(a %zu bytes reply would reach the hard limit).",
-                  client, pending_bytes);
-    } else if (async) {
-        freeClientAsync(c);
-        serverLog(LL_WARNING,
-                  "Client %s scheduled to be closed ASAP for overcoming of output buffer limits.",
-                  client);
-    } else {
-        freeClient(c);
-        serverLog(LL_WARNING,
-                  "Client %s closed for overcoming of output buffer limits.",
-                  client);
-    }
-    sdsfree(client);
-    server.stat_client_outbuf_limit_disconnections++;
-}
-
 /* Asynchronously close a client if soft or hard limit is reached on the
  * output buffer size. The caller can check if the client will be closed
  * checking if the client CLIENT_CLOSE_ASAP flag is set.
@@ -5679,7 +5654,21 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     if ((c->reply_bytes == 0 && c->reply_bytes_shared == 0 && !clientTypeIsSlave(c)) ||
         c->flags & CLIENT_CLOSE_ASAP) return 0;
     if (checkClientOutputBufferLimits(c)) {
-        closeClientForOutputBufferLimit(c, async, 0);
+        sds client = catClientInfoString(sdsempty(),c);
+
+        if (async) {
+            freeClientAsync(c);
+            serverLog(LL_WARNING,
+                      "Client %s scheduled to be closed ASAP for overcoming of output buffer limits.",
+                      client);
+        } else {
+            freeClient(c);
+            serverLog(LL_WARNING,
+                      "Client %s closed for overcoming of output buffer limits.",
+                      client);
+        }
+        sdsfree(client);
+        server.stat_client_outbuf_limit_disconnections++;
         return  1;
     }
     return 0;
@@ -5708,17 +5697,22 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
  * the spare room of the last reply block, are left out since they don't
  * grow what the limit is measured on (see getClientOutputBufferAllocSize()
  * and _addReplyPayloadToList()), and the bytes that do spill end up in a
- * new block at least as large as themselves. */
+ * new block at least as large as themselves. When the client is the one
+ * executing the command (a publisher subscribed to its own channel), the push
+ * is buffered in server.pending_push_messages rather than in c->reply, in a
+ * block of its own that is still at least as large as the spill, so the bound
+ * holds there too.
+ *
+ * There is no window between this check and the write: both happen on the
+ * main thread inside the same call, and Pub/Sub clients are never handed to
+ * an IO thread (see isClientMustHandledByMainThread()). */
 int closeClientIfOutputBufferWouldReachLimit(client *c, size_t bytes) {
     if (!c->conn) return 0; /* It is unsafe to free fake clients. */
     if (c->flags & (CLIENT_CLOSE_ASAP|CLIENT_CLOSE_AFTER_REPLY)) return 1;
     if (clientTypeIsSlave(c)) return 0;
 
-    int class = getClientType(c);
-    /* For the purpose of output buffer limiting, masters are handled
-     * like normal clients. */
-    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
-    unsigned long long hard_limit_bytes = server.client_obuf_limits[class].hard_limit_bytes;
+    unsigned long long hard_limit_bytes =
+        server.client_obuf_limits[getClientOutputBufferLimitClass(c)].hard_limit_bytes;
     if (!hard_limit_bytes) return 0;
 
     /* Leave out what doesn't spill into a new reply block, see above. */
@@ -5735,7 +5729,16 @@ int closeClientIfOutputBufferWouldReachLimit(client *c, size_t bytes) {
     size_t spill = bytes > avail ? bytes - avail : 0;
     if (getClientOutputBufferLogicalSize(c) + spill < hard_limit_bytes) return 0;
 
-    closeClientForOutputBufferLimit(c, 1, bytes);
+    /* The client info is taken before the reply, so the log says both what
+     * the client holds and how large the reply it was refused is. */
+    sds client = catClientInfoString(sdsempty(),c);
+    freeClientAsync(c);
+    serverLog(LL_WARNING,
+              "Client %s scheduled to be closed ASAP for overcoming of output buffer limits "
+              "(a %zu bytes reply would reach the hard limit).",
+              client, bytes);
+    sdsfree(client);
+    server.stat_client_outbuf_limit_disconnections++;
     return 1;
 }
 
