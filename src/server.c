@@ -2007,13 +2007,14 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         uint64_t processed = 0;
         processed += connTypeProcessPendingData(server.el);
         processed += clientCompressionProcessPendingData(server.el);
+        /* Process clients handed over by IO threads before flushing the AOF and
+         * writing replies, so appendfsync=always persists writes before replying. */
+        processClientsOfAllIOThreads();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE)
             flushAppendOnlyFile(0);
         processed += handleClientsWithPendingWrites();
         processed += freeClientsInAsyncFreeQueue();
 
-        /* Let the clients after the blocking call be processed. */
-        processClientsOfAllIOThreads();
         /* New connections may have been established while blocked, clients from
          * IO thread may have replies to write, ensure they are promptly sent to
          * IO threads. */
@@ -2094,8 +2095,31 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Record time consumption of AOF writing. */
     monotime aof_start_time = getMonotonicUs();
-    /* Record cron time in beforeSleep. This does not include the time consumed by AOF writing and IO writing below. */
+    /* Record cron time in beforeSleep. This does not include the time consumed by
+     * IO-thread command execution, AOF writing, and IO writing below. */
     monotime duration_before_aof = aof_start_time - cron_start_time_before_aof;
+
+    /* Process clients handed over by IO threads before flushAppendOnlyFile so
+     * that with appendfsync=always their writes are persisted before replies
+     * are dispatched below. */
+    if (server.io_threads_num > 1) {
+        /* Corresponding to IOThreadBeforeSleep, process the clients from IO threads
+         * without notification. */
+        if (processClientsOfAllIOThreads() > 0) {
+            /* If there are clients that are processed, it means IO thread is busy to
+             * transfer clients to main thread, so the main thread does not sleep. */
+            dont_sleep = 1;
+        }
+        if (!dont_sleep) {
+            atomicSetWithSync(server.running, 0); /* Not running if going to sleep. */
+            /* Try to process the clients from IO threads again, since before setting running
+             * to 0, some clients may be transferred without notification. */
+            processClientsOfAllIOThreads();
+        }
+        /* Refresh so EL_DURATION_TYPE_AOF measures only flushAppendOnlyFile. */
+        aof_start_time = getMonotonicUs();
+    }
+
     /* Record the fsync'd offset before flushAppendOnly */
     long long prev_fsynced_reploff = server.fsynced_reploff;
 
@@ -2121,22 +2145,6 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * wake them up ASAP. */
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff)
             dont_sleep = 1;
-    }
-
-    if (server.io_threads_num > 1) {
-        /* Corresponding to IOThreadBeforeSleep, process the clients from IO threads
-         * without notification. */
-        if (processClientsOfAllIOThreads() > 0) {
-            /* If there are clients that are processed, it means IO thread is busy to
-             * trafer clients to main thread, so the main thread does not sleep. */
-            dont_sleep = 1;
-        }
-        if (!dont_sleep) {
-            atomicSetWithSync(server.running, 0); /* Not running if going to sleep. */
-            /* Try to process the clients from IO threads again, since before setting running
-             * to 0, some clients may be transferred without notification. */
-            processClientsOfAllIOThreads();
-        }
     }
 
     /* Detect cycles with client input processing.
