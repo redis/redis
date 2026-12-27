@@ -1,3 +1,17 @@
+# Opens deferring clients until one fails. Returns the clients and the error.
+proc fill_clients {} {
+    set clients {}
+    catch {
+        for {set c 0} {$c < 50} {incr c} {
+            set rd [redis_deferring_client]
+            lappend clients $rd
+            $rd ping
+            $rd read
+        }
+    } e
+    return [list $clients $e]
+}
+
 start_server {tags {"limits network external:skip"} overrides {maxclients 10}} {
     if {$::tls} {
         set expected_code "*I/O error*"
@@ -76,19 +90,6 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
         set expected_total "*ERR max number of clients reached*"
     }
 
-    proc fill_clients {} {
-        set clients {}
-        catch {
-            for {set c 0} {$c < 50} {incr c} {
-                set rd [redis_deferring_client]
-                lappend clients $rd
-                $rd ping
-                $rd read
-            }
-        } e
-        return [list $clients $e]
-    }
-
     test {priority-subnets: clients from a matching subnet can use the reserved slots} {
         # Loopback matches, so the clients are not limited to 15. They stop at
         # maxclients (20) with the error of the total limit.
@@ -124,5 +125,37 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
             assert_match {*invalid IP address or CIDR range*} $e
         }
         r config set priority-subnets {10.0.0.0/8, 127.0.0.0/8}
+    }
+}
+
+start_server {tags {"limits network external:skip"} overrides {maxclients 20 maxclients-reserved 5}} {
+    # The internal port is plain TCP, so it is not tested with TLS.
+    if {!$::tls} {
+        set expected_code "*ERR max number of user clients reached*"
+
+        test {internal-port: clients on it can use the reserved slots} {
+            set iport [find_available_port $::baseport $::portcount]
+            r config set internal-port $iport
+            lassign [fill_clients] clients e
+            assert_match $expected_code $e
+            # The normal slots are full, but the internal port still accepts.
+            set internal [redis [srv 0 host] $iport 1 0]
+            $internal ping
+            assert_equal PONG [$internal read]
+            $internal close
+            foreach rd $clients {catch {$rd close}}
+        }
+
+        test {internal-port: same port as port is refused} {
+            catch {r config set internal-port [srv 0 port]} e
+            assert_match {*must be different*} $e
+        }
+
+        test {internal-port: 0 closes the listener} {
+            set iport [find_available_port $::baseport $::portcount]
+            r config set internal-port $iport
+            r config set internal-port 0
+            assert_error {*connection refused*} {redis [srv 0 host] $iport 1 0}
+        }
     }
 }

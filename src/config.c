@@ -3406,6 +3406,20 @@ static int updatePort(const char **err) {
     return 1;
 }
 
+static int applyInternalPort(const char **err) {
+    if (server.internal_port != 0 &&
+        (server.internal_port == server.port || server.internal_port == server.tls_port))
+    {
+        *err = "internal-port must be different from port and tls-port";
+        return 0;
+    }
+    if (changeInternalListener() == C_ERR) {
+        *err = "Unable to listen on this port. Check server logs.";
+        return 0;
+    }
+    return 1;
+}
+
 static int updateDefragConfiguration(const char **err) {
     UNUSED(err);
     server.active_defrag_configuration_changed = 1;
@@ -3632,6 +3646,13 @@ static int applyBind(const char **err) {
             closeListener(tcp_listener); /* failed with TCP together */
             return 0;
         }
+    }
+
+    if (changeInternalListener() == C_ERR) {
+        *err = "Failed to bind to specified addresses.";
+        closeListener(tcp_listener);
+        if (tls_listener) closeListener(tls_listener);
+        return 0;
     }
 
     return 1;
@@ -4494,6 +4515,7 @@ standardConfig static_configs[] = {
     createOffTConfig("loading-process-events-interval-bytes", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 1024, INT_MAX, server.loading_process_events_interval_bytes, 1024*512, INTEGER_CONFIG, NULL, NULL),
     createOffTConfig("aof-load-corrupt-tail-max-size", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.aof_load_corrupt_tail_max_size, 0, INTEGER_CONFIG, NULL, NULL),
 
+    createIntConfig("internal-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.internal_port, 0, INTEGER_CONFIG, NULL, applyInternalPort), /* TCP port for priority clients. */
     createIntConfig("tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.tls_port, 0, INTEGER_CONFIG, NULL, applyTLSPort), /* TCP port. */
     createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20*1024, INTEGER_CONFIG, NULL, applyTlsCfg),
     createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfg),

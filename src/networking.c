@@ -1767,12 +1767,21 @@ void clientAcceptHandler(connection *conn) {
         assignClientToIOThread(c);
 }
 
+/* Whether the connection was accepted on 'internal-port'. */
+static int connIsOnInternalPort(connection *conn) {
+    int port = 0;
+
+    if (!server.internal_port) return 0;
+    if (connAddrSockName(conn, NULL, 0, &port) == -1) return 0;
+    return port == server.internal_port;
+}
+
 /* Whether a connection that is being accepted is a trusted internal client,
  * that may use the slots reserved by maxclients-reserved. */
 static int connIsPriority(connection *conn, int flags, const char *ip) {
-    UNUSED(conn);
     /* A unix socket is local to the machine, so it is trusted. */
     if (flags & CLIENT_UNIX_SOCKET) return 1;
+    if (connIsOnInternalPort(conn)) return 1;
     for (int i = 0; i < server.priority_subnets_count; i++) {
         if (anetMatchIpSubnet(ip, &server.priority_subnets_array[i])) return 1;
     }

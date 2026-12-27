@@ -3410,6 +3410,12 @@ void initListeners(void) {
         listen_fds += listener->count;
     }
 
+    if (changeInternalListener() == C_ERR) {
+        serverLog(LL_WARNING, "Failed listening on the internal port %d, aborting.", server.internal_port);
+        goto listener_error;
+    }
+    listen_fds += server.internal_listener.count;
+
     if (listen_fds == 0) {
         serverLog(LL_WARNING, "Configured to not listen anywhere, exiting.");
         goto listener_error;
@@ -5255,6 +5261,7 @@ void closeListeningSockets(int unlink_unix_socket) {
 
     if (server.cluster_enabled)
         for (j = 0; j < server.clistener.count; j++) close(server.clistener.fd[j]);
+    for (j = 0; j < server.internal_listener.count; j++) close(server.internal_listener.fd[j]);
     if (unlink_unix_socket && server.unixsocket) {
         serverLog(LL_NOTICE,"Removing the unix socket file.");
         if (unlink(server.unixsocket) != 0)
@@ -7820,6 +7827,20 @@ int changeListener(connListener *listener) {
     return C_OK;
 }
 
+/* (Re)creates the listener of 'internal-port' on the bind addresses, or closes
+ * it if the port is zero. The clients it accepts are priority clients, see
+ * connIsPriority(). It is plain TCP: access to it is meant to be restricted by
+ * the network, not by TLS. */
+int changeInternalListener(void) {
+    connListener *listener = &server.internal_listener;
+
+    listener->bindaddr = server.bindaddr;
+    listener->bindaddr_count = server.bindaddr_count;
+    listener->port = server.internal_port;
+    listener->ct = connectionByType(CONN_TYPE_SOCKET);
+    return changeListener(listener);
+}
+
 static void sigShutdownHandler(int sig) {
     char *msg;
 
@@ -8805,6 +8826,8 @@ int main(int argc, char **argv) {
 
             serverLog(LL_NOTICE,"Ready to accept connections %s", listener->ct->get_type(NULL));
         }
+        if (server.internal_listener.count)
+            serverLog(LL_NOTICE,"Ready to accept connections tcp on the internal port %d", server.internal_port);
 
         if (server.supervised_mode == SUPERVISED_SYSTEMD) {
             if (!server.masterhost) {
