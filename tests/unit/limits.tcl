@@ -67,7 +67,7 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
     }
 }
 
-start_server {tags {"limits network external:skip"} overrides {maxclients 20 maxclients-reserved 5 priority-subnets {10.0.0.0/8, 127.0.0.0/8}}} {
+start_server {tags {"limits network external:skip"} overrides {maxclients 20 maxclients-reserved 5 priority-subnets 10.0.0.0/8,127.0.0.0/8}} {
     if {$::tls} {
         set expected_code "*I/O error*"
         set expected_total "*I/O error*"
