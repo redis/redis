@@ -111,8 +111,7 @@ static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t le
      * prefix of it) or by the biggest key that is <= 'prefix' (if it is a prefix
      * of 'prefix'). Any key sorted between a key K and a string starting with K
      * also starts with K, so no other key can be the one colliding.
-     * This takes O(log(N)) rather than a scan of all the keys.
-     */
+     * This takes O(log(N)) rather than a scan of all the keys. */
     raxStart(&ri,prefixes);
     if (raxSeek(&ri,">=",prefix,len) && raxNext(&ri) &&
         stringCheckPrefix(ri.key,ri.key_len,prefix,len))
