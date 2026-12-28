@@ -2004,7 +2004,15 @@ int loadSingleAppendOnlyFile(char *filename) {
                 else
                     goto fmterr;
             }
-            len = strtol(buf+1,NULL,10);
+            char *eptr;
+            errno = 0;
+            long long bulklen = strtoll(buf+1,&eptr,10);
+            if (errno != 0 || eptr == buf+1 || *eptr != '\r' || bulklen < 0) {
+                fakeClient->argc = j; /* Free up to j-1. */
+                freeClientArgv(fakeClient);
+                goto fmterr;
+            }
+            len = (unsigned long)bulklen;
 
             /* Read it into a string object. */
             argsds = sdsnewlen(SDS_NOINIT,len);
