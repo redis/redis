@@ -24,6 +24,8 @@
 #include <netdb.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <ctype.h>
 #include <stdio.h>
 
 #include "anet.h"
@@ -874,8 +876,11 @@ int anetParseSubnet(const char *str, anetSubnet *subnet) {
     int is_mapped = family == AF_INET && strchr(buf, ':') != NULL;
     int max_len = family == AF_INET ? 32 : 128;
     if (slash) {
-        long long v;
-        if (!string2ll(slash + 1, strlen(slash + 1), &v)) return -1;
+        /* strtol and not string2ll: redis-cli links this file without util.c. */
+        char *end;
+        if (!isdigit((unsigned char)slash[1])) return -1;
+        long v = strtol(slash + 1, &end, 10);
+        if (*end != '\0') return -1;
         if (is_mapped) {
             if (v < 96 || v > 128) return -1;
             v -= 96;
@@ -910,7 +915,14 @@ int anetMatchIpSubnet(const char *ip, const anetSubnet *subnet) {
 }
 
 #ifdef REDIS_TEST
-#include "testhelp.h"
+#include "redisassert.h"
+
+/* Not test_cond() from testhelp.h: it needs counters that only server.c
+ * defines, and this file is also linked into redis-cli and redis-benchmark. */
+#define anetTestCond(name, cond) do { \
+    printf("%s\n", name); \
+    assert(cond); \
+} while(0)
 
 static int subnetMatches(const char *range, const char *ip) {
     anetSubnet s;
@@ -925,45 +937,45 @@ int anetTest(int argc, char **argv, int flags) {
     anetSubnet s;
 
     /* Valid and invalid ranges. */
-    test_cond("parse IPv4 range", anetParseSubnet("10.0.0.0/8", &s) == 0 &&
+    anetTestCond("parse IPv4 range", anetParseSubnet("10.0.0.0/8", &s) == 0 &&
               s.family == AF_INET && s.prefix_len == 8);
-    test_cond("raw IPv4 is /32", anetParseSubnet("10.1.2.3", &s) == 0 && s.prefix_len == 32);
-    test_cond("raw IPv6 is /128", anetParseSubnet("::1", &s) == 0 &&
+    anetTestCond("raw IPv4 is /32", anetParseSubnet("10.1.2.3", &s) == 0 && s.prefix_len == 32);
+    anetTestCond("raw IPv6 is /128", anetParseSubnet("::1", &s) == 0 &&
               s.family == AF_INET6 && s.prefix_len == 128);
-    test_cond("host bits are cleared", anetParseSubnet("10.1.2.3/8", &s) == 0 &&
+    anetTestCond("host bits are cleared", anetParseSubnet("10.1.2.3/8", &s) == 0 &&
               s.addr[0] == 10 && s.addr[1] == 0 && s.addr[2] == 0 && s.addr[3] == 0);
-    test_cond("mapped IPv6 range becomes IPv4", anetParseSubnet("::ffff:10.0.0.0/104", &s) == 0 &&
+    anetTestCond("mapped IPv6 range becomes IPv4", anetParseSubnet("::ffff:10.0.0.0/104", &s) == 0 &&
               s.family == AF_INET && s.prefix_len == 8 && s.addr[0] == 10);
-    test_cond("raw mapped IPv6 is IPv4 /32", anetParseSubnet("::ffff:10.1.2.3", &s) == 0 &&
+    anetTestCond("raw mapped IPv6 is IPv4 /32", anetParseSubnet("::ffff:10.1.2.3", &s) == 0 &&
               s.family == AF_INET && s.prefix_len == 32);
-    test_cond("empty string is invalid", anetParseSubnet("", &s) == -1);
-    test_cond("not an IP is invalid", anetParseSubnet("localhost", &s) == -1);
-    test_cond("prefix too long for IPv4", anetParseSubnet("10.0.0.0/33", &s) == -1);
-    test_cond("prefix too long for IPv6", anetParseSubnet("::1/129", &s) == -1);
-    test_cond("negative prefix is invalid", anetParseSubnet("10.0.0.0/-1", &s) == -1);
-    test_cond("empty prefix is invalid", anetParseSubnet("10.0.0.0/", &s) == -1);
-    test_cond("missing address is invalid", anetParseSubnet("/8", &s) == -1);
-    test_cond("garbage after prefix is invalid", anetParseSubnet("10.0.0.0/8x", &s) == -1);
-    test_cond("mapped range with prefix under 96 is invalid", anetParseSubnet("::ffff:10.0.0.0/64", &s) == -1);
+    anetTestCond("empty string is invalid", anetParseSubnet("", &s) == -1);
+    anetTestCond("not an IP is invalid", anetParseSubnet("localhost", &s) == -1);
+    anetTestCond("prefix too long for IPv4", anetParseSubnet("10.0.0.0/33", &s) == -1);
+    anetTestCond("prefix too long for IPv6", anetParseSubnet("::1/129", &s) == -1);
+    anetTestCond("negative prefix is invalid", anetParseSubnet("10.0.0.0/-1", &s) == -1);
+    anetTestCond("empty prefix is invalid", anetParseSubnet("10.0.0.0/", &s) == -1);
+    anetTestCond("missing address is invalid", anetParseSubnet("/8", &s) == -1);
+    anetTestCond("garbage after prefix is invalid", anetParseSubnet("10.0.0.0/8x", &s) == -1);
+    anetTestCond("mapped range with prefix under 96 is invalid", anetParseSubnet("::ffff:10.0.0.0/64", &s) == -1);
 
     /* Matching. */
-    test_cond("IPv4 in range", subnetMatches("10.0.0.0/8", "10.200.1.2") == 1);
-    test_cond("IPv4 out of range", subnetMatches("10.0.0.0/8", "11.0.0.1") == 0);
-    test_cond("non-byte prefix, inside", subnetMatches("192.168.0.0/20", "192.168.15.255") == 1);
-    test_cond("non-byte prefix, outside", subnetMatches("192.168.0.0/20", "192.168.16.0") == 0);
-    test_cond("raw IPv4 matches itself", subnetMatches("10.1.2.3", "10.1.2.3") == 1);
-    test_cond("raw IPv4 doesn't match another", subnetMatches("10.1.2.3", "10.1.2.4") == 0);
-    test_cond("/0 matches every IPv4", subnetMatches("0.0.0.0/0", "8.8.8.8") == 1);
-    test_cond("IPv6 in range", subnetMatches("2001:db8::/32", "2001:db8:1::5") == 1);
-    test_cond("IPv6 out of range", subnetMatches("2001:db8::/32", "2001:db9::1") == 0);
-    test_cond("raw IPv6 matches itself", subnetMatches("::1", "::1") == 1);
-    test_cond("IPv4-mapped IP matches IPv4 range", subnetMatches("10.0.0.0/8", "::ffff:10.1.2.3") == 1);
-    test_cond("IPv4-mapped IP out of IPv4 range", subnetMatches("10.0.0.0/8", "::ffff:11.1.2.3") == 0);
-    test_cond("IPv4 IP matches mapped range", subnetMatches("::ffff:10.0.0.0/104", "10.1.2.3") == 1);
-    test_cond("IPv4 doesn't match IPv6 range", subnetMatches("2001:db8::/32", "10.0.0.1") == 0);
-    test_cond("IPv6 doesn't match IPv4 range", subnetMatches("10.0.0.0/8", "2001:db8::1") == 0);
-    test_cond("NULL ip (unix socket) never matches", subnetMatches("0.0.0.0/0", NULL) == 0);
-    test_cond("invalid ip never matches", subnetMatches("0.0.0.0/0", "not-an-ip") == 0);
+    anetTestCond("IPv4 in range", subnetMatches("10.0.0.0/8", "10.200.1.2") == 1);
+    anetTestCond("IPv4 out of range", subnetMatches("10.0.0.0/8", "11.0.0.1") == 0);
+    anetTestCond("non-byte prefix, inside", subnetMatches("192.168.0.0/20", "192.168.15.255") == 1);
+    anetTestCond("non-byte prefix, outside", subnetMatches("192.168.0.0/20", "192.168.16.0") == 0);
+    anetTestCond("raw IPv4 matches itself", subnetMatches("10.1.2.3", "10.1.2.3") == 1);
+    anetTestCond("raw IPv4 doesn't match another", subnetMatches("10.1.2.3", "10.1.2.4") == 0);
+    anetTestCond("/0 matches every IPv4", subnetMatches("0.0.0.0/0", "8.8.8.8") == 1);
+    anetTestCond("IPv6 in range", subnetMatches("2001:db8::/32", "2001:db8:1::5") == 1);
+    anetTestCond("IPv6 out of range", subnetMatches("2001:db8::/32", "2001:db9::1") == 0);
+    anetTestCond("raw IPv6 matches itself", subnetMatches("::1", "::1") == 1);
+    anetTestCond("IPv4-mapped IP matches IPv4 range", subnetMatches("10.0.0.0/8", "::ffff:10.1.2.3") == 1);
+    anetTestCond("IPv4-mapped IP out of IPv4 range", subnetMatches("10.0.0.0/8", "::ffff:11.1.2.3") == 0);
+    anetTestCond("IPv4 IP matches mapped range", subnetMatches("::ffff:10.0.0.0/104", "10.1.2.3") == 1);
+    anetTestCond("IPv4 doesn't match IPv6 range", subnetMatches("2001:db8::/32", "10.0.0.1") == 0);
+    anetTestCond("IPv6 doesn't match IPv4 range", subnetMatches("10.0.0.0/8", "2001:db8::1") == 0);
+    anetTestCond("NULL ip (unix socket) never matches", subnetMatches("0.0.0.0/0", NULL) == 0);
+    anetTestCond("invalid ip never matches", subnetMatches("0.0.0.0/0", "not-an-ip") == 0);
 
     return 0;
 }

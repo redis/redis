@@ -220,18 +220,28 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 10 pri
             assert_match {*ERR max number of clients reached*} $e
         }
         # The test client takes a slot, the other 9 are the deferring clients.
-        assert_equal 9 [llength [lsearch -all -not $clients {}]]
+        assert_equal 9 [llength $clients]
         assert_equal 0 [s rejected_user_connections]
         assert_equal 1 [s rejected_connections]
     }
 }
 
-start_server {tags {"limits network external:skip"} overrides {maxclients 10050 maxclients-reserved 50}} {
+start_server {tags {"limits network external:skip"} overrides {priority-subnets 10.0.0.0/8,192.168.1.10,::1}} {
+    # The list as documented in redis.conf, loaded from a config file.
+    test {priority-subnets: a list loaded from the config file} {
+        assert_equal {10.0.0.0/8,192.168.1.10,::1} [lindex [r config get priority-subnets] 1]
+    }
+}
+
+start_server {tags {"limits network external:skip slow"} overrides {maxclients 10050 maxclients-reserved 50}} {
     # The scenario of the feature: 10,000 customers and 50 internal clients.
     # Not run with TLS (10,000 handshakes are slow, and the rejection error is
-    # not received). The server needs enough file descriptors to keep
-    # maxclients at 10050.
-    if {!$::tls && [lindex [r config get maxclients] 1] == 10050} {
+    # not received). The server raises its own file descriptor limit, but this
+    # test client needs a descriptor per connection too, and keeps the limit it
+    # was started with.
+    set nofile [exec sh -c "ulimit -n"]
+    if {!$::tls && [lindex [r config get maxclients] 1] == 10050 &&
+        ($nofile eq "unlimited" || $nofile >= 10300)} {
         test {maxclients-reserved: 10000 normal clients and 50 priority clients} {
             set iport [find_available_port $::baseport $::portcount]
             r config set internal-port $iport

@@ -3163,6 +3163,7 @@ void initServer(void) {
     hashTemplatesInit();
     createSharedObjects();
     adjustOpenFilesLimit();
+    warnIfReservedExceedsMaxclients();
     const char *clk_msg = monotonicInit(monotonicLogCallback);
     serverLog(LL_NOTICE, "monotonic clock: %s", clk_msg);
     /* Initial CPU window, until the first afterSleep(). */
@@ -7846,7 +7847,12 @@ int changeInternalListener(int tls) {
     listener->bindaddr = server.bindaddr;
     listener->bindaddr_count = server.bindaddr_count;
     listener->port = tls ? server.internal_tls_port : server.internal_port;
-    listener->ct = connectionByType(tls ? CONN_TYPE_TLS : CONN_TYPE_SOCKET);
+    /* The type is looked up only if the port is enabled: the lookup logs a
+     * warning when the type is missing, as TLS is in a build without it. */
+    if (listener->port) {
+        listener->ct = connectionByType(tls ? CONN_TYPE_TLS : CONN_TYPE_SOCKET);
+        if (listener->ct == NULL) return C_ERR;
+    }
     return changeListener(listener);
 }
 

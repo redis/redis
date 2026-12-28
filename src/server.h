@@ -496,9 +496,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
                                              c->user, so ACL scans can skip the client in O(1). */
 #define CLIENT_PRIORITY (1ULL<<56) /* Trusted internal client: it may use the slots reserved by
                                       maxclients-reserved. Decided once, when it is accepted.
-                                      This is the OSS counterpart of the reserved admin slots
-                                      (maxclients-reserved-admin) of Redis Enterprise, but it has
-                                      no client class and no command restrictions. */
+                                      It has no client class and no command restrictions. */
 
 /* Any flag that does not let optimize FLUSH SYNC to run it in bg as blocking client ASYNC */
 #define CLIENT_AVOID_BLOCKING_ASYNC_FLUSH (CLIENT_DENY_BLOCKING|CLIENT_MULTI|CLIENT_LUA_DEBUG|CLIENT_LUA_DEBUG_SYNC|CLIENT_MODULE)
@@ -4033,6 +4031,7 @@ int createSocketAcceptHandler(connListener *sfd, aeFileProc *accept_handler);
 connListener *listenerByType(const char *typename);
 int changeListener(connListener *listener);
 int changeInternalListener(int tls);
+void warnIfReservedExceedsMaxclients(void);
 void closeListener(connListener *listener);
 struct redisCommand *lookupSubcommand(struct redisCommand *container, sds sub_name);
 struct redisCommand *lookupCommand(robj **argv, int argc);

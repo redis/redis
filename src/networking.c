@@ -1829,10 +1829,13 @@ void acceptCommonHandler(connection *conn, int flags, char *ip) {
     }
 
     /* The reserved slots are only for priority clients. Cluster bus connections
-     * are not counted here, they are already part of the total check above. */
+     * use slots of the total limit too and they are not priority, so they count
+     * as normal usage, or normal clients could use the reserved slots. */
     int is_priority = connIsPriority(conn, flags, ip);
     if (!is_priority && server.maxclients_reserved) {
-        unsigned long normal_clients = listLength(server.clients) - server.stat_num_priority_clients;
+        unsigned long normal_clients = listLength(server.clients) -
+                                       server.stat_num_priority_clients +
+                                       getClusterConnectionsCount();
         /* If the reserve is not smaller than maxclients, no slot is left. */
         unsigned long normal_limit = server.maxclients > server.maxclients_reserved ?
                                      server.maxclients - server.maxclients_reserved : 0;
