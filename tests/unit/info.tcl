@@ -453,6 +453,23 @@ start_server {tags {"info" "external:skip"}} {
             assert {$duration_max2 >= $duration_max1}
         }
 
+        if {[string match {*jemalloc*} [s mem_allocator]]} {
+            test {stats: debug metrics of the Lua arena} {
+                # The allocator stats are sampled in serverCron.
+                wait_for_condition 50 100 {
+                    [getInfoProperty [r info debug] allocator_allocated_lua] > 0
+                } else {
+                    fail "The Lua arena reports no allocated memory"
+                }
+                set info [r info debug]
+                set active [getInfoProperty $info allocator_active_lua]
+                set resident [getInfoProperty $info allocator_resident_lua]
+                assert_morethan $active 0
+                # Resident covers the active pages, the dirty pages and the metadata.
+                assert {$resident >= $active}
+            }
+        }
+
         test {stats: client input and output buffer limit disconnections} {
             r config resetstat
             set info [r info stats]
