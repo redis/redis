@@ -81,54 +81,95 @@ void disableTracking(client *c) {
     }
 }
 
+/* Return 1 if the first 'len' bytes of 's1' and 's2' are equal, where
+ * 'len' is the length of the shorter string, i.e. one of the strings is a
+ * prefix of the other (or they are equal). Otherwise return 0. */
 static int stringCheckPrefix(unsigned char *s1, size_t s1_len, unsigned char *s2, size_t s2_len) {
     size_t min_length = s1_len < s2_len ? s1_len : s2_len;
-    return memcmp(s1,s2,min_length) == 0;   
+    return memcmp(s1,s2,min_length) == 0;
 }
 
-/* Check if any of the provided prefixes collide with one another or
- * with an existing prefix for the client. A collision is defined as two 
- * prefixes that will emit an invalidation for the same key. If no prefix 
- * collision is found, 1 is return, otherwise 0 is returned and the client 
- * has an error emitted describing the error. */
-int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) {
-    for (size_t i = 0; i < numprefix; i++) {
-        /* Check input list has no overlap with existing prefixes. */
-        if (c->client_tracking_prefixes) {
-            raxIterator ri;
-            raxStart(&ri,c->client_tracking_prefixes);
-            raxSeek(&ri,"^",NULL,0);
-            while(raxNext(&ri)) {
-                if (stringCheckPrefix(ri.key,ri.key_len,
-                    prefixes[i]->ptr,sdslen(prefixes[i]->ptr))) 
-                {
-                    sds collision = sdsnewlen(ri.key,ri.key_len);
-                    addReplyErrorFormat(c,
-                        "Prefix '%s' overlaps with an existing prefix '%s'. "
-                        "Prefixes for a single client must not overlap.",
-                        (unsigned char *)prefixes[i]->ptr,
-                        (unsigned char *)collision);
-                    sdsfree(collision);
-                    raxStop(&ri);
-                    return 0;
-                }
-            }
-            raxStop(&ri);
-        }
-        /* Check input has no overlap with itself. */
-        for (size_t j = i + 1; j < numprefix; j++) {
-            if (stringCheckPrefix(prefixes[i]->ptr,sdslen(prefixes[i]->ptr),
-                prefixes[j]->ptr,sdslen(prefixes[j]->ptr)))
-            {
-                addReplyErrorFormat(c,
-                    "Prefix '%s' overlaps with another provided prefix '%s'. "
-                    "Prefixes for a single client must not overlap.",
-                    (unsigned char *)prefixes[i]->ptr,
-                    (unsigned char *)prefixes[j]->ptr);
-                return 0;
-            }
-        }
+/* Check if 'prefix' collides with one of the prefixes stored in 'prefixes'
+ * (a rax whose keys are prefixes that are known not to collide with one
+ * another). If so, return 1 and set '*collision' to a new sds with the
+ * colliding prefix, otherwise return 0. */
+static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t len, sds *collision) {
+    int found = 0;
+    void *unused;
+    raxIterator ri;
+    /* The empty prefix is registered implicitly by enableTracking() when BCAST
+     * is enabled without any PREFIX, even if the client already has other prefixes.
+     * It matches every key, so it collides with every prefix and is therefore checked first. */
+    if (raxFind(prefixes,(unsigned char*)"",0,&unused)) {
+        *collision = sdsempty();
+        return 1;
     }
+    /* With the empty prefix handled, no stored key is a prefix of another.
+     * If any stored key starts with 'prefix', the smallest key >= 'prefix'
+     * also starts with it. If a stored key is a prefix of 'prefix', it must
+     * be the largest key <= 'prefix', since any key between them would also
+     * start with that stored key and collide with it.
+     * This takes at most two range seeks. Their cost depends on the
+     * radix-tree paths traversed. */
+    raxStart(&ri,prefixes);
+    if (raxSeek(&ri,">=",prefix,len) && raxNext(&ri) &&
+        stringCheckPrefix(ri.key,ri.key_len,prefix,len))
+    {
+        found = 1;
+    } else if (raxSeek(&ri,"<=",prefix,len) && raxPrev(&ri) &&
+               stringCheckPrefix(ri.key,ri.key_len,prefix,len))
+    {
+        found = 1;
+    }
+    if (found) *collision = sdsnewlen(ri.key,ri.key_len);
+    raxStop(&ri);
+    return found;
+}
+
+/* Check if any of the provided prefixes collide with one another or with
+ * an existing prefix for the client. Two prefixes collide if they can
+ * emit invalidations for the same key. Return 1 if there is no collision,
+ * otherwise send an error reply and return 0.
+ *
+ * Make one pass over the new prefixes. Each prefix requires at most two
+ * range seeks per tree, in the client's prefixes and the prefixes already
+ * seen. The seek cost depends on the radix-tree paths traversed. */
+int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) {
+    /* The new prefixes checked so far, which do not collide with one another,
+     * so each new prefix only needs to be checked against this rax. */
+    rax *seen = raxNew();
+    for (size_t i = 0; i < numprefix; i++) {
+        unsigned char *p = prefixes[i]->ptr;
+        size_t len = sdslen(prefixes[i]->ptr);
+        sds collision;
+        /* Check input list has no overlap with existing prefixes. */
+        if (c->client_tracking_prefixes &&
+            prefixCollidesWithRax(c->client_tracking_prefixes,p,len,&collision))
+        {
+            addReplyErrorFormat(c,
+                "Prefix '%s' overlaps with an existing prefix '%s'. "
+                "Prefixes for a single client must not overlap.",
+                (unsigned char *)p,
+                (unsigned char *)collision);
+            sdsfree(collision);
+            raxFree(seen);
+            return 0;
+        }
+        /* Check input has no overlap with itself. The colliding prefix was
+         * provided earlier, so it is named first. */
+        if (prefixCollidesWithRax(seen,p,len,&collision)) {
+            addReplyErrorFormat(c,
+                "Prefix '%s' overlaps with another provided prefix '%s'. "
+                "Prefixes for a single client must not overlap.",
+                (unsigned char *)collision,
+                (unsigned char *)p);
+            sdsfree(collision);
+            raxFree(seen);
+            return 0;
+        }
+        raxInsert(seen,p,len,NULL,NULL);
+    }
+    raxFree(seen);
     return 1;
 }
 
