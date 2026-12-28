@@ -99,9 +99,7 @@ static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t le
     raxIterator ri;
     /* The empty prefix is registered implicitly by enableTracking() when BCAST
      * is enabled without any PREFIX, even if the client already has other prefixes.
-     * It matches every key, so it collides with every prefix and is therefore checked
-     * first.
-     */
+     * It matches every key, so it collides with every prefix and is therefore checked first. */
     if (raxFind(prefixes,(unsigned char*)"",0,&unused)) {
         *collision = sdsempty();
         return 1;
