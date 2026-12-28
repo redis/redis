@@ -104,12 +104,13 @@ static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t le
         *collision = sdsempty();
         return 1;
     }
-    /* Since the keys of 'prefixes' do not collide with each other, a collision can
-     * only be caused by the smallest key that is >= 'prefix' (if 'prefix' is a
-     * prefix of it) or by the biggest key that is <= 'prefix' (if it is a prefix
-     * of 'prefix'). Any key sorted between a key K and a string starting with K
-     * also starts with K, so no other key can be the one colliding.
-     * This takes O(log(N)) rather than a scan of all the keys. */
+    /* With the empty prefix handled, no stored key is a prefix of another.
+     * If any stored key starts with 'prefix', the smallest key >= 'prefix'
+     * also starts with it. If a stored key is a prefix of 'prefix', it must
+     * be the largest key <= 'prefix', since any key between them would also
+     * start with that stored key and collide with it.
+     * This takes at most two range seeks. Their cost depends on the
+     * radix-tree paths traversed. */
     raxStart(&ri,prefixes);
     if (raxSeek(&ri,">=",prefix,len) && raxNext(&ri) &&
         stringCheckPrefix(ri.key,ri.key_len,prefix,len))
@@ -125,14 +126,14 @@ static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t le
     return found;
 }
 
-/* Check if any of the provided prefixes collide with one another or
- * with an existing prefix for the client. A collision is defined as two 
- * prefixes that will emit an invalidation for the same key. If no prefix 
- * collision is found, 1 is return, otherwise 0 is returned and the client 
- * has an error emitted describing the error.
+/* Check if any of the provided prefixes collide with one another or with
+ * an existing prefix for the client. Two prefixes collide if they can
+ * emit invalidations for the same key. Return 1 if there is no collision,
+ * otherwise send an error reply and return 0.
  *
- * The check takes O(N*(log(N)+log(M))) for N new prefixes and M existing
- * prefixes. This matters since N is controlled by the user. */
+ * Make one pass over the new prefixes. Each prefix requires at most two
+ * range seeks per tree, in the client's prefixes and the prefixes already
+ * seen. The seek cost depends on the radix-tree paths traversed. */
 int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) {
     /* The new prefixes checked so far, which do not collide with one another,
      * so each new prefix only needs to be checked against this rax. */
