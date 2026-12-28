@@ -2007,7 +2007,9 @@ int loadSingleAppendOnlyFile(char *filename) {
             char *eptr;
             errno = 0;
             long long bulklen = strtoll(buf+1,&eptr,10);
-            if (errno != 0 || eptr == buf+1 || *eptr != '\r' || bulklen < 0) {
+            if (errno != 0 || eptr == buf+1 || *eptr != '\r' || bulklen < 0 ||
+                (unsigned long long)bulklen > ULONG_MAX)
+            {
                 fakeClient->argc = j; /* Free up to j-1. */
                 freeClientArgv(fakeClient);
                 goto fmterr;
