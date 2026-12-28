@@ -326,18 +326,32 @@ static void tlsGroupIdName(SSL_CTX *ctx, uint16_t id, char *buf, size_t len) {
 #endif /* TLS1_3_VERSION */
 #endif
 
-/* Check the tls-groups settings on a throwaway context. Only strict mode has
- * rules of its own: with only TLSv1.3 enabled, the list must leave OpenSSL
- * something to offer, and every group it offers must be a hybrid post-quantum
- * group. The list is judged by what OpenSSL makes of it, not by its syntax.
- * Logs the reason and returns C_ERR. */
-static int tlsValidateGroups(redisTLSContextConfig *ctx_config) {
-    if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) return C_OK;
+/* Check the tls-groups settings on ctx, a context built from them, by the
+ * groups OpenSSL puts in the ClientHello it would send: the list is judged by
+ * what OpenSSL makes of it, not by its syntax. A list that leaves nothing to
+ * offer ("?bogus", "X25519:-X25519", a TLSv1.2-only curve with TLSv1.3
+ * enabled) is kept in permissive mode, as before this option existed, with a
+ * warning, since every handshake would fail. Strict mode refuses it, and any
+ * list that offers a group that is not a hybrid post-quantum one; it logs the
+ * reason and returns C_ERR. Every context gets the same list, so one probe
+ * will do. */
+static int tlsCheckGroups(SSL_CTX *ctx, redisTLSContextConfig *ctx_config) {
+    if (ctx_config->groups_mode != TLS_GROUPS_MODE_STRICT) {
+#if CONN_TLS_SUPPORTS_GROUPS
+        if (ctx_config->groups && !tlsGroupsCanBeOffered(ctx))
+            serverLog(LL_WARNING, "tls-groups '%s' is accepted, but %s", ctx_config->groups, TLS_GROUPS_NONE_USABLE);
+#else
+        UNUSED(ctx);
+#endif
+        return C_OK;
+    }
 
 #if !defined(TLS1_3_VERSION)
+    UNUSED(ctx);
     serverLog(LL_WARNING, "tls-groups-mode strict requires TLS 1.3, which this OpenSSL does not support");
     return C_ERR;
 #elif !CONN_TLS_SUPPORTS_GROUPS
+    UNUSED(ctx);
     serverLog(LL_WARNING, "tls-groups-mode strict requires TLS groups support, which this build lacks");
     return C_ERR;
 #else
@@ -348,31 +362,19 @@ static int tlsValidateGroups(redisTLSContextConfig *ctx_config) {
     }
     char why[384] = "";
     tlsGroupsProbe probe = {0};
-    SSL_CTX *ctx = SSL_CTX_new(SSLv23_method());
-    if (!ctx) {
-        snprintf(why, sizeof(why), "cannot create an SSL context to check it");
-    } else if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION)) {
-        /* As tlsConfigure() does for strict mode. */
-        snprintf(why, sizeof(why), "cannot restrict the check to TLSv1.3");
-    } else if (!redisTlsCtxSetGroupsList(ctx, ctx_config->groups)) {
-        ERR_clear_error();
-        snprintf(why, sizeof(why), "OpenSSL refused the list");
-    } else {
-        int n = tlsProbeOfferedGroups(ctx, &probe);
-        if (n < 0) {
-            snprintf(why, sizeof(why), "cannot tell which groups the linked OpenSSL would offer");
-        } else if (n == 0) {
-            snprintf(why, sizeof(why), "%s", TLS_GROUPS_NONE_USABLE);
-        }
-        for (int i = 0; i < n && !why[0]; i++) {
-            if (tlsIsHybridGroupId(probe.ids[i])) continue;
-            char name[64];
-            tlsGroupIdName(ctx, probe.ids[i], name, sizeof(name));
-            snprintf(why, sizeof(why), "it offers %s, which is not a hybrid post-quantum group", name);
-        }
+    int n = tlsProbeOfferedGroups(ctx, &probe);
+    if (n < 0) {
+        snprintf(why, sizeof(why), "cannot tell which groups the linked OpenSSL would offer");
+    } else if (n == 0) {
+        snprintf(why, sizeof(why), "%s", TLS_GROUPS_NONE_USABLE);
+    }
+    for (int i = 0; i < n && !why[0]; i++) {
+        if (tlsIsHybridGroupId(probe.ids[i])) continue;
+        char name[64];
+        tlsGroupIdName(ctx, probe.ids[i], name, sizeof(name));
+        snprintf(why, sizeof(why), "it offers %s, which is not a hybrid post-quantum group", name);
     }
     zfree(probe.ids);
-    SSL_CTX_free(ctx);
     if (why[0]) {
         serverLog(LL_WARNING, "tls-groups-mode strict refuses tls-groups '%s': %s", ctx_config->groups, why);
         return C_ERR;
@@ -512,8 +514,6 @@ static int tlsConfigure(void *priv, int reconfigure) {
         goto error;
     }
 
-    if (tlsValidateGroups(ctx_config) == C_ERR) goto error;
-
     int protocols = parseProtocolsConfig(ctx_config->protocols);
     if (protocols == -1) goto error;
 
@@ -527,14 +527,7 @@ static int tlsConfigure(void *priv, int reconfigure) {
      * session namespaces. */
     ctx = createSSLContext(ctx_config, protocols, 0);
     if (!ctx) goto error;
-#if CONN_TLS_SUPPORTS_GROUPS
-    /* OpenSSL accepts "?bogus" or "X25519:-X25519", which leave nothing to
-     * offer. Permissive mode keeps such a list, as before this option existed,
-     * and warns, since every handshake would fail; strict mode has refused it
-     * already. Every context gets the same list, so one probe will do. */
-    if (ctx_config->groups && !tlsGroupsCanBeOffered(ctx))
-        serverLog(LL_WARNING, "tls-groups '%s' is accepted, but %s", ctx_config->groups, TLS_GROUPS_NONE_USABLE);
-#endif
+    if (tlsCheckGroups(ctx, ctx_config) == C_ERR) goto error;
     if (configureServerSSLContext(ctx, ctx_config, "redis",
                                   sizeof("redis") - 1) == C_ERR)
         goto error;

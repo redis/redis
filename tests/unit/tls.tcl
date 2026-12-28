@@ -339,18 +339,20 @@ start_server {tags {"tls"}} {
             assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
             verify_log_message 0 "*requires tls-groups to list*" $loglines
 
-            # Each list is set together with strict in one call, so the strict
-            # check is what refuses it. Strict mode judges what OpenSSL would
-            # offer with only TLSv1.3 enabled, so the reason depends on the
-            # OpenSSL version: a list it refuses (MLKEM768 and DEFAULT before
-            # 3.5, ':' everywhere) or a classical or pure ML-KEM group it offers.
+            # Each list is set together with strict in one call. A list OpenSSL
+            # itself refuses (MLKEM768 and DEFAULT before 3.5, ':' everywhere)
+            # never reaches the strict check; otherwise strict mode judges what
+            # OpenSSL would offer with only TLSv1.3 enabled and refuses a
+            # classical or pure ML-KEM group.
             foreach list {"prime256v1" "MLKEM768" "DEFAULT" ":" "P-256:X25519MLKEM768" "X25519MLKEM9999"} {
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups $list tls-groups-mode strict} e
                 assert_match {*Unable to update TLS configuration*} $e
                 assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
                 assert_equal {} [lindex [r CONFIG GET tls-groups] 1]
-                verify_log_message 0 "*tls-groups-mode strict refuses tls-groups '$list': *" $loglines
+                if {[catch {verify_log_message 0 "*tls-groups-mode strict refuses tls-groups '$list': *" $loglines}]} {
+                    verify_log_message 0 "*Failed to configure TLS groups: $list*" $loglines
+                }
             }
             # A classical group is named as OpenSSL 3.0 and later report it.
             set loglines [count_log_lines 0]
@@ -390,21 +392,26 @@ start_server {tags {"tls"}} {
             set loglines [count_log_lines 0]
             catch {r CONFIG SET tls-groups "P-256 : X25519MLKEM768" tls-groups-mode strict} e
             assert_match {*Unable to update TLS configuration*} $e
-            verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'P-256 : X25519MLKEM768'*" $loglines
             if {[tls_server_knows_hybrid]} {
+                # The list is read with its spaces: strict names the classical group.
+                verify_log_message 0 "*tls-groups-mode strict refuses tls-groups 'P-256 : X25519MLKEM768': it offers *" $loglines
                 assert_equal {OK} [r CONFIG SET tls-groups "X25519MLKEM768: SecP256r1MLKEM768" tls-groups-mode strict]
                 r CONFIG SET tls-groups-mode permissive
                 r CONFIG SET tls-groups ""
+            } else {
+                # Before 3.5 OpenSSL refuses the hybrid name, spaces or not.
+                verify_log_message 0 "*Failed to configure TLS groups: P-256 : X25519MLKEM768*" $loglines
             }
         }
 
         if {![tls_server_knows_hybrid]} {
-            test {TLS: tls-groups-mode strict names a hybrid group this OpenSSL lacks} {
-                # A real hybrid group on an OpenSSL before 3.5.
+            test {TLS: tls-groups-mode strict with a hybrid group this OpenSSL lacks is refused} {
+                # A real hybrid group on an OpenSSL before 3.5: OpenSSL refuses
+                # the list, as it would in permissive mode.
                 set loglines [count_log_lines 0]
                 catch {r CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict} e
                 assert_match {*Unable to update TLS configuration*} $e
-                verify_log_message 0 "*refuses tls-groups 'X25519MLKEM768': OpenSSL refused the list*" $loglines
+                verify_log_message 0 "*Failed to configure TLS groups: X25519MLKEM768*" $loglines
                 assert_equal {permissive} [lindex [r CONFIG GET tls-groups-mode] 1]
             }
         }
