@@ -197,3 +197,64 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
         }
     }
 }
+
+start_server {tags {"limits network external:skip"} overrides {maxclients 10 priority-subnets 127.0.0.0/8}} {
+    test {maxclients-reserved 0: priority clients get no extra slots} {
+        r config resetstat
+        lassign [fill_clients] clients e
+        foreach rd $clients {catch {$rd close}}
+        if {!$::tls} {
+            assert_match {*ERR max number of clients reached*} $e
+        }
+        # The test client takes a slot, the other 9 are the deferring clients.
+        assert_equal 9 [llength [lsearch -all -not $clients {}]]
+        assert_equal 0 [s rejected_user_connections]
+        assert_equal 1 [s rejected_connections]
+    }
+}
+
+start_server {tags {"limits network external:skip"} overrides {maxclients 10050 maxclients-reserved 50}} {
+    # The scenario of the feature: 10,000 customers and 50 internal clients.
+    # Not run with TLS (10,000 handshakes are slow, and the rejection error is
+    # not received). The server needs enough file descriptors to keep
+    # maxclients at 10050.
+    if {!$::tls && [lindex [r config get maxclients] 1] == 10050} {
+        test {maxclients-reserved: 10000 normal clients and 50 priority clients} {
+            set iport [find_available_port $::baseport $::portcount]
+            r config set internal-port $iport
+
+            # The test client is one of the 10000 normal clients.
+            set normal {}
+            catch {
+                for {set c 0} {$c < 10100} {incr c} {
+                    set rd [redis_deferring_client]
+                    lappend normal $rd
+                    $rd ping
+                    $rd read
+                }
+            } e
+            assert_match {*ERR max number of user clients reached*} $e
+            # redis_deferring_client reads the reply of SELECT itself, so the
+            # rejected client is not in the list.
+            assert_equal 9999 [llength $normal]
+
+            set priority {}
+            catch {
+                for {set c 0} {$c < 100} {incr c} {
+                    set rd [redis [srv 0 host] $iport 1 0]
+                    lappend priority $rd
+                    $rd ping
+                    $rd read
+                }
+            } e
+            assert_match {*ERR max number of clients reached*} $e
+            # The rejected client is the last one in the list.
+            assert_equal 50 [expr {[llength $priority] - 1}]
+            assert_equal 50 [s connected_priority_clients]
+            assert_equal 1 [s rejected_user_connections]
+
+            foreach rd [concat $normal $priority] {catch {$rd close}}
+            r config set internal-port 0
+        }
+    }
+}
