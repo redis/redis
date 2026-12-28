@@ -129,34 +129,47 @@ start_server {tags {"limits network external:skip"} overrides {maxclients 20 max
 }
 
 start_server {tags {"limits network external:skip"} overrides {maxclients 20 maxclients-reserved 5}} {
-    # The internal port is plain TCP, so it is not tested with TLS.
-    if {!$::tls} {
+    # The tests use internal-tls-port when the suite runs with TLS.
+    if {$::tls} {
+        set iconf internal-tls-port
+        set expected_code "*I/O error*"
+    } else {
+        set iconf internal-port
         set expected_code "*ERR max number of user clients reached*"
+    }
 
-        test {internal-port: clients on it can use the reserved slots} {
-            set iport [find_available_port $::baseport $::portcount]
-            r config set internal-port $iport
-            lassign [fill_clients] clients e
-            assert_match $expected_code $e
-            # The normal slots are full, but the internal port still accepts.
-            set internal [redis [srv 0 host] $iport 1 0]
-            $internal ping
-            assert_equal PONG [$internal read]
-            $internal close
-            foreach rd $clients {catch {$rd close}}
-        }
+    test "$iconf: clients on it can use the reserved slots" {
+        set iport [find_available_port $::baseport $::portcount]
+        r config set $iconf $iport
+        lassign [fill_clients] clients e
+        assert_match $expected_code $e
+        # The normal slots are full, but the internal port still accepts.
+        set internal [redis [srv 0 host] $iport 1 $::tls]
+        $internal ping
+        assert_equal PONG [$internal read]
+        $internal close
+        foreach rd $clients {catch {$rd close}}
+        r config set $iconf 0
+    }
 
-        test {internal-port: same port as port is refused} {
-            catch {r config set internal-port [srv 0 port]} e
-            assert_match {*must be different*} $e
-        }
+    test "$iconf: same port as port is refused" {
+        catch {r config set $iconf [srv 0 port]} e
+        assert_match {*must be different*} $e
+    }
 
-        test {internal-port: 0 closes the listener} {
-            set iport [find_available_port $::baseport $::portcount]
-            r config set internal-port $iport
-            r config set internal-port 0
-            assert_error {*connection refused*} {redis [srv 0 host] $iport 1 0}
-        }
+    test {internal-tls-port: same port as internal-port is refused} {
+        set iport [find_available_port $::baseport $::portcount]
+        r config set internal-port $iport
+        catch {r config set internal-tls-port $iport} e
+        assert_match {*must be different*} $e
+        r config set internal-port 0
+    }
+
+    test "$iconf: 0 closes the listener" {
+        set iport [find_available_port $::baseport $::portcount]
+        r config set $iconf $iport
+        r config set $iconf 0
+        assert_error {*connection refused*} {redis [srv 0 host] $iport 1 $::tls}
     }
 }
 

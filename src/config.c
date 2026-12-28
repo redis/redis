@@ -3406,14 +3406,45 @@ static int updatePort(const char **err) {
     return 1;
 }
 
+/* A port that is also a normal port would make every client on it priority. */
+static int internalPortIsShared(int internal_port) {
+    if (!internal_port) return 0;
+    return internal_port == server.port || internal_port == server.tls_port ||
+           server.internal_port == server.internal_tls_port;
+}
+
 static int applyInternalPort(const char **err) {
-    if (server.internal_port != 0 &&
-        (server.internal_port == server.port || server.internal_port == server.tls_port))
-    {
-        *err = "internal-port must be different from port and tls-port";
+    if (internalPortIsShared(server.internal_port)) {
+        *err = "internal-port must be different from port, tls-port and internal-tls-port";
         return 0;
     }
-    if (changeInternalListener() == C_ERR) {
+    if (changeInternalListener(0) == C_ERR) {
+        *err = "Unable to listen on this port. Check server logs.";
+        return 0;
+    }
+    return 1;
+}
+
+static int applyInternalTlsPort(const char **err) {
+    ConnectionType *ct_tls = connectionTypeTls();
+
+    if (internalPortIsShared(server.internal_tls_port)) {
+        *err = "internal-tls-port must be different from port, tls-port and internal-port";
+        return 0;
+    }
+    if (server.internal_tls_port) {
+        /* Refuse if no TLS support compiled in */
+        if (!ct_tls) {
+            *err = "TLS support is not compiled in, cannot set a TLS port.";
+            return 0;
+        }
+        /* Configure TLS in case it wasn't enabled */
+        if (connTypeConfigure(ct_tls, &server.tls_ctx_config, 0) == C_ERR) {
+            *err = "Unable to update TLS configuration. Check server logs.";
+            return 0;
+        }
+    }
+    if (changeInternalListener(1) == C_ERR) {
         *err = "Unable to listen on this port. Check server logs.";
         return 0;
     }
@@ -3648,7 +3679,7 @@ static int applyBind(const char **err) {
         }
     }
 
-    if (changeInternalListener() == C_ERR) {
+    if (changeInternalListener(0) == C_ERR || changeInternalListener(1) == C_ERR) {
         *err = "Failed to bind to specified addresses.";
         closeListener(tcp_listener);
         if (tls_listener) closeListener(tls_listener);
@@ -3794,7 +3825,9 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
 
 static int applyTlsCfg(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (server.tls_port || server.tls_replication || server.tls_cluster ||
+        server.internal_tls_port)
+    {
         ConnectionType *ct_tls = connectionTypeTls();
         /* Refuse if no TLS support compiled in */
         if (!ct_tls) {
@@ -4516,6 +4549,7 @@ standardConfig static_configs[] = {
     createOffTConfig("aof-load-corrupt-tail-max-size", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.aof_load_corrupt_tail_max_size, 0, INTEGER_CONFIG, NULL, NULL),
 
     createIntConfig("internal-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.internal_port, 0, INTEGER_CONFIG, NULL, applyInternalPort), /* TCP port for priority clients. */
+    createIntConfig("internal-tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.internal_tls_port, 0, INTEGER_CONFIG, NULL, applyInternalTlsPort), /* TLS port for priority clients. */
     createIntConfig("tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.tls_port, 0, INTEGER_CONFIG, NULL, applyTLSPort), /* TCP port. */
     createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20*1024, INTEGER_CONFIG, NULL, applyTlsCfg),
     createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfg),

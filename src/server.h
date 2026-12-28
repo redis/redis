@@ -2237,8 +2237,10 @@ struct redisServer {
     connListener listeners[CONN_TYPE_MAX]; /* TCP/Unix/TLS even more types */
     uint32_t socket_mark_id;    /* ID for listen socket marking */
     connListener clistener;     /* Cluster bus listener */
-    connListener internal_listener;   /* Listener of internal-port, plain TCP */
-    int internal_port;                /* TCP port for priority clients, 0 if disabled */
+    connListener internal_listener;     /* Listener of internal-port */
+    connListener internal_tls_listener; /* Listener of internal-tls-port */
+    int internal_port;                  /* TCP port for priority clients, 0 if disabled */
+    int internal_tls_port;              /* TLS port for priority clients, 0 if disabled */
     list *clients;              /* List of active clients */
     list *clients_to_close;     /* Clients to close asynchronously */
     list *clients_pending_write; /* There is to write or install handler. */
@@ -4030,7 +4032,7 @@ void setupSignalHandlers(void);
 int createSocketAcceptHandler(connListener *sfd, aeFileProc *accept_handler);
 connListener *listenerByType(const char *typename);
 int changeListener(connListener *listener);
-int changeInternalListener(void);
+int changeInternalListener(int tls);
 void closeListener(connListener *listener);
 struct redisCommand *lookupSubcommand(struct redisCommand *container, sds sub_name);
 struct redisCommand *lookupCommand(robj **argv, int argc);

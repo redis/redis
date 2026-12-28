@@ -3353,7 +3353,9 @@ void initListeners(void) {
         listener->ct = connectionByType(CONN_TYPE_SOCKET);
     }
 
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (server.tls_port || server.tls_replication || server.tls_cluster ||
+        server.internal_tls_port)
+    {
         ConnectionType *ct_tls = connectionTypeTls();
         if (!ct_tls) {
             serverLog(LL_WARNING, "Failed finding TLS support.");
@@ -3411,11 +3413,15 @@ void initListeners(void) {
         listen_fds += listener->count;
     }
 
-    if (changeInternalListener() == C_ERR) {
+    if (changeInternalListener(0) == C_ERR) {
         serverLog(LL_WARNING, "Failed listening on the internal port %d, aborting.", server.internal_port);
         goto listener_error;
     }
-    listen_fds += server.internal_listener.count;
+    if (changeInternalListener(1) == C_ERR) {
+        serverLog(LL_WARNING, "Failed listening on the internal TLS port %d, aborting.", server.internal_tls_port);
+        goto listener_error;
+    }
+    listen_fds += server.internal_listener.count + server.internal_tls_listener.count;
 
     if (listen_fds == 0) {
         serverLog(LL_WARNING, "Configured to not listen anywhere, exiting.");
@@ -5263,6 +5269,7 @@ void closeListeningSockets(int unlink_unix_socket) {
     if (server.cluster_enabled)
         for (j = 0; j < server.clistener.count; j++) close(server.clistener.fd[j]);
     for (j = 0; j < server.internal_listener.count; j++) close(server.internal_listener.fd[j]);
+    for (j = 0; j < server.internal_tls_listener.count; j++) close(server.internal_tls_listener.fd[j]);
     if (unlink_unix_socket && server.unixsocket) {
         serverLog(LL_NOTICE,"Removing the unix socket file.");
         if (unlink(server.unixsocket) != 0)
@@ -7830,17 +7837,16 @@ int changeListener(connListener *listener) {
     return C_OK;
 }
 
-/* (Re)creates the listener of 'internal-port' on the bind addresses, or closes
- * it if the port is zero. The clients it accepts are priority clients, see
- * connIsPriority(). It is plain TCP: access to it is meant to be restricted by
- * the network, not by TLS. */
-int changeInternalListener(void) {
-    connListener *listener = &server.internal_listener;
+/* (Re)creates the listener of 'internal-port' (or 'internal-tls-port') on the
+ * bind addresses, or closes it if the port is zero. The clients it accepts are
+ * priority clients, see connIsPriority(). */
+int changeInternalListener(int tls) {
+    connListener *listener = tls ? &server.internal_tls_listener : &server.internal_listener;
 
     listener->bindaddr = server.bindaddr;
     listener->bindaddr_count = server.bindaddr_count;
-    listener->port = server.internal_port;
-    listener->ct = connectionByType(CONN_TYPE_SOCKET);
+    listener->port = tls ? server.internal_tls_port : server.internal_port;
+    listener->ct = connectionByType(tls ? CONN_TYPE_TLS : CONN_TYPE_SOCKET);
     return changeListener(listener);
 }
 
@@ -8831,6 +8837,8 @@ int main(int argc, char **argv) {
         }
         if (server.internal_listener.count)
             serverLog(LL_NOTICE,"Ready to accept connections tcp on the internal port %d", server.internal_port);
+        if (server.internal_tls_listener.count)
+            serverLog(LL_NOTICE,"Ready to accept connections tls on the internal port %d", server.internal_tls_port);
 
         if (server.supervised_mode == SUPERVISED_SYSTEMD) {
             if (!server.masterhost) {

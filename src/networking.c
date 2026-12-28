@@ -1767,13 +1767,14 @@ void clientAcceptHandler(connection *conn) {
         assignClientToIOThread(c);
 }
 
-/* Whether the connection was accepted on 'internal-port'. */
+/* Whether the connection was accepted on 'internal-port' or 'internal-tls-port'. */
 static int connIsOnInternalPort(connection *conn) {
     int port = 0;
 
-    if (!server.internal_port) return 0;
+    if (!server.internal_port && !server.internal_tls_port) return 0;
     if (connAddrSockName(conn, NULL, 0, &port) == -1) return 0;
-    return port == server.internal_port;
+    return port != 0 && (port == server.internal_port ||
+                         port == server.internal_tls_port);
 }
 
 /* Whether a connection that is being accepted is a trusted internal client,
