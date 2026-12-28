@@ -92,8 +92,7 @@ static int stringCheckPrefix(unsigned char *s1, size_t s1_len, unsigned char *s2
 /* Check if 'prefix' collides with one of the prefixes stored in 'prefixes'
  * (a rax whose keys are prefixes that are known not to collide with one
  * another). If so, return 1 and set '*collision' to a new sds with the
- * colliding prefix, otherwise return 0.
- */
+ * colliding prefix, otherwise return 0. */
 static int prefixCollidesWithRax(rax *prefixes, unsigned char *prefix, size_t len, sds *collision) {
     int found = 0;
     void *unused;
