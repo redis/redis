@@ -55,4 +55,19 @@ int anetGetError(int fd);
 int anetIsFifo(char *filepath);
 int anetAcceptFailureNeedsRetry(int err);
 
+/* An IP address range, as a network address and a prefix length. An IPv4-mapped
+ * IPv6 range (::ffff:a.b.c.d/n, n >= 96) is stored as IPv4. */
+typedef struct anetSubnet {
+    int family;             /* AF_INET or AF_INET6. */
+    int prefix_len;         /* Number of leading bits that must match. */
+    unsigned char addr[16]; /* Network address, host bits cleared, in network byte order. */
+} anetSubnet;
+
+int anetParseSubnet(const char *str, anetSubnet *subnet);
+int anetMatchIpSubnet(const char *ip, const anetSubnet *subnet);
+
+#ifdef REDIS_TEST
+int anetTest(int argc, char **argv, int flags);
+#endif
+
 #endif

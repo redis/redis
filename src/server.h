@@ -494,6 +494,9 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
                                              provenance stamp (see pubsubStampCurrentUser). Fast-path
                                              hint: while unset, every subscription is owned by
                                              c->user, so ACL scans can skip the client in O(1). */
+#define CLIENT_PRIORITY (1ULL<<56) /* Trusted internal client: it may use the slots reserved by
+                                      maxclients-reserved. Decided once, when it is accepted.
+                                      It has no client class and no command restrictions. */
 
 /* Any flag that does not let optimize FLUSH SYNC to run it in bg as blocking client ASYNC */
 #define CLIENT_AVOID_BLOCKING_ASYNC_FLUSH (CLIENT_DENY_BLOCKING|CLIENT_MULTI|CLIENT_LUA_DEBUG|CLIENT_LUA_DEBUG_SYNC|CLIENT_MODULE)
@@ -2233,11 +2236,18 @@ struct redisServer {
     char *bindaddr[CONFIG_BINDADDR_MAX]; /* Addresses we should bind to */
     int bindaddr_count;         /* Number of addresses in server.bindaddr[] */
     char *bind_source_addr;     /* Source address to bind on for outgoing connections */
+    char *priority_subnets;     /* priority-subnets as configured, NULL if not set */
+    anetSubnet *priority_subnets_array; /* priority_subnets, parsed. Rebuilt when the config is applied */
+    int priority_subnets_count; /* Number of entries in priority_subnets_array */
     char *unixsocket;           /* UNIX socket path */
     unsigned int unixsocketperm; /* UNIX socket permission (see mode_t) */
     connListener listeners[CONN_TYPE_MAX]; /* TCP/Unix/TLS even more types */
     uint32_t socket_mark_id;    /* ID for listen socket marking */
     connListener clistener;     /* Cluster bus listener */
+    connListener internal_listener;     /* Listener of internal-port */
+    connListener internal_tls_listener; /* Listener of internal-tls-port */
+    int internal_port;                  /* TCP port for priority clients, 0 if disabled */
+    int internal_tls_port;              /* TLS port for priority clients, 0 if disabled */
     list *clients;              /* List of active clients */
     list *clients_to_close;     /* Clients to close asynchronously */
     list *clients_pending_write; /* There is to write or install handler. */
@@ -2306,6 +2316,7 @@ struct redisServer {
     time_t stat_starttime;          /* Server start time */
     long long stat_numcommands;     /* Number of processed commands */
     long long stat_numconnections;  /* Number of connections received */
+    unsigned long stat_num_priority_clients; /* Connected clients flagged CLIENT_PRIORITY */
     long long stat_expiredkeys;     /* Number of expired keys */
     long long stat_expiredkeys_active; /* Number of expired keys by active expire */
     long long stat_expired_subkeys; /* Number of expired subkeys (Currently only hash-fields) */
@@ -2337,6 +2348,7 @@ struct redisServer {
     double stat_fork_rate;          /* Fork rate in GB/sec. */
     long long stat_total_forks;     /* Total count of fork. */
     long long stat_rejected_conn;   /* Clients rejected because of maxclients */
+    long long stat_rejected_user_conn; /* Of them, rejected by maxclients-reserved */
     long long stat_sync_full;       /* Number of full resyncs with slaves. */
     long long stat_sync_partial_ok; /* Number of accepted PSYNC requests. */
     long long stat_sync_partial_err;/* Number of unaccepted PSYNC requests. */
@@ -2663,6 +2675,7 @@ struct redisServer {
     time_t repl_total_disconnect_time;       /* The total cumulative time we've been disconnected as a replica, visible when the link is up too. */
     /* Limits */
     unsigned int maxclients;            /* Max number of simultaneous clients */
+    unsigned int maxclients_reserved;   /* Slots of maxclients kept for CLIENT_PRIORITY clients, 0 = off */
     unsigned long long maxmemory;   /* Max number of memory bytes to use */
     ssize_t maxmemory_clients;       /* Memory limit for total client buffers */
     unsigned long long maxmemory_eval_scripts; /* Memory limit for cached EVAL scripts */
@@ -4027,6 +4040,8 @@ void setupSignalHandlers(void);
 int createSocketAcceptHandler(connListener *sfd, aeFileProc *accept_handler);
 connListener *listenerByType(const char *typename);
 int changeListener(connListener *listener);
+int changeInternalListener(int tls);
+void warnIfReservedExceedsMaxclients(void);
 void closeListener(connListener *listener);
 struct redisCommand *lookupSubcommand(struct redisCommand *container, sds sub_name);
 struct redisCommand *lookupCommand(robj **argv, int argc);

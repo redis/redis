@@ -3015,6 +3015,7 @@ void resetServerStats(void) {
     server.stat_fork_rate = 0;
     server.stat_total_forks = 0;
     server.stat_rejected_conn = 0;
+    server.stat_rejected_user_conn = 0;
     server.stat_sync_full = 0;
     server.stat_sync_partial_ok = 0;
     server.stat_sync_partial_err = 0;
@@ -3167,6 +3168,7 @@ void initServer(void) {
     hashTemplatesInit();
     createSharedObjects();
     adjustOpenFilesLimit();
+    warnIfReservedExceedsMaxclients();
     const char *clk_msg = monotonicInit(monotonicLogCallback);
     serverLog(LL_NOTICE, "monotonic clock: %s", clk_msg);
     /* Initial CPU window, until the first afterSleep(). */
@@ -3357,7 +3359,9 @@ void initListeners(void) {
         listener->ct = connectionByType(CONN_TYPE_SOCKET);
     }
 
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (server.tls_port || server.tls_replication || server.tls_cluster ||
+        server.internal_tls_port)
+    {
         ConnectionType *ct_tls = connectionTypeTls();
         if (!ct_tls) {
             serverLog(LL_WARNING, "Failed finding TLS support.");
@@ -3414,6 +3418,16 @@ void initListeners(void) {
 
         listen_fds += listener->count;
     }
+
+    if (changeInternalListener(0) == C_ERR) {
+        serverLog(LL_WARNING, "Failed listening on the internal port %d, aborting.", server.internal_port);
+        goto listener_error;
+    }
+    if (changeInternalListener(1) == C_ERR) {
+        serverLog(LL_WARNING, "Failed listening on the internal TLS port %d, aborting.", server.internal_tls_port);
+        goto listener_error;
+    }
+    listen_fds += server.internal_listener.count + server.internal_tls_listener.count;
 
     if (listen_fds == 0) {
         serverLog(LL_WARNING, "Configured to not listen anywhere, exiting.");
@@ -5260,6 +5274,8 @@ void closeListeningSockets(int unlink_unix_socket) {
 
     if (server.cluster_enabled)
         for (j = 0; j < server.clistener.count; j++) close(server.clistener.fd[j]);
+    for (j = 0; j < server.internal_listener.count; j++) close(server.internal_listener.fd[j]);
+    for (j = 0; j < server.internal_tls_listener.count; j++) close(server.internal_tls_listener.fd[j]);
     if (unlink_unix_socket && server.unixsocket) {
         serverLog(LL_NOTICE,"Removing the unix socket file.");
         if (unlink(server.unixsocket) != 0)
@@ -6876,6 +6892,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "connected_clients:%lu\r\n", listLength(server.clients) - listLength(server.slaves),
             "cluster_connections:%lu\r\n", getClusterConnectionsCount(),
             "maxclients:%u\r\n", server.maxclients,
+            "connected_priority_clients:%lu\r\n", server.stat_num_priority_clients,
             "client_recent_max_input_buffer:%zu\r\n", maxin,
             "client_recent_max_output_buffer:%zu\r\n", maxout,
             "blocked_clients:%d\r\n", server.blocked_clients,
@@ -7161,6 +7178,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "instantaneous_input_repl_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_INPUT_REPLICATION)/1024,
             "instantaneous_output_repl_kbps:%.2f\r\n", (float)getInstantaneousMetric(STATS_METRIC_NET_OUTPUT_REPLICATION)/1024,
             "rejected_connections:%lld\r\n", server.stat_rejected_conn,
+            "rejected_user_connections:%lld\r\n", server.stat_rejected_user_conn,
             "sync_full:%lld\r\n", server.stat_sync_full,
             "sync_partial_ok:%lld\r\n", server.stat_sync_partial_ok,
             "sync_partial_err:%lld\r\n", server.stat_sync_partial_err,
@@ -7826,6 +7844,24 @@ int changeListener(connListener *listener) {
     return C_OK;
 }
 
+/* (Re)creates the listener of 'internal-port' (or 'internal-tls-port') on the
+ * bind addresses, or closes it if the port is zero. The clients it accepts are
+ * priority clients, see connIsPriority(). */
+int changeInternalListener(int tls) {
+    connListener *listener = tls ? &server.internal_tls_listener : &server.internal_listener;
+
+    listener->bindaddr = server.bindaddr;
+    listener->bindaddr_count = server.bindaddr_count;
+    listener->port = tls ? server.internal_tls_port : server.internal_port;
+    /* The type is looked up only if the port is enabled: the lookup logs a
+     * warning when the type is missing, as TLS is in a build without it. */
+    if (listener->port) {
+        listener->ct = connectionByType(tls ? CONN_TYPE_TLS : CONN_TYPE_SOCKET);
+        if (listener->ct == NULL) return C_ERR;
+    }
+    return changeListener(listener);
+}
+
 static void sigShutdownHandler(int sig) {
     char *msg;
 
@@ -8466,6 +8502,7 @@ struct redisTest {
     {"lzf", lzfTest},
     {"setentry", sEntryTest},
     {"ae", aeTest},
+    {"anet", anetTest},
 };
 redisTestProc *getTestProcByName(const char *name) {
     int numtests = sizeof(redisTests)/sizeof(struct redisTest);
@@ -8812,6 +8849,10 @@ int main(int argc, char **argv) {
 
             serverLog(LL_NOTICE,"Ready to accept connections %s", listener->ct->get_type(NULL));
         }
+        if (server.internal_listener.count)
+            serverLog(LL_NOTICE,"Ready to accept connections tcp on the internal port %d", server.internal_port);
+        if (server.internal_tls_listener.count)
+            serverLog(LL_NOTICE,"Ready to accept connections tls on the internal port %d", server.internal_tls_port);
 
         if (server.supervised_mode == SUPERVISED_SYSTEMD) {
             if (!server.masterhost) {

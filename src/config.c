@@ -506,6 +506,7 @@ static int prev_tls_cluster;
 
 /* Defined with the TLS config hooks below; used by the post-load checks. */
 static void tlsWarnExpectedPeerNameScope(void);
+static int applyPrioritySubnets(const char **err);
 
 /* The cluster bus protocol has no authentication of its own: any host that can
  * reach the port can speak it and threaten the whole cluster - a MEET from an
@@ -785,6 +786,9 @@ static void loadServerConfigFromString(char *config, int cli_start_line, configS
 
         clusterBusWarnIfUnprotected();
         tlsWarnExpectedPeerNameScope();
+        /* The apply callback does not run for a value read at startup. The value
+         * was already validated while it was read, so this can't fail. */
+        applyPrioritySubnets(NULL);
     }
 
     sdsfreesplitres(lines,totlines);
@@ -3405,6 +3409,51 @@ static int updatePort(const char **err) {
     return 1;
 }
 
+/* A port that is also a normal port would make every client on it priority. */
+static int internalPortIsShared(int internal_port) {
+    if (!internal_port) return 0;
+    return internal_port == server.port || internal_port == server.tls_port ||
+           server.internal_port == server.internal_tls_port;
+}
+
+static int applyInternalPort(const char **err) {
+    if (internalPortIsShared(server.internal_port)) {
+        *err = "internal-port must be different from port, tls-port and internal-tls-port";
+        return 0;
+    }
+    if (changeInternalListener(0) == C_ERR) {
+        *err = "Unable to listen on this port. Check server logs.";
+        return 0;
+    }
+    return 1;
+}
+
+static int applyInternalTlsPort(const char **err) {
+    ConnectionType *ct_tls = connectionTypeTls();
+
+    if (internalPortIsShared(server.internal_tls_port)) {
+        *err = "internal-tls-port must be different from port, tls-port and internal-port";
+        return 0;
+    }
+    if (server.internal_tls_port) {
+        /* Refuse if no TLS support compiled in */
+        if (!ct_tls) {
+            *err = "TLS support is not compiled in, cannot set a TLS port.";
+            return 0;
+        }
+        /* Configure TLS in case it wasn't enabled */
+        if (connTypeConfigure(ct_tls, &server.tls_ctx_config, 0) == C_ERR) {
+            *err = "Unable to update TLS configuration. Check server logs.";
+            return 0;
+        }
+    }
+    if (changeInternalListener(1) == C_ERR) {
+        *err = "Unable to listen on this port. Check server logs.";
+        return 0;
+    }
+    return 1;
+}
+
 static int updateDefragConfiguration(const char **err) {
     UNUSED(err);
     server.active_defrag_configuration_changed = 1;
@@ -3485,6 +3534,72 @@ static int updateSighandlerEnabled(const char **err) {
     return 1;
 }
 
+/* Parses a priority-subnets value: IPs or CIDR ranges separated by spaces
+ * and/or commas. Returns a zmalloc'ed array and its length in 'count' (NULL
+ * and 0 for an empty value), or NULL with 'count' set to -1 and 'err' set if an
+ * entry is not valid. */
+static anetSubnet *parsePrioritySubnets(const char *val, int *count, const char **err) {
+    static char errbuf[NET_IP_STR_LEN + 64];
+    anetSubnet *array = NULL;
+    int n = 0;
+    char *copy = zstrdup(val), *save = NULL;
+
+    for (char *tok = strtok_r(copy, " ,", &save); tok; tok = strtok_r(NULL, " ,", &save)) {
+        anetSubnet subnet;
+        if (anetParseSubnet(tok, &subnet) == -1) {
+            snprintf(errbuf, sizeof(errbuf), "invalid IP address or CIDR range '%.*s' in priority-subnets",
+                     NET_IP_STR_LEN, tok);
+            *err = errbuf;
+            zfree(array);
+            zfree(copy);
+            *count = -1;
+            return NULL;
+        }
+        array = zrealloc(array, sizeof(anetSubnet) * (n + 1));
+        array[n++] = subnet;
+    }
+    zfree(copy);
+    *count = n;
+    return array;
+}
+
+static int isValidPrioritySubnets(char *val, const char **err) {
+    int count;
+    anetSubnet *array = parsePrioritySubnets(val, &count, err);
+    zfree(array);
+    return count >= 0;
+}
+
+/* Parses server.priority_subnets into server.priority_subnets_array. Only new
+ * connections use it, the clients that are connected keep their priority. */
+static int applyPrioritySubnets(const char **err) {
+    UNUSED(err);
+    int count = 0;
+    const char *parse_err;
+    anetSubnet *array = server.priority_subnets ?
+        parsePrioritySubnets(server.priority_subnets, &count, &parse_err) : NULL;
+
+    zfree(server.priority_subnets_array);
+    server.priority_subnets_array = array;
+    server.priority_subnets_count = count > 0 ? count : 0;
+    return 1;
+}
+
+/* With maxclients-reserved >= maxclients no slot is left for normal clients, so
+ * all of them are rejected. It is allowed, but it is most likely a mistake. */
+void warnIfReservedExceedsMaxclients(void) {
+    if (server.maxclients_reserved && server.maxclients_reserved >= server.maxclients)
+        serverLog(LL_WARNING, "maxclients-reserved (%u) is not smaller than maxclients (%u): "
+                  "all clients that are not priority will be rejected",
+                  server.maxclients_reserved, server.maxclients);
+}
+
+static int updateMaxclientsReserved(const char **err) {
+    UNUSED(err);
+    warnIfReservedExceedsMaxclients();
+    return 1;
+}
+
 static int updateMaxclients(const char **err) {
     unsigned int new_maxclients = server.maxclients;
     adjustOpenFilesLimit();
@@ -3503,6 +3618,7 @@ static int updateMaxclients(const char **err) {
             return 0;
         }
     }
+    warnIfReservedExceedsMaxclients();
     return 1;
 }
 
@@ -3564,6 +3680,13 @@ static int applyBind(const char **err) {
             closeListener(tcp_listener); /* failed with TCP together */
             return 0;
         }
+    }
+
+    if (changeInternalListener(0) == C_ERR || changeInternalListener(1) == C_ERR) {
+        *err = "Failed to bind to specified addresses.";
+        closeListener(tcp_listener);
+        if (tls_listener) closeListener(tls_listener);
+        return 0;
     }
 
     return 1;
@@ -3705,7 +3828,9 @@ static int isValidTlsExpectedPeerName(char *val, const char **err) {
 
 static int applyTlsCfg(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (server.tls_port || server.tls_replication || server.tls_cluster ||
+        server.internal_tls_port)
+    {
         ConnectionType *ct_tls = connectionTypeTls();
         /* Refuse if no TLS support compiled in */
         if (!ct_tls) {
@@ -4284,6 +4409,7 @@ standardConfig static_configs[] = {
     createStringConfig("bgsave-cpulist", "bgsave_cpulist", IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.bgsave_cpulist, NULL, NULL, NULL),
     createStringConfig("ignore-warnings", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.ignore_warnings, "", NULL, NULL),
     createStringConfig("proc-title-template", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.proc_title_template, CONFIG_DEFAULT_PROC_TITLE_TEMPLATE, isValidProcTitleTemplate, updateProcTitleTemplate),
+    createStringConfig("priority-subnets", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.priority_subnets, NULL, isValidPrioritySubnets, applyPrioritySubnets),
     createStringConfig("bind-source-addr", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.bind_source_addr, NULL, NULL, NULL),
     createStringConfig("logfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.logfile, "", NULL, NULL),
 #ifdef LOG_REQ_RES
@@ -4364,6 +4490,7 @@ standardConfig static_configs[] = {
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
+    createUIntConfig("maxclients-reserved", NULL, MODIFIABLE_CONFIG, 0, UINT_MAX, server.maxclients_reserved, 0, INTEGER_CONFIG, NULL, updateMaxclientsReserved),
     createUIntConfig("unixsocketperm", NULL, IMMUTABLE_CONFIG, 0, 0777, server.unixsocketperm, 0, OCTAL_CONFIG, NULL, NULL),
     createUIntConfig("socket-mark-id", NULL, IMMUTABLE_CONFIG, 0, UINT_MAX, server.socket_mark_id, 0, INTEGER_CONFIG, NULL, NULL),
     createUIntConfig("max-new-connections-per-cycle", NULL, MODIFIABLE_CONFIG, 1, 1000, server.max_new_conns_per_cycle, 10, INTEGER_CONFIG, NULL, NULL),
@@ -4431,6 +4558,8 @@ standardConfig static_configs[] = {
     createOffTConfig("loading-process-events-interval-bytes", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 1024, INT_MAX, server.loading_process_events_interval_bytes, 1024*512, INTEGER_CONFIG, NULL, NULL),
     createOffTConfig("aof-load-corrupt-tail-max-size", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.aof_load_corrupt_tail_max_size, 0, INTEGER_CONFIG, NULL, NULL),
 
+    createIntConfig("internal-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.internal_port, 0, INTEGER_CONFIG, NULL, applyInternalPort), /* TCP port for priority clients. */
+    createIntConfig("internal-tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.internal_tls_port, 0, INTEGER_CONFIG, NULL, applyInternalTlsPort), /* TLS port for priority clients. */
     createIntConfig("tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.tls_port, 0, INTEGER_CONFIG, NULL, applyTLSPort), /* TCP port. */
     createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20*1024, INTEGER_CONFIG, NULL, applyTlsCfg),
     createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfg),
