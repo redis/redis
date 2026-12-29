@@ -304,6 +304,10 @@ start_server {tags {"repl external:skip"}} {
         $replica replicaof $master_host $master_port
         wait_for_sync $replica
 
+        # Make the replica writable, so that OOM is the only reason to reject
+        # writes from regular clients.
+        $replica config set replica-read-only no
+
         # Put the replica over maxmemory, with no way to evict.
         $replica config set replica-ignore-maxmemory no
         $replica config set maxmemory-policy noeviction
