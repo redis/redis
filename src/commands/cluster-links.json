@@ -7,6 +7,12 @@
         "arity": 2,
         "container": "CLUSTER",
         "function": "clusterCommand",
+        "history": [
+            [
+                "8.14.0",
+                "Added `tls-group` field."
+            ]
+        ],
         "command_flags": [
             "LOADING",
             "STALE"
