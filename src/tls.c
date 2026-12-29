@@ -707,8 +707,8 @@ typedef enum {
 typedef struct tls_connection {
     connection c;
     int flags;
-    /* Key exchange group, NULL until the handshake completes, set once. Points
-     * into storage OpenSSL owns for as long as ssl lives, or at a literal. */
+    /* Key exchange group, cached at handshake so that readers don't race with
+     * IO threads on ssl. NULL until then. */
     const char *kx_group;
     SSL *ssl;
     char *ssl_error;
