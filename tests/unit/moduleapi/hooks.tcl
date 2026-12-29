@@ -327,6 +327,33 @@ tags "modules external:skip" {
             r config set rdbcompression $rdbcompression dynamic-hz $dynamic_hz
         }
 
+        test {Test configchange hooks for special configs} {
+            set save [lindex [r config get save] 1]
+            set notify [lindex [r config get notify-keyspace-events] 1]
+            set dynamic_hz [lindex [r config get dynamic-hz] 1]
+            r config set save "60 100" notify-keyspace-events Eg dynamic-hz yes
+
+            # Reapplying the same save parameters or the same notification
+            # flags in a different order does not change the configuration.
+            set events_before [r hooks.event_count config-change-count]
+            r config set save "60 100" notify-keyspace-events gE
+            assert_equal [r hooks.event_count config-change-count] $events_before
+
+            # An unchanged special config must not be reported alongside a
+            # changed normal config.
+            r config set save "60 100" dynamic-hz no
+            assert_equal [r hooks.event_count config-change-count] [expr {$events_before + 1}]
+            assert_equal [r hooks.event_last config-change-count] 1
+            assert_equal [r hooks.event_last config-change-first] dynamic-hz
+
+            # Genuine changes to special configs still fire the event.
+            r config set save "60 101"
+            assert_equal [r hooks.event_count config-change-count] [expr {$events_before + 2}]
+            assert_equal [r hooks.event_last config-change-first] save
+
+            r config set save $save notify-keyspace-events $notify dynamic-hz $dynamic_hz
+        }
+
         # look into the log file of the server that just exited
         test {Test shutdown hook} {
             assert_equal [string match {*module-event-shutdown*} [exec tail -5 < $replica_stdout]] 1

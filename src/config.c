@@ -1099,10 +1099,8 @@ void configSetCommand(client *c) {
     }
 
     /* Apply all configs that need it */
-    int num_changes = 0;
     for (i = 0; i < config_count; i++) {
         if (!config_changed[i]) continue;
-        config_names[num_changes++] = set_configs[i]->name;
 
         /* A new value was set, if this config has an apply function try to apply
          * it and restore if apply fails. */
@@ -1121,6 +1119,20 @@ void configSetCommand(client *c) {
         }
     }
 
+    /* Special config setters report successful sets as changes, even if the
+     * effective value is unchanged. Keep their apply behavior, but compare
+     * canonical values before reporting configuration change events. */
+    int num_changes = 0;
+    for (i = 0; i < config_count; i++) {
+        if (!config_changed[i]) continue;
+        if (set_configs[i]->type == SPECIAL_CONFIG) {
+            sds value = set_configs[i]->interface.get(set_configs[i]);
+            int unchanged = sdscmp(old_values[i], value) == 0;
+            sdsfree(value);
+            if (unchanged) continue;
+        }
+        config_names[num_changes++] = set_configs[i]->name;
+    }
     if (num_changes) {
         RedisModuleConfigChangeV1 cc = {.num_changes = num_changes, .config_names = config_names};
         moduleFireServerEvent(REDISMODULE_EVENT_CONFIG, REDISMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
