@@ -20,8 +20,8 @@ start_server [list tags {modules external:skip} config_lines [list include "\"$r
         set contents [read_file [srv 0 config_file]]
         # Count only the test modules; TLS module mode also loads redis-tls.so.
         # Legacy mode serializes modules from both includes and CLI arguments.
-        assert_equal 1 [regexp -all -line {^loadmodule .*/moduleconfigs\.so( |$)} $contents]
-        assert_equal 1 [regexp -all -line {^loadmodule .*/moduleconfigstwo\.so( |$)} $contents]
+        assert_equal 1 [regexp -all -line {^loadmodule .*/moduleconfigs\.so"( |$)} $contents]
+        assert_equal 1 [regexp -all -line {^loadmodule .*/moduleconfigstwo\.so"( |$)} $contents]
     }
 }
 
@@ -31,7 +31,7 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
         # into the main file, even when rewrite is repeated.
         set before [read_file $rewrite_leaf]
         r config rewrite
-        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so( |$)} [read_file [srv 0 config_file]]]
+        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so"( |$)} [read_file [srv 0 config_file]]]
         assert_equal $before [read_file $rewrite_leaf]
         assert_equal 0 [regexp -line {^moduleconfigs.string } [read_file [srv 0 config_file]]]
         assert_equal included-value [lindex [r config get moduleconfigs.string] 1]
@@ -47,7 +47,7 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
         r config rewrite
         set contents [read_file [srv 0 config_file]]
         # The runtime test module should have exactly one load directive.
-        assert_equal 1 [regexp -all -line {^loadmodule .*/moduleconfigstwo\.so( |$)} $contents]
+        assert_equal 1 [regexp -all -line {^loadmodule .*/moduleconfigstwo\.so"( |$)} $contents]
         assert_equal -1 [string first $rewrite_module $contents]
         assert {[string first $rewrite_module_two $contents] >= 0}
 
@@ -72,7 +72,7 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
         file delete $rewrite_include
         file rename $rewrite_include.saved $rewrite_include
         assert_equal OK [r config rewrite]
-        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so( |$)} [read_file [srv 0 config_file]]]
+        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so"( |$)} [read_file [srv 0 config_file]]]
     }
 }
 
@@ -86,7 +86,7 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
         assert_equal -1 [string first $rewrite_module $contents]
         assert {[string first $rewrite_module_two $contents] >= 0}
         # Select the runtime test module's directive, not a possible TLS line.
-        assert {[regexp -line {^loadmodule (.*/moduleconfigstwo\.so( .*)?)$} $contents -> module_args]}
+        assert {[regexp -line {^loadmodule (.*/moduleconfigstwo\.so"( .*)?)$} $contents -> module_args]}
         start_server [list overrides {config-rewrite-source-aware yes} config_lines [list loadmodule $module_args] args [list --loadmodule $rewrite_module]] {
             set names [lmap m [r module list] {dict get $m name}]
             assert {[lsearch -exact $names moduleconfigs] >= 0}
@@ -103,10 +103,10 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
 start_server [list tags {modules external:skip} overrides {config-rewrite-source-aware yes} config_lines [list loadmodule "  '$rewrite_module'"]] {
     test {CONFIG REWRITE keeps existing main-file module serialization and unload cleanup} {
         r config rewrite
-        assert {[string first "loadmodule $rewrite_module\n" [read_file [srv 0 config_file]]] >= 0}
+        assert {[string first "loadmodule \"$rewrite_module\"\n" [read_file [srv 0 config_file]]] >= 0}
         r module unload moduleconfigs
         r config rewrite
-        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so( |$)} [read_file [srv 0 config_file]]]
+        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so"( |$)} [read_file [srv 0 config_file]]]
     }
 }
 
@@ -114,7 +114,7 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
     test {CONFIG REWRITE skips modules loaded from relative includes} {
         # Relative include resolution must use the startup dir as loading does.
         r config rewrite
-        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so( |$)} [read_file [srv 0 config_file]]]
+        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so"( |$)} [read_file [srv 0 config_file]]]
         restart_server 0 true false
         # The module should still load from the relative include after restart,
         # even though CONFIG REWRITE did not copy its directive to main.conf.
@@ -227,7 +227,7 @@ start_server [list tags {modules external:skip} overrides {config-rewrite-source
         # CLI-controlled include into main.conf.
         r config rewrite
         set contents [read_file [srv 0 config_file]]
-        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so( |$)} $contents]
+        assert_equal 0 [regexp -line {^loadmodule .*/moduleconfigs\.so"( |$)} $contents]
         assert_equal 0 [regexp -line {^moduleconfigs\.string } $contents]
         assert_equal "include \"$rewrite_leaf\"\n" [read_file $cli_include]
     }
@@ -241,9 +241,9 @@ start_server [list tags {modules external:skip}] {
         r module load $spaced_module "arg with space" plain
         r config rewrite
         set contents [read_file [srv 0 config_file]]
-        # The path and the spaced argument must be quoted so that the config
-        # parser reads each of them back as a single argument.
-        assert {[string first "loadmodule \"$spaced_module\" \"arg with space\" plain\n" $contents] >= 0}
+        # Every value is quoted, so that the config parser reads each of them
+        # back as a single argument.
+        assert {[string first "loadmodule \"$spaced_module\" \"arg with space\" \"plain\"\n" $contents] >= 0}
 
         restart_server 0 true false
         set mod [lsearch -inline -index 1 [r module list] configs]
@@ -260,7 +260,7 @@ start_server [list tags {modules external:skip}] {
         r module load $quoted_module "it's" plain
         r config rewrite
         set contents [read_file [srv 0 config_file]]
-        assert {[string first "loadmodule \"$quoted_module\" \"it's\" plain\n" $contents] >= 0}
+        assert {[string first "loadmodule \"$quoted_module\" \"it's\" \"plain\"\n" $contents] >= 0}
 
         restart_server 0 true false
         set mod [lsearch -inline -index 1 [r module list] configs]
