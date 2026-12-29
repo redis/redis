@@ -44,7 +44,20 @@
  * Output for "123456789"     : 31C3
  */
 
-static const uint16_t crc16tab[256]= {
+/* Row n gives the CRC of a byte followed by n zero bytes. Row 0 is the
+ * original byte table. CRC is linear over XOR, so rows 1–7 can be expanded
+ * from their eight one-bit entries. */
+#define CRC16_T1(x,a) (x), (x) ^ (a)
+#define CRC16_T2(x,a,b) CRC16_T1(x,a), CRC16_T1((x) ^ (b),a)
+#define CRC16_T3(x,a,b,c) CRC16_T2(x,a,b), CRC16_T2((x) ^ (c),a,b)
+#define CRC16_T4(x,a,b,c,d) CRC16_T3(x,a,b,c), CRC16_T3((x) ^ (d),a,b,c)
+#define CRC16_T5(x,a,b,c,d,e) CRC16_T4(x,a,b,c,d), CRC16_T4((x) ^ (e),a,b,c,d)
+#define CRC16_T6(x,a,b,c,d,e,f) CRC16_T5(x,a,b,c,d,e), CRC16_T5((x) ^ (f),a,b,c,d,e)
+#define CRC16_T7(x,a,b,c,d,e,f,g) CRC16_T6(x,a,b,c,d,e,f), CRC16_T6((x) ^ (g),a,b,c,d,e,f)
+#define CRC16_T8(x,a,b,c,d,e,f,g,h) CRC16_T7(x,a,b,c,d,e,f,g), CRC16_T7((x) ^ (h),a,b,c,d,e,f,g)
+
+static const uint16_t crc16tab[8][256] = {
+  {
     0x0000,0x1021,0x2042,0x3063,0x4084,0x50a5,0x60c6,0x70e7,
     0x8108,0x9129,0xa14a,0xb16b,0xc18c,0xd1ad,0xe1ce,0xf1ef,
     0x1231,0x0210,0x3273,0x2252,0x52b5,0x4294,0x72f7,0x62d6,
@@ -77,12 +90,84 @@ static const uint16_t crc16tab[256]= {
     0x7c26,0x6c07,0x5c64,0x4c45,0x3ca2,0x2c83,0x1ce0,0x0cc1,
     0xef1f,0xff3e,0xcf5d,0xdf7c,0xaf9b,0xbfba,0x8fd9,0x9ff8,
     0x6e17,0x7e36,0x4e55,0x5e74,0x2e93,0x3eb2,0x0ed1,0x1ef0
+  },
+    {CRC16_T8(0, 0x3331, 0x6662, 0xccc4, 0x89a9, 0x0373, 0x06e6, 0x0dcc, 0x1b98)},
+    {CRC16_T8(0, 0x3730, 0x6e60, 0xdcc0, 0xa9a1, 0x4363, 0x86c6, 0x1dad, 0x3b5a)},
+    {CRC16_T8(0, 0x76b4, 0xed68, 0xcaf1, 0x85c3, 0x1ba7, 0x374e, 0x6e9c, 0xdd38)},
+    {CRC16_T8(0, 0xaa51, 0x4483, 0x8906, 0x022d, 0x045a, 0x08b4, 0x1168, 0x22d0)},
+    {CRC16_T8(0, 0x45a0, 0x8b40, 0x06a1, 0x0d42, 0x1a84, 0x3508, 0x6a10, 0xd420)},
+    {CRC16_T8(0, 0xb861, 0x60e3, 0xc1c6, 0x93ad, 0x377b, 0x6ef6, 0xddec, 0xabf9)},
+    {CRC16_T8(0, 0x47d3, 0x8fa6, 0x0f6d, 0x1eda, 0x3db4, 0x7b68, 0xf6d0, 0xfd81)}
 };
 
+#undef CRC16_T8
+#undef CRC16_T7
+#undef CRC16_T6
+#undef CRC16_T5
+#undef CRC16_T4
+#undef CRC16_T3
+#undef CRC16_T2
+#undef CRC16_T1
+
 uint16_t crc16(const char *buf, int len) {
-    int counter;
+    const unsigned char *p = (const unsigned char *)buf;
     uint16_t crc = 0;
-    for (counter = 0; counter < len; counter++)
-            crc = (crc<<8) ^ crc16tab[((crc>>8) ^ *buf++)&0x00FF];
+    while (len >= 8) {
+        /* Byte indexing is independent of host endianness and alignment.
+         * XOR the previous CRC into the first two bytes, MSB first. */
+        crc = crc16tab[7][p[0] ^ (crc >> 8)] ^ crc16tab[6][p[1] ^ (crc & 0xff)] ^
+              crc16tab[5][p[2]] ^ crc16tab[4][p[3]] ^ crc16tab[3][p[4]] ^
+              crc16tab[2][p[5]] ^ crc16tab[1][p[6]] ^ crc16tab[0][p[7]];
+        p += 8;
+        len -= 8;
+    }
+    for (; len > 0; len--)
+        crc = (uint16_t)((crc << 8) ^ crc16tab[0][(crc >> 8) ^ *p++]);
     return crc;
 }
+
+#ifdef REDIS_TEST
+#include "redisassert.h"
+
+static uint16_t crc16Reference(const unsigned char *p, int len) {
+    uint16_t crc = 0;
+    for (; len > 0; len--) {
+        crc ^= (uint16_t)*p++ << 8;
+        for (int bit = 0; bit < 8; bit++)
+            crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+    return crc;
+}
+
+int crc16Test(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    assert(crc16("123456789", 9) == 0x31c3);
+    assert(crc16(NULL, 0) == 0);
+
+    for (int pos = 0; pos < 8; pos++) {
+        unsigned char block[8] = {0};
+        for (int value = 0; value < 256; value++) {
+            block[pos] = value;
+            assert(crc16((const char *)block, sizeof(block)) == crc16Reference(block, sizeof(block)));
+        }
+    }
+
+    unsigned char buf[256 + 8];
+    uint32_t rng = 0x12345678;
+    for (int pattern = 0; pattern < 16; pattern++) {
+        for (size_t i = 0; i < sizeof(buf); i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            buf[i] = pattern == 0 ? 0 : pattern == 1 ? 255 : (unsigned char)rng;
+        }
+        for (int off = 0; off < 8; off++)
+            for (int len = 0; len <= 256; len++)
+                assert(crc16((const char *)buf + off, len) == crc16Reference(buf + off, len));
+    }
+    return 0;
+}
+#endif

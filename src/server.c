@@ -8431,6 +8431,7 @@ int zsetBtreeTest(int argc, char **argv, int flags);
 int vectorTest(int argc, char **argv, int flags);
 int lzfTest(int argc, char **argv, int flags);
 int aeTest(int argc, char **argv, int flags);
+int crc16Test(int argc, char **argv, int flags);
 struct redisTest {
     char *name;
     redisTestProc *proc;
@@ -8444,6 +8445,7 @@ struct redisTest {
     {"sha1test", sha1Test},
     {"util", utilTest},
     {"endianconv", endianconvTest},
+    {"crc16", crc16Test},
     {"crc64", crc64Test},
     {"zmalloc", zmalloc_test},
     {"sds", sdsTest},
