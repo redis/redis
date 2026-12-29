@@ -464,7 +464,6 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
         soft = memtoull(args[j+2], &soft_err);
         soft_seconds = strtoll(args[j+3], &soft_seconds_eptr, 10);
         if (hard_err || soft_err ||
-            soft_seconds_eptr == args[j+3] ||
             soft_seconds < 0 || *soft_seconds_eptr != '\0')
         {
             if (err) *err = "Error in hard, soft or soft_seconds setting in "
@@ -474,7 +473,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
 
         values[class].hard_limit_bytes = hard;
         values[class].soft_limit_bytes = soft;
-        values[class].soft_limit_seconds = soft_seconds > LONG_MAX ? LONG_MAX : (long)soft_seconds;
+        values[class].soft_limit_seconds = soft_seconds > LONG_MAX ? LONG_MAX : soft_seconds;
         classes[class] = 1;
     }
 
