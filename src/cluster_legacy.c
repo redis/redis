@@ -5640,6 +5640,11 @@ void clusterSetMaster(clusterNode *n) {
      * cached master so the replica performs a full sync and reports offset 0
      * until it has synchronized with its new master. */
     if (shard_changed) {
+        /* Same for a full sync of the old shard that is still being applied:
+         * drop the rest of its buffer now, or its RDB once it's loaded. */
+        if (server.master) freeClient(server.master);
+        if (server.repl_new_master_since)
+            server.repl_main_ch_state |= REPL_MAIN_CH_DISCARD_RDB;
         replicationDiscardCachedMaster();
         /* A replica moved across shards has no valid replication history for
          * its new master. Restore repl_down_since to its initial value of zero,
