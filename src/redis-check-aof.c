@@ -58,7 +58,7 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath);
 
 static char error[1044];
 static off_t epos;
-static long long line = 1;
+static long long line;
 static time_t to_timestamp = 0;
 
 int consumeNewline(char *buf) {
@@ -254,6 +254,7 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
         }
     }
 
+    line = 1;
     while(1) {
         if (!multi) pos = ftello(fp);
         if (fgets(buf, sizeof(buf), fp) == NULL) {
