@@ -7926,29 +7926,31 @@ static int clusterManagerCommandDeleteNode(int argc, char **argv) {
         if (!success) return 0;
     }
 
-    if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_SHUTDOWN_NOSAVE_ON_DEL) {
-        /* With --cluster-shutdown-nosave-on-del: send SHUTDOWN NOSAVE so that clients get a
-         * clear connection failure instead of connecting to a stale standalone
-         * node.  If SHUTDOWN fails, fall back to CLUSTER RESET SOFT. */
-        clusterManagerLogInfo(">>> Sending SHUTDOWN NOSAVE to the deleted node.\n");
-        redisReply *r = redisCommand(node->context, "SHUTDOWN NOSAVE");
-        if (r == NULL && (node->context->err == REDIS_ERR_IO ||
-                           node->context->err == REDIS_ERR_EOF)) {
-            /* Connection closed - expected after successful SHUTDOWN */
-            clusterManagerLogOk("[OK] Node %s:%d shut down.\n", node->ip, node->port);
-            return 1;
-        }
-        /* SHUTDOWN failed - fall back to CLUSTER RESET SOFT */
-        if (r) freeReplyObject(r);
-        clusterManagerLogWarn(">>> SHUTDOWN failed, falling back to CLUSTER RESET SOFT.\n");
-    }
-
     /* Finally send CLUSTER RESET to the node. */
     clusterManagerLogInfo(">>> Sending CLUSTER RESET SOFT to the "
                           "deleted node.\n");
     redisReply *r = redisCommand(node->context, "CLUSTER RESET %s", "SOFT");
     success = clusterManagerCheckRedisReply(node, r, NULL);
     if (r) freeReplyObject(r);
+    if (!success) return 0;
+
+    /* The node is reset before being shut down, so that it doesn't rejoin the
+     * cluster using its old nodes.conf if it gets restarted. */
+    if (config.cluster_manager_command.flags &
+        CLUSTER_MANAGER_CMD_FLAG_SHUTDOWN_NOSAVE_ON_DEL)
+    {
+        clusterManagerLogInfo(">>> Sending SHUTDOWN NOSAVE to the "
+                              "deleted node.\n");
+        r = redisCommand(node->context, "SHUTDOWN NOSAVE");
+        /* On success the server closes the connection without replying. */
+        if (r == NULL) {
+            success = (node->context->err == REDIS_ERR_IO ||
+                       node->context->err == REDIS_ERR_EOF);
+        } else {
+            success = clusterManagerCheckRedisReply(node, r, NULL);
+            freeReplyObject(r);
+        }
+    }
     return success;
 invalid_args:
     fprintf(stderr, CLUSTER_MANAGER_INVALID_HOST_ARG);

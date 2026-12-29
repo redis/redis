@@ -560,7 +560,8 @@ start_multiple_servers 4 [list overrides $base_conf] {
     }
 } ;# stop servers
 
-# Test del-node with --cluster-shutdown-nosave-on-del: SHUTDOWN NOSAVE (node terminated).
+# Test del-node with --cluster-shutdown-nosave-on-del: CLUSTER RESET SOFT, then
+# SHUTDOWN NOSAVE (node terminated).
 # With this flag the deleted node is shut down so that clients get a clear
 # connection failure instead of hitting a stale standalone node. See #14965.
 start_multiple_servers 4 [list overrides $base_conf] {
@@ -625,6 +626,11 @@ start_multiple_servers 4 [list overrides $base_conf] {
         assert_equal [CI 0 cluster_state] {ok}
         assert_equal [CI 1 cluster_state] {ok}
         assert_equal [CI 2 cluster_state] {ok}
+
+        # Verify the deleted node doesn't rejoin the cluster if it is restarted
+        restart_server -3 true false
+        assert_equal [CI 3 cluster_known_nodes] 1
+        assert_equal [CI 0 cluster_known_nodes] 3
     }
 } ;# stop servers
 
