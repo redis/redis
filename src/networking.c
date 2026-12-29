@@ -223,7 +223,7 @@ client *createClient(connection *conn) {
     c->obuf_soft_limit_reached_time = 0;
     c->push_soft_limit_reached_time = 0;
     c->buf_push_bytes = 0;
-    c->push_pending = 0;
+    c->reply_push_bytes = 0;
     listSetFreeMethod(c->reply,freeClientReplyValue);
     listSetDupMethod(c->reply,dupClientReplyValue);
     initClientBlockingState(c);
@@ -424,15 +424,15 @@ static void trackPushBytes(client *c, list *reply_list, listNode *old_tail, size
         if (o) o->push_bytes += left;
         else c->buf_push_bytes += left;
     }
-    c->push_pending += len;
+    c->reply_push_bytes += len;
     if (new_blocks) closeClientOnOutputBufferLimitReached(c, 1);
 }
 
 static inline void untrackPushBytes(client *c, size_t *buf_push_bytes) {
-    debugServerAssert(c->push_pending >= *buf_push_bytes);
-    c->push_pending -= *buf_push_bytes;
+    debugServerAssert(c->reply_push_bytes >= *buf_push_bytes);
+    c->reply_push_bytes -= *buf_push_bytes;
     *buf_push_bytes = 0;
-    if (c->push_pending == 0) c->push_soft_limit_reached_time = 0;
+    if (c->reply_push_bytes == 0) c->push_soft_limit_reached_time = 0;
 }
 
 /* Adds the payload to the reply linked list.
@@ -3083,7 +3083,7 @@ int writeToClient(client *c, int handler_installed) {
     if (!clientHasPendingReplies(c)) {
         c->sentlen = 0;
         debugServerAssert(c->buf_push_bytes == 0 &&
-                          (c->push_pending == 0 || c == server.current_client));
+                          (c->reply_push_bytes == 0 || c == server.current_client));
         /* Note that writeToClient() is called in a threaded way, but
          * aeDeleteFileEvent() is not thread safe: however writeToClient()
          * is always called with handler_installed set to 0 from threads
@@ -4395,7 +4395,7 @@ sds catClientInfoString(sds s, client *client) {
         " omem=%U", (unsigned long long) obufmem, /* logical output buffer memory (includes shared memory; excludes client->buf so static clients show 0) */
         " omem-shared=%U", (unsigned long long) client->reply_bytes_shared, /* shared memory (not solely owned by this client) */
         " omem-unshared=%U", (unsigned long long) client->reply_bytes_unshared, /* unshared memory (solely owned by this client) */
-        " omem-push=%U", (unsigned long long) client->push_pending,
+        " omem-push=%U", (unsigned long long) client->reply_push_bytes,
         " tot-mem=%U", (unsigned long long) total_mem, /* actual memory usage (includes unshared memory, excludes shared memory) */
         " events=%s", events,
         " cmd=%s", client->lastcmd ? client->lastcmd->fullname : "NULL",
@@ -5618,7 +5618,7 @@ int checkClientOutputBufferLimits(client *c) {
     int check_push = c->resp >= 3 && !clientTypeIsSlave(c);
     if (check_push) {
         class = CLIENT_TYPE_NORMAL;
-        push_pending = c->push_pending + getTailPushSlack(c);
+        push_pending = c->reply_push_bytes + getTailPushSlack(c);
         used_mem = used_mem > push_pending ? used_mem - push_pending : 0;
     }
 

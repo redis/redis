@@ -1620,6 +1620,14 @@ typedef struct client {
     long bulklen;           /* Length of bulk argument in multi bulk request. */
     list *reply;            /* List of reply objects to send to the client. */
     unsigned long long reply_bytes; /* Tot bytes of objects in reply list. */
+    /* Push bytes (Pub/Sub, tracking invalidations) held in the output buffer.
+     * They are a subset of what reply_bytes already counts (except the part
+     * still in c->buf), so the limit check subtracts them from the logical size
+     * instead of adding. The unused space of the tail node is attributed to push
+     * only when most of that node is push (see getTailPushSlack). They are counted
+     * in used bytes and released only when the buffer or reply node holding them
+     * is freed, so the result is approximate (bounded by about one node). */
+    unsigned long long reply_push_bytes;
     unsigned long long reply_bytes_shared; /* Bytes shared with keyspace objects in reply list. */
     unsigned long long reply_bytes_unshared; /* Cached subset of reply_bytes_shared solely owned by this client. */
     mstime_t last_unshared_refresh; /* Timestamp of last reply_bytes_unshared recompute */
@@ -1768,14 +1776,6 @@ typedef struct client {
     size_t bufpos;
     size_t buf_usable_size; /* Usable size of buffer. */
     size_t buf_push_bytes; /* Push bytes (a subset of bufpos) held in c->buf. */
-    /* Push bytes (Pub/Sub, tracking invalidations) held in the output buffer.
-     * They are a subset of what reply_bytes already counts (except the part
-     * still in c->buf), so the limit check subtracts them from the logical size
-     * instead of adding. The unused space of the tail node is attributed to push
-     * only when most of that node is push (see getTailPushSlack). They are counted
-     * in used bytes and released only when the buffer or reply node holding them
-     * is freed, so the result is approximate (bounded by about one node). */
-    unsigned long long push_pending;
     char *buf;
     uint8_t buf_encoded; /* True if c->buf content is encoded (e.g. for copy avoidance) */
     payloadHeader *last_header; /* Pointer to the last header in a buffer when using copy avoidance */
