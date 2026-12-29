@@ -261,15 +261,17 @@ typedef struct numericConfigData {
     int (*is_valid_fn)(long long val, const char **err); /* Optional function to check validity of new value (generic doc above) */
 } numericConfigData;
 
+typedef struct standardConfig standardConfig;
+
 typedef union typeData {
     boolConfigData yesno;
     stringConfigData string;
     sdsConfigData sds;
     enumConfigData enumd;
     numericConfigData numeric;
+    /* Optional round-trip getter for special configs with lossy display values. */
+    sds (*get_for_set)(standardConfig *config);
 } typeData;
-
-typedef struct standardConfig standardConfig;
 
 typedef int (*apply_fn)(const char **err);
 typedef struct typeInterface {
@@ -973,6 +975,14 @@ static int configIsSameConfig(standardConfig *a, standardConfig *b) {
     return !strcasecmp(configGetPrimaryName(a), configGetPrimaryName(b));
 }
 
+/* CONFIG SET needs a value suitable both for restoring the original config
+ * and for comparison. A special config's public getter may round values. */
+static sds configGetValueForSet(standardConfig *config) {
+    if (config->type == SPECIAL_CONFIG && config->data.get_for_set)
+        return config->data.get_for_set(config);
+    return config->interface.get(config);
+}
+
 static void restoreBackupConfig(standardConfig **set_configs, sds *old_values, int count) {
     int i;
     const char *errstr = "unknown error";
@@ -1084,7 +1094,7 @@ void configSetCommand(client *c) {
 
     /* Backup old values before setting new ones */
     for (i = 0; i < config_count; i++)
-        old_values[i] = set_configs[i]->interface.get(set_configs[i]);
+        old_values[i] = configGetValueForSet(set_configs[i]);
 
     /* Set all new values (don't apply yet) */
     for (i = 0; i < config_count; i++) {
@@ -1126,7 +1136,7 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         if (!config_changed[i]) continue;
         if (set_configs[i]->type == SPECIAL_CONFIG) {
-            sds value = set_configs[i]->interface.get(set_configs[i]);
+            sds value = configGetValueForSet(set_configs[i]);
             int unchanged = sdscmp(old_values[i], value) == 0;
             sdsfree(value);
             if (unchanged) continue;
@@ -3139,8 +3149,12 @@ static void numericConfigRewrite(standardConfig *config, const char *name, struc
     } \
 }
 
-#define createSpecialConfig(name, alias, modifiable, setfn, getfn, rewritefn, applyfn) { \
+#define createSpecialConfig(name, alias, modifiable, setfn, getfn, rewritefn, applyfn) \
+    createSpecialConfigWithSnapshot(name, alias, modifiable, setfn, getfn, rewritefn, applyfn, NULL)
+
+#define createSpecialConfigWithSnapshot(name, alias, modifiable, setfn, getfn, rewritefn, applyfn, snapshotfn) { \
     .type = SPECIAL_CONFIG, \
+    .data.get_for_set = snapshotfn, \
     embedCommonConfig(name, alias, modifiable) \
     embedConfigInterface(NULL, setfn, getfn, rewritefn, applyfn) \
 }
@@ -4113,18 +4127,33 @@ configerr:
     return 0;
 }
 
-static sds getConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *config) {
-    UNUSED(config);
+static sds formatLatencyTrackingInfoPercentiles(int for_set) {
     sds buf = sdsempty();
     for (int j = 0; j < server.latency_tracking_info_percentiles_len; j++) {
         char fbuf[128];
-        size_t len = snprintf(fbuf, sizeof(fbuf), "%f", server.latency_tracking_info_percentiles[j]);
-        len = trimDoubleString(fbuf, len);
+        double percentile = server.latency_tracking_info_percentiles[j];
+        size_t len;
+        if (for_set) {
+            len = d2string(fbuf, sizeof(fbuf), percentile);
+        } else {
+            len = snprintf(fbuf, sizeof(fbuf), "%f", percentile);
+            len = trimDoubleString(fbuf, len);
+        }
         buf = sdscatlen(buf, fbuf, len);
         if (j != server.latency_tracking_info_percentiles_len-1)
             buf = sdscatlen(buf," ",1);
     }
     return buf;
+}
+
+static sds getConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *config) {
+    UNUSED(config);
+    return formatLatencyTrackingInfoPercentiles(0);
+}
+
+static sds getConfigLatencyTrackingInfoPercentilesForSet(standardConfig *config) {
+    UNUSED(config);
+    return formatLatencyTrackingInfoPercentiles(1);
 }
 
 /* Rewrite the latency-tracking-info-percentiles option. */
@@ -4475,7 +4504,7 @@ standardConfig static_configs[] = {
     createSpecialConfig("notify-keyspace-events", NULL, MODIFIABLE_CONFIG, setConfigNotifyKeyspaceEventsOption, getConfigNotifyKeyspaceEventsOption, rewriteConfigNotifyKeyspaceEventsOption, NULL),
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigBindOption, getConfigBindOption, rewriteConfigBindOption, applyBind),
     createSpecialConfig("replicaof", "slaveof", IMMUTABLE_CONFIG | MULTI_ARG_CONFIG, setConfigReplicaOfOption, getConfigReplicaOfOption, rewriteConfigReplicaOfOption, NULL),
-    createSpecialConfig("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL),
+    createSpecialConfigWithSnapshot("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL, getConfigLatencyTrackingInfoPercentilesForSet),
 
     /* NULL Terminator, this is dropped when we convert to the runtime array. */
     {NULL}

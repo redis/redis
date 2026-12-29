@@ -354,6 +354,28 @@ tags "modules external:skip" {
             r config set save $save notify-keyspace-events $notify dynamic-hz $dynamic_hz
         }
 
+        test {Test configchange hooks for sub-micro percentile changes} {
+            set option latency-tracking-info-percentiles
+            set saved [lindex [r config get $option] 1]
+            r config set $option {50 0}
+            set before [r hooks.event_count config-change-count]
+
+            # Distinct percentiles can have the same display representation.
+            r config set $option {50 0.0000001}
+            assert_equal [expr {$before + 1}] [r hooks.event_count config-change-count]
+            assert_equal $option [r hooks.event_last config-change-first]
+
+            # Different spellings of the same percentiles still compare equal.
+            r config set $option {50.0 1e-7}
+            assert_equal [expr {$before + 1}] [r hooks.event_count config-change-count]
+            # A failed CONFIG SET must also restore the full-precision value.
+            assert_error {*CONFIG SET failed*} {r config set $option {50 1} hz invalid}
+            r config set $option {50 1e-7}
+            assert_equal [expr {$before + 1}] [r hooks.event_count config-change-count]
+
+            r config set $option $saved
+        }
+
         # look into the log file of the server that just exited
         test {Test shutdown hook} {
             assert_equal [string match {*module-event-shutdown*} [exec tail -5 < $replica_stdout]] 1
