@@ -650,7 +650,7 @@ long scanLaterList(robj *ob, unsigned long *cursor, monotime endtime) {
         activeDefragQuickListNode(ql, &node);
         server.stat_active_defrag_scanned++;
         if (++iterations > 128 && !bookmark_failed) {
-            if (getMonotonicUs() > endtime) {
+            if (getMonotonicUsReliable() > endtime) {
                 if (!quicklistBookmarkCreate(&ql, "_AD", node)) {
                     bookmark_failed = 1;
                 } else {
@@ -931,7 +931,7 @@ long scanLaterTmplArray(robj *ob, unsigned long *cursor, monotime endtime) {
         server.stat_active_defrag_scanned++;
         (*cursor)++;
         if (++iterations > 128) {
-            if (getMonotonicUs() > endtime) return 1;
+            if (getMonotonicUsReliable() > endtime) return 1;
             iterations = 0;
         }
     }
@@ -989,7 +989,7 @@ int scanLaterStreamListpacks(robj *ob, unsigned long *cursor, monotime endtime) 
             raxIteratorSetData(&ri, newdata);
         server.stat_active_defrag_scanned++;
         if (++iterations > 128) {
-            if (getMonotonicUs() > endtime) {
+            if (getMonotonicUsReliable() > endtime) {
                 /* Move to next node. */
                 if (!raxNext(&ri)) {
                     /* If we reached the end, we can stop */
@@ -1572,7 +1572,7 @@ static doneStatus defragLaterStep(void *ctx, monotime endtime) {
 
         if (++iterations > 16 || server.stat_active_defrag_hits - prev_defragged > 512 ||
             server.stat_active_defrag_scanned - prev_scanned > 64) {
-            if (getMonotonicUs() > endtime) break;
+            if (getMonotonicUsReliable() > endtime) break;
             iterations = 0;
             prev_defragged = server.stat_active_defrag_hits;
             prev_scanned = server.stat_active_defrag_scanned;
@@ -1681,14 +1681,14 @@ static doneStatus defragStageKvstoreHelper(monotime endtime,
         /* Before we start scanning the kvstore, handle the main structures */
         do {
             state->cursor = kvstoreDictLUTDefrag(state->kvs, state->cursor, dictDefragTables);
-            if (getMonotonicUs() >= endtime) return DEFRAG_NOT_DONE;
+            if (getMonotonicUsReliable() >= endtime) return DEFRAG_NOT_DONE;
         } while (state->cursor != 0);
         state->slot = ITER_SLOT_UNASSIGNED;
     }
 
     while (1) {
         if (++iterations > 16 || server.stat_active_defrag_hits - prev_defragged > 512 || server.stat_active_defrag_scanned - prev_scanned > 64) {
-            if (getMonotonicUs() >= endtime) break;
+            if (getMonotonicUsReliable() >= endtime) break;
             iterations = 0;
             prev_defragged = server.stat_active_defrag_hits;
             prev_scanned = server.stat_active_defrag_scanned;
@@ -1827,7 +1827,7 @@ static doneStatus defragStageSubexpires(void *ctx, monotime endtime) {
             server.stat_active_defrag_hits - prev_defragged > 512 ||
             server.stat_active_defrag_scanned - prev_scanned > 64)
         {
-            if (getMonotonicUs() >= endtime) break;
+            if (getMonotonicUsReliable() >= endtime) break;
             iterations = 0;
             prev_defragged = server.stat_active_defrag_hits;
             prev_scanned = server.stat_active_defrag_scanned;
@@ -1897,7 +1897,7 @@ static doneStatus defragRegistryDict(dict **dref, unsigned long *cursor,
             prev_defragged = server.stat_active_defrag_hits;
             prev_scanned = server.stat_active_defrag_scanned;
 
-            if (*cursor != 0 && getMonotonicUs() >= endtime)
+            if (*cursor != 0 && getMonotonicUsReliable() >= endtime)
                 return DEFRAG_NOT_DONE;
         }
     } while (*cursor != 0);
@@ -1923,7 +1923,7 @@ static doneStatus defragStageHashTemplatesById(void *ctx, monotime endtime) {
         (*cursor)++;
         if (++iterations > 64) {
             iterations = 0;
-            if (getMonotonicUs() >= endtime) return DEFRAG_NOT_DONE;
+            if (getMonotonicUsReliable() >= endtime) return DEFRAG_NOT_DONE;
         }
     }
     return DEFRAG_DONE;
@@ -1940,7 +1940,7 @@ static doneStatus defragModuleGlobals(void *ctx, monotime endtime) {
         return DEFRAG_DONE;
     }
     /* Interval shouldn't exceed 1 hour  */
-    serverAssert(!endtime || llabs((long long)endtime - (long long)getMonotonicUs()) < 60*60*1000*1000LL);
+    serverAssert(!endtime || llabs((long long)endtime - (long long)getMonotonicUsReliable()) < 60*60*1000*1000LL);
 
     /* Call appropriate version of module's defrag callback:
      * 1. Version 2 (defrag_cb_2): Supports incremental defrag and returns whether more work is needed
@@ -2030,10 +2030,10 @@ static void endDefragCycle(int normal_termination) {
     size_t frag_bytes;
     float frag_pct = getAllocatorFragmentation(&frag_bytes);
     serverLog(LL_VERBOSE, "Active defrag done in %dms, reallocated=%d, frag=%.0f%%, frag_bytes=%zu",
-              (int)elapsedMs(defrag.start_cycle), (int)(server.stat_active_defrag_hits - defrag.start_defrag_hits),
+              (int)elapsedMsReliable(defrag.start_cycle), (int)(server.stat_active_defrag_hits - defrag.start_defrag_hits),
               frag_pct, frag_bytes);
 
-    server.stat_total_active_defrag_time += elapsedUs(server.stat_last_active_defrag_time);
+    server.stat_total_active_defrag_time += elapsedUsReliable(server.stat_last_active_defrag_time);
     server.stat_last_active_defrag_time = 0;
     server.active_defrag_running = 0;
 
@@ -2067,7 +2067,7 @@ static int computeDefragCycleUs(void) {
         defrag.timeproc_overage_us = 0;
         dutyCycleUs = DEFRAG_CYCLE_US;
     } else {
-        long waitedUs = getMonotonicUs() - defrag.timeproc_end_time;
+        long waitedUs = getMonotonicUsReliable() - defrag.timeproc_end_time;
         /* Given the elapsed wait time between calls, compute the necessary duty time needed to
          * achieve the desired CPU percentage.
          * With:  D = duty time, W = wait time, P = percent
@@ -2105,7 +2105,7 @@ static int computeDefragCycleUs(void) {
 /* Must be called at the end of the timeProc as it records the timeproc_end_time for use in the next
  * computeDefragCycleUs computation. */
 static int computeDelayMs(monotime intendedEndtime) {
-    defrag.timeproc_end_time = getMonotonicUs();
+    defrag.timeproc_end_time = getMonotonicUsReliable();
     long overage = defrag.timeproc_end_time - intendedEndtime;
     defrag.timeproc_overage_us += overage; /* track over/under desired CPU */
     /* Allow negative overage (underage) to count against existing overage, but don't allow
@@ -2150,7 +2150,7 @@ static int activeDefragTimeProc(struct aeEventLoop *eventLoop, long long id, voi
         return 100;
     }
 
-    monotime starttime = getMonotonicUs();
+    monotime starttime = getMonotonicUsReliable();
     int dutyCycleUs = computeDefragCycleUs();
 #if defined(DEBUG_DEFRAG_FULLY)
     dutyCycleUs = 30*1000*1000LL; /* 30 seconds */
@@ -2177,7 +2177,7 @@ static int activeDefragTimeProc(struct aeEventLoop *eventLoop, long long id, voi
         /* If we've completed a stage early, and still have a standard time allotment remaining,
          * we'll start another stage. This can happen when defrag is running infrequently, and
          * starvation protection has increased the duty-cycle. */
-    } while (haveMoreWork && getMonotonicUs() <= endtime - DEFRAG_CYCLE_US);
+    } while (haveMoreWork && getMonotonicUsReliable() <= endtime - DEFRAG_CYCLE_US);
 
     latencyEndMonitor(latency);
     latencyAddSampleIfNeeded("active-defrag-cycle", latency);
@@ -2288,7 +2288,7 @@ static void beginDefragCycle(void) {
     dictResetIterator(&di);
 
     defrag.current_stage = NULL;
-    defrag.start_cycle = getMonotonicUs();
+    defrag.start_cycle = getMonotonicUsReliable();
     defrag.start_defrag_hits = server.stat_active_defrag_hits;
     defrag.start_defrag_misses = server.stat_active_defrag_misses;
     defrag.start_frag_pct = getAllocatorFragmentation(NULL);
@@ -2296,7 +2296,7 @@ static void beginDefragCycle(void) {
     defrag.timeproc_overage_us = 0;
     defrag.timeproc_id = aeCreateTimeEvent(server.el, 0, activeDefragTimeProc, NULL, NULL);
 
-    elapsedStart(&server.stat_last_active_defrag_time);
+    elapsedStartReliable(&server.stat_last_active_defrag_time);
 }
 
 void activeDefragCycle(void) {

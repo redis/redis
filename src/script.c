@@ -130,7 +130,7 @@ int scriptInterrupt(scriptRunCtx *run_ctx) {
         return (run_ctx->flags & SCRIPT_KILLED) ? SCRIPT_KILL : SCRIPT_CONTINUE;
     }
 
-    long long elapsed = elapsedMs(run_ctx->start_time);
+    long long elapsed = elapsedMsReliable(run_ctx->start_time);
     if (elapsed < server.busy_reply_threshold) {
         return SCRIPT_CONTINUE;
     }
@@ -274,7 +274,7 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx, client *engine_client, client *ca
         script_client->flags |= CLIENT_MULTI;
     }
 
-    run_ctx->start_time = getMonotonicUs();
+    run_ctx->start_time = getMonotonicUsReliable();
 
     run_ctx->flags = 0;
     run_ctx->repl_flags = PROPAGATE_AOF | PROPAGATE_REPL;
@@ -694,5 +694,5 @@ error:
 
 long long scriptRunDuration(void) {
     serverAssert(scriptIsRunning());
-    return elapsedMs(curr_run_ctx->start_time);
+    return elapsedMsReliable(curr_run_ctx->start_time);
 }

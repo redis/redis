@@ -227,7 +227,7 @@ long long aeCreateTimeEvent(aeEventLoop *eventLoop, long long milliseconds,
     te = zmalloc(sizeof(*te));
     if (te == NULL) return AE_ERR;
     te->id = id;
-    te->when = getMonotonicUs() + milliseconds * 1000;
+    te->when = getMonotonicUsReliable() + milliseconds * 1000;
     te->timeProc = proc;
     te->finalizerProc = finalizerProc;
     te->clientData = clientData;
@@ -278,7 +278,7 @@ static int64_t usUntilEarliestTimer(aeEventLoop *eventLoop) {
      * instead of dereferencing a NULL earliest. */
     if (earliest == NULL) return -1;
 
-    monotime now = getMonotonicUs();
+    monotime now = getMonotonicUsReliable();
     return (now >= earliest->when) ? 0 : earliest->when - now;
 }
 
@@ -290,7 +290,7 @@ static int processTimeEvents(aeEventLoop *eventLoop) {
 
     te = eventLoop->timeEventHead;
     maxId = eventLoop->timeEventNextId-1;
-    monotime now = getMonotonicUs();
+    monotime now = getMonotonicUsReliable();
     while(te) {
         long long id;
 
@@ -312,7 +312,7 @@ static int processTimeEvents(aeEventLoop *eventLoop) {
                 te->next->prev = te->prev;
             if (te->finalizerProc) {
                 te->finalizerProc(eventLoop, te->clientData);
-                now = getMonotonicUs();
+                now = getMonotonicUsReliable();
             }
             zfree(te);
             te = next;
@@ -337,7 +337,7 @@ static int processTimeEvents(aeEventLoop *eventLoop) {
             retval = te->timeProc(eventLoop, id, te->clientData);
             te->refcount--;
             processed++;
-            now = getMonotonicUs();
+            now = getMonotonicUsReliable();
             if (retval != AE_NOMORE) {
                 te->when = now + (monotime)retval * 1000;
             } else {
@@ -523,6 +523,19 @@ void aeSetAfterSleepProc(aeEventLoop *eventLoop, aeBeforeSleepProc *aftersleep) 
 #define UNUSED(V) ((void) V)
 #define TEST(name) printf("test - %s\n", name);
 
+static monotime aeTestFakeClockValue;
+
+static monotime aeTestFakeClock(void) {
+    return aeTestFakeClockValue;
+}
+
+static int aeTestTimerProc(aeEventLoop *eventLoop, long long id, void *clientData) {
+    UNUSED(eventLoop);
+    UNUSED(id);
+    (*(int *)clientData)++;
+    return AE_NOMORE;
+}
+
 int aeTest(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
@@ -541,6 +554,26 @@ int aeTest(int argc, char **argv, int flags) {
         aeDeleteFileEvent(el, fd, AE_READABLE | AE_WRITABLE);
         assert(el->nevents == INITIAL_EVENT && el->maxfd == -1);
 
+        aeDeleteEventLoop(el);
+    }
+
+    TEST("Time events survive a fake TSC rewind") {
+        aeEventLoop *el = aeCreateEventLoop(INITIAL_EVENT * 2);
+        monotime (*origGetMonotonicUs)(void) = getMonotonicUs;
+        int fired = 0;
+
+        /* Start the fake fast clock 1 second ahead, create an immediate timer,
+         * then rewind the fake clock to zero to simulate a TSC reset. */
+        aeTestFakeClockValue = getMonotonicUsReliable() + 1000000000ULL;
+        getMonotonicUs = aeTestFakeClock;
+        aeCreateTimeEvent(el, 0, aeTestTimerProc, &fired, NULL);
+        aeTestFakeClockValue = 0;
+        assert(usUntilEarliestTimer(el) == 0);
+        int processed = aeProcessEvents(el, AE_TIME_EVENTS | AE_DONT_WAIT);
+        getMonotonicUs = origGetMonotonicUs;
+
+        assert(processed == 1);
+        assert(fired == 1);
         aeDeleteEventLoop(el);
     }
 

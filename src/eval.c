@@ -1774,7 +1774,7 @@ void luaLdbLineHook(lua_State *lua, lua_Debug *ar) {
 
     /* Check if a timeout occurred. */
     if (ar->event == LUA_HOOKCOUNT && ldb.step == 0 && bp == 0) {
-        mstime_t elapsed = elapsedMs(rctx->start_time);
+        mstime_t elapsed = elapsedMsReliable(rctx->start_time);
         mstime_t timelimit = server.busy_reply_threshold ?
                              server.busy_reply_threshold : 5000;
         if (elapsed >= timelimit) {
@@ -1804,6 +1804,6 @@ void luaLdbLineHook(lua_State *lua, lua_Debug *ar) {
             luaPushError(lua, "timeout during Lua debugging with client closing connection");
             luaError(lua);
         }
-        rctx->start_time = getMonotonicUs();
+        rctx->start_time = getMonotonicUsReliable();
     }
 }
