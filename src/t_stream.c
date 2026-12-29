@@ -4322,11 +4322,9 @@ void xidmprecordCommand(client *c) {
     /* An IDMP record outlives its entry: after XDEL or trimming it still
      * deduplicates retries, so the AOF rewrite and atomic slot migration
      * emit it too. Accept a record for a missing entry only from a master or
-     * the AOF (slot import clients are masters too), and only for an ID the
-     * stream has already issued. */
-    if (!streamEntryExists(s, &id) &&
-        (!mustObeyClient(c) || streamCompareID(&id, &s->last_id) > 0))
-    {
+     * the AOF (slot import clients are masters too). Its ID may be above
+     * last_id, since XSETID can lower last_id after the entry was trimmed. */
+    if (!streamEntryExists(s, &id) && !mustObeyClient(c)) {
         addReplyError(c, "No such message in stream");
         return;
     }

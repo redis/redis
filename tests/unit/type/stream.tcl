@@ -868,6 +868,27 @@ start_server {
         r config set aof-use-rdb-preamble yes
     } {OK} {external:skip needs:debug}
 
+    test {XIDMPRECORD AOF rewrite keeps IDMP records above a lowered last ID} {
+        r DEL mystream
+        r config set appendonly yes
+        r config set aof-use-rdb-preamble no
+        waitForBgrewriteaof r
+
+        # Trimming doesn't advance max_deleted_entry_id, so XSETID can move
+        # the last ID below the ID of a record that is still kept.
+        set id1 [r XADD mystream IDMP p1 "above-1" * field "value1"]
+        r XTRIM mystream MAXLEN 0
+        r XSETID mystream 1-0
+
+        r BGREWRITEAOF
+        waitForBgrewriteaof r
+        r DEBUG LOADAOF
+
+        assert_equal $id1 [r XADD mystream IDMP p1 "above-1" * field "retry"]
+        assert_equal 0 [r XLEN mystream]
+        r config set aof-use-rdb-preamble yes
+    } {OK} {external:skip needs:debug}
+
     test {XIDMPRECORD from a normal client rejects a deleted entry} {
         r DEL mystream
         set id1 [r XADD mystream * f v1]
