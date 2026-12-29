@@ -32,7 +32,6 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     }
     test {CONFIG SET client-output-buffer-limit handles large soft seconds} {
         set oldval [lindex [r config get client-output-buffer-limit] 1]
-
         set max_seconds [expr {[s arch_bits] == 64 ? 9223372036854775807 : 2147483647}]
 
         foreach seconds {0 60 2147483647 2147483648 4294967296 4294967297 9223372036854775807 9223372036854775808} {
