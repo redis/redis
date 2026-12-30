@@ -163,14 +163,125 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         set lines [R 0 cluster links]
         foreach l $lines {
             if {$l eq {}} continue
-            assert_equal [llength $l] 12
+            assert_equal [llength $l] 14
             assert_equal 1 [dict exists $l "direction"]
             assert_equal 1 [dict exists $l "node"]
             assert_equal 1 [dict exists $l "create-time"]
             assert_equal 1 [dict exists $l "events"]
             assert_equal 1 [dict exists $l "send-buffer-allocated"]
             assert_equal 1 [dict exists $l "send-buffer-used"]
+            assert_equal 1 [dict exists $l "tls-group"]
         }
+    }
+
+    # Every bus link of node $id is up: two per peer and, over TLS, with its
+    # handshake done, since an outbound link is listed before it negotiates.
+    proc links_settled {id} {
+        if {[number_of_peers $id]*2 != [number_of_links $id]} { return 0 }
+        if {$::tls} {
+            foreach l [R $id cluster links] {
+                if {[dict get $l tls-group] eq ""} { return 0 }
+            }
+        }
+        return 1
+    }
+
+    test {Cluster links report their TLS key exchange group} {
+        # The harness runs the bus over TLS (tls-cluster yes) in TLS mode,
+        # where every established link negotiated a group; over plain TCP
+        # the field is empty.
+        wait_for_condition 50 100 {
+            [links_settled 0]
+        } else {
+            fail "links did not stabilize"
+        }
+        foreach l [R 0 cluster links] {
+            set group [dict get $l tls-group]
+            if {$::tls} {
+                # "unavailable" is what an OpenSSL older than 3.0 reports.
+                assert {$group ne "" && $group ne "none"}
+            } else {
+                assert_equal {} $group
+            }
+        }
+    }
+
+    # Drop every bus link of node $id and wait until they are all back.
+    proc relink_all {id} {
+        foreach n [get_cluster_nodes $id] {
+            if {[cluster_has_flag $n myself]} continue
+            R $id DEBUG CLUSTERLINK KILL ALL [dict get $n id]
+        }
+        wait_for_condition 50 100 {
+            [links_settled $id]
+        } else {
+            fail "links of node $id did not come back"
+        }
+    }
+
+    if {[tls_hybrid_supported]} {
+        test {Cluster bus links renegotiate a hybrid group after a permissive hybrid-first list} {
+            # Step 2 of the upgrade order in TLS.md: every node prefers hybrid
+            # but still accepts classical. Once the links reconnect, both
+            # directions of every link use the hybrid group.
+            for {set id 0} {$id < [llength $::servers]} {incr id} {
+                R $id CONFIG SET tls-groups X25519MLKEM768:X25519
+            }
+            relink_all 0
+            foreach l [R 0 cluster links] {
+                assert_equal X25519MLKEM768 [dict get $l tls-group]
+            }
+        } {} {needs:debug}
+
+        test {Cluster node switched to strict keeps its links and relinks hybrid-only} {
+            # Step 4: strict on one node. Its established links stay up and
+            # the links it re-establishes are hybrid, since the peers already
+            # offer the hybrid group first.
+            set before [number_of_links 0]
+            R 0 CONFIG SET tls-groups X25519MLKEM768 tls-groups-mode strict
+            assert_equal {PONG} [R 0 PING]
+            assert_equal $before [number_of_links 0]
+            relink_all 0
+            foreach l [R 0 cluster links] {
+                assert_equal X25519MLKEM768 [dict get $l tls-group]
+            }
+        } {} {needs:debug}
+
+        test {Cluster peer with a classical-only list cannot link with a strict node} {
+            # The failure mode when step 3 is skipped: a peer whose list has no
+            # hybrid group gets no established link with the strict node in
+            # either direction, while the strict node's other links are fine.
+            set peer_id [dict get [cluster_get_myself 1] id]
+            set me_id [dict get [cluster_get_myself 0] id]
+            set loglines [count_log_lines 0]
+            R 1 CONFIG SET tls-groups X25519
+            R 0 DEBUG CLUSTERLINK KILL ALL $peer_id
+            R 1 DEBUG CLUSTERLINK KILL ALL $me_id
+            # The cron retries the links and the strict node refuses the peer's
+            # handshake, so once it has logged a refused bus connection no link
+            # with the peer, in either direction, carries a negotiated group.
+            wait_for_log_messages 0 {"*Error accepting cluster node connection*"} $loglines 50 100
+            foreach l [concat [get_links_with_peer 0 $peer_id] [get_links_with_peer 1 $me_id]] {
+                assert_equal {} [dict get $l tls-group]
+            }
+            set other_id [dict get [cluster_get_myself 2] id]
+            foreach l [get_links_with_peer 0 $other_id] {
+                assert_equal X25519MLKEM768 [dict get $l tls-group]
+            }
+
+            # Fix the peer's list: the links come back, hybrid.
+            R 1 CONFIG SET tls-groups X25519MLKEM768:X25519
+            relink_all 0
+            foreach l [get_links_with_peer 0 $peer_id] {
+                assert_equal X25519MLKEM768 [dict get $l tls-group]
+            }
+
+            R 0 CONFIG SET tls-groups-mode permissive
+            for {set id 0} {$id < [llength $::servers]} {incr id} {
+                R $id CONFIG SET tls-groups ""
+            }
+            relink_all 0
+        } {} {needs:debug}
     }
 
     set primary1_id 0

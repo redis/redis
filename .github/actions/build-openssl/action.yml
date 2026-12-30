@@ -1,0 +1,52 @@
+name: Build OpenSSL
+description: >
+  Build a given OpenSSL release from source into a prefix, cached by version
+  and runner. Used by jobs that need a newer OpenSSL than the runner image
+  ships, for the TLS tests that need hybrid post-quantum key exchange.
+inputs:
+  version:
+    description: OpenSSL release to build
+    default: 3.5.0
+  sha256:
+    description: SHA-256 of the release tarball
+    default: 344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
+  prefix:
+    description: Install prefix, for example /opt/openssl-3.5.0
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: OpenSSL install dir
+      # /opt is root-owned on the runner image; the cache restores as the
+      # runner user, so the directory must exist and be writable first.
+      shell: bash
+      run: |
+        sudo mkdir -p "$PREFIX"
+        sudo chown -R "$(id -u):$(id -g)" "$PREFIX"
+      env:
+        PREFIX: ${{ inputs.prefix }}
+
+    - name: Cache OpenSSL
+      id: openssl-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ inputs.prefix }}
+        key: openssl-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Build OpenSSL
+      if: steps.openssl-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$VERSION/openssl-$VERSION.tar.gz"
+        echo "$SHA256  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        cd "openssl-$VERSION"
+        ./Configure --prefix="$PREFIX" --openssldir="$PREFIX/ssl" --libdir=lib no-docs no-tests > /dev/null
+        make -j"$(nproc)" > /dev/null
+        make install_sw install_ssldirs > /dev/null
+        LD_LIBRARY_PATH="$PREFIX/lib" "$PREFIX/bin/openssl" version
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+        PREFIX: ${{ inputs.prefix }}

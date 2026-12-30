@@ -3357,7 +3357,7 @@ void initListeners(void) {
         listener->ct = connectionByType(CONN_TYPE_SOCKET);
     }
 
-    if (server.tls_port || server.tls_replication || server.tls_cluster) {
+    if (tlsEnabled()) {
         ConnectionType *ct_tls = connectionTypeTls();
         if (!ct_tls) {
             serverLog(LL_WARNING, "Failed finding TLS support.");
@@ -7258,10 +7258,15 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
                 slave_read_repl_offset = server.cached_master->read_reploff;
             }
 
+            char master_tls_group[CONN_TLS_GROUP_LEN];
+            connGetKeyExchangeGroup(server.master ? server.master->conn : NULL,
+                                    master_tls_group, sizeof(master_tls_group));
+
             info = sdscatprintf(info, FMTARGS(
                 "master_host:%s\r\n", server.masterhost,
                 "master_port:%d\r\n", server.masterport,
                 "master_link_status:%s\r\n", (server.repl_state == REPL_STATE_CONNECTED) ? "up" : "down",
+                "master_link_tls_group:%s\r\n", master_tls_group,
                 "master_last_io_seconds_ago:%d\r\n", server.master ? ((int)(server.unixtime-server.master->lastinteraction)) : -1,
                 "master_sync_in_progress:%d\r\n", server.repl_state == REPL_STATE_TRANSFER,
                 "slave_read_repl_offset:%lld\r\n", slave_read_repl_offset,
