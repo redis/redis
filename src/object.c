@@ -1279,7 +1279,7 @@ int getLongLongFromObjectOrReply(client *c, robj *o, long long *target, const ch
 }
 
 int getLongFromObjectOrReply(client *c, robj *o, long *target, const char *msg) {
-    long long value;
+    long long value = 0;
 
     if (getLongLongFromObjectOrReply(c, o, &value, msg) != C_OK) return C_ERR;
     if (value < LONG_MIN || value > LONG_MAX) {
