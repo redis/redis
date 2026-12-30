@@ -2584,10 +2584,6 @@ void *dictPrefetchNext(dictPrefetchState *st) {
                 int table = st->ht_idx + 1;
                 size_t idx = 0;
                 for (; table <= 1; table++) {
-                    if (table == 1 && !dictIsRehashing(d)) {
-                        table = 2;
-                        break;
-                    }
                     if (d->ht_used[table] == 0) continue;
                     idx = st->hash & DICTHT_SIZE_MASK(d->ht_size_exp[table]);
                     if (table == 0 && (long)idx < d->rehashidx) continue;
@@ -2606,8 +2602,6 @@ void *dictPrefetchNext(dictPrefetchState *st) {
             case PREFETCH_MATCH: {
                 dictBucket *b = st->bucket;
                 st->candidates = b->presence & findHashMatches(b->hashes, hashTag(st->hash));
-                st->lone = (st->candidates && (st->candidates & (st->candidates - 1)) == 0 &&
-                            !b->chained && !dictIsRehashing(d));
                 st->stage = PREFETCH_CANDIDATE;
                 break;
             }
@@ -2616,6 +2610,9 @@ void *dictPrefetchNext(dictPrefetchState *st) {
                 if (st->candidates) {
                     int pos = __builtin_ctz(st->candidates);
                     st->candidates &= st->candidates - 1;
+                    /* Assume a hit for the last remaining candidate. */
+                    st->lone = !st->candidates && !b->chained &&
+                               (st->ht_idx == 1 || !dictIsRehashing(d));
                     st->current_entry = b->slots[pos];
                     st->stage = PREFETCH_ENTRY_VALUE;
                     return st->current_entry;
@@ -2631,10 +2628,11 @@ void *dictPrefetchNext(dictPrefetchState *st) {
                 break;
             }
             case PREFETCH_ENTRY_VALUE: {
-                const void *cmp_key = dictStoredKey2Key(d, dictGetKey(st->current_entry));
                 /* The only tag match in an unchained bucket, while not rehashing,
                  * is assumed to be a hit without comparing the keys. */
-                if (st->lone || dictCompareKeys(d, st->key, cmp_key)) {
+                if (st->lone || dictCompareKeys(d, st->key,
+                                    dictStoredKey2Key(d, dictGetKey(st->current_entry))))
+                {
                     st->stage = PREFETCH_DONE;
                     st->done = 1;
                     if (d->type->prefetchEntryValue)
