@@ -658,9 +658,11 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
     }
 
     test_nontty_cli "Latency mode reports percentiles as JSON object" {
-        set out [run_cli --json -i 1 --latency --latency-percentiles 50,99.9]
-        # Labels are echoed verbatim (not reformatted), so "99.9" stays "99.9".
-        assert_match {*"percentiles":*"50":*"99.9":*} $out
+        foreach format {--json --quoted-json} {
+            set out [run_cli $format -i 0.1 --latency --latency-percentiles 50,99.9]
+            # Labels are echoed verbatim (not reformatted), so "99.9" stays "99.9".
+            assert_match {*"percentiles":*"50":*"99.9":*} $out
+        }
     }
 
     test_nontty_cli "Latency mode rejects invalid percentiles" {
