@@ -569,6 +569,8 @@ tags {"aof external:skip"} {
             exec src/redis-check-aof $aof_manifest_file
         } result
         assert_match "*Start checking Multi Part AOF*Start to check BASE AOF (RESP format)*BASE AOF*is valid*Start to check INCR files*INCR AOF*is valid*All AOF files and manifest are valid*" $result
+        # Each file contains two seven-line SET commands.
+        assert_equal 2 [regexp -all {ok_up_to_line=15,} $result]
     }
 
     test {Test redis-check-aof for Multi Part AOF with rdb-preamble AOF base} {
