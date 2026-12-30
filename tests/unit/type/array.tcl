@@ -1897,6 +1897,39 @@ start_server {
         assert_equal {} [r arget myarray 2]
     }
 
+    test {Circular buffer - ARRING shrink after deleting the newest item} {
+        r del myarray
+        r arring myarray 5 a b c d e
+        r ardel myarray 4
+
+        # The cursor is now past the tail: the latest items are b c d.
+        r arring myarray 3 x
+        assert_equal {x c d} [r argetrange myarray 0 2]
+        assert_equal {c d x} [r arlastitems myarray 3]
+    }
+
+    test {Circular buffer - ARRING shrink after deleting the newest item of a wrapped ring} {
+        r del myarray
+        for {set i 0} {$i < 10} {incr i} {
+            r arring myarray 5 "v$i"
+        }
+
+        # The newest item (v9) is at the tail of the wrapped ring.
+        r ardel myarray 4
+        r arring myarray 3 x
+        assert_equal {x v7 v8} [r argetrange myarray 0 2]
+        assert_equal {v7 v8 x} [r arlastitems myarray 3]
+    }
+
+    test {Circular buffer - ARRING shrink after ARSEEK past the tail} {
+        r del myarray
+        r arring myarray 5 a b c d e
+        r arseek myarray 7
+
+        r arring myarray 3 x
+        assert_equal {x d e} [r argetrange myarray 0 2]
+    }
+
     test {Circular buffer - ARRING grow stops at first hole} {
         r del myarray
         for {set i 0} {$i < 8} {incr i} {

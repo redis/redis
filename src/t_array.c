@@ -1614,13 +1614,15 @@ static redisArray *arRingRework(redisArray *ar, uint64_t old_span,
     redisArray *new_ar = arNew();
 
     /* The rebuild operates on the inferred ring window [0..old_span-1]. If
-     * insert_idx is outside that window because of ARSEEK, fold it back into
-     * the current inferred span with modulo. If ARSEEK 0 was used and we are
-     * shrinking, anchor the walk at the current tail, just like ARLASTITEMS.
-     * Grow does not reach this path because arRingNeedsRework() skips grow
-     * rework when insert_idx is AR_INSERT_IDX_NONE. */
-    uint64_t anchor_idx = (ar->insert_idx == AR_INSERT_IDX_NONE) ?
-        (old_span - 1) : (ar->insert_idx % old_span);
+     * ARSEEK 0 was used, or insert_idx is past the tail (for instance when
+     * the last inserted element was deleted, or after ARSEEK), anchor the walk
+     * at the current tail, just like ARLASTITEMS. Folding insert_idx with a
+     * modulo would instead start the walk from older items. Only shrinking
+     * can reach this case: arRingNeedsRework() asks for a grow rework only
+     * when the cursor is inside the window. */
+    uint64_t anchor_idx = (ar->insert_idx == AR_INSERT_IDX_NONE ||
+                           ar->insert_idx >= old_span) ?
+        (old_span - 1) : ar->insert_idx;
 
     uint64_t retained_count = 0;
     uint64_t src_idx = anchor_idx;
