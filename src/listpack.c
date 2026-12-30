@@ -886,20 +886,36 @@ int lpGetIntegerValue(unsigned char *p, long long *lval) {
     return 0;
 }
 
+/* Scan options of lpFindCbInternal(), used by lpFindEqual(). */
+typedef struct {
+    int reverse;            /* Move towards the head instead of the tail. */
+    unsigned long max;      /* Compare at most 'max' entries, 0 means no limit. */
+    unsigned long compared; /* Set to the number of entries compared. */
+    unsigned char *last;    /* Set to the last entry compared (the found one). */
+} lpFindOpts;
+
 /* Find pointer to the entry with a comparator callback.
  *
  * 'cmp' is a comparator callback. If it returns zero, current entry pointer
  * will be returned. 'user' is passed to this callback.
  * Skip 'skip' entries between every comparison.
+ *
+ * 'opts' is NULL for lpFind() and lpFindCb(). Keep all the code for it behind
+ * 'if (opts)': GCC then sizes them about as without it, and keeps inlining
+ * lpFind() into callers such as zzlFind() and lpIsMember().
+ *
  * Returns NULL when the field could not be found. */
 static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *p,
-                                              void *user, lpCmp cmp, unsigned int skip)
+                                              void *user, lpCmp cmp, unsigned int skip,
+                                              lpFindOpts *opts)
 {
     int skipcnt = 0;
     unsigned char *value;
     int64_t ll;
     uint64_t entry_size = 123456789; /* initialized to avoid warning. */
     uint32_t lp_bytes = lpBytes(lp);
+    unsigned long n = 0;       /* Entries compared, if 'opts'. */
+    unsigned char *cur = NULL; /* Last entry compared, if 'opts'. */
 
     if (!p)
         p = lpFirst(lp);
@@ -912,24 +928,44 @@ static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *
                 assert(p >= lp + LP_HDR_SIZE && p + entry_size < lp + lp_bytes);
             }
 
-            if (unlikely(cmp(lp, p, user, value, ll) == 0))
+            if (opts) {
+                n++;
+                cur = p;
+            }
+            if (unlikely(cmp(lp, p, user, value, ll) == 0)) {
+                if (opts) {
+                    opts->compared = n;
+                    opts->last = p;
+                }
                 return p;
+            }
+            if (opts && n == opts->max) break; /* n >= 1, so 'max' 0 is no limit. */
 
             /* Reset skip count */
             skipcnt = skip;
-            p += entry_size;
+            if (!opts || !opts->reverse) p += entry_size;
         } else {
             /* Skip entry */
             skipcnt--;
 
             /* Move to next entry, avoid use `lpNext` due to `lpAssertValidEntry` in
             * `lpNext` will call `lpBytes`, will cause performance degradation */
-            p = lpSkip(p);
+            if (!opts || !opts->reverse) p = lpSkip(p);
+        }
+
+        if (opts && opts->reverse) {
+            if (p - lp == LP_HDR_SIZE) break; /* 'p' is the first entry. */
+            /* 'p' is past the header here, so lpSkipPrev() reads inside the
+             * listpack. A corrupt backlen can move 'p' below the header, which
+             * the check below doesn't catch, so assert the lower bound. */
+            p = lpSkipPrev(p);
+            assert(p >= lp + LP_HDR_SIZE);
         }
 
         /* The next call to lpGetWithSize could read at most 8 bytes past `p`
          * We use the slower validation call only when necessary. Otherwise `p`
-         * is in range already: it only moves forward from a valid entry, and
+         * is in range already: going forward it only moves forward from a
+         * valid entry, going backwards it was asserted above, and
          * p + 8 < lp + lp_bytes implies p < lp + lp_bytes. */
         if (p + 8 >= lp + lp_bytes)
             lpAssertValidEntry(lp, lp_bytes, p);
@@ -943,13 +979,17 @@ static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *
         if (p[0] == LP_EOF) break;
     }
 
+    if (opts) {
+        opts->compared = n;
+        opts->last = cur;
+    }
     return NULL;
 }
 
 unsigned char *lpFindCb(unsigned char *lp, unsigned char *p,
                         void *user, lpCmp cmp, unsigned int skip)
 {
-    return lpFindCbInternal(lp, p, user, cmp, skip);
+    return lpFindCbInternal(lp, p, user, cmp, skip, NULL);
 }
 
 struct lpFindArg {
@@ -1005,7 +1045,37 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s,
         .s = s,
         .slen = slen
     };
-    return lpFindCbInternal(lp, p, &arg, lpFindCmp, skip);
+    return lpFindCbInternal(lp, p, &arg, lpFindCmp, skip, NULL);
+}
+
+/* Like lpFind() with 'skip' 0, starting at the entry 'p' (not NULL) and moving
+ * towards the tail, or towards the head if 'reverse' is set, until an entry is
+ * equal to the string 's' of length 'slen' or 'max' entries were compared (0
+ * means no limit). Unlike lpFind(), 'slen' isn't truncated to 32 bits, so a
+ * string of 4GB or more is never equal to an entry.
+ *
+ * Returns the equal entry, or NULL if none. '*compared' is set to the number
+ * of entries compared, and '*last' to the last entry compared, which is the
+ * equal one if any. */
+unsigned char *lpFindEqual(unsigned char *lp, unsigned char *p, int reverse,
+                           unsigned char *s, size_t slen, unsigned long max,
+                           unsigned long *compared, unsigned char **last)
+{
+    /* No entry is UINT32_MAX bytes long, since that is the most a whole
+     * listpack can take, so a longer 's' clamped to it is never equal. */
+    struct lpFindArg arg = {
+        .s = s,
+        .slen = slen > UINT32_MAX ? UINT32_MAX : (uint32_t)slen
+    };
+    lpFindOpts opts = { .reverse = reverse, .max = max };
+    unsigned char *found = lpFindCbInternal(lp, p, &arg, lpFindCmp, 0, &opts);
+    /* The scan checks the entries it reads only as lpFind() does, but callers
+     * go on from '*last' with lpNext() or lpPrev(), which expect an entry
+     * that was fully validated. */
+    lpAssertValidEntry(lp, lpBytes(lp), opts.last);
+    *compared = opts.compared;
+    *last = opts.last;
+    return found;
 }
 
 /* Insert, delete or replace the specified string element 'elestr' of length
