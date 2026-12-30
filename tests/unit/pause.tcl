@@ -426,6 +426,24 @@ start_server {tags {"pause network"}} {
         $rd2 close
     }
 
+    test {Write to an expired key inside MULTI while paused does not corrupt the keyspace} {
+        r debug set-active-expire 0
+        r set pause:expired v px 100
+        set dbsize_with_key [r dbsize]
+        after 200
+        r multi
+        r client pause 1000 write
+        r append pause:expired new
+        r exec
+        r client unpause
+        # The write replaced the expired value instead of leaving a stale
+        # entry next to the new one (duplicate keyspace entry).
+        assert_equal $dbsize_with_key [r dbsize]
+        assert_equal {new} [r get pause:expired]
+        r del pause:expired
+        r debug set-active-expire 1
+    }
+
     # Make sure we unpause at the end
     r client unpause
 }

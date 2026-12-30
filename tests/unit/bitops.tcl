@@ -581,6 +581,39 @@ start_server {tags {"bitops"}} {
         assert {[r bitpos str 0 0 -1 bit] == -1}
     }
 
+    test {BITPOS bit=0 with start past the end uses zero padding} {
+        r set str "\xff"
+        assert {[r bitpos str 0 1] == 8}
+        assert {[r bitpos str 0 2] == 16}
+        r set str "\x00"
+        assert {[r bitpos str 0 1] == 8}
+        r set str "\xff\xff"
+        assert {[r bitpos str 0 2] == 16}
+        assert {[r bitpos str 0 3] == 24}
+        # A negative start still indexes from the end of the string.
+        r set str "\xff"
+        assert {[r bitpos str 0 -1] == 8}
+    }
+
+    test {BITPOS with start past the end keeps -1 when end is given or bit=1} {
+        r set str "\xff"
+        assert {[r bitpos str 0 1 1] == -1}
+        assert {[r bitpos str 0 2 2] == -1}
+        assert {[r bitpos str 1 1] == -1}
+        assert {[r bitpos str 1 2] == -1}
+        # A start whose padded position would overflow a 64-bit reply.
+        assert {[r bitpos str 0 1152921504606846976] == -1}
+    }
+
+    test {BITPOS on an existing empty string returns -1} {
+        r set str ""
+        assert {[r bitpos str 0] == -1}
+        assert {[r bitpos str 0 0] == -1}
+        assert {[r bitpos str 0 1] == -1}
+        assert {[r bitpos str 1 0] == -1}
+        assert {[r bitpos str 1 1] == -1}
+    }
+
     test {SETBIT/BITFIELD only increase dirty when the value changed} {
         r del foo{t} foo2{t} foo3{t}
         set dirty [s rdb_changes_since_last_save]
