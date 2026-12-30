@@ -17,7 +17,7 @@ jobs:
       release_type: ${{ steps.release-info.outputs.release_type }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Configure credentials
         if: env.TRACEBIT_ENABLED == 'true'
         uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
@@ -61,7 +61,7 @@ jobs:
       size_warning: ${{ steps.size.outputs.size_warning }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ env.TAG_NAME }}
           fetch-depth: 0
@@ -107,7 +107,7 @@ jobs:
           echo "sha256=$SHA256" >> $GITHUB_OUTPUT
 
       - name: Upload tarball as artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: redis-full-tarball
           path: /tmp/redis-full-${{ env.TAG_NAME }}.tar.gz
