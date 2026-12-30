@@ -752,6 +752,42 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_asm_done
     }
 
+    test "Slot migration keeps PEL entries whose stream entry was deleted" {
+        ensure_node_owns_slots 1 0 100
+        R 0 flushall
+        R 1 flushall
+
+        # Big enough to be migrated with AOF rewrite commands.
+        set stream_key [slot_key 0 stream_key]
+        for {set i 1} {$i <= 1000} {incr i} {
+            R 1 xadd $stream_key $i-0 item $i
+        }
+        R 1 xgroup create $stream_key g 0
+        R 1 xreadgroup group g c1 count 6 streams $stream_key >
+        R 1 xnack $stream_key g FAIL IDS 2 2-0 5-0
+        R 1 xtrim $stream_key MINID 3-0
+        R 1 xdel $stream_key 4-0 5-0
+        set pel [R 1 xpending $stream_key g - + 10]
+        set info [R 1 xinfo stream $stream_key]
+        assert_equal 6 [llength $pel]
+
+        R 0 CLUSTER MIGRATION IMPORT 0 100
+        wait_for_asm_done
+        set dst_pel [R 0 xpending $stream_key g - + 10]
+        set dst_info [R 0 xinfo stream $stream_key]
+        foreach i {0 1 2 3 4 5} {
+            # Compare everything but the idle time.
+            assert_equal [lreplace [lindex $pel $i] 2 2] [lreplace [lindex $dst_pel $i] 2 2]
+        }
+        foreach field {length last-generated-id max-deleted-entry-id entries-added first-entry} {
+            assert_equal [dict get $info $field] [dict get $dst_info $field]
+        }
+
+        # migrate slot 0-100 to R 1
+        R 1 CLUSTER MIGRATION IMPORT 0 100
+        wait_for_asm_done
+    }
+
     test "Slot migration preserves template-encoded hashes" {
         ensure_node_owns_slots 1 0 100
         R 0 flushall

@@ -2700,13 +2700,157 @@ int rioWriteStreamIdmpEntry(rio *r, robj *key, const char *pid, size_t pid_len, 
     return 1;
 }
 
-/* Emit the commands needed to rebuild a stream object.
- * The function returns 0 on error, 1 on success. */
-int rewriteStreamObject(rio *r, robj *key, robj *o) {
-    stream *s = o->ptr;
-    streamID id;
+/* Helper for rewriteStreamObject(): emit XSETID to restore the last ID,
+ * entries_added and max_deleted_entry_id of the stream. */
+static int rioWriteStreamSetID(rio *r, robj *key, stream *s, uint64_t entries_added) {
+    if (!rioWriteBulkCount(r,'*',7) ||
+        !rioWriteBulkString(r,"XSETID",6) ||
+        !rioWriteBulkObject(r,key) ||
+        !rioWriteBulkStreamID(r,&s->last_id) ||
+        !rioWriteBulkString(r,"ENTRIESADDED",12) ||
+        !rioWriteBulkLongLong(r,entries_added) ||
+        !rioWriteBulkString(r,"MAXDELETEDID",12) ||
+        !rioWriteBulkStreamID(r,&s->max_deleted_entry_id))
+    {
+        return 0;
+    }
+    return 1;
+}
+
+/* Return the sorted IDs, without duplicates, that are pending in a consumer
+ * group of 's' but whose stream entry was deleted (XDEL, XTRIM, ...), and set
+ * '*count' to their number. Return NULL if there are none.
+ *
+ * XCLAIM and XNACK FORCE ignore IDs that have no stream entry, so the rewrite
+ * adds such IDs back as placeholder entries for the time needed to rebuild
+ * the PELs. IDs greater than the last ID (possible only after XSETID moved it
+ * back) and 0-0 are left out: XADD would reject them. */
+static streamID *streamPendingDeletedIDs(stream *s, size_t *count) {
+    *count = 0;
+    if (!s->cgroups) return NULL;
+
+    rax *deleted = NULL;
+    raxIterator ri;
+    raxStart(&ri,s->cgroups);
+    raxSeek(&ri,"^",NULL,0);
+    while (raxNext(&ri)) {
+        streamCG *group = ri.data;
+        raxIterator ri_pel;
+        raxStart(&ri_pel,group->pel);
+        raxSeek(&ri_pel,"^",NULL,0);
+        while (raxNext(&ri_pel)) {
+            streamID id;
+            streamDecodeID(ri_pel.key,&id);
+            if (streamCompareID(&id,&s->last_id) > 0) break;
+            if ((id.ms == 0 && id.seq == 0) || streamEntryExists(s,&id)) continue;
+            if (deleted == NULL) deleted = raxNew();
+            raxTryInsert(deleted,ri_pel.key,ri_pel.key_len,NULL,NULL);
+        }
+        raxStop(&ri_pel);
+    }
+    raxStop(&ri);
+    if (deleted == NULL) return NULL;
+
+    streamID *ids = zmalloc(sizeof(streamID)*raxSize(deleted));
+    raxStart(&ri,deleted);
+    raxSeek(&ri,"^",NULL,0);
+    while (raxNext(&ri)) streamDecodeID(ri.key,&ids[(*count)++]);
+    raxStop(&ri);
+    raxFree(deleted);
+    return ids;
+}
+
+/* Helper for rewriteStreamObject(): emit an XADD with a placeholder field for
+ * each ID of 'ids' from '*pos' that is smaller than 'until' (or for all of them
+ * if 'until' is NULL), advancing '*pos'. Returns 0 on error, 1 on success. */
+static int rioWriteStreamPlaceholders(rio *r, robj *key, streamID *ids,
+                                      size_t count, size_t *pos, streamID *until)
+{
+    for (; *pos < count; (*pos)++) {
+        streamID *id = &ids[*pos];
+        if (until && streamCompareID(id,until) >= 0) break;
+        /* XADD <key> <id> x y */
+        if (!rioWriteBulkCount(r,'*',5) ||
+            !rioWriteBulkString(r,"XADD",4) ||
+            !rioWriteBulkObject(r,key) ||
+            !rioWriteBulkStreamID(r,id) ||
+            !rioWriteBulkString(r,"x",1) ||
+            !rioWriteBulkString(r,"y",1))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Helper for rewriteStreamObject(): remove the placeholder entries added by
+ * rioWriteStreamPlaceholders(), once the PELs were rebuilt. The ones before
+ * the first entry are trimmed, since XTRIM doesn't change max_deleted_entry_id
+ * and they are usually the result of a trim. Any other was deleted with XDEL,
+ * so max_deleted_entry_id is already at least as large and XDEL keeps it. */
+static int rioWriteStreamDropPlaceholders(rio *r, robj *key, stream *s,
+                                          streamID *ids, size_t count)
+{
+    size_t pos = 0;
+    streamID first;
 
     if (s->length) {
+        streamGetEdgeID(s,1,1,&first);
+        while (pos < count && streamCompareID(&ids[pos],&first) < 0) pos++;
+    } else {
+        pos = count;
+    }
+
+    if (pos > 0) {
+        /* XTRIM <key> MINID <first> or XTRIM <key> MAXLEN 0 */
+        if (!rioWriteBulkCount(r,'*',4) ||
+            !rioWriteBulkString(r,"XTRIM",5) ||
+            !rioWriteBulkObject(r,key))
+        {
+            return 0;
+        }
+        if (s->length) {
+            if (!rioWriteBulkString(r,"MINID",5) ||
+                !rioWriteBulkStreamID(r,&first))
+            {
+                return 0;
+            }
+        } else {
+            if (!rioWriteBulkString(r,"MAXLEN",6) ||
+                !rioWriteBulkString(r,"0",1))
+            {
+                return 0;
+            }
+        }
+    }
+
+    while (pos < count) {
+        /* XDEL <key> <id> ... */
+        size_t n = count-pos;
+        if (n > AOF_REWRITE_ITEMS_PER_CMD) n = AOF_REWRITE_ITEMS_PER_CMD;
+        if (!rioWriteBulkCount(r,'*',2+n) ||
+            !rioWriteBulkString(r,"XDEL",4) ||
+            !rioWriteBulkObject(r,key))
+        {
+            return 0;
+        }
+        for (size_t j = 0; j < n; j++) {
+            if (!rioWriteBulkStreamID(r,&ids[pos++])) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Emit the commands needed to rebuild a stream object, given the IDs
+ * returned by streamPendingDeletedIDs().
+ * The function returns 0 on error, 1 on success. */
+static int rewriteStreamObjectWithDeleted(rio *r, robj *key, stream *s,
+                                          streamID *deleted, size_t numdeleted)
+{
+    streamID id;
+    size_t delpos = 0;
+
+    if (s->length || numdeleted) {
         /* Reconstruct the stream data using XADD commands. */
         streamIterator si;
         int64_t numfields;
@@ -2714,6 +2858,14 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
         while(streamIteratorGetID(&si,&id,&numfields)) {
             /* Emit a two elements array for each item. The first is
              * the ID, the second is an array of field-value pairs. */
+
+            /* Add back the deleted pending IDs that precede this entry. */
+            if (!rioWriteStreamPlaceholders(r,key,deleted,numdeleted,
+                                            &delpos,&id))
+            {
+                streamIteratorStop(&si);
+                return 0;
+            }
 
             /* Emit the XADD <key> <id> ...fields... command. */
             if (!rioWriteBulkCount(r,'*',3+numfields*2) || 
@@ -2737,6 +2889,8 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
             }
         }
         streamIteratorStop(&si);
+        if (!rioWriteStreamPlaceholders(r,key,deleted,numdeleted,&delpos,NULL))
+            return 0;
     } else {
         /* Use the XADD MAXLEN 0 trick to generate an empty stream if
          * the key we are serializing is an empty string, which is possible
@@ -2756,18 +2910,12 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
     }
 
     /* Append XSETID after XADD, make sure lastid is correct,
-     * in case of XDEL lastid. */
-    if (!rioWriteBulkCount(r,'*',7) ||
-        !rioWriteBulkString(r,"XSETID",6) ||
-        !rioWriteBulkObject(r,key) ||
-        !rioWriteBulkStreamID(r,&s->last_id) ||
-        !rioWriteBulkString(r,"ENTRIESADDED",12) ||
-        !rioWriteBulkLongLong(r,s->entries_added) ||
-        !rioWriteBulkString(r,"MAXDELETEDID",12) ||
-        !rioWriteBulkStreamID(r,&s->max_deleted_entry_id)) 
-    {
-        return 0; 
-    }
+     * in case of XDEL lastid. The placeholders count as entries until they
+     * are removed, so entries_added can't be lower than that for now. */
+    uint64_t entries_added = s->entries_added;
+    if (entries_added < s->length+numdeleted)
+        entries_added = s->length+numdeleted;
+    if (!rioWriteStreamSetID(r,key,s,entries_added)) return 0;
 
     /* Create all the stream consumer groups. */
     if (s->cgroups) {
@@ -2870,6 +3018,16 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
         raxStop(&ri);
     }
 
+    /* The PELs are rebuilt: remove the placeholder entries, then restore the
+     * stream metadata the XADDs and the removal may have changed. */
+    if (numdeleted) {
+        if (!rioWriteStreamDropPlaceholders(r,key,s,deleted,numdeleted) ||
+            !rioWriteStreamSetID(r,key,s,s->entries_added))
+        {
+            return 0;
+        }
+    }
+
     /* Emit XCFGSET to restore per-stream IDMP configuration if it differs
      * from the server defaults, so that AOF rewrite preserves custom settings. */
     if (s->idmp_duration != (uint64_t)server.stream_idmp_duration ||
@@ -2911,6 +3069,17 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
     }
 
     return 1;
+}
+
+/* Emit the commands needed to rebuild a stream object.
+ * The function returns 0 on error, 1 on success. */
+int rewriteStreamObject(rio *r, robj *key, robj *o) {
+    stream *s = o->ptr;
+    size_t numdeleted;
+    streamID *deleted = streamPendingDeletedIDs(s,&numdeleted);
+    int res = rewriteStreamObjectWithDeleted(r,key,s,deleted,numdeleted);
+    zfree(deleted);
+    return res;
 }
 
 #ifdef ENABLE_GCRA
