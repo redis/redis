@@ -68,3 +68,18 @@ start_server {tags {"modules external:skip"} overrides {enable-debug-command loc
         assert_equal {yes} [r test.candebug]
     }
 }
+
+start_server {tags {"modules external:skip"}} {
+    test {CONFIG REWRITE quotes loadmodule arguments} {
+        r module load $testmodule "arg with space" "line\nhz 25"
+        r config rewrite
+        set contents [read_file [srv 0 config_file]]
+        assert_equal 0 [regexp -line {^hz 25$} $contents]
+        assert_equal 1 [regexp -line {^loadmodule .*basics.so "arg with space" "line\\nhz 25"$} $contents]
+
+        # The rewritten file must be loadable and give the same arguments.
+        restart_server 0 true false
+        assert_equal 10 [lindex [r config get hz] 1]
+        assert_match {*basics*} [r module list]
+    }
+}

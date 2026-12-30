@@ -1198,6 +1198,15 @@ int ACLSetSelector(aclSelector *selector, const char* op, size_t oplen) {
                 return C_ERR;
             }
 
+            /* The first-arg is stored verbatim and emitted as is in the rules
+             * description (ACL LIST, ACL SAVE), so it can't contain spaces or
+             * control characters, as for key patterns and channels. */
+            if (ACLStringHasSpaces(sub,strlen(sub))) {
+                zfree(copy);
+                errno = EINVAL;
+                return C_ERR;
+            }
+
             if (cmd->subcommands_dict) {
                 /* If user is trying to allow a valid subcommand we can just add its unique ID */
                 cmd = ACLLookupCommand(op+1);
