@@ -21,9 +21,15 @@
 #define STREAM_ITEM_FLAG_SAMEFIELDS (1<<1)  /* Same fields as master entry. */
 
 /* For stream commands that require multiple IDs
- * when the number of IDs is less than 'STREAMID_STATIC_VECTOR_LEN',
+ * when the number of IDs is not greater than 'STREAMID_STATIC_VECTOR_LEN',
  * avoid malloc allocation.*/
 #define STREAMID_STATIC_VECTOR_LEN 8
+
+/* IDs that a command gets as arguments, see streamIDArgsInit(). */
+typedef struct streamIDArgs {
+    streamID *ids; /* Points to 'static_ids' or to the heap. */
+    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
+} streamIDArgs;
 
 /* Max pre-allocation for listpack. This is done to avoid abuse of a user
  * setting stream_node_max_bytes to a huge number. */
@@ -2821,6 +2827,37 @@ int streamParseStrictIDOrReply(client *c, robj *o, streamID *id, uint64_t missin
     return streamGenericParseIDOrReply(c,o,id,missing_seq,1,seq_given);
 }
 
+/* Prepare an array for exactly 'count' stream IDs and return it. It is only
+ * allocated if the IDs don't fit into 'args', which is usually on the stack.
+ * The caller must call streamIDArgsFree() when it is done with the IDs.
+ *
+ * Commands should not do this on their own: when one of them forgets to check
+ * the number of IDs, a client can write past the end of the stack array. */
+static streamID *streamIDArgsInit(streamIDArgs *args, int count) {
+    args->ids = args->static_ids;
+    if (count > STREAMID_STATIC_VECTOR_LEN)
+        args->ids = zmalloc(sizeof(streamID)*count);
+    return args->ids;
+}
+
+static void streamIDArgsFree(streamIDArgs *args) {
+    if (args->ids != args->static_ids) zfree(args->ids);
+}
+
+/* Parse 'count' arguments of the command, starting at c->argv[first], as
+ * stream IDs. If one of them is not valid an error is sent to the client,
+ * there is nothing to free, and C_ERR is returned. */
+static int streamParseIDArgsOrReply(client *c, int first, int count, streamIDArgs *args) {
+    streamID *ids = streamIDArgsInit(args,count);
+    for (int j = 0; j < count; j++) {
+        if (streamParseStrictIDOrReply(c,c->argv[first+j],&ids[j],0,NULL) != C_OK) {
+            streamIDArgsFree(args);
+            return C_ERR;
+        }
+    }
+    return C_OK;
+}
+
 /* Helper for parsing a stream ID that is a range query interval. When the
  * exclude argument is NULL, streamParseIDOrReply() is called and the interval
  * is treated as close (inclusive). Otherwise, the exclude argument is set if 
@@ -3149,8 +3186,8 @@ void xreadCommand(client *c) {
     int streams_count = 0;
     int streams_arg = 0;
     int noack = 0;          /* True if NOACK option was specified. */
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
+    streamIDArgs id_args;
+    streamID *ids = NULL;
     streamCG **groups = NULL;
     int xreadgroup = sdslen(c->argv[0]->ptr) == 10; /* XREAD or XREADGROUP? */
     robj *groupname = NULL;
@@ -3257,8 +3294,7 @@ void xreadCommand(client *c) {
     }
 
     /* Parse the IDs and resolve the group name. */
-    if (streams_count > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*streams_count);
+    ids = streamIDArgsInit(&id_args,streams_count);
     if (groupname) groups = zmalloc(sizeof(streamCG*)*streams_count);
 
     for (int i = streams_arg + streams_count; i < c->argc; i++) {
@@ -3609,7 +3645,7 @@ cleanup: /* Cleanup. */
     /* The command is propagated (in the READGROUP form) as a side effect
      * of calling lower level APIs. So stop any implicit propagation. */
     preventCommandPropagation(c);
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
     zfree(groups);
 }
 
@@ -4381,14 +4417,9 @@ void xackCommand(client *c) {
      * error: the return value of this command cannot be an error in case
      * the client successfully acknowledged some messages, so it should be
      * executed in a "all or nothing" fashion. */
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    int id_count = c->argc-3;
-    if (id_count > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*id_count);
-    for (int j = 3; j < c->argc; j++) {
-        if (streamParseStrictIDOrReply(c,c->argv[j],&ids[j-3],0,NULL) != C_OK) goto cleanup;
-    }
+    streamIDArgs id_args;
+    if (streamParseIDArgsOrReply(c,3,c->argc-3,&id_args) != C_OK) return;
+    streamID *ids = id_args.ids;
 
     int acknowledged = 0;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
@@ -4418,8 +4449,7 @@ void xackCommand(client *c) {
     streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* acked entries left the PEL */
     streamStatsReenterStructural(c->db, kv->ptr, group);
     addReplyLongLong(c,acknowledged);
-cleanup:
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
 }
 
 /* XNACK key group <SILENT|FAIL|FATAL> IDS numids id [id ...]
@@ -4510,13 +4540,9 @@ void xnackCommand(client *c) {
         return;
     }
 
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    if (numids > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*numids);
-    for (int j = 0; j < numids; j++) {
-        if (streamParseStrictIDOrReply(c,c->argv[ids_start+j],&ids[j],0,NULL) != C_OK) goto cleanup;
-    }
+    streamIDArgs id_args;
+    if (streamParseIDArgsOrReply(c,ids_start,numids,&id_args) != C_OK) return;
+    streamID *ids = id_args.ids;
 
     stream *s = kv->ptr;
     int nacked = 0;
@@ -4576,9 +4602,7 @@ void xnackCommand(client *c) {
     streamStatsReenterStructural(c->db, s, group);
 
     addReplyLongLong(c,nacked);
-
-cleanup:
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
 }
 
 /* Used by xackdelCommand() */
@@ -4615,14 +4639,9 @@ void xackdelCommand(client *c) {
      * error: the return value of this command cannot be an error in case
      * the client successfully acknowledged some messages, so it should be
      * executed in a "all or nothing" fashion. */
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    if (args.numids > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*args.numids);
-    for (int j = 0; j < args.numids; j++) {
-        if (streamParseStrictIDOrReply(c,c->argv[j+args.startidx],&ids[j],0,NULL) != C_OK)
-            goto cleanup;
-    }
+    streamIDArgs id_args;
+    if (streamParseIDArgsOrReply(c,args.startidx,args.numids,&id_args) != C_OK) return;
+    streamID *ids = id_args.ids;
 
     s = kv->ptr;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
@@ -4703,8 +4722,7 @@ void xackdelCommand(client *c) {
         keyModified(c,c->db,c->argv[1],kv,0);
     }
 
-cleanup:
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
 }
 
 /* XPENDING <key> <group> [[IDLE <idle>] <start> <stop> <count> [<consumer>]]
@@ -4998,11 +5016,8 @@ void xclaimCommand(client *c) {
      * the client successfully claimed some message, so it should be
      * executed in a "all or nothing" fashion. */
     int j;
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    int id_count = c->argc-5;
-    if (id_count > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*id_count);
+    streamIDArgs id_args;
+    streamID *ids = streamIDArgsInit(&id_args,c->argc-5);
     for (j = 5; j < c->argc; j++) {
         if (streamParseStrictIDOrReply(NULL,c->argv[j],&ids[j-5],0,NULL) != C_OK) break;
     }
@@ -5203,7 +5218,7 @@ void xclaimCommand(client *c) {
     preventCommandPropagation(c);
     keyModified(c,c->db,c->argv[1],o,0);
 cleanup:
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
 }
 
 /* Advance the stream iterator 'si' to the first entry whose ID is greater than
@@ -5526,14 +5541,9 @@ void xdelCommand(client *c) {
     /* We need to sanity check the IDs passed to start. Even if not
      * a big issue, it is not great that the command is only partially
      * executed because at some point an invalid ID is parsed. */
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    int id_count = c->argc-2;
-    if (id_count > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*id_count);
-    for (int j = 2; j < c->argc; j++) {
-        if (streamParseStrictIDOrReply(c,c->argv[j],&ids[j-2],0,NULL) != C_OK) goto cleanup;
-    }
+    streamIDArgs id_args;
+    if (streamParseIDArgsOrReply(c,2,c->argc-2,&id_args) != C_OK) return;
+    streamID *ids = id_args.ids;
 
     /* Actually apply the command. */
     int deleted = 0;
@@ -5575,8 +5585,7 @@ void xdelCommand(client *c) {
         server.dirty += deleted;
     }
     addReplyLongLong(c,deleted);
-cleanup:
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
 }
 
 /* Used by xdelexCommand() */
@@ -5610,14 +5619,9 @@ void xdelexCommand(client *c) {
     /* We need to sanity check the IDs passed to start. Even if not
      * a big issue, it is not great that the command is only partially
      * executed because at some point an invalid ID is parsed. */
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    if (args.numids > STREAMID_STATIC_VECTOR_LEN)
-        ids = zmalloc(sizeof(streamID)*args.numids);
-    for (int j = 0; j < args.numids; j++) {
-        if (streamParseStrictIDOrReply(c,c->argv[j+args.startidx],&ids[j],0,NULL) != C_OK)
-            goto cleanup;
-    }
+    streamIDArgs id_args;
+    if (streamParseIDArgsOrReply(c,args.startidx,args.numids,&id_args) != C_OK) return;
+    streamID *ids = id_args.ids;
 
     stream *s = kv->ptr;
     size_t old_alloc = server.memory_tracking_enabled ? kvobjAllocSize(kv) : 0;
@@ -5686,8 +5690,7 @@ void xdelexCommand(client *c) {
         keyModified(c,c->db,c->argv[1],kv,0);
     }
 
-cleanup:
-    if (ids != static_ids) zfree(ids);
+    streamIDArgsFree(&id_args);
 }
 
 /* General form: XTRIM <key> [... options ...]
