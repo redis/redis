@@ -4284,6 +4284,60 @@ start_server {
         }
     }
 
+    # Up to STREAMID_STATIC_VECTOR_LEN (8) IDs are kept on the stack, more of
+    # them on the heap. Check the commands that take a list of IDs around this
+    # limit, also with an invalid ID at the end of the list, in which case
+    # nothing must be executed.
+    foreach numids {1 8 9 50} {
+        test "Stream commands with a list of $numids IDs" {
+            r DEL mystream
+            r XGROUP CREATE mystream grp $ MKSTREAM
+            set ids {}
+            for {set i 1} {$i <= $numids} {incr i} {
+                r XADD mystream $i-0 f v
+                lappend ids "$i-0"
+            }
+            r XREADGROUP GROUP grp c1 STREAMS mystream >
+            set bad_ids [lreplace $ids end end "bad"]
+
+            assert_error "*Invalid stream ID*" {r XACK mystream grp {*}$bad_ids}
+            assert_error "*Invalid stream ID*" {r XNACK mystream grp FAIL IDS $numids {*}$bad_ids}
+            assert_error "*Invalid stream ID*" {r XACKDEL mystream grp IDS $numids {*}$bad_ids}
+            assert_error "*Invalid stream ID*" {r XDEL mystream {*}$bad_ids}
+            assert_error "*Invalid stream ID*" {r XDELEX mystream IDS $numids {*}$bad_ids}
+            assert_error "*Unrecognized XCLAIM option*" {r XCLAIM mystream grp c2 0 {*}$bad_ids}
+            assert_equal $numids [r XLEN mystream]
+            assert_equal [list [list c1 $numids]] [lindex [r XPENDING mystream grp] 3]
+
+            assert_equal $ids [r XCLAIM mystream grp c2 0 {*}$ids JUSTID]
+            assert_equal [list [list c2 $numids]] [lindex [r XPENDING mystream grp] 3]
+            assert_equal $numids [r XNACK mystream grp FAIL IDS $numids {*}$ids]
+            assert_equal $numids [r XACK mystream grp {*}$ids]
+            assert_equal 0 [lindex [r XPENDING mystream grp] 0]
+            assert_equal [lrepeat $numids 1] [r XDELEX mystream IDS $numids {*}$ids]
+            assert_equal 0 [r XLEN mystream]
+
+            foreach id {100-0 101-0} {r XADD mystream $id f v}
+            r XREADGROUP GROUP grp c1 STREAMS mystream >
+            assert_equal {1 1} [r XACKDEL mystream grp IDS 2 100-0 101-0]
+            assert_equal 0 [r XDEL mystream {*}$ids]
+
+            # XREAD and XREADGROUP take one ID per stream.
+            set keys {}
+            for {set i 1} {$i <= $numids} {incr i} {
+                r DEL "{s}$i"
+                r XGROUP CREATE "{s}$i" grp $ MKSTREAM
+                r XADD "{s}$i" 1-0 f v
+                lappend keys "{s}$i"
+            }
+            assert_error "*Invalid stream ID*" {r XREAD STREAMS {*}$keys {*}$bad_ids}
+            assert_error "*Invalid stream ID*" {r XREADGROUP GROUP grp c1 STREAMS {*}$keys {*}$bad_ids}
+            assert_equal $numids [llength [r XREAD STREAMS {*}$keys {*}[lrepeat $numids 0]]]
+            assert_equal $numids [llength [r XREADGROUP GROUP grp c1 STREAMS {*}$keys {*}[lrepeat $numids >]]]
+            r DEL {*}$keys
+        }
+    }
+
     # Verify that the RETRYCOUNT option overrides the delivery_count that
     # the mode would normally set. It takes precedence over FATAL (would
     # set LLONG_MAX), SILENT (would decrement), and FAIL (would keep).
