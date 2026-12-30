@@ -1,4 +1,5 @@
 config.sh
+/tmp/
 *.rdb
 *.aof
 *.conf
