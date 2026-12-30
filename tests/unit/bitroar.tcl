@@ -652,6 +652,11 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
 
         # A zero write grows the length even though it adds no container.
         assert_equal 0 [r setbit $k:zero 4294967296 0]
+        # The portable payload still has a single low bucket. Only the
+        # logical length tells RESTORE that the bitmap is now wider.
+        set digest [r debug digest-value $k:zero]
+        r restore $k:zero 0 [r dump $k:zero] replace
+        assert_equal $digest [r debug digest-value $k:zero]
         assert_equal 5 [r bitcount $k:zero]
         assert_equal 4294967296 [r bitpos $k:zero 0 4294967294 -1 bit]
         assert_equal {6} [r bitfield $k:zero set u3 4294967294 5]
@@ -673,6 +678,8 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal {0 5 65540 65541 131077 393217 524291} [r bitrangeintarray $d 0 -1]
         r bitop xor $d $a $b $c $d
         assert_equal 0 [r bitcount $d]
+        r bitop xor $a $c $c
+        assert_equal [r dump $a] [r dump $d]
         assert_equal {0 65541 131077 262149 524291} [r bitrangeintarray $c 0 -1]
         r del $a $b $c $d
     }
@@ -699,6 +706,7 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         } {
             assert_equal 536870913 [r bitop $op $d $a $b]
             assert_equal $expected [r bitrangeintarray $d 0 -1] $op
+            assert_equal 4294967303 [r bitpos $d 0 -1 -1 bit] $op
         }
         assert_equal 536870913 [r bitop one $d $b $a $a]
         assert_equal {3 4294967296} [r bitrangeintarray $d 0 -1]
@@ -708,6 +716,31 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal {1 2 3 4294967295 4294967296} [r bitrangeintarray $a 0 -1]
         assert_equal {1 3 4294967296} [r bitrangeintarray $b 0 -1]
         assert_equal 3 [r del $a $b $d]
+    } {} {config:restore}
+
+    test {Roaring BITOP borrows compact containers in a wide operation} {
+        r config set proto-max-bulk-len 536870913
+        seed_roaring_bitmap bitmap:wide {0 1 4294967296}
+        set len 1048576
+        create_roaring_bitmap_from_raw r bitmap:dense [string repeat [binary format H* aa] $len]
+        r set bitmap:mask [binary format H* 80]
+
+        # Switch from a borrowed directory to an owned string conversion and back.
+        set track_allocations [expr {
+            [string match {*jemalloc*} [s mem_allocator]] &&
+            ![catch {r debug mallctl thread.allocated} before]
+        }]
+        assert_equal 536870913 [r bitop and bitmap:out bitmap:wide bitmap:dense bitmap:mask bitmap:dense]
+        if {$track_allocations} {
+            # Indexing 128 chunks should cost far less than copying the 1 MiB payload.
+            assert_lessthan [expr {[r debug mallctl thread.allocated] - $before}] [expr {$len / 2}]
+        }
+        assert_equal {0} [r bitrangeintarray bitmap:out 0 -1]
+        assert_equal 536870913 [r bitop diff bitmap:out bitmap:wide bitmap:wide bitmap:dense]
+        assert_equal 0 [r bitcount bitmap:out]
+        assert_equal 4294967303 [r bitpos bitmap:out 0 -1 -1 bit]
+        assert_equal [expr {$len * 4}] [r bitcount bitmap:dense]
+        assert_equal 4 [r del bitmap:wide bitmap:dense bitmap:mask bitmap:out]
     } {} {config:restore}
 
     test {Roaring BITFIELD offsets above UINT32_MAX follow proto-max-bulk-len} {
@@ -1409,6 +1442,22 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r config set proto-max-bulk-len $old_limit
 
         r config set rdbcompression $old_compression
+    }
+
+    test {Roaring BITOP accepts a short bitmap restored with an empty high bucket} {
+        # The 64-bit reader accepts a second, empty bucket after bit 0.
+        # Both keys are one byte long but their directories differ.
+        set low 000000003a3000000100000000000000100000000000
+        set high 010000003a30000000000000
+        set payload [binary format H* "21012a0200000000000000${low}${high}10000000000000000000"]
+        r restore bitmap:rdb:extra 0 $payload replace
+        seed_roaring_bitmap bitmap:rdb:single {0}
+        assert_equal [r debug digest-value bitmap:rdb:single] [r debug digest-value bitmap:rdb:extra]
+        assert_equal 1 [r bitop xor bitmap:rdb:out bitmap:rdb:single bitmap:rdb:extra]
+        assert_equal 0 [r bitcount bitmap:rdb:out]
+        assert_equal 1 [r bitop or bitmap:rdb:out bitmap:rdb:extra bitmap:rdb:single]
+        assert_equal {0} [r bitrangeintarray bitmap:rdb:out 0 -1]
+        r del bitmap:rdb:single bitmap:rdb:extra bitmap:rdb:out
     }
 
     test {Roaring bitmap RDB rejects invalid portable payloads} {
@@ -3329,6 +3378,7 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         set raw [binary format H* 80]
         append raw [string repeat [binary format H* 00] 8191]
         append raw [string repeat [binary format H* ff] 8192]
+        append raw [string repeat [binary format H* 00] 8192]
         append raw [string repeat [binary format H* aa] 8192]
         append raw [binary format H* 80]
         append raw [string repeat [binary format H* 00] 16]
@@ -3348,6 +3398,15 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         assert_equal [r get bitop:not:containers:string:dest] \
             [r debug bitmap-raw bitop:not:containers:roaring:dest]
         assert_equal bitmap [r type bitop:not:containers:roaring:dest]
+
+        # A string source with a Roaring destination is complemented during conversion.
+        set old [config_get_set bitmap-default-roaring yes]
+        assert_equal $string_len [r bitop not bitop:not:containers:roaring:dest \
+            bitop:not:containers:string]
+        r config set bitmap-default-roaring $old
+        assert_equal [r get bitop:not:containers:string:dest] \
+            [r debug bitmap-raw bitop:not:containers:roaring:dest]
+        assert_equal $raw [r get bitop:not:containers:string]
 
         r del bitop:not:containers:string bitop:not:containers:roaring \
             bitop:not:containers:string:dest bitop:not:containers:roaring:dest
@@ -5496,6 +5555,20 @@ start_server {tags {"bitmap" "bitmap-roaring"}} {
             r del bitmap:wide
         }
     }
+
+    test {Roaring bitmap preserves all 2^32 set bits through promotion} {
+        create_full_bitmap bitmap:full32 4294967296
+        set tail {4294967288 4294967289 4294967290 4294967291 4294967292 4294967293 4294967294 4294967295}
+        assert_equal 4294967296 [r bitpos bitmap:full32 0]
+        assert_equal $tail [r bitrangeintarray bitmap:full32 -1 -1]
+        assert_equal {} [r bitrangeintarray bitmap:full32 0 -1 zeros limit 1]
+
+        r config set proto-max-bulk-len 536870913
+        assert_equal 0 [r setbit bitmap:full32 4294967296 1]
+        assert_equal 4294967297 [r bitcount bitmap:full32]
+        assert_equal [linsert $tail end 4294967296] [r bitrangeintarray bitmap:full32 -2 -1]
+        assert_equal 1 [r del bitmap:full32]
+    } {} {config:restore}
 
     test {BITRANGEINTARRAY reads ranges of a bitmap with more than 2^32 set bits} {
         # Every bit from 0 to 2^32 + 7 is set. The value is 536870913 bytes,
