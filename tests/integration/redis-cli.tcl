@@ -1521,6 +1521,45 @@ start_server {tags {"cli" "bitmap" "bitmap-roaring" "external:skip"}} {
     }
 }
 
+start_server {tags {"cli" "array" "external:skip"}} {
+    test "bigkeys and keystats report array cardinality" {
+        r arset array:small 0 a
+        # Three elements far apart: the count must not be the highest index.
+        r armset array:large 0 a 10 b 1000 c
+
+        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --bigkeys]]
+        assert_equal 0 [catch {exec {*}$cmd 2>@1} result]
+        assert_match {*Biggest*array found "array:large" has 3 elements*} $result
+        assert_match {*2 arrays with 4 elements*avg size 2.00*} $result
+
+        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --keystats]]
+        assert_equal 0 [catch {exec {*}$cmd 2>@1} result]
+        assert_match {*array*"array:large" has 3 elements*} $result
+        assert_match {*array*4 elements*2.00*} $result
+    }
+}
+
+start_server {tags {"cli" "vectorset" "external:skip"}} {
+    if {[server_has_command vadd]} {
+    test "bigkeys and keystats report vector set cardinality" {
+        r vadd vset:small VALUES 2 1 0 a
+        foreach {x y ele} {1 0 a 0 1 b 1 1 c} {
+            r vadd vset:large VALUES 2 $x $y $ele
+        }
+
+        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --bigkeys]]
+        assert_equal 0 [catch {exec {*}$cmd 2>@1} result]
+        assert_match {*Biggest vectorset found "vset:large" has 3 elements*} $result
+        assert_match {*2 vectorsets with 4 elements*avg size 2.00*} $result
+
+        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --keystats]]
+        assert_equal 0 [catch {exec {*}$cmd 2>@1} result]
+        assert_match {*vectorset*"vset:large" has 3 elements*} $result
+        assert_match {*vectorset*4 elements*2.00*} $result
+    }
+    }
+}
+
 start_server {tags {"cli external:skip"}} {
     test "bigkeys reports a zero-size key as the biggest key of its type" {
         # type->biggest starts at 0, so a strict '<' comparison never fires when
