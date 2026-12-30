@@ -443,7 +443,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
     int class;
     unsigned long long hard, soft;
     int hard_err, soft_err;
-    int soft_seconds;
+    long long soft_seconds;
     char *soft_seconds_eptr;
     clientBufferLimitsConfig values[CLIENT_TYPE_OBUF_COUNT];
     int classes[CLIENT_TYPE_OBUF_COUNT] = {0};
@@ -479,7 +479,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
 
         values[class].hard_limit_bytes = hard;
         values[class].soft_limit_bytes = soft;
-        values[class].soft_limit_seconds = soft_seconds;
+        values[class].soft_limit_seconds = soft_seconds > LONG_MAX ? LONG_MAX : soft_seconds;
         classes[class] = 1;
     }
 
