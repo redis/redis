@@ -918,6 +918,43 @@ start_server {tags {"external:skip needs:debug"}} {
             r debug set-active-expire 1
         }
 
+        test "SORT STORE - Removes the expired members of the set first, and propagates it ($enc)" {
+            r flushall
+            sme_mixed_set r
+            set repl [attach_to_replication_stream]
+            # Without STORE the expired members are skipped and the set is not changed.
+            assert_equal [r sort myset alpha] {x1 x2 x3}
+            assert_equal [r scard myset] 5
+            # With STORE they are removed first, and the SREM of each is propagated with
+            # the SORT, in a transaction: a replica, or the AOF on load, must not decide
+            # on its own which members count, or it would store them in the list.
+            assert_equal [r sort myset alpha store dst] 3
+            assert_equal [r lrange dst 0 -1] {x1 x2 x3}
+            assert_equal [r scard myset] 3
+            assert_replication_stream $repl {
+                {multi}
+                {select *}
+                {srem myset *}
+                {srem myset *}
+                {sort myset alpha store dst}
+                {exec}
+            }
+            close_replication_stream $repl
+            r debug set-active-expire 1
+        } {OK} {needs:repl}
+
+        test "SORT STORE - A set with only expired members is deleted, and the result is empty ($enc)" {
+            r flushall
+            r debug set-active-expire 0
+            sme_create_set r myset {a b}
+            sme_make_expired r myset {a b}
+            r rpush dst old
+            assert_equal [r sort myset alpha store dst] 0
+            assert_equal [r exists myset] 0
+            assert_equal [r exists dst] 0
+            r debug set-active-expire 1
+        }
+
         test "SMOVE - The member moves with its expiration ($enc)" {
             r flushall
             r del src dst
