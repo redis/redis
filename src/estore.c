@@ -148,7 +148,7 @@ void estoreActiveExpire(estore *es, int eidx, ExpireInfo *info) {
     /* If items expired (or updated), update the BIT and estore count */
     if (info->itemsExpired) {
         uint64_t diff = before - ebGetTotalItems(*eb, es->bucket_type);
-        fwTreeUpdate(es->buckets_sizes, eidx, (long long) diff);
+        fwTreeUpdate(es->buckets_sizes, eidx, -(long long) diff);
         es->count -= diff;
     }
 }
@@ -501,15 +501,24 @@ int estoreTest(int argc, char **argv, int flags) {
         /* The expired items should be removed, future item should remain */
         assert(expireInfo.itemsExpired == 2);
         assert(estoreSize(es) == 2);
-        
+        /* Bucket sizes in the BIT should track the removals */
+        assert(fwTreePrefixSum(es->buckets_sizes, 0) == 1);
+        assert(fwTreePrefixSum(es->buckets_sizes, es->num_buckets - 1) == 2);
+
         estoreActiveExpire(es, 1, &expireInfo);
         assert(expireInfo.itemsExpired == 1);
         assert(estoreSize(es) == 1);
+        assert(fwTreePrefixSum(es->buckets_sizes, es->num_buckets - 1) == 1);
+
+        /* Bucket 1 is now empty, so iteration must skip it */
+        assert(estoreGetFirstNonEmptyBucket(es) == 0);
+        assert(estoreGetNextNonEmptyBucket(es, 0) == -1);
 
         /* Clean up remaining item */
         estoreRemove(es, 0, futureItem);
         zfree(futureItem);
         assert(estoreSize(es) == 0);
+        assert(fwTreePrefixSum(es->buckets_sizes, es->num_buckets - 1) == 0);
 
         estoreRelease(es);
     }
