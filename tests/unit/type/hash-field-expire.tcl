@@ -54,6 +54,15 @@ proc dumpAllHashes {client} {
     return [array get keyAndFields]
 }
 
+# Create hash $key with $field plus the extra field/value pairs in $args, then
+# leave $field logically expired but still stored. Callers must disable active
+# expiry first ("debug set-active-expire 0"), or the field is deleted at once.
+proc hset_with_expired_field {client key field value args} {
+    $client hset $key $field $value {*}$args
+    $client hpexpire $key 1 FIELDS 1 $field
+    after 20
+}
+
 ############################### TESTS #########################################
 
 start_server {tags {"hash external:skip"}} {
@@ -2418,6 +2427,375 @@ start_server {tags {"external:skip needs:debug"}} {
                 assert_equal [r -1 hget h1 f2] [r hget h1 f2]
             }
         } {} {needs:repl external:skip}
+    }
+}
+
+# HSETEX KEEPTTL on a logically expired field must lazily delete the field
+# first, like FXX/FNX do. Otherwise the new value inherits the elapsed TTL and
+# is born expired: the reply is 1 but the write is silently lost.
+start_server {tags {"external:skip needs:debug"}} {
+    foreach type {listpackex hashtable} {
+        if {$type eq "hashtable"} {
+            r config set hash-max-listpack-entries 0
+        } else {
+            r config set hash-max-listpack-entries 512
+        }
+
+        test "HSETEX KEEPTTL logically expired field gets a persistent value ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+            assert_encoding $type h
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+            assert_equal [r hget h sibling] 1
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired field is counted and notified ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+            r config set notify-keyspace-events Kh
+            set rd [redis_deferring_client]
+            assert_equal {1} [psubscribe $rd {__keyspace@*__:h}]
+            r config resetstat
+
+            r hsetex h KEEPTTL FIELDS 1 f new
+            assert_equal [s expired_subkeys] 1
+            assert_match {pmessage * __keyspace@*__:h hexpired} [$rd read]
+            assert_match {pmessage * __keyspace@*__:h hset} [$rd read]
+
+            $rd close
+            r config set notify-keyspace-events ""
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired last field keeps the key ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old
+            assert_encoding $type h
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r exists h] 1
+            assert_equal [r hlen h] 1
+            assert_equal [r hget h f] new
+            assert_equal [r httl h FIELDS 1 f] $T_NO_EXPIRY
+            r debug set-active-expire 1
+        }
+
+        # Expiring the last field deletes the empty key, and with it the
+        # key-level TTL, like active expiry does: the recreated key is persistent.
+        test "HSETEX KEEPTTL logically expired last field drops key-level TTL and notifies del ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old
+            r pexpire h 60000
+            r config set notify-keyspace-events Khg
+            set rd [redis_deferring_client]
+            assert_equal {1} [psubscribe $rd {__keyspace@*__:h}]
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+            assert_equal [r pttl h] -1
+            assert_match {pmessage * __keyspace@*__:h hexpired} [$rd read]
+            assert_match {pmessage * __keyspace@*__:h del} [$rd read]
+            assert_match {pmessage * __keyspace@*__:h hset} [$rd read]
+
+            $rd close
+            r config set notify-keyspace-events ""
+
+            # FNX takes the same path.
+            r flushall
+            hset_with_expired_field r h f old
+            r pexpire h 60000
+            assert_equal [r hsetex h FNX FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            assert_equal [r pttl h] -1
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired field with sibling keeps key-level TTL ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+            r pexpire h 60000
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+            assert_range [r pttl h] 30000 60000
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired mixed and duplicate fields ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h expired_f old live_f old
+            r hpexpire h 100000 FIELDS 1 live_f
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 4 expired_f v1 live_f v2 new_f v3 expired_f v4] 1
+            assert_equal [r hmget h expired_f live_f new_f] {v4 v2 v3}
+            assert_equal [r hpttl h FIELDS 1 expired_f] $T_NO_EXPIRY
+            assert_range [r hpttl h FIELDS 1 live_f] 50000 100000
+            assert_equal [r hpttl h FIELDS 1 new_f] $T_NO_EXPIRY
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired - live field keeps its TTL ($type)" {
+            r flushall
+            r hset h f old sibling 1
+            r hpexpire h 100000 FIELDS 1 f
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            assert_range [r hpttl h FIELDS 1 f] 50000 100000
+        }
+
+        test "HSETEX KEEPTTL logically expired - FXX does not create the field ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+
+            assert_equal [r hsetex h FXX KEEPTTL FIELDS 1 f new] 0
+            assert_equal [r hexists h f] 0
+            assert_equal [r hget h sibling] 1
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired - FNX creates a persistent field ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+
+            assert_equal [r hsetex h FNX KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired - plain HSETEX and EX controls ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+            assert_equal [r hsetex h FIELDS 1 f new1] 1
+            assert_equal [r hget h f] new1
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+
+            hset_with_expired_field r h f old
+            assert_equal [r hsetex h EX 100 FIELDS 1 f new2] 1
+            assert_equal [r hget h f] new2
+            assert_range [r httl h FIELDS 1 f] 90 100
+            r debug set-active-expire 1
+        }
+
+        test "HSETEX KEEPTTL logically expired field is deleted before the write in the replication stream ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+            set repl [attach_to_replication_stream]
+
+            r hsetex h KEEPTTL FIELDS 1 f new
+
+            assert_replication_stream $repl {
+                {multi}
+                {select *}
+                {hdel h f}
+                {hsetex h KEEPTTL FIELDS 1 f new}
+                {exec}
+            }
+            close_replication_stream $repl
+            r debug set-active-expire 1
+        } {OK} {needs:repl}
+
+        test "HSETEX KEEPTTL logically expired - live field is replicated without HDEL ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            r hset h f old
+            r hpexpire h 100000 FIELDS 1 f
+            set repl [attach_to_replication_stream]
+
+            r hsetex h KEEPTTL FIELDS 1 f new
+
+            assert_replication_stream $repl {
+                {select *}
+                {hsetex h KEEPTTL FIELDS 1 f new}
+            }
+            close_replication_stream $repl
+            r debug set-active-expire 1
+        } {OK} {needs:repl}
+    }
+}
+
+start_server {tags {"external:skip needs:debug needs:repl"}} {
+    foreach type {listpackex hashtable} {
+        set max_entries [expr {$type eq "hashtable" ? 0 : 512}]
+
+        start_server {tags {needs:repl external:skip}} {
+            # The outer server is the primary, this inner one the replica.
+            set primary [redis_client -1]
+            set replica [srv 0 client]
+            $primary config set hash-max-listpack-entries $max_entries
+            $replica config set hash-max-listpack-entries $max_entries
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+
+            test "HSETEX KEEPTTL logically expired field converges on the replica ($type)" {
+                $primary debug set-active-expire 0
+                $primary flushall
+                hset_with_expired_field $primary h f old sibling 1
+                assert {[$primary wait 1 0] == 1}
+
+                assert_equal [$primary hsetex h KEEPTTL FIELDS 1 f new] 1
+                assert {[$primary wait 1 0] == 1}
+
+                assert_equal [$primary hget h f] new
+                assert_equal [$replica hget h f] new
+                assert_equal [$replica hpttl h FIELDS 1 f] $T_NO_EXPIRY
+                assert_equal [dumpAllHashes $primary] [dumpAllHashes $replica]
+                $primary debug set-active-expire 1
+            }
+
+            test "HSETEX KEEPTTL logically expired last field key-level TTL converges on replica ($type)" {
+                $primary debug set-active-expire 0
+                $primary flushall
+                hset_with_expired_field $primary h f old
+                $primary pexpire h 60000
+                assert {[$primary wait 1 0] == 1}
+
+                assert_equal [$primary hsetex h KEEPTTL FIELDS 1 f new] 1
+                assert {[$primary wait 1 0] == 1}
+
+                assert_equal [$primary hget h f] new
+                assert_equal [$replica hget h f] new
+                assert_equal [$primary pttl h] -1
+                assert_equal [$replica pttl h] -1
+                assert_equal [dumpAllHashes $primary] [dumpAllHashes $replica]
+
+                # With a sibling the hash is not emptied: the key-level TTL stays.
+                hset_with_expired_field $primary h2 f old sibling 1
+                $primary pexpire h2 60000
+                assert {[$primary wait 1 0] == 1}
+                assert_equal [$primary hsetex h2 KEEPTTL FIELDS 1 f new] 1
+                assert {[$primary wait 1 0] == 1}
+                assert_range [$primary pttl h2] 30000 60000
+                assert_range [$replica pttl h2] 30000 60000
+                $primary debug set-active-expire 1
+            }
+
+            test "HSETEX KEEPTTL logically expired - replica applying it after the TTL keeps the TTL ($type)" {
+                $primary debug set-active-expire 0
+                $primary flushall
+                $primary hset h f old sibling 1
+                $primary hpexpire h 1000 FIELDS 1 f
+                assert {[$primary wait 1 0] == 1}
+
+                # Stall the replica so it applies HSETEX only after the TTL
+                # of f has passed, while f is still alive on the primary.
+                set rd [redis_deferring_client]
+                $rd debug sleep 1.5
+                after 100
+                assert_equal [$primary hsetex h KEEPTTL FIELDS 1 f new] 1
+                assert {[lindex [$primary hpexpiretime h FIELDS 1 f] 0] > 0}
+                assert_equal [$primary hget h f] new
+                assert_equal [$rd read] OK
+                $rd close
+                assert {[$primary wait 1 0] == 1}
+
+                # The primary did not expire f when it ran HSETEX, so the
+                # replica must keep the TTL (f is expired there) and wait for
+                # the HDEL of the primary rather than make f persistent.
+                assert_equal [$replica hget h f] {}
+
+                $primary debug set-active-expire 1
+                wait_for_condition 50 100 {
+                    [$primary hexists h f] == 0
+                } else {
+                    fail "f was not expired on the primary"
+                }
+                assert {[$primary wait 1 0] == 1}
+                assert_equal [$replica hexists h f] 0
+                assert_equal [dumpAllHashes $primary] [dumpAllHashes $replica]
+            }
+            $primary close
+        }
+    }
+}
+
+start_server {overrides {appendonly {yes} appendfsync always} tags {"external:skip needs:debug"}} {
+    foreach type {listpackex hashtable} {
+        if {$type eq "hashtable"} {
+            r config set hash-max-listpack-entries 0
+        } else {
+            r config set hash-max-listpack-entries 512
+        }
+
+        test "HSETEX KEEPTTL logically expired field stays persistent after AOF replay ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old sibling 1
+
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r hget h f] new
+            r debug loadaof
+            assert_equal [r hget h f] new
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+            assert_equal [r hget h sibling] 1
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
+        test "HSETEX KEEPTTL logically expired last field key-level TTL converges after AOF replay ($type)" {
+            r debug set-active-expire 0
+            r flushall
+            hset_with_expired_field r h f old
+            r pexpire h 60000
+            assert_equal [r hsetex h KEEPTTL FIELDS 1 f new] 1
+            assert_equal [r pttl h] -1
+
+            r debug loadaof
+            assert_equal [r hget h f] new
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_EXPIRY
+            assert_equal [r pttl h] -1
+
+            # With a sibling the hash is not emptied: the key-level TTL stays.
+            hset_with_expired_field r h2 f old sibling 1
+            r pexpire h2 60000
+            assert_equal [r hsetex h2 KEEPTTL FIELDS 1 f new] 1
+            r debug loadaof
+            assert_equal [r hget h2 f] new
+            assert_range [r pttl h2] 30000 60000
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
+        test "HSETEX KEEPTTL logically expired - live field keeps its TTL after AOF replay ($type)" {
+            r debug set-active-expire 0
+            # The reply of every write is delayed by an fsync that may outlast
+            # a short TTL on a slow disk: retry with a longer TTL so that
+            # HSETEX runs while f is still alive.
+            assert_with_retry 3 iter {
+                set ttl [expr {200 << ($iter - 1)}]
+                r flushall
+                r hset h f old sibling 1
+                r hpexpire h $ttl FIELDS 1 f
+                r hsetex h KEEPTTL FIELDS 1 f new
+                set value [r hget h f]
+                set expire_at [lindex [r hpexpiretime h FIELDS 1 f] 0]
+            } {$value eq {new} && $expire_at > 0}
+            assert {$expire_at > 0}
+            after [expr {max(0, $expire_at - [clock milliseconds]) + 50}]
+
+            # On replay HSETEX runs after the TTL has passed: it must keep the
+            # TTL of f instead of dropping it, so f is expired, not persistent.
+            r debug loadaof
+            assert_equal [r hget h f] {}
+            assert_equal [r hpttl h FIELDS 1 f] $T_NO_FIELD
+            assert_equal [r hget h sibling] 1
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
     }
 }
 

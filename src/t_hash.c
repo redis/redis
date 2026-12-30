@@ -4886,7 +4886,13 @@ void hsetexCommand(client *c) {
     vec *vdeleted = fieldvecInit(&fvdeleted, field_count);
     vec *vupdated = fieldvecInit(&fvupdated, field_count);
 
-    if (flags & (HFE_FXX | HFE_FNX)) {
+    /* Lazily expire fields before FXX/FNX checks or before KEEPTTL copies an
+     * already-expired TTL onto the newly written value. Skip the KEEPTTL-only
+     * scan for master/AOF replay: the primary already propagated HDEL for
+     * expired fields, while live fields must retain their existing TTL. */
+    if ((flags & (HFE_FXX | HFE_FNX)) ||
+        ((flags & HFE_KEEPTTL) && !mustObeyClient(c) &&
+         (o->encoding == OBJ_ENCODING_LISTPACK_EX || o->encoding == OBJ_ENCODING_HT))) {
         int found = 0;
         for (int i = 0; i < field_count; i++) {
             sds field = c->argv[first_field_pos + (i * 2)]->ptr;
@@ -4920,6 +4926,29 @@ void hsetexCommand(client *c) {
         {
             addReplyLongLong(c, 0);
             goto out;
+        }
+
+        /* If lazy expiry in the pre-scan emptied the hash, delete the key (and
+         * any key-level expiry) and recreate a fresh hash so the primary matches
+         * the propagated HDEL + HSETEX on replicas and AOF replay, as well as
+         * active expiry, HSETNX, and HINCRBY. */
+        if (vecSize(vexpired) && hashTypeLength(o, 0) == 0) {
+            if (server.memory_tracking_enabled)
+                updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
+            keyModified(c, c->db, c->argv[1], o, 1);
+            notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hexpired", c->argv[1],
+                                           c->db->id, (robj**)vecData(vexpired), vecSize(vexpired));
+            vecClear(vexpired);
+            KSN_INVALIDATE_KVOBJ(o);
+            if (dbDeleteSkipKeysizesUpdate(c->db, c->argv[1])) {
+                notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
+                updateKeysizesHist(c->db, OBJ_HASH, oldlen, -1);
+            }
+            o = createHashObject();
+            dbAdd(c->db, c->argv[1], &o);
+            oldlen = 0;
+            if (server.memory_tracking_enabled)
+                oldsize = kvobjAllocSize(o);
         }
     }
     hashTypeTryConversion(c->db, o,c->argv, first_field_pos, c->argc - 1);
