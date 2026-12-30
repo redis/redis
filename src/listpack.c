@@ -538,7 +538,7 @@ unsigned char *lpNextN(unsigned char *lp, unsigned char *p, unsigned long n) {
         /* Near the end, fully validate so the next lpSkip() can't run past
          * the allocation; otherwise a cheap range check is enough, since
          * lpSkip() reads at most 5 bytes of encoding from the entry start.*/
-        if (p + 5 >= lp + lpbytes) {
+        if ((size_t)(p - lp) + 5 >= lpbytes) {
             lpAssertValidEntry(lp, lpbytes, p);
             validated = 1;
         } else {
@@ -930,13 +930,14 @@ static inline unsigned char *lpFindCbInternal(unsigned char *lp, unsigned char *
         /* The next call to lpGetWithSize could read at most 8 bytes past `p`
          * We use the slower validation call only when necessary. Otherwise `p`
          * is in range already: it only moves forward from a valid entry, and
-         * p + 8 < lp + lp_bytes implies p < lp + lp_bytes. */
-        if (p + 8 >= lp + lp_bytes)
+         * an offset below lp_bytes - 8 is below lp_bytes. The offset is compared
+         * rather than `p + 8`, which may point past the allocation. */
+        if ((size_t)(p - lp) + 8 >= lp_bytes)
             lpAssertValidEntry(lp, lp_bytes, p);
 #if UINTPTR_MAX == 0xffffffff
         /* On 32-bit a corrupt entry length can wrap `p` around the address
-         * space: below the header, or so close to the top that `p + 8` itself
-         * wraps and the check above is skipped. Keep both bounds there. */
+         * space: below the header, or so close to the top that the offset + 8
+         * itself wraps and the check above is skipped. Keep both bounds there. */
         else
             assert(p >= lp + LP_HDR_SIZE && p < lp + lp_bytes);
 #endif
@@ -1743,15 +1744,19 @@ unsigned char *lpValidateFirst(unsigned char *lp) {
  *  the data pointed to by 'lp' will not be modified by the function.
  * Returns 1 if valid, 0 if invalid. */
 int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
-#define OUT_OF_RANGE(p) ( \
-        (p) < lp + LP_HDR_SIZE || \
-        (p) > lp + lpbytes - 1)
+#define OUT_OF_RANGE(off) ( \
+        (off) < LP_HDR_SIZE || \
+        (off) >= lpbytes)
     unsigned char *p = *pp;
     if (!p)
         return 0;
 
+    /* The range checks compare offsets from 'lp', so that no pointer outside
+     * the listpack is formed or compared. */
+    size_t poff = (size_t)(p - lp);
+
     /* Before accessing p, make sure it's valid. */
-    if (unlikely(OUT_OF_RANGE(p)))
+    if (unlikely(OUT_OF_RANGE(poff)))
         return 0;
 
     if (*p == LP_EOF) {
@@ -1765,7 +1770,7 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
         return 0;
 
     /* make sure the encoded entry length doesn't reach outside the edge of the listpack */
-    if (unlikely(OUT_OF_RANGE(p + lenbytes)))
+    if (unlikely(OUT_OF_RANGE(poff + lenbytes)))
         return 0;
 
     /* get the entry length and encoded backlen. */
@@ -1774,11 +1779,15 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     entrylen += encodedBacklen;
 
     /* make sure the entry doesn't reach outside the edge of the listpack */
-    if (unlikely(OUT_OF_RANGE(p + entrylen)))
+    if (unlikely(OUT_OF_RANGE(poff + entrylen)))
         return 0;
 
     /* move to the next entry */
     p += entrylen;
+
+    /* the back length must not continue to the left of its own field */
+    if ((*(p - encodedBacklen) & 128) != 0)
+        return 0;
 
     /* make sure the encoded length at the end patches the one at the beginning. */
     uint64_t prevlen = lpDecodeBacklen(p-1);
@@ -2042,6 +2051,9 @@ void lpRandomPairs(unsigned char *lp, unsigned int count, listpackEntry *keys, l
     long long klval = 0, vlval = 0;
 
     assert(tuple_len >= 2);
+
+    /* Nothing to pick. */
+    if (count == 0) return;
 
     /* Notice: the index member must be first due to the use in uintCompare */
     typedef struct {
@@ -3496,6 +3508,19 @@ int listpackTest(int argc, char *argv[], int flags) {
         lp = createList();
         long count = 0;
         assert(lpValidateIntegrity(lp, lpBytes(lp), 1, lpValidation, &count) == 1);
+        lpFree(lp);
+    }
+
+    TEST("Test lpValidateIntegrity rejects a backlen that continues past its field") {
+        /* One empty string: encoding byte 0x80 at offset 6, backlen 0x01 at
+         * offset 7. With the continuation bit set on the backlen (0x81),
+         * lpDecodeBacklen() reads on through the entry and into the header,
+         * and still returns 1. */
+        lp = lpAppend(lpNew(0), (unsigned char*)"", 0);
+        assert(lpValidateIntegrity(lp, lpBytes(lp), 1, NULL, NULL) == 1);
+        assert(lp[LP_HDR_SIZE + 1] == 0x01);
+        lp[LP_HDR_SIZE + 1] = 0x81;
+        assert(lpValidateIntegrity(lp, lpBytes(lp), 1, NULL, NULL) == 0);
         lpFree(lp);
     }
 
