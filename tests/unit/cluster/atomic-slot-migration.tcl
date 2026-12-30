@@ -2236,6 +2236,37 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 0 debug asm-trim-method default
     }
 
+    test {IDMP records of deleted entries survive migration of a large stream} {
+        # A stream with more than ASM_AOF_MIN_ITEMS_PER_KEY (512) entries is
+        # sent as commands rather than a RESTORE payload. The record of an
+        # entry deleted since it was added must still deduplicate a retry on
+        # the destination.
+        R 0 flushall
+        set k [slot_key 0 idmpbig]
+        set id1 [R 0 XADD $k IDMP p1 "gone" * field v]
+        for {set i 0} {$i < 600} {incr i} {
+            R 0 XADD $k * field $i
+        }
+        R 0 XDEL $k $id1
+        assert_equal 600 [R 0 XLEN $k]
+
+        R 1 CLUSTER MIGRATION IMPORT 0 0
+        wait_for_asm_done
+        wait_for_condition 1000 10 {
+            [R 1 EXISTS $k] == 1
+        } else {
+            fail "Migrated stream missing on destination"
+        }
+
+        assert_equal $id1 [R 1 XADD $k IDMP p1 "gone" * field retry]
+        assert_equal 600 [R 1 XLEN $k]
+
+        # cleanup
+        R 0 CLUSTER MIGRATION IMPORT 0 0
+        wait_for_asm_done
+        R 0 flushall
+    }
+
     test {Test bgtrim IDMP: many streams; outer ranges migrated, inner + high slots kept} {
         # Many IDMP entries across the shard; only outer slot ranges migrate so most keys stay on
         # the source — selective trim vs a large stream_idmp_keys dict (same multi-range ASM path).

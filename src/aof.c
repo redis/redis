@@ -2887,10 +2887,11 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
         }
     }
 
-    /* Emit XIDMPRECORD for each IDMP entry. Entries whose stream ID no
-     * longer exists (removed by XDEL/trim) are skipped, since
-     * xidmprecordCommand() rejects references to missing IDs and would
-     * cause AOF replay errors. */
+    /* Emit XIDMPRECORD for each IDMP entry, including entries whose stream
+     * ID no longer exists (removed by XDEL/trim): their records still
+     * deduplicate retries, as they do after an RDB reload. On replay
+     * xidmprecordCommand() accepts a missing ID from the AOF or a master,
+     * since XSETID above has already restored the last ID. */
     if (s->idmp_producers) {
         raxIterator ri_idmp;
         raxStart(&ri_idmp,s->idmp_producers);
@@ -2898,7 +2899,6 @@ int rewriteStreamObject(rio *r, robj *key, robj *o) {
         while(raxNext(&ri_idmp)) {
             idmpProducer *producer = ri_idmp.data;
             for (idmpEntry *entry = producer->idmp_head; entry != NULL; entry = entry->next) {
-                if (!streamEntryExists(s, &entry->id)) continue;
                 if (rioWriteStreamIdmpEntry(r,key,(char*)ri_idmp.key,
                                             ri_idmp.key_len,entry) == 0)
                 {
