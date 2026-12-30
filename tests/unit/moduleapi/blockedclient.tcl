@@ -388,3 +388,76 @@ start_server [list overrides [list loadmodule "$testmodule" io-threads 4] tags {
         $rd close
     }
 }
+
+start_server {tags {"modules external:skip"}} {
+    test {SHUTDOWN from RM_Call with the K flag is rejected, not left blocked} {
+        start_server {overrides {save ""}} {
+            start_server {overrides {save ""}} {
+                set master [srv -1 client]
+                set master_host [srv -1 host]
+                set master_port [srv -1 port]
+                set replica [srv 0 client]
+                set replica_pid [srv 0 pid]
+
+                $master module load $testmodule
+                $master config set shutdown-timeout 300
+                $replica replicaof $master_host $master_port
+                wait_for_sync $replica
+
+                # A lagging replica makes SHUTDOWN wait for it.
+                pause_process $replica_pid
+                $master incr k
+
+                set rd [redis_deferring_client -1]
+                $rd do_rm_call_async shutdown
+                wait_for_condition 100 10 {
+                    [string match "*cmd=do_rm_call_async*" [$master client list]]
+                } else {
+                    fail "do_rm_call_async did not arrive"
+                }
+                # The module's temporary client could never be unblocked.
+                assert_equal 0 [s -1 blocked_clients]
+                assert_error "*SHUTDOWN without NOW or ABORT*" {$rd read}
+                assert_error "*No shutdown in progress*" {$master shutdown abort}
+
+                # While another client's SHUTDOWN is pending, NOW from a module
+                # gets an error at once instead of joining the wait.
+                $master module load [file normalize tests/modules/misc.so]
+                set waiter [redis_deferring_client -1]
+                $waiter shutdown
+                wait_for_blocked_clients_count 1 100 10 -1
+                assert_error "*Errors trying to SHUTDOWN*" {$master test.rm_call_flags K shutdown nosave now}
+                assert_equal {OK} [$master shutdown abort]
+                assert_error "*Errors trying to SHUTDOWN*" {$waiter read}
+                $waiter close
+
+                resume_process $replica_pid
+                $rd close
+            }
+        }
+    } {} {repl}
+}
+
+start_server {tags {"modules external:skip"} overrides {save ""}} {
+    r module load $testmodule
+
+    test {SHUTDOWN NOW from RM_Call gets an error when the save fails} {
+        # A directory in place of the RDB file makes the final save fail.
+        set rdb [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]]
+        file delete $rdb
+        file mkdir $rdb
+
+        # Without the K flag
+        assert_error "*Errors trying to SHUTDOWN*" {r do_rm_call shutdown save now}
+
+        # With the K flag
+        set rd [redis_deferring_client]
+        $rd do_rm_call_async shutdown save now
+        assert_error "*Errors trying to SHUTDOWN*" {$rd read}
+        $rd close
+
+        assert_equal 0 [s blocked_clients]
+        assert_equal {PONG} [r ping]
+        file delete $rdb
+    }
+}
