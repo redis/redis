@@ -575,6 +575,10 @@ int dictResizeAllowed(size_t moreMem, double usedRatio) {
     /* for debug purposes: dict is not allowed to be resized. */
     if (!server.dict_resizing) return 0;
 
+    /* moreMem 0 means a shrink. It allocates a smaller table and frees the
+     * old one, so allow it even when memory is at or above maxmemory. */
+    if (moreMem == 0) return 1;
+
     if (usedRatio <= HASHTABLE_MAX_LOAD_FACTOR) {
         return !overMaxmemoryAfterAlloc(moreMem);
     } else {

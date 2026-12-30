@@ -706,3 +706,26 @@ start_server {tags {"maxmemory" "external:skip"}} {
         }
     }
 }
+
+start_server {tags {"maxmemory external:skip"}} {
+    test {Shrink the keyspace dict even when used memory is at maxmemory} {
+        r config set maxmemory 0
+        r config set maxmemory-policy noeviction
+        set db [expr {$::singledb ? 0 : 9}]
+
+        r debug populate 50000
+        regexp {table size: ([0-9]+)} [r debug HTSTATS $db] -> before
+        assert {$before >= 8192}
+
+        # Stay above maxmemory while deletes make the table shrinkable.
+        r config set maxmemory 1
+        for {set j 0} {$j < 49500} {incr j} { r del key:$j }
+
+        wait_for_condition 100 50 {
+            ![string match "*table size: $before*" [r debug HTSTATS $db]]
+        } else {
+            puts [r debug HTSTATS $db]
+            fail "dict was not shrunk (table size stayed $before)"
+        }
+    } {} {needs:debug}
+}
