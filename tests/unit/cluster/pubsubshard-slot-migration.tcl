@@ -252,6 +252,9 @@ test "Migrate a slot, verify the shard channel name is uncharged from its subscr
     array set nodefrom [$cluster masternode_for_slot $slot]
     array set nodeto [$cluster masternode_notfor_slot $slot]
 
+    # Avoid reply buffer resizing changing the client memory between the measurements
+    $nodefrom(link) debug replybuffer resizing 0
+
     # Two subscribers sharing the channel name object
     set clients {}
     set ids {}
@@ -285,6 +288,7 @@ test "Migrate a slot, verify the shard channel name is uncharged from its subscr
     }
 
     assert_equal {OK} [$nodeto(link) cluster setslot $slot node $nodeto(id)]
+    $nodefrom(link) debug replybuffer resizing 1
     foreach c $clients { $c close }
 }
 
