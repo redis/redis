@@ -7077,6 +7077,7 @@ fmterr:
  *              or when the server is unable to persist to the disk.
  *     * `W` -- Do not allow to run any write command (flagged with the `write` flag).
  *     * `M` -- Do not allow `deny-oom` flagged commands when over the memory limit.
+ *              Ignored when serving a command received from the master.
  *     * `E` -- Return error as RedisModuleCallReply. If there is an error before
  *              invoking the command, the error is returned using errno mechanism.
  *              This flag allows to get the error also as an error CallReply with
@@ -7280,7 +7281,12 @@ RedisModuleCallReply *RM_Call(RedisModuleCtx *ctx, const char *cmdname, const ch
         }
     }
 
-    if (flags & REDISMODULE_ARGV_RESPECT_DENY_OOM && server.maxmemory) {
+    /* Module commands coming from our master must not fail on OOM, see
+     * processCommand(). This doesn't apply to other module callbacks that such a
+     * command may trigger, like post notification jobs. */
+    int obey_client = (server.current_client && mustObeyClient(server.current_client));
+    int ignore_oom = obey_client && (ctx->flags & REDISMODULE_CTX_COMMAND);
+    if (flags & REDISMODULE_ARGV_RESPECT_DENY_OOM && server.maxmemory && !ignore_oom) {
         if (cmd_flags & CMD_DENYOOM) {
             int oom_state;
             if (ctx->flags & REDISMODULE_CTX_THREAD_SAFE) {
@@ -7334,7 +7340,6 @@ RedisModuleCallReply *RM_Call(RedisModuleCtx *ctx, const char *cmdname, const ch
             }
 
             int deny_write_type = writeCommandsDeniedByDiskError();
-            int obey_client = (server.current_client && mustObeyClient(server.current_client));
 
             if (deny_write_type != DISK_ERROR_TYPE_NONE && !obey_client) {
                 errno = ESPIPE;

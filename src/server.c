@@ -4964,7 +4964,9 @@ int processCommand(client *c) {
          * in a slave, that may be the active client, to be freed. */
         if (server.current_client == NULL) return C_ERR;
 
-        if (out_of_memory && is_denyoom_command) {
+        /* Never reject commands from our master, or the replica would silently
+         * diverge from it. */
+        if (out_of_memory && is_denyoom_command && !obey_client) {
             rejectCommand(c, shared.oomerr);
             return C_OK;
         }

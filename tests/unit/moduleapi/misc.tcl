@@ -691,3 +691,36 @@ start_server {tags {"modules bitmap bitmap-roaring needs:debug external:skip clu
         assert_equal 2 [r del bitmap:module-boundary bitmap:module-string]
     }
 }
+
+start_server {tags {"modules repl external:skip"}} {
+    r module load $testmodule
+
+    start_server [list overrides [list loadmodule "$testmodule"]] {
+        set master [srv -1 client]
+        set replica [srv 0 client]
+
+        test {rm_call with M flag does not fail with OOM for commands from the master} {
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+
+            # Make the replica writable, so that OOM is the only reason to reject
+            # writes from regular clients.
+            $replica config set replica-read-only no
+
+            # Put the replica over maxmemory, with no way to evict.
+            $replica config set replica-ignore-maxmemory no
+            $replica config set maxmemory-policy noeviction
+            $replica config set maxmemory 1
+            assert_error {OOM *} {$replica test.rm_call_flags M set x 1}
+
+            # Feed the module command as if it was replicated verbatim. The plain
+            # write before it makes the replication stream select the DB.
+            $master set foo bar
+            $master debug replicate test.rm_call_flags M set x 1
+            wait_for_ofs_sync $master $replica
+
+            assert_equal 1 [$replica get x]
+            assert_equal 0 [s 0 unexpected_error_replies]
+        } {} {needs:debug}
+    }
+}

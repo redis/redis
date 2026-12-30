@@ -293,3 +293,64 @@ start_server {tags {"repl external:skip"}} {
         }
     }
 }
+
+start_server {tags {"repl external:skip"}} {
+    start_server {} {
+        set master [srv -1 client]
+        set master_host [srv -1 host]
+        set master_port [srv -1 port]
+        set replica [srv 0 client]
+
+        $replica replicaof $master_host $master_port
+        wait_for_sync $replica
+
+        # Make the replica writable, so that OOM is the only reason to reject
+        # writes from regular clients.
+        $replica config set replica-read-only no
+
+        # Put the replica over maxmemory, with no way to evict.
+        $replica config set replica-ignore-maxmemory no
+        $replica config set maxmemory-policy noeviction
+        $replica config set maxmemory 1
+
+        test {Replica enforcing maxmemory does not reject writes from its master with OOM} {
+            # Regular clients are rejected, so the replica is really OOM.
+            assert_error {OOM *} {$replica set foo from-client}
+
+            $master set foo bar
+            $master multi
+            $master set tx1 a
+            $master rpush tx2 b c
+            $master exec
+            wait_for_ofs_sync $master $replica
+
+            assert_equal bar [$replica get foo]
+            assert_equal a [$replica get tx1]
+            assert_equal {b c} [$replica lrange tx2 0 -1]
+            assert_equal 0 [s 0 unexpected_error_replies]
+        }
+
+        test {Replica enforcing maxmemory does not reject scripts from its master with OOM} {
+            # Scripts are replicated by effects, so feed them explicitly, after a
+            # plain write that makes the replication stream select the DB. Without
+            # the allow-oom flag, a script is checked for OOM before it starts.
+            $master set foo bar
+            set script {#!lua
+                return redis.call('set', KEYS[1], 'x')
+            }
+            assert_error {OOM *} {$replica eval $script 1 script1}
+
+            $master debug replicate eval $script 1 script1
+            $master debug replicate multi
+            $master debug replicate set tx3 a
+            $master debug replicate eval $script 1 script2
+            $master debug replicate exec
+            wait_for_ofs_sync $master $replica
+
+            assert_equal x [$replica get script1]
+            assert_equal a [$replica get tx3]
+            assert_equal x [$replica get script2]
+            assert_equal 0 [s 0 unexpected_error_replies]
+        } {} {needs:debug}
+    }
+}

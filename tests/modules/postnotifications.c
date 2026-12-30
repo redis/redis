@@ -108,6 +108,27 @@ static int KeySpace_NotificationString(RedisModuleCtx *ctx, int type, const char
     return REDISMODULE_OK;
 }
 
+static void KeySpace_PostNotificationDenyOOM(RedisModuleCtx *ctx, void *pd) {
+    REDISMODULE_NOT_USED(pd);
+    RedisModuleCallReply* rep = RedisModule_Call(ctx, "incr", "c", "deny_oom_job_ran");
+    if (rep) RedisModule_FreeCallReply(rep);
+    rep = RedisModule_Call(ctx, "incr", "Mc", "deny_oom_job");
+    if (rep) RedisModule_FreeCallReply(rep);
+}
+
+/* Register a job that increments a key without checking for OOM, and another key
+ * asking RM_Call to respect deny-oom. Both writes are not replicated. */
+static int KeySpace_NotificationDenyOOM(RedisModuleCtx *ctx, int type, const char *event, RedisModuleString *key){
+    REDISMODULE_NOT_USED(type);
+    REDISMODULE_NOT_USED(event);
+
+    const char *key_str = RedisModule_StringPtrLen(key, NULL);
+
+    if (strcmp(key_str, "deny_oom_trigger") == 0)
+        RedisModule_AddPostNotificationJob(ctx, KeySpace_PostNotificationDenyOOM, NULL, NULL);
+    return REDISMODULE_OK;
+}
+
 static int KeySpace_LazyExpireInsidePostNotificationJob(RedisModuleCtx *ctx, int type, const char *event, RedisModuleString *key){
     REDISMODULE_NOT_USED(ctx);
     REDISMODULE_NOT_USED(type);
@@ -254,6 +275,10 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
     }
 
     if(RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_STRING, KeySpace_LazyExpireInsidePostNotificationJob) != REDISMODULE_OK){
+        return REDISMODULE_ERR;
+    }
+
+    if(RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_STRING, KeySpace_NotificationDenyOOM) != REDISMODULE_OK){
         return REDISMODULE_ERR;
     }
 
