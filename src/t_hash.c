@@ -492,7 +492,7 @@ void hashTemplateDefrag(hashTemplate *tmpl, dictEntry *bf, monotime endtime) {
         server.stat_active_defrag_scanned++;
         i++;
         if (++iterations > 128) {
-            if (getMonotonicUs() > endtime) break;
+            if (getMonotonicUsReliable() > endtime) break;
             iterations = 0;
         }
     }

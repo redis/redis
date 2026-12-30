@@ -63,13 +63,13 @@ void sendChildInfoGeneric(childInfoType info_type, size_t keys, double progress,
      * and schedule the next reading to happen not before time*CHILD_COW_COST_FACTOR
      * passes. */
 
-    monotime now = getMonotonicUs();
+    monotime now = getMonotonicUsReliable();
     if (info_type != CHILD_INFO_TYPE_CURRENT_INFO ||
         !cow_updated ||
         now - cow_updated > cow_update_cost * CHILD_COW_DUTY_CYCLE)
     {
         cow = zmalloc_get_private_dirty(-1);
-        cow_updated = getMonotonicUs();
+        cow_updated = getMonotonicUsReliable();
         cow_update_cost = cow_updated - now;
         if (cow > peak_cow) peak_cow = cow;
         sum_cow += cow;

@@ -117,7 +117,7 @@ void removeClientFromTimeoutTable(client *c) {
  * that are waiting in blocking operations with a timeout set. */
 void handleBlockedClientsTimeout(void) {
     if (raxSize(server.clients_timeout_table) == 0) return;
-    uint64_t now = getMonotonicUs() / 1000;
+    uint64_t now = getMonotonicUsReliable() / 1000;
     raxIterator ri;
     raxStart(&ri,server.clients_timeout_table);
     raxSeek(&ri,"^",NULL,0);
@@ -188,7 +188,7 @@ int getTimeoutFromObjectOrReply(client *c, robj *object, mstime_t *timeout, int 
 int getMonotonicTimeoutFromObjectOrReply(client *c, robj *object, uint64_t *timeout, int unit) {
     long long monotonic_timeout;
     int result = getTimeoutFromObjectOrReplyInternal(c, object, &monotonic_timeout,
-                                                     unit, getMonotonicUs() / 1000);
+                                                     unit, getMonotonicUsReliable() / 1000);
     if (result == C_OK) *timeout = monotonic_timeout;
     return result;
 }

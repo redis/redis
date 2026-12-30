@@ -24,6 +24,13 @@ typedef uint64_t monotime;
 /* Retrieve counter of micro-seconds relative to an arbitrary point in time.  */
 extern monotime (*getMonotonicUs)(void);
 
+/* Retrieve a reliable monotonic clock for deadlines, timeouts and safety
+ * checks.  Unlike getMonotonicUs(), this always uses CLOCK_MONOTONIC, which
+ * does not go backwards when a hardware clock (such as the x86 TSC) is reset
+ * across suspend/resume.  It is slower, so it must not be used to measure
+ * command execution time or other performance-sensitive durations.  */
+monotime getMonotonicUsReliable(void);
+
 typedef enum monotonic_clock_type {
     MONOTONIC_CLOCK_POSIX,
     MONOTONIC_CLOCK_HW,
@@ -62,6 +69,20 @@ static inline uint64_t elapsedUs(monotime start_time) {
 
 static inline uint64_t elapsedMs(monotime start_time) {
     return elapsedUs(start_time) / 1000;
+}
+
+/* Same as above, using the reliable clock.  Start and end must both use the
+ * reliable clock; mixing timestamps from the two clocks can underflow. */
+static inline void elapsedStartReliable(monotime *start_time) {
+    *start_time = getMonotonicUsReliable();
+}
+
+static inline uint64_t elapsedUsReliable(monotime start_time) {
+    return getMonotonicUsReliable() - start_time;
+}
+
+static inline uint64_t elapsedMsReliable(monotime start_time) {
+    return elapsedUsReliable(start_time) / 1000;
 }
 
 #endif

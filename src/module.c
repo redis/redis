@@ -992,9 +992,9 @@ void moduleCreateContext(RedisModuleCtx *out_ctx, RedisModule *module, int ctx_f
      * but this carries some overheads of frequently marking clients with BLOCKED_POSTPONE
      * and releasing them, i.e. if modules only block for short periods. */
     if (server.loading)
-        out_ctx->next_yield_time = getMonotonicUs() + 1000000 / server.hz;
+        out_ctx->next_yield_time = getMonotonicUsReliable() + 1000000 / server.hz;
     else
-        out_ctx->next_yield_time = getMonotonicUs() + server.busy_reply_threshold * 1000;
+        out_ctx->next_yield_time = getMonotonicUsReliable() + server.busy_reply_threshold * 1000;
 
     /* Increment the execution_nesting counter (module is about to execute some code),
      * except in the following cases:
@@ -2445,7 +2445,8 @@ mstime_t RM_Milliseconds(void) {
 
 /* Return counter of micro-seconds relative to an arbitrary point in time. */
 uint64_t RM_MonotonicMicroseconds(void) {
-    return getMonotonicUs();
+    /* This may be used as a deadline, so use the reliable clock. */
+    return getMonotonicUsReliable();
 }
 
 /* Return the current UNIX time in microseconds */
@@ -2521,7 +2522,7 @@ void RM_Yield(RedisModuleCtx *ctx, int flags, const char *busy_reply) {
         return;
     yield_nesting++;
 
-    long long now = getMonotonicUs();
+    long long now = getMonotonicUsReliable();
     if (now >= ctx->next_yield_time) {
         /* In loading mode, there's no need to handle busy_module_yield_reply,
          * and busy_module_yield_flags, since redis is anyway rejecting all
@@ -8705,7 +8706,7 @@ RedisModuleBlockedClient *moduleBlockClient(RedisModuleCtx *ctx, RedisModuleCmdF
 
     uint64_t timeout = 0;
     if (timeout_ms) {
-        uint64_t now = getMonotonicUs() / 1000;
+        uint64_t now = getMonotonicUsReliable() / 1000;
         if (timeout_ms > LLONG_MAX - (long long)now) {
             c->bstate.module_blocked_handle = NULL;
             addReplyError(c, "timeout is out of range"); /* 'timeout_ms+now' would overflow */
@@ -10641,7 +10642,7 @@ int moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *client
     /* To start let's try to fire all the timers already expired. */
     raxIterator ri;
     raxStart(&ri,Timers);
-    uint64_t now = getMonotonicUs();
+    uint64_t now = getMonotonicUsReliable();
     long long next_period = 0;
     while(1) {
         raxSeek(&ri,"^",NULL,0);
@@ -10662,7 +10663,7 @@ int moduleTimerHandler(struct aeEventLoop *eventLoop, long long id, void *client
             /* Read the clock again so callback time does not affect the delay.
              * Check before subtracting to avoid unsigned underflow if the timer
              * expires while callbacks are running. */
-            now = getMonotonicUs();
+            now = getMonotonicUsReliable();
             next_period = expiretime > now ? (expiretime - now) / 1000 : 0; /* Scale to milliseconds. */
             break;
         }
@@ -10705,7 +10706,7 @@ RedisModuleTimerID RM_CreateTimer(RedisModuleCtx *ctx, mstime_t period, RedisMod
      * the timer fires at once. */
     if (period < 0) period = 0;
     if (period > MODULE_TIMER_MAX_PERIOD_MS) period = MODULE_TIMER_MAX_PERIOD_MS;
-    uint64_t expiretime = getMonotonicUs() + period * 1000;
+    uint64_t expiretime = getMonotonicUsReliable() + period * 1000;
     uint64_t key;
 
     while(1) {
@@ -10777,7 +10778,7 @@ int RM_GetTimerInfo(RedisModuleCtx *ctx, RedisModuleTimerID id, uint64_t *remain
         return REDISMODULE_ERR;
     if (remaining) {
         uint64_t expiretime = ntohu64(id);
-        uint64_t now = getMonotonicUs();
+        uint64_t now = getMonotonicUsReliable();
         *remaining = expiretime > now ? (expiretime - now) / 1000 : 0;  /* Scale to milliseconds. */
     }
     if (data) *data = timer->data;
@@ -15867,7 +15868,7 @@ int RM_DefragShouldStop(RedisModuleDefragCtx *ctx) {
     if (server.stat_active_defrag_hits - ctx->last_stop_check_hits >= 512 ||
         server.stat_active_defrag_misses - ctx->last_stop_check_misses >= 1024)
     {
-        if (ctx->endtime <= getMonotonicUs()) {
+        if (ctx->endtime <= getMonotonicUsReliable()) {
             ctx->stopping = 1;
             return 1;
         }
@@ -16072,7 +16073,7 @@ int moduleLateDefrag(robj *key, robj *value, unsigned long *cursor, monotime end
     moduleType *mt = mv->type;
 
     /* Interval shouldn't exceed 1 hour. */
-    serverAssert(!endtime || llabs((long long)endtime - (long long)getMonotonicUs()) < 60*60*1000*1000LL);
+    serverAssert(!endtime || llabs((long long)endtime - (long long)getMonotonicUsReliable()) < 60*60*1000*1000LL);
 
     RedisModuleDefragCtx defrag_ctx = INIT_MODULE_DEFRAG_CTX(endtime, cursor, key, dbid);
 

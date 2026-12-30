@@ -69,7 +69,7 @@ static void luaEngineLoadHook(lua_State *lua, lua_Debug *ar) {
     UNUSED(ar);
     loadCtx *load_ctx = luaGetFromRegistry(lua, REGISTRY_LOAD_CTX_NAME);
     serverAssert(load_ctx); /* Only supported inside script invocation */
-    uint64_t duration = elapsedMs(load_ctx->start_time);
+    uint64_t duration = elapsedMsReliable(load_ctx->start_time);
     if (load_ctx->timeout > 0 && duration > load_ctx->timeout) {
         lua_sethook(lua, luaEngineLoadHook, LUA_MASKLINE, 0);
 
@@ -108,7 +108,7 @@ static int luaEngineCreate(void *engine_ctx, functionLibInfo *li, sds blob, size
 
     loadCtx load_ctx = {
         .li = li,
-        .start_time = getMonotonicUs(),
+        .start_time = getMonotonicUsReliable(),
         .timeout = timeout,
     };
     luaSaveOnRegistry(lua, REGISTRY_LOAD_CTX_NAME, &load_ctx);

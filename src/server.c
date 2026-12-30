@@ -7010,7 +7010,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "current_cow_peak:%zu\r\n", server.stat_current_cow_peak,
             "current_cow_size:%zu\r\n", server.stat_current_cow_bytes,
             "current_cow_size_age:%lu\r\n", (server.stat_current_cow_updated ?
-                                             (unsigned long) elapsedMs(server.stat_current_cow_updated) / 1000 : 0),
+                                             (unsigned long) elapsedMsReliable(server.stat_current_cow_updated) / 1000 : 0),
             "current_fork_perc:%.2f\r\n", fork_perc,
             "current_save_keys_processed:%zu\r\n", server.stat_current_save_keys_processed,
             "current_save_keys_total:%zu\r\n", server.stat_current_save_keys_total,
@@ -7120,7 +7120,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
         long long current_eviction_exceeded_time = server.stat_last_eviction_exceeded_time ?
             (long long) elapsedUs(server.stat_last_eviction_exceeded_time): 0;
         long long current_active_defrag_time = server.stat_last_active_defrag_time ?
-            (long long) elapsedUs(server.stat_last_active_defrag_time): 0;
+            (long long) elapsedUsReliable(server.stat_last_active_defrag_time): 0;
         long long stat_client_qbuf_limit_disconnections;
         atomicGet(server.stat_net_input_bytes, stat_net_input_bytes);
         atomicGet(server.stat_net_output_bytes, stat_net_output_bytes);

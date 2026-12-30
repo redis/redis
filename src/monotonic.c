@@ -420,6 +420,10 @@ static monotime getMonotonicUs_posix(void) {
     return ((uint64_t)ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
 }
 
+monotime getMonotonicUsReliable(void) {
+    return getMonotonicUs_posix();
+}
+
 static void monotonicInit_posix(void) {
     /* Ensure that CLOCK_MONOTONIC is supported.  This should be supported
      * on any reasonably current OS.  If the assertion below fails, provide
