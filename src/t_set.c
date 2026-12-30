@@ -1705,7 +1705,14 @@ void setListpackExAttach(robj *set, unsigned char *lp) {
  * that do not. The other code relies on this order. */
 int setListpackExValidate(unsigned char *lp, size_t size, int deep) {
     if (!lpValidateIntegrityAndDups(lp, size, deep, 2)) return 0;
-    if (!deep) return 1;
+    if (!deep) {
+        /* Even in shallow validation mode, listpackex requires exact (member, ttl)
+         * tuple alignment and a header count that matches the actual entries,
+         * otherwise later lookups hit serverAssert(t != NULL) in lpexTtlAfter(). */
+        if (!lpValidateIntegrity(lp, size, 1, NULL, NULL)) return 0;
+        if (lpLength(lp) % 2 != 0) return 0;
+        return 1;
+    }
 
     uint64_t prev = 0;
     int no_ttl_seen = 0;
