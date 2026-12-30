@@ -1877,14 +1877,19 @@ loaderr:
 const char *sentinelHandleConfiguration(char **argv, int argc) {
 
     sentinelRedisInstance *ri;
+    long long val;
 
     if (!strcasecmp(argv[0],"monitor") && argc == 5) {
         /* monitor <name> <host> <port> <quorum> */
-        int quorum = atoi(argv[4]);
-
-        if (quorum <= 0) return "Quorum must be 1 or greater.";
+        long long port, quorum;
+        if (!string2ll(argv[3],strlen(argv[3]),&port) ||
+            port < 0 || port > 65535)
+            return "Invalid port number.";
+        if (!string2ll(argv[4],strlen(argv[4]),&quorum) ||
+            quorum <= 0 || quorum > INT_MAX)
+            return "Quorum must be 1 or greater.";
         if (createSentinelRedisInstance(argv[1],SRI_MASTER,argv[2],
-                                        atoi(argv[3]),quorum,NULL) == NULL)
+                                        port,quorum,NULL) == NULL)
         {
             return sentinelCheckCreateInstanceErrors(SRI_MASTER);
         }
@@ -1892,22 +1897,27 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         /* down-after-milliseconds <name> <milliseconds> */
         ri = sentinelGetMasterByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->down_after_period = atoi(argv[2]);
-        if (ri->down_after_period <= 0)
+        if (!string2ll(argv[2],strlen(argv[2]),&val) || val <= 0 ||
+            val > LLONG_MAX/10)
             return "negative or zero time parameter.";
+        ri->down_after_period = val;
         sentinelPropagateDownAfterPeriod(ri);
     } else if (!strcasecmp(argv[0],"failover-timeout") && argc == 3) {
         /* failover-timeout <name> <milliseconds> */
         ri = sentinelGetMasterByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->failover_timeout = atoi(argv[2]);
-        if (ri->failover_timeout <= 0)
+        if (!string2ll(argv[2],strlen(argv[2]),&val) || val <= 0 ||
+            val > LLONG_MAX/10)
             return "negative or zero time parameter.";
+        ri->failover_timeout = val;
     } else if (!strcasecmp(argv[0],"parallel-syncs") && argc == 3) {
         /* parallel-syncs <name> <milliseconds> */
         ri = sentinelGetMasterByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->parallel_syncs = atoi(argv[2]);
+        if (!string2ll(argv[2],strlen(argv[2]),&val) ||
+            val <= 0 || val > INT_MAX)
+            return "parallel-syncs must be 1 or greater.";
+        ri->parallel_syncs = val;
     } else if (!strcasecmp(argv[0],"notification-script") && argc == 3) {
         /* notification-script <name> <path> */
         ri = sentinelGetMasterByName(argv[1]);
@@ -1965,8 +1975,11 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         /* known-replica <name> <ip> <port> */
         ri = sentinelGetMasterByName(argv[1]);
         if (!ri) return "No such master with specified name.";
+        if (!string2ll(argv[3],strlen(argv[3]),&val) ||
+            val < 0 || val > 65535)
+            return "Invalid port number.";
         if ((slave = createSentinelRedisInstance(NULL,SRI_SLAVE,argv[2],
-                    atoi(argv[3]), ri->quorum, ri)) == NULL)
+                    val, ri->quorum, ri)) == NULL)
         {
             return sentinelCheckCreateInstanceErrors(SRI_SLAVE);
         }
@@ -1978,8 +1991,11 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
             /* known-sentinel <name> <ip> <port> [runid] */
             ri = sentinelGetMasterByName(argv[1]);
             if (!ri) return "No such master with specified name.";
+            if (!string2ll(argv[3],strlen(argv[3]),&val) ||
+                val < 0 || val > 65535)
+                return "Invalid port number.";
             if ((si = createSentinelRedisInstance(argv[4],SRI_SENTINEL,argv[2],
-                        atoi(argv[3]), ri->quorum, ri)) == NULL)
+                        val, ri->quorum, ri)) == NULL)
             {
                 return sentinelCheckCreateInstanceErrors(SRI_SENTINEL);
             }
@@ -2003,7 +2019,10 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
             sentinel.announce_ip = sdsnew(argv[1]);
     } else if (!strcasecmp(argv[0],"announce-port") && argc == 2) {
         /* announce-port <port> */
-        sentinel.announce_port = atoi(argv[1]);
+        if (!string2ll(argv[1],strlen(argv[1]),&val) ||
+            val < 0 || val > 65535)
+            return "Invalid port number.";
+        sentinel.announce_port = val;
     } else if (!strcasecmp(argv[0],"deny-scripts-reconfig") && argc == 2) {
         /* deny-scripts-reconfig <yes|no> */
         if ((sentinel.deny_scripts_reconfig = yesnotoi(argv[1])) == -1) {
@@ -2037,9 +2056,9 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         /* master-reboot-down-after-period <name> <milliseconds> */
         ri = sentinelGetMasterByName(argv[1]);
         if (!ri) return "No such master with specified name.";
-        ri->master_reboot_down_after_period = atoi(argv[2]);
-        if (ri->master_reboot_down_after_period < 0)
+        if (!string2ll(argv[2],strlen(argv[2]),&val) || val < 0)
             return "negative time parameter.";
+        ri->master_reboot_down_after_period = val;
     } else {
         return "Unrecognized sentinel configuration statement.";
     }
@@ -4560,7 +4579,8 @@ void sentinelSetCommand(client *c) {
         if (!strcasecmp(option,"down-after-milliseconds") && moreargs > 0) {
             /* down-after-milliseconds <milliseconds> */
             robj *o = c->argv[++j];
-            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0) {
+            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0 ||
+                ll > LLONG_MAX/10) {
                 badarg = j;
                 goto badfmt;
             }
@@ -4570,7 +4590,8 @@ void sentinelSetCommand(client *c) {
         } else if (!strcasecmp(option,"failover-timeout") && moreargs > 0) {
             /* failover-timeout <milliseconds> */
             robj *o = c->argv[++j];
-            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0) {
+            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0 ||
+                ll > LLONG_MAX/10) {
                 badarg = j;
                 goto badfmt;
             }
@@ -4579,7 +4600,8 @@ void sentinelSetCommand(client *c) {
         } else if (!strcasecmp(option,"parallel-syncs") && moreargs > 0) {
             /* parallel-syncs <milliseconds> */
             robj *o = c->argv[++j];
-            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0) {
+            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0 ||
+                ll > INT_MAX) {
                 badarg = j;
                 goto badfmt;
             }
@@ -4654,7 +4676,8 @@ void sentinelSetCommand(client *c) {
         } else if (!strcasecmp(option,"quorum") && moreargs > 0) {
             /* quorum <count> */
             robj *o = c->argv[++j];
-            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0) {
+            if (getLongLongFromObject(o,&ll) == C_ERR || ll <= 0 ||
+                ll > INT_MAX) {
                 badarg = j;
                 goto badfmt;
             }
