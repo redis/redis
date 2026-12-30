@@ -3013,24 +3013,34 @@ int zuiCompareByCardinality(const void *s1, const void *s2) {
     return 0;
 }
 
+/* Ensure 'za->members' has capacity for at least 'capacity' entries. */
+static inline void zsetArrayReserve(zsetArray *za, size_t capacity) {
+    if (capacity <= za->capacity)
+        return;
+
+    serverAssert(capacity <= SIZE_MAX / sizeof(*za->members));
+    za->members = zrealloc(za->members, capacity * sizeof(*za->members));
+    za->capacity = capacity;
+}
+
 static inline void zsetArrayAppend(zsetArray *za, sds ele, double score,
                                    size_t *maxelelen, size_t *totelelen)
 {
-    if (za->length == za->capacity) {
-        serverAssert(za->capacity <= SIZE_MAX / sizeof(*za->members) / 2);
-        za->capacity = za->capacity ? za->capacity * 2 : 16;
-        za->members = zrealloc(za->members, za->capacity * sizeof(*za->members));
-    }
+    if (za->length == za->capacity)
+        zsetArrayReserve(za, za->capacity ? za->capacity * 2 : 16);
+
     za->members[za->length].ele = ele;
     za->members[za->length].score = score;
     za->length++;
+
     size_t elelen = sdslen(ele);
     *totelelen += elelen;
     if (elelen > *maxelelen) *maxelelen = elelen;
 }
 
 void freeZsetArray(zsetArray *za) {
-    if (za->dict) dictRelease(za->dict);
+    if (za->dict)
+        dictRelease(za->dict);
     for (size_t i = 0; i < za->length; i++)
         sdsfree(za->members[i].ele);
     zfree(za->members);
@@ -3182,9 +3192,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zsetArray *res,
     dict *d = dictCreate(&sdsReplyDictType);
     res->dict = d;
     dictExpand(d, initlen);
-    serverAssert(initlen <= SIZE_MAX / sizeof(*res->members));
-    res->members = zmalloc(initlen * sizeof(*res->members));
-    res->capacity = initlen;
+    zsetArrayReserve(res, initlen);
 
     for (j = 0; j < setnum; j++) {
         if (zuiLength(&src[j]) == 0) continue;
@@ -3589,11 +3597,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
              * Resize the dictionary and result array ASAP. */
             unsigned long minlen = zuiLength(&src[setnum-1]);
             dictExpand(res.dict, minlen);
-            if (minlen) {
-                serverAssert(minlen <= SIZE_MAX / sizeof(*res.members));
-                res.members = zmalloc(minlen * sizeof(*res.members));
-                res.capacity = minlen;
-            }
+            zsetArrayReserve(&res, minlen);
         }
 
         for (i = 0; i < setnum; i++) {
