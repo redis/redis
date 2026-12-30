@@ -519,6 +519,25 @@ ssize_t rdbSaveStringObject(rio *rdb, robj *obj) {
     }
 }
 
+/* Load a string stored with the special encoding 'enctype' (integer or LZF).
+ * The returned value changes according to 'flags', see
+ * rdbGenericLoadStringObject(). */
+static void *rdbLoadSpecialEncodedString(rio *rdb, unsigned long long enctype,
+                                         int flags, size_t *lenptr, size_t *usable)
+{
+    switch(enctype) {
+    case RDB_ENC_INT8:
+    case RDB_ENC_INT16:
+    case RDB_ENC_INT32:
+        return rdbLoadIntegerObject(rdb,enctype,flags,lenptr,usable);
+    case RDB_ENC_LZF:
+        return rdbLoadLzfStringObject(rdb,flags,lenptr,usable);
+    default:
+        rdbReportCorruptRDB("Unknown RDB string encoding type %llu",enctype);
+        return NULL;
+    }
+}
+
 /* Load a string object from an RDB file according to flags:
  *
  * RDB_LOAD_NONE (no flags): load an RDB object, unencoded.
@@ -544,19 +563,8 @@ void *rdbGenericLoadStringObjectUsable(rio *rdb, int flags, size_t *lenptr, size
     len = rdbLoadLen(rdb,&isencoded);
     if (len == RDB_LENERR) return NULL;
 
-    if (isencoded) {
-        switch(len) {
-        case RDB_ENC_INT8:
-        case RDB_ENC_INT16:
-        case RDB_ENC_INT32:
-            return rdbLoadIntegerObject(rdb,len,flags,lenptr,usable);
-        case RDB_ENC_LZF:
-            return rdbLoadLzfStringObject(rdb,flags,lenptr,usable);
-        default:
-            rdbReportCorruptRDB("Unknown RDB string encoding type %llu",len);
-            return NULL;
-        }
-    }
+    if (isencoded)
+        return rdbLoadSpecialEncodedString(rdb,len,flags,lenptr,usable);
 
     /* return robj */
     if (robjFlag) {
@@ -600,6 +608,61 @@ void *rdbGenericLoadStringObjectUsable(rio *rdb, int flags, size_t *lenptr, size
 
 void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) {
     return rdbGenericLoadStringObjectUsable(rdb,flags,lenptr,NULL);
+}
+
+/* Like rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL), but loads into the
+ * caller owned scratch sds '*buf', reusing its allocation when it is large
+ * enough. '*buf' may be NULL and may be replaced; the caller must free it.
+ * Returns C_OK on success, C_ERR on I/O error, OOM or corruption. */
+static int rdbLoadStringIntoSds(rio *rdb, sds *buf) {
+    int isencoded;
+    unsigned long long len;
+
+    len = rdbLoadLen(rdb,&isencoded);
+    if (len == RDB_LENERR) return C_ERR;
+
+    if (isencoded) {
+        sds s = rdbLoadSpecialEncodedString(rdb,len,RDB_LOAD_SDS,NULL,NULL);
+        if (!s) return C_ERR;
+        if (*buf && sdsalloc(*buf) >= sdslen(s)) {
+            /* Keep the (larger) scratch buffer for the following fields. */
+            memcpy(*buf,s,sdslen(s)+1);
+            sdssetlen(*buf,sdslen(s));
+            sdsfree(s);
+        } else {
+            sdsfree(*buf);
+            *buf = s;
+        }
+        return C_OK;
+    }
+
+    if (*buf == NULL || sdsalloc(*buf) < len) {
+        /* The old content is not needed: allocate afresh rather than grow. */
+        sds s = sdstrynewlen(SDS_NOINIT, len < 64 ? 64 : len);
+        if (!s) {
+            serverLog(isRestoreContext()? LL_VERBOSE: LL_WARNING, "rdbGenericLoadStringObject failed allocating %llu bytes", len);
+            return C_ERR;
+        }
+        sdsfree(*buf);
+        *buf = s;
+    }
+    sdssetlen(*buf,len);
+    (*buf)[len] = '\0';
+    if (len && rioRead(rdb,*buf,len) == 0) return C_ERR;
+    return C_OK;
+}
+
+/* Presize the dict of a hash being loaded as OBJ_ENCODING_HT for all its
+ * 'len' fields, before the remaining fields are inserted. If the hash was
+ * converted on its first field the dict is still empty and no rehash takes
+ * place. If k fields went into the listpack first, the k entries the
+ * conversion added are (incrementally) rehashed into the new table once. */
+static int rdbHashTryExpand(robj *o, uint64_t len) {
+    if (len > DICT_HT_INITIAL_SIZE && dictTryExpand(o->ptr, len) != DICT_OK) {
+        rdbReportCorruptRDB("OOM in dictTryExpand %llu", (unsigned long long)len);
+        return C_ERR;
+    }
+    return C_OK;
 }
 
 robj *rdbLoadStringObject(rio *rdb) {
@@ -3322,6 +3385,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
         uint64_t len, original_len;
         int ret;
         sds value;
+        sds field = NULL; /* Scratch buffer reused for every field. */
         HashEntry *hEntry;
         dict *dupSearchDict = NULL;
 
@@ -3333,9 +3397,13 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
         o = createHashObject();
 
         /* Too many entries? Use a hash table right from the start. */
-        if (len > server.hash_max_listpack_entries)
+        if (len > server.hash_max_listpack_entries) {
             hashTypeConvert(NULL, o, OBJ_ENCODING_HT);
-        else if (deep_integrity_validation) {
+            if (rdbHashTryExpand(o, original_len) != C_OK) {
+                decrRefCount(o);
+                return NULL;
+            }
+        } else if (deep_integrity_validation) {
             /* In this mode, we need to guarantee that the server won't crash
              * later when the ziplist is converted to a dict.
              * Create a set (dict with no values) to for a dup search.
@@ -3346,24 +3414,19 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
         /* Load every field and value into the listpack */
         while (o->encoding == OBJ_ENCODING_LISTPACK && len > 0) {
             len--;
-            /* Load raw strings - load field as SDS first */
             size_t usable;
-            sds fieldSds;
-            if ((fieldSds = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL)) == NULL) {
-                decrRefCount(o);
-                if (dupSearchDict) dictRelease(dupSearchDict);
-                return NULL;
-            }
-            if ((value = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL)) == NULL) {
-                sdsfree(fieldSds);
+            if (rdbLoadStringIntoSds(rdb,&field) != C_OK ||
+                (value = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL)) == NULL)
+            {
+                sdsfree(field);
                 decrRefCount(o);
                 if (dupSearchDict) dictRelease(dupSearchDict);
                 return NULL;
             }
 
-            /* Create entry with field and value - take ownership of value */
-            hEntry = hEntryCreate(fieldSds, value, ENTRY_TAKE_VALUE, &usable);
-            sdsfree(fieldSds);  /* hEntryCreate() doesn't take ownership of field */
+            /* Create entry with field and value - take ownership of value.
+             * hEntryCreate() copies the field, so the scratch can be reused. */
+            hEntry = hEntryCreate(field, value, ENTRY_TAKE_VALUE, &usable);
 
             if (dupSearchDict) {
                 sds field_dup = sdsdup(hEntryGetField(hEntry));
@@ -3373,6 +3436,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                     dictRelease(dupSearchDict);
                     decrRefCount(o);
                     sdsfree(field_dup);
+                    sdsfree(field);
                     hEntryFree(hEntry, NULL);
                     return NULL;
                 }
@@ -3384,10 +3448,18 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
                 !lpSafeToAdd(o->ptr, hEntryFieldLen(hEntry) + sdslen(hEntryGetValue(hEntry))))
             {
                 hashTypeConvert(NULL, o, OBJ_ENCODING_HT);
+                if (rdbHashTryExpand(o, original_len) != C_OK) {
+                    if (dupSearchDict) dictRelease(dupSearchDict);
+                    sdsfree(field);
+                    hEntryFree(hEntry, NULL);
+                    decrRefCount(o);
+                    return NULL;
+                }
                 ret = dictAdd((dict*)o->ptr, hEntry, NULL);  /* no_value=1 */
                 if (ret == DICT_ERR) {
                     rdbReportCorruptRDB("Duplicate hash fields detected");
                     if (dupSearchDict) dictRelease(dupSearchDict);
+                    sdsfree(field);
                     hEntryFree(hEntry, NULL);
                     decrRefCount(o);
                     return NULL;
@@ -3410,45 +3482,35 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int rdbver, int *e
             dupSearchDict = NULL;
         }
 
-        if (o->encoding == OBJ_ENCODING_HT && original_len > DICT_HT_INITIAL_SIZE) {
-            if (dictTryExpand(o->ptr, original_len) != DICT_OK) {
-                rdbReportCorruptRDB("OOM in dictTryExpand %llu", (unsigned long long)original_len);
-                decrRefCount(o);
-                return NULL;
-            }
-        }
-
-        /* Load remaining fields and values into the hash table */
+        /* Load remaining fields and values into the hash table (already
+         * presized for original_len by rdbHashTryExpand()). */
         while (o->encoding == OBJ_ENCODING_HT && len > 0) {
             len--;
-            /* Load encoded strings - load field as SDS first */
             size_t usable;
-            sds fieldSds;
-            if ((fieldSds = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            if ((value = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL)) == NULL) {
-                sdsfree(fieldSds);
+            if (rdbLoadStringIntoSds(rdb,&field) != C_OK ||
+                (value = rdbGenericLoadStringObject(rdb,RDB_LOAD_SDS,NULL)) == NULL)
+            {
+                sdsfree(field);
                 decrRefCount(o);
                 return NULL;
             }
 
             /* Create entry with field and value - take ownership of value */
-            hEntry = hEntryCreate(fieldSds, value, ENTRY_TAKE_VALUE, &usable);
-            sdsfree(fieldSds);  /* hEntryCreate() doesn't take ownership of field */
+            hEntry = hEntryCreate(field, value, ENTRY_TAKE_VALUE, &usable);
 
             /* Add entry to hash table */
             dict *d = o->ptr;
             ret = dictAdd(d, hEntry, NULL);  /* no_value=1 */
             if (ret == DICT_ERR) {
                 rdbReportCorruptRDB("Duplicate hash fields detected");
+                sdsfree(field);
                 hEntryFree(hEntry, NULL);
                 decrRefCount(o);
                 return NULL;
             }
             *htGetMetadataSize(o->ptr) += usable;
         }
+        sdsfree(field);
 
         /* All pairs should be read by now */
         serverAssert(len == 0);

@@ -575,3 +575,74 @@ start_server {tags {"dump"} overrides {list-max-listpack-size -4}} {
         assert_equal 0 [r exists l]
     }
 }
+
+start_server {tags {"dump"}} {
+    # RDB_TYPE_HASH (a hashtable-encoded hash) is loaded field by field. Cover
+    # integer- and LZF-encoded fields, fields longer and shorter than the ones
+    # before them, an empty field, a hash that turns into a hashtable while it
+    # is being loaded (few fields, one long value), one whose every value is
+    # long so that it always turns into a hashtable on its first field, and one
+    # that is a hashtable from the start (more than hash-max-listpack-entries
+    # fields). DUMP writes the fields in dict order, so in the 'midload' case
+    # the position of the long value, and thus of the conversion, varies from
+    # run to run; 'firstfield' makes the convert-on-the-first-field path
+    # deterministic.
+    proc hash_load_fields {n} {
+        set fields [list 0 7 -7 300 -300 70000 2147483647 -2147483648 \
+            [string repeat a 100] [string repeat abcd 50] \
+            [randstring 200 200 alpha] {} f [randstring 65 65 binary]]
+        for {set i 0} {[llength $fields] < $n * 2} {incr i} {
+            switch [expr {$i % 4}] {
+                0 {lappend fields $i}
+                1 {lappend fields "field:$i"}
+                2 {lappend fields [string repeat "x$i" 30]}
+                3 {lappend fields [randstring 1 80 binary]}
+            }
+        }
+        lrange [lsort -unique $fields] 0 [expr {$n - 1}]
+    }
+
+    # HGETALL as a list of {field value} pairs sorted by field, so replies can be
+    # compared regardless of order (lsort -stride needs Tcl 8.6).
+    proc hash_sorted_pairs {reply} {
+        set pairs {}
+        foreach {f v} $reply {lappend pairs [list $f $v]}
+        lsort -index 0 $pairs
+    }
+
+    foreach {name nfields longvals} {midload 10 one firstfield 10 all htstart 300 one} {
+        foreach sanitize {no yes} {
+            test "DUMP / RESTORE / DEBUG RELOAD of a hashtable hash ($name, sanitize-dump-payload $sanitize)" {
+                r config set sanitize-dump-payload $sanitize
+                r del h
+                set i 0
+                foreach f [hash_load_fields $nfields] {
+                    # A value longer than hash-max-listpack-value keeps the
+                    # small hash hashtable-encoded.
+                    if {$longvals eq "all" || $i == 3} {
+                        set v "v$i:[string repeat v 100]"
+                    } else {
+                        set v "v$i"
+                    }
+                    r hset h $f $v
+                    incr i
+                }
+                assert_encoding hashtable h
+                set expected [hash_sorted_pairs [r hgetall h]]
+                set len [r hlen h]
+
+                set dump [r dump h]
+                r del h
+                r restore h 0 $dump
+                assert_encoding hashtable h
+                assert_equal $len [r hlen h]
+                assert_equal $expected [hash_sorted_pairs [r hgetall h]]
+
+                r debug reload
+                assert_encoding hashtable h
+                assert_equal $len [r hlen h]
+                assert_equal $expected [hash_sorted_pairs [r hgetall h]]
+            } {} {needs:debug}
+        }
+    }
+}
