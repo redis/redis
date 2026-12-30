@@ -1713,3 +1713,41 @@ start_server {tags {"external:skip"} overrides {appendonly yes appendfsync every
         r select 9
     }
 }
+
+# Regression test for #15929: a failure of the post-rename directory fsync in
+# writeAofManifestFileToDir() must not roll back a rewrite whose manifest is
+# already in place on disk.
+start_server {tags {"external:skip"} overrides {appendonly yes appendfilename appendonly.aof appenddirname appendonlydir auto-aof-rewrite-percentage 0}} {
+    test {Multi Part AOF rewrite stays consistent when the manifest directory fsync fails} {
+        waitForBgrewriteaof r
+        r set k1 v1
+        r set k2 v2
+
+        set dir [lindex [r config get dir] 1]
+        set aofdir [file join $dir [lindex [r config get appenddirname] 1]]
+
+        # Keep the rewrite child busy for ~2s, then drop the read bit on the
+        # AOF directory while it runs: the O_RDONLY open in fsyncFileDir()
+        # fails with EACCES, while creating/renaming files (write+exec) still
+        # succeeds, so the manifest rename lands and only the directory fsync
+        # after it fails.
+        r config set rdb-key-save-delay 1000000
+        r bgrewriteaof
+        after 200
+        exec chmod 0300 $aofdir
+        waitForBgrewriteaof r
+        exec chmod 0700 $aofdir
+        r config set rdb-key-save-delay 0
+
+        # The rewrite must be reported as successful: the new manifest is
+        # already on disk, so rolling it back would leave the manifest naming
+        # the base file that the rollback deleted.
+        assert_equal "ok" [status r aof_last_bgrewrite_status]
+        assert_equal "ok" [status r aof_last_write_status]
+
+        # The base file named in the manifest still exists and data reloads.
+        assert_equal 1 [file exists [get_base_aof_path r]]
+        r debug loadaof
+        assert_equal v1 [r get k1]
+    }
+}
