@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <sys/time.h>
 #include <signal.h>
@@ -1417,7 +1418,15 @@ int parseOptions(int argc, char **argv) {
             exit(0);
         } else if (!strcmp(argv[i],"-n")) {
             if (lastarg) goto invalid;
-            config.requests = atoi(argv[++i]);
+            const char *arg = argv[++i];
+            char *end;
+            errno = 0;
+            long requests = strtol(arg, &end, 10);
+            if (end == arg || *end || errno == ERANGE || requests <= 0 || requests > INT_MAX) {
+                fprintf(stderr, "Invalid request count for -n.\n");
+                exit(1);
+            }
+            config.requests = requests;
         } else if (!strcmp(argv[i],"-k")) {
             if (lastarg) goto invalid;
             config.keepalive = atoi(argv[++i]);
