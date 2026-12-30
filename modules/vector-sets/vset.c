@@ -1133,11 +1133,13 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     int threaded_request = 1; // Run on a thread, by default.
     if (filter_ef == 0) filter_ef = count * 100; // Max filter visited nodes.
 
-    /* Disable threaded for MULTI/EXEC and Lua, or if explicitly
+    /* Disable threaded for MULTI/EXEC, Lua and clients that can't be
+     * blocked (like RM_Call without the K flag), or if explicitly
      * requested by the user via the NOTHREAD option. */
     if (no_thread || VSGlobalConfig.forceSingleThreadExec ||
         (RedisModule_GetContextFlags(ctx) &
-        (REDISMODULE_CTX_FLAGS_LUA | REDISMODULE_CTX_FLAGS_MULTI)))
+        (REDISMODULE_CTX_FLAGS_LUA | REDISMODULE_CTX_FLAGS_MULTI |
+         REDISMODULE_CTX_FLAGS_DENY_BLOCKING)))
     {
         threaded_request = 0;
     }
