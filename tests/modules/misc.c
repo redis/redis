@@ -627,6 +627,29 @@ int test_used_memory_ratio_estimate_bg(RedisModuleCtx *ctx, RedisModuleString **
     return RedisModule_ReplyWithDouble(ctx, ratio);
 }
 
+static int test_get_maxmemory(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    UNUSED(argv);
+    if (argc != 1) return RedisModule_WrongArity(ctx);
+    return RedisModule_ReplyWithLongLong(ctx, RedisModule_GetMaxmemory());
+}
+
+static void *get_maxmemory_thread_main(void *arg) {
+    *(unsigned long long *)arg = RedisModule_GetMaxmemory();
+    return NULL;
+}
+
+static int test_get_maxmemory_bg(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    UNUSED(argv);
+    if (argc != 1) return RedisModule_WrongArity(ctx);
+    pthread_t tid;
+    unsigned long long maxmemory = 0;
+    /* The worker calls the API without acquiring the GIL. */
+    if (pthread_create(&tid, NULL, get_maxmemory_thread_main, &maxmemory) != 0)
+        return RedisModule_ReplyWithError(ctx, "-ERR Can't start thread");
+    pthread_join(tid, NULL);
+    return RedisModule_ReplyWithLongLong(ctx, maxmemory);
+}
+
 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     REDISMODULE_NOT_USED(argv);
     REDISMODULE_NOT_USED(argc);
@@ -710,6 +733,10 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
     if (RedisModule_CreateCommand(ctx, "test.used_memory_ratio_estimate", test_used_memory_ratio_estimate, "", 0, 0, 0) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
     if (RedisModule_CreateCommand(ctx, "test.used_memory_ratio_estimate_bg", test_used_memory_ratio_estimate_bg, "", 0, 0, 0) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+    if (RedisModule_CreateCommand(ctx, "test.get_maxmemory", test_get_maxmemory, "", 0, 0, 0) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+    if (RedisModule_CreateCommand(ctx, "test.get_maxmemory_bg", test_get_maxmemory_bg, "", 0, 0, 0) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
 
     return REDISMODULE_OK;
