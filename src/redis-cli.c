@@ -120,6 +120,7 @@
 #define CLUSTER_MANAGER_CMD_FLAG_MASTERS_ONLY   1 << 11
 #define CLUSTER_MANAGER_CMD_FLAG_SLAVES_ONLY    1 << 12
 #define CLUSTER_MANAGER_CMD_FLAG_TIMEOUT        1 << 13
+#define CLUSTER_MANAGER_CMD_FLAG_SHUTDOWN_NOSAVE_ON_DEL 1 << 14
 
 #define CLUSTER_MANAGER_OPT_GETFRIENDS  1 << 0
 #define CLUSTER_MANAGER_OPT_COLD        1 << 1
@@ -3100,6 +3101,9 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i],"--cluster-fix-with-unreachable-masters")) {
             config.cluster_manager_command.flags |=
                 CLUSTER_MANAGER_CMD_FLAG_FIX_WITH_UNREACHABLE_MASTERS;
+        } else if (!strcmp(argv[i],"--cluster-shutdown-nosave-on-del")) {
+            config.cluster_manager_command.flags |=
+                CLUSTER_MANAGER_CMD_FLAG_SHUTDOWN_NOSAVE_ON_DEL;
         } else if (!strcmp(argv[i],"--test_hint") && !lastarg) {
             config.test_hint = argv[++i];
         } else if (!strcmp(argv[i],"--test_hint_file") && !lastarg) {
@@ -4123,7 +4127,7 @@ clusterManagerCommandDef clusterManagerCommands[] = {
      "timeout <ms>,simulate,pipeline <arg>,threshold <arg>,replace"},
     {"add-node", clusterManagerCommandAddNode, 2,
      "new_host:new_port existing_host:existing_port", "slave,master-id <arg>"},
-    {"del-node", clusterManagerCommandDeleteNode, 2, "host:port node_id",NULL},
+    {"del-node", clusterManagerCommandDeleteNode, 2, "host:port node_id","shutdown-nosave-on-del"},
     {"call", clusterManagerCommandCall, -2,
         "host:port command arg arg .. arg", "only-masters,only-replicas"},
     {"set-timeout", clusterManagerCommandSetTimeout, 2,
@@ -7966,6 +7970,25 @@ static int clusterManagerCommandDeleteNode(int argc, char **argv) {
     redisReply *r = redisCommand(node->context, "CLUSTER RESET %s", "SOFT");
     success = clusterManagerCheckRedisReply(node, r, NULL);
     if (r) freeReplyObject(r);
+    if (!success) return 0;
+
+    /* The node is reset before being shut down, so that it doesn't rejoin the
+     * cluster using its old nodes.conf if it gets restarted. */
+    if (config.cluster_manager_command.flags &
+        CLUSTER_MANAGER_CMD_FLAG_SHUTDOWN_NOSAVE_ON_DEL)
+    {
+        clusterManagerLogInfo(">>> Sending SHUTDOWN NOSAVE to the "
+                              "deleted node.\n");
+        r = redisCommand(node->context, "SHUTDOWN NOSAVE");
+        /* On success the server closes the connection without replying. */
+        if (r == NULL) {
+            success = (node->context->err == REDIS_ERR_IO ||
+                       node->context->err == REDIS_ERR_EOF);
+        } else {
+            success = clusterManagerCheckRedisReply(node, r, NULL);
+            freeReplyObject(r);
+        }
+    }
     return success;
 invalid_args:
     fprintf(stderr, CLUSTER_MANAGER_INVALID_HOST_ARG);
