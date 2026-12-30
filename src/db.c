@@ -304,18 +304,27 @@ kvobj *lookupKey(redisDb *db, robj *key, int flags, dictEntryLink *link) {
     kvobj *val = dbFindByLink(db, key->ptr, link);
 
     if (val) {
-        /* Forcing deletion of expired keys on a replica makes the replica
-         * inconsistent with the master. We forbid it on readonly replicas, but
-         * we have to allow it on writable replicas to make write commands
-         * behave consistently.
+        /* Deleting an expired key on a replica makes it inconsistent with
+         * the master, which owns expiry. Writable replicas still have to
+         * delete on write lookups so write commands behave as on a primary.
+         * LOOKUP_WRITE is also set for module side effects of a read command;
+         * those must not delete on a read-only replica.
          *
-         * It's possible that the WRITE flag is set even during a readonly
-         * command, since the command may trigger events that cause modules to
-         * perform additional writes. */
+         * A write command that is actually running is different. MULTI/EXEC
+         * does not re-check replica-read-only, so a write queued while the
+         * replica was writable still runs after CONFIG SET replica-read-only
+         * yes. That command treats a logically expired key as missing and
+         * inserts it again. The expired entry has to be removed first, or the
+         * dict ends up with two entries for one key. */
         int is_ro_replica = server.masterhost && server.repl_slave_ro;
         int expire_flags = 0;
-        if (flags & LOOKUP_WRITE && !is_ro_replica)
-            expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
+        if (flags & LOOKUP_WRITE) {
+            int executing_write = server.executing_client &&
+                                  server.executing_client->cmd &&
+                                  (server.executing_client->cmd->flags & CMD_WRITE);
+            if (!is_ro_replica || executing_write)
+                expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
+        }
         if (flags & LOOKUP_NOEXPIRE)
             expire_flags |= EXPIRE_AVOID_DELETE_EXPIRED;
         if (flags & LOOKUP_ACCESS_EXPIRED)
@@ -3188,8 +3197,20 @@ keyStatus expireIfNeeded(redisDb *db, robj *key, kvobj *kv, int flags) {
 
     /* If 'expire' action is paused, for whatever reason, then don't expire any key.
      * Typically, at the end of the pause we will properly expire the key OR we
-     * will have failed over and the new primary will send us the expire. */
-    if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) return KEY_EXPIRED;
+     * will have failed over and the new primary will send us the expire.
+     *
+     * Exception: a write lookup inside the transaction that itself issued the
+     * pause. CLIENT PAUSE inside MULTI/EXEC still runs the rest of that
+     * transaction and replicates it (see client_pause_in_transaction). Those
+     * writes treat a logically expired key as missing. Leaving the dict entry
+     * in place makes the following insert a duplicate key. Materializing the
+     * deletion here is the same lazy expire a write performs when expiry is
+     * not paused, and propagateNow() allows it while the flag is set. Reads
+     * in that transaction must still not delete. Other pauses must not delete
+     * either: propagation is forbidden unless client_pause_in_transaction. */
+    if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE) &&
+        !((flags & EXPIRE_FORCE_DELETE_EXPIRED) && server.client_pause_in_transaction))
+        return KEY_EXPIRED;
 
     /* Perform deletion */
     if (key) {
