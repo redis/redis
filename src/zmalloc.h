@@ -111,6 +111,7 @@ void *zrealloc_usable(void *ptr, size_t size, size_t *usable, size_t *old_usable
 void *ztrymalloc_usable(size_t size, size_t *usable);
 void *ztrycalloc_usable(size_t size, size_t *usable);
 void *ztryrealloc_usable(void *ptr, size_t size, size_t *usable, size_t *old_usable);
+size_t zmalloc_usable_size_for(size_t size);
 __attribute__((malloc)) char *zstrdup(const char *s);
 __attribute__((malloc)) char *zstrdup_usable(const char *s, size_t *usable);
 size_t zmalloc_used_memory(void);

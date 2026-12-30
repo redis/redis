@@ -476,6 +476,63 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         $rd close
     }
 
+    # The allocator may give a reply block more than was asked for, and the
+    # limit is measured on what it gave. The check before allocating has to
+    # count the block the same way, or a message whose block only reaches the
+    # limit once rounded up is copied first and the client closed after.
+    # Needs an allocator whose rounding zmalloc can predict: with another one
+    # the block is counted at its requested size and there is nothing to test.
+    if {[string match {*jemalloc*} [s mem_allocator]]} {
+    test "Pub/Sub message whose block rounds up to the hard limit is not buffered" {
+        r config set client-output-buffer-limit {pubsub 10000000 0 0}
+        r debug replybuffer resizing 0
+
+        # Round 1: measure what one message costs a subscriber once buffered,
+        # with the limit far away. 100000 bytes: what spills past the static
+        # buffer is a request jemalloc rounds up by kilobytes.
+        set rd [redis_deferring_client]
+        $rd client setname tailsub
+        assert_equal OK [$rd read]
+        $rd subscribe foo
+        assert_equal "subscribe foo 1" [$rd read]
+        set msg [string repeat r 100000]
+        lassign [publish_and_list [list $msg]] flags obl oll omem
+        assert_equal [list message foo $msg] [$rd read]
+        assert_equal 1 $oll
+        # The block was asked for the bytes past the static buffer; what the
+        # client is charged for it is more than that, plus the block's list
+        # node and header (48 bytes on 64-bit builds). So a check that only
+        # counted the request would pass a limit of 'omem', while the check
+        # after buffering closes the client at it.
+        set spilled [expr {[push_wire_len 100000] - $obl}]
+        assert_lessthan [expr {$spilled + 48}] $omem
+        $rd close
+        wait_for_condition 50 100 {[s pubsub_clients] == 0} else {
+            fail "subscriber did not go away"
+        }
+
+        # Round 2: the same message under that limit must be refused before
+        # it is copied: the close is logged by the check before allocating,
+        # naming a block as large as round 1 measured.
+        r config set client-output-buffer-limit "pubsub $omem 0 0"
+        set rd [redis_deferring_client]
+        $rd subscribe foo
+        assert_equal "subscribe foo 1" [$rd read]
+        set loglines [count_log_lines 0]
+        set disconnections [s client_output_buffer_limit_disconnections]
+        r publish foo $msg
+        set line [lindex [wait_for_log_messages 0 {"*reply block would reach the hard limit*"} $loglines 100 10] 0]
+        assert {[regexp {a ([0-9]+)-byte reply block} $line - block_size]}
+        assert_morethan $block_size $spilled
+        assert_equal [expr {$disconnections + 1}] [s client_output_buffer_limit_disconnections]
+        wait_for_condition 50 100 {[s pubsub_clients] == 0} else {
+            fail "subscriber over the rounded limit was not disconnected"
+        }
+        r debug replybuffer resizing 1
+        $rd close
+    }
+    }
+
     test "Pub/Sub messages a client publishes to itself are still delivered and limited" {
         # A push to the client executing the command is held back in
         # server.pending_push_messages until the command's reply is out, and

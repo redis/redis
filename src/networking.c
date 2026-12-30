@@ -5648,6 +5648,35 @@ int checkClientOutputBufferLimits(client *c) {
     return soft || hard;
 }
 
+/* Close 'c' for overcoming its output buffer limits, and log and count it.
+ * With 'async' the client is scheduled to be closed when it is safe to free
+ * it, otherwise it is freed here. 'refused_block_size' is set when the close
+ * comes from closeClientIfReplyBlockWouldReachLimit(), to name in the log
+ * the reply block that was not allocated. */
+static void closeClientForOutputBufferLimit(client *c, int async, size_t refused_block_size) {
+    /* The client info is taken before the client is freed. */
+    sds client = catClientInfoString(sdsempty(),c);
+    const char *how = async ? "scheduled to be closed ASAP" : "closed";
+
+    if (async) {
+        freeClientAsync(c);
+    } else {
+        freeClient(c);
+    }
+    if (refused_block_size) {
+        serverLog(LL_WARNING,
+                  "Client %s %s for overcoming of output buffer limits "
+                  "(a %zu-byte reply block would reach the hard limit).",
+                  client, how, refused_block_size);
+    } else {
+        serverLog(LL_WARNING,
+                  "Client %s %s for overcoming of output buffer limits.",
+                  client, how);
+    }
+    sdsfree(client);
+    server.stat_client_outbuf_limit_disconnections++;
+}
+
 /* Asynchronously close a client if soft or hard limit is reached on the
  * output buffer size. The caller can check if the client will be closed
  * checking if the client CLIENT_CLOSE_ASAP flag is set.
@@ -5667,21 +5696,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     if ((c->reply_bytes == 0 && c->reply_bytes_shared == 0 && !clientTypeIsSlave(c)) ||
         c->flags & CLIENT_CLOSE_ASAP) return 0;
     if (checkClientOutputBufferLimits(c)) {
-        sds client = catClientInfoString(sdsempty(),c);
-
-        if (async) {
-            freeClientAsync(c);
-            serverLog(LL_WARNING,
-                      "Client %s scheduled to be closed ASAP for overcoming of output buffer limits.",
-                      client);
-        } else {
-            freeClient(c);
-            serverLog(LL_WARNING,
-                      "Client %s closed for overcoming of output buffer limits.",
-                      client);
-        }
-        sdsfree(client);
-        server.stat_client_outbuf_limit_disconnections++;
+        closeClientForOutputBufferLimit(c, async, 0);
         return  1;
     }
     return 0;
@@ -5704,10 +5719,12 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
  * the refused block is never missed; the request/response log skips the
  * command (see reqresAppendResponse()).
  *
- * The block's real size is at least 'size' (the allocator may round it up),
- * so this never closes a client that the check after the allocation would
- * have let through; a client whose block rounds up to the limit is still
- * closed there, after the copy. Replicas, which write to the shared
+ * The block is counted at the size the allocator will really give it, as
+ * the check after the allocation would see it. Where zmalloc can't predict
+ * that size it counts the request, which the real size is never below, so
+ * this never closes a client that the check after the allocation would have
+ * let through; there, a client whose block rounds up to the limit is still
+ * closed by that check, after the copy. Replicas, which write to the shared
  * replication buffer, and the time based soft limit are left to that check. */
 static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
     if (!c->conn) return 0; /* It is unsafe to free fake clients. */
@@ -5720,20 +5737,15 @@ static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
         server.client_obuf_limits[getClientOutputBufferLimitClass(c)].hard_limit_bytes;
     if (!hard_limit_bytes) return 0;
 
-    /* What getClientOutputBufferAllocSize() will count for the new block. */
-    if (getClientOutputBufferLogicalSize(c) + size + REPLY_BLOCK_OVERHEAD < hard_limit_bytes)
+    /* What getClientOutputBufferAllocSize() will count for the new block:
+     * the buffer the allocator will really give it, header taken out, as
+     * _addReplyPayloadToList() sets tail->size, plus its list node and
+     * header. */
+    size_t block_size = zmalloc_usable_size_for(size + sizeof(clientReplyBlock)) - sizeof(clientReplyBlock);
+    if (getClientOutputBufferLogicalSize(c) + block_size + REPLY_BLOCK_OVERHEAD < hard_limit_bytes)
         return 0;
 
-    /* The client info is taken before the block, so the log says both what
-     * the client holds and how large the block it was refused is. */
-    sds client = catClientInfoString(sdsempty(),c);
-    freeClientAsync(c);
-    serverLog(LL_WARNING,
-              "Client %s scheduled to be closed ASAP for overcoming of output buffer limits "
-              "(a %zu-byte reply block would reach the hard limit).",
-              client, size);
-    sdsfree(client);
-    server.stat_client_outbuf_limit_disconnections++;
+    closeClientForOutputBufferLimit(c, 1, block_size);
     return 1;
 }
 
