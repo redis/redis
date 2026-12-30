@@ -338,9 +338,9 @@ uint64_t dictGetUnsignedIntegerVal(const dictEntry *de);
 /* State of a single key lookup that is broken into steps, so that the memory
  * prefetcher (memory_prefetch.c) can interleave the lookups of several keys.
  * The caller owns the storage; except for `done`, the fields are private to
- * dict.c. Usage:
+ * dict.c and read through the macros below. Usage:
  *
- *     dictPrefetchInit(&st, d, key);
+ *     dictPrefetchInit(&st, d, key, 0);
  *     while (!st.done) {
  *         void *addr = dictPrefetchNext(&st);
  *         if (addr) redis_prefetch_read(addr);
@@ -358,10 +358,17 @@ typedef struct dictPrefetchState {
     uint8_t stage;
     uint8_t done;
     uint8_t lone;        /* single tag match in an unchained bucket, while not rehashing */
+    uint8_t find;        /* compare the keys even for a lone match, see dictPrefetchFound() */
 } dictPrefetchState;
 
-void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key);
+void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key, int find);
 void *dictPrefetchNext(dictPrefetchState *st);
+/* The hash of the key, valid from dictPrefetchInit() on unless the lookup was
+ * done right away (NULL or empty dict). */
+#define dictPrefetchHash(st) ((st)->hash)
+/* Once done, for a lookup started with `find`: the entry of the key, or NULL
+ * if the key is not in the dict. Valid until the dict is next modified. */
+#define dictPrefetchFound(st) ((st)->current_entry)
 
 #ifdef REDIS_TEST
 int dictTest(int argc, char *argv[], int flags);
