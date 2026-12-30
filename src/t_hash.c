@@ -5595,6 +5595,126 @@ void hdelCommand(client *c) {
     vecRelease(vdeleted);
 }
 
+/* Compare a hash field value (returned by hashTypeGetValue as either (vstr, vlen)
+ * or vll when vstr is NULL) with a client argument robj for exact byte equality. */
+static int hashFieldValueEqualsObject(unsigned char *vstr, unsigned int vlen,
+                                      long long vll, robj *obj) {
+    if (vstr != NULL) {
+        if (sdsEncodedObject(obj)) {
+            sds s = obj->ptr;
+            return (sdslen(s) == vlen && memcmp(vstr, s, vlen) == 0);
+        }
+        char buf[LONG_STR_SIZE];
+        size_t len = ll2string(buf, sizeof(buf), (long)obj->ptr);
+        return (len == vlen && memcmp(vstr, buf, vlen) == 0);
+    } else {
+        char buf[LONG_STR_SIZE];
+        size_t len = ll2string(buf, sizeof(buf), vll);
+        if (sdsEncodedObject(obj)) {
+            sds s = obj->ptr;
+            return (sdslen(s) == len && memcmp(buf, s, len) == 0);
+        }
+        return vll == (long)obj->ptr;
+    }
+}
+
+/* HDELEX key field [IFEQ match-value | IFNE match-value]
+ *
+ * Conditionally removes the specified field from a hash.
+ * If no condition is specified, behaves like HDEL key field.
+ * Propagates to replicas and AOF as HDEL key field when a field is deleted. */
+void hdelexCommand(client *c) {
+    if (c->argc != 3 && c->argc != 5) {
+        addReplyErrorArity(c);
+        return;
+    }
+
+    /* No condition specified: behave like HDEL key field. */
+    if (c->argc == 3) {
+        rewriteClientCommandArgument(c, 0, shared.hdel);
+        hdelCommand(c);
+        return;
+    }
+
+    int is_ifeq = 0;
+    const char *condition = c->argv[3]->ptr;
+    if (!strcasecmp(condition, "ifeq")) {
+        is_ifeq = 1;
+    } else if (!strcasecmp(condition, "ifne")) {
+        is_ifeq = 0;
+    } else {
+        addReplyError(c, "Invalid condition. Use IFEQ or IFNE");
+        return;
+    }
+
+    kvobj *o = lookupKeyWrite(c->db, c->argv[1]);
+    if (o == NULL) {
+        addReply(c, shared.czero);
+        return;
+    }
+    if (checkType(c, o, OBJ_HASH))
+        return;
+
+    sds field = c->argv[2]->ptr;
+    unsigned char *vstr = NULL;
+    unsigned int vlen = 0;
+    long long vll = 0;
+    GetFieldRes res = hashTypeGetValue(c->db, o, field, &vstr, &vlen, &vll,
+                                       HFE_LAZY_EXPIRE, NULL);
+    if (res != GETF_OK) {
+        addReply(c, shared.czero);
+        return;
+    }
+
+    int equal = hashFieldValueEqualsObject(vstr, vlen, vll, c->argv[4]);
+    int should_delete = is_ifeq ? equal : !equal;
+    if (!should_delete) {
+        addReply(c, shared.czero);
+        return;
+    }
+
+    int64_t oldLen = (int64_t)hashTypeLength(o, 0);
+    size_t oldsize = server.memory_tracking_enabled ? kvobjAllocSize(o) : 0;
+    int isHFE = hashTypeIsFieldsWithExpire(o);
+
+    if (o->encoding == OBJ_ENCODING_HT)
+        dictPauseAutoResize((dict*)o->ptr);
+
+    int deleted = hashTypeDelete(o, field);
+    serverAssert(deleted == 1);
+    int keyremoved = (hashTypeLength(o, 0) == 0);
+
+    if (!keyremoved && o->encoding == OBJ_ENCODING_HT) {
+        dictResumeAutoResize((dict*)o->ptr);
+        dictShrinkIfNeeded((dict*)o->ptr);
+    }
+
+    if (server.memory_tracking_enabled)
+        updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), o, oldsize, kvobjAllocSize(o));
+
+    int64_t newLen = (int64_t)hashTypeLength(o, 0);
+    updateKeysizesHist(c->db, OBJ_HASH, oldLen, keyremoved ? -1 : newLen);
+
+    if (keyremoved) {
+        dbDeleteSkipKeysizesUpdate(c->db, c->argv[1]);
+    } else if (isHFE && (hashTypeIsFieldsWithExpire(o) == 0)) {
+        estoreRemove(c->db->subexpires, getKeySlot(c->argv[1]->ptr), o);
+    }
+
+    keyModified(c, c->db, c->argv[1], keyremoved ? NULL : o, 1);
+    robj *deleted_field = c->argv[2];
+    notifyKeyspaceEventWithSubkeys(NOTIFY_HASH, "hdel", c->argv[1],
+                                   c->db->id, &deleted_field, 1);
+    KSN_INVALIDATE_KVOBJ(o);
+
+    if (keyremoved)
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
+
+    rewriteClientCommandVector(c, 3, shared.hdel, c->argv[1], c->argv[2]);
+    server.dirty++;
+    addReply(c, shared.cone);
+}
+
 void hlenCommand(client *c) {
     kvobj *o;
 

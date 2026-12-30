@@ -5006,6 +5006,7 @@ void hmgetCommand(client *c);
 void hgetexCommand(client *c);
 void hgetdelCommand(client *c);
 void hdelCommand(client *c);
+void hdelexCommand(client *c);
 void hlenCommand(client *c);
 void hstrlenCommand(client *c);
 void zremrangebyrankCommand(client *c);
