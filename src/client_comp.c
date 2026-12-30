@@ -32,6 +32,8 @@ struct compressionState {
         ZSTD_DStream *zstdDCtx;  /* Zstd decompression ctx */
     } ctx;
     int write_flush_pending;    /* write flush not yet completed */
+    int idle_frame_sent;        /* An empty frame was already emitted since the
+                                 * last real compression work. */
     int frame_open;             /* Data has been fed to the compressor with
                                  * ZSTD_e_continue but the frame has not been
                                  * ended/flushed yet, so buffered data is still
@@ -248,6 +250,7 @@ int compressionStateCreate(client *c) {
     st->type = &zstdType;
     st->last_write = 0;
     st->write_flush_pending = 0;
+    st->idle_frame_sent = 0;
     st->frame_open = 0;
     st->read_flush_pending = 0;
     st->dir = CD_INVALID;
@@ -374,10 +377,21 @@ int clientCompressAndWrite(client *c, int *tot_written, int force_flush) {
         state->input.consumed = 0;
     }
 
-    if (state->output.written < state->output.size) {
+    int input_pending = state->input.written > state->input.consumed;
+    int compressor_has_work = input_pending ||
+                              state->write_flush_pending ||
+                              (force_flush && state->frame_open);
+    int send_idle_frame = force_flush &&
+                          !compressor_has_work &&
+                          !state->idle_frame_sent;
+    if (state->output.written < state->output.size &&
+        (compressor_has_work || send_idle_frame))
+    {
         /* Force flush when requested or after `compression_max_latency` ms have
          * passed. Note, this only makes sense when we have enough space for
-         * compressing data. */
+         * compressing data. Emit at most one empty frame after real work so a
+         * chained replica still gets a final read event, but do not keep sending
+         * empty frames for the rest of the idle period. */
         int flush = force_flush ||
                     mstime() - state->last_write >= server.compression_max_latency;
         if (state->type->compress(state, flush) == -1) {
@@ -387,12 +401,13 @@ int clientCompressAndWrite(client *c, int *tot_written, int force_flush) {
             c->conn->state = CONN_STATE_ERROR;
             return 1;
         }
+        state->idle_frame_sent = send_idle_frame;
     }
 
     /* Try to write all the data available in the compressed buffer. */
     *tot_written = 0;
     int towrite = state->output.written - state->output.consumed;
-    do {
+    while (towrite > 0) {
         int written = connWrite(
             c->conn, state->output.data + state->output.consumed, towrite);
         if (written < 0) {
@@ -411,7 +426,7 @@ int clientCompressAndWrite(client *c, int *tot_written, int force_flush) {
             state->output.written = 0;
             state->output.consumed = 0;
         }
-    } while (towrite > 0);
+    }
 
     if (*tot_written > 0)
         state->last_write = mstime();
@@ -429,8 +444,15 @@ int clientFlushCompressedData(client *c) {
     compressionState *state = c->compression_state;
     if (state == NULL || state->dir != COMPRESS) return 0;
 
-    /* Nothing is buffered in the compressor, so there is nothing to flush. */
-    if (!state->frame_open && !state->write_flush_pending) return 0;
+    /* Nothing is queued in the compression pipeline, so there is nothing to
+     * flush or retry. Pending input/output is included because a full socket
+     * may leave data on either side of the compressor even after a frame ends. */
+    if (state->input.written == state->input.consumed &&
+        state->output.written == state->output.consumed &&
+        !state->frame_open && !state->write_flush_pending)
+    {
+        return 0;
+    }
 
     int written = 0;
     if (clientCompressAndWrite(c, &written, 1) != 0) return -1;
@@ -540,16 +562,20 @@ int clientReadBufAndDecompress(client *c, char *input_buf, size_t input_len,
     return tot_decompressed;
 }
 
-/* Check if we need to flush compressed data. Compression library may wait for
- * a lot of compressed data before it finishes a frame and gives it back to user.
- * While this gives the best compression ratio it introduces a lot of latency so
- * we make a compromise and flush periodically. */
+/* Check if the compression pipeline needs an IO thread. Pending input/output
+ * and an in-progress flush need immediate attention. The latency check also
+ * remains a scheduling backstop for replica clients; clientCompressAndWrite
+ * avoids invoking the compressor when the pipeline itself has no work. */
 int clientHasPendingCompressionFlush(client *c) {
     compressionState *state = c->compression_state;
     if (!state) return 0;
     if (state->dir != COMPRESS) return 0;
 
-    return state->write_flush_pending || (mstime() - state->last_write >= server.compression_max_latency);
+    return state->input.written > state->input.consumed ||
+           state->output.written > state->output.consumed ||
+           state->write_flush_pending ||
+           (!state->idle_frame_sent &&
+            mstime() - state->last_write >= server.compression_max_latency);
 }
 
 /* Check if we still have pending compressed data. This may mean that either the
