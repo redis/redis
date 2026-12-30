@@ -32,6 +32,14 @@ scriptFlag scripts_flags_def[] = {
 /* On script invocation, holding the current run context */
 static scriptRunCtx *curr_run_ctx = NULL;
 
+/* Lua commands whose effects must not be skipped during replay. */
+int scriptCommandRequiresLua(const struct redisCommand *cmd) {
+    return (cmd->flags & CMD_SCRIPT_RUNNER) ||
+           cmd->proc == functionLoadCommand ||
+           cmd->proc == functionRestoreCommand ||
+           (cmd->proc == scriptCommand && !strcmp(cmd->declared_name, "load"));
+}
+
 static void exitScriptTimedoutMode(scriptRunCtx *run_ctx) {
     serverAssert(run_ctx == curr_run_ctx);
     serverAssert(scriptIsTimedout());
@@ -81,6 +89,11 @@ lua_State *createLuaState(void) {
 /* Under jemalloc we need to create a new arena for lua to avoid blocking
  * defragger. */
 void luaEnvInit(void) {
+    if (!server.lua_enabled) {
+        server.lua_arena = UINT_MAX;
+        return;
+    }
+
     unsigned int arena;
     size_t sz = sizeof(unsigned int);
     int err = je_mallctl("arenas.create", (void *)&arena, &sz, NULL, 0);

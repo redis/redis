@@ -192,12 +192,6 @@ void scriptingInit(int setup) {
         ldbInit();
     }
 
-    lua_State *lua = createLuaState();
-    if (lua == NULL) {
-        serverLog(LL_WARNING, "Failed creating the lua VM.");
-        exit(1);
-    }
-
     /* Initialize a dictionary we use to map SHAs to scripts.
      * Initialize a list we use for lua script evictions, it shares the
      * sha with the dictionary, so free fn is not set. */
@@ -205,6 +199,14 @@ void scriptingInit(int setup) {
     lctx.lua_scripts_lru_list = listCreate();
     lctx.lua_scripts_mem = 0;
     lctx.lua_eval_scripts_mem = 0;
+
+    if (!server.lua_enabled) return;
+
+    lua_State *lua = createLuaState();
+    if (lua == NULL) {
+        serverLog(LL_WARNING, "Failed creating the lua VM.");
+        exit(1);
+    }
 
     luaRegisterRedisAPI(lua);
 
@@ -306,6 +308,7 @@ void scriptingRelease(int async) {
 }
 
 void scriptingReset(int async) {
+    if (!lctx.lua) return;
     scriptingRelease(async);
     scriptingInit(0);
 }
@@ -421,6 +424,8 @@ int evalExtractShebangFlags(sds body, uint64_t *out_flags, ssize_t *out_shebang_
 /* Try to extract command flags if we can, returns the modified flags.
  * Note that it does not guarantee the command arguments are right. */
 uint64_t evalGetCommandFlags(client *c, uint64_t cmd_flags) {
+    if (!lctx.lua) return cmd_flags;
+
     char funcname[43];
     int evalsha = c->cmd->proc == evalShaCommand || c->cmd->proc == evalShaRoCommand;
     if (evalsha && sdslen(c->argv[1]->ptr) != 40)
@@ -678,6 +683,11 @@ void evalGenericCommand(client *c, int evalsha) {
 }
 
 void evalCommand(client *c) {
+    if (!lctx.lua) {
+        addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+        return;
+    }
+
     /* Explicitly feed monitor here so that lua commands appear after their
      * script command. */
     replicationFeedMonitors(c,server.monitors,c->db->id,c->argv,c->argc);
@@ -692,6 +702,11 @@ void evalRoCommand(client *c) {
 }
 
 void evalShaCommand(client *c) {
+    if (!lctx.lua) {
+        addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+        return;
+    }
+
     /* Explicitly feed monitor here so that lua commands appear after their
      * script command. */
     replicationFeedMonitors(c,server.monitors,c->db->id,c->argv,c->argc);
@@ -760,12 +775,20 @@ NULL
                 addReply(c,shared.czero);
         }
     } else if (c->argc == 3 && !strcasecmp(c->argv[1]->ptr,"load")) {
+        if (!lctx.lua) {
+            addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+            return;
+        }
         sds sha = luaCreateFunction(c, c->argv[2], 1);
         if (sha == NULL) return; /* The error was sent by luaCreateFunction(). */
         addReplyBulkCBuffer(c,sha,40);
     } else if (c->argc == 2 && !strcasecmp(c->argv[1]->ptr,"kill")) {
         scriptKill(c, 1);
     } else if (c->argc == 3 && !strcasecmp(c->argv[1]->ptr,"debug")) {
+        if (!lctx.lua) {
+            addReplyError(c, LUA_SCRIPTING_DISABLED_ERR);
+            return;
+        }
         if (clientHasPendingReplies(c)) {
             addReplyError(c,"SCRIPT DEBUG must be called outside a pipeline");
             return;
@@ -790,7 +813,7 @@ NULL
 }
 
 unsigned long evalScriptsMemoryVM(void) {
-    return luaMemory(lctx.lua);
+    return lctx.lua ? luaMemory(lctx.lua) : 0;
 }
 
 dict* evalScriptsDict(void) {
