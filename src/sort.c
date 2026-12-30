@@ -191,7 +191,7 @@ static robj *createSortElement(const char *str, size_t len, long long ll, int de
  * is optimized for speed and a bit less for readability */
 void sortCommandGeneric(client *c, int readonly) {
     list *operations;
-    unsigned int outputlen = 0;
+    long long outputlen = 0;
     int desc = 0, alpha = 0;
     long limit_start = 0, limit_count = -1, start, end;
     int j, dontsort = 0, vectorlen;
@@ -653,7 +653,7 @@ void sortCommandGeneric(client *c, int readonly) {
 
     /* Send command output to the output buffer, performing the specified
      * GET/DEL/INCR/DECR operations if any. */
-    outputlen = getop ? getop*(end-start+1) : end-start+1;
+    outputlen = getop ? (long long)getop*(end-start+1) : end-start+1;
     if (int_conversion_error) {
         addReplyError(c,"One or more scores can't be converted into double");
     } else if (storekey == NULL) {
