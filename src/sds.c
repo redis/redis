@@ -997,15 +997,17 @@ sds sdscatrepr(sds s, const char *p, size_t len) {
  * by sdscatrepr(), zero otherwise.
  *
  * Typically, this should be used to help protect aggregated strings in a way
- * that is compatible with sdssplitargs(). For this reason, also spaces will be
- * treated as needing an escape.
+ * that is compatible with sdssplitargs(). For this reason, also spaces and
+ * single quotes will be treated as needing an escape: sdscatrepr() copies a
+ * single quote as it is, but outside double quotes sdssplitargs() opens a
+ * quoted string at it.
  */
 int sdsneedsrepr(const sds s) {
     size_t len = sdslen(s);
     const char *p = s;
 
     while (len--) {
-        if (*p == '\\' || *p == '"' || *p == '\n' || *p == '\r' ||
+        if (*p == '\\' || *p == '"' || *p == '\'' || *p == '\n' || *p == '\r' ||
             *p == '\t' || *p == '\a' || *p == '\b' || !isprint(*p) || isspace(*p)) return 1;
         p++;
     }
@@ -1459,6 +1461,64 @@ int sdsTest(int argc, char **argv, int flags) {
         y = sdscatrepr(sdsempty(),x,sdslen(x));
         test_cond("sdscatrepr(...data...)",
             memcmp(y,"\"\\a\\n\\x00foo\\r\"",15) == 0);
+
+        {
+            /* A string that needs no repr must be read back by sdssplitargs()
+             * as one argument when it is written as it is, and any string
+             * must be read back as one argument from its repr. */
+            struct {
+                const char *str;
+                size_t len;
+                int needsrepr;
+            } cases[] = {
+                {"foo", 3, 0},
+                {"foo-bar_1.2:3/4,5#6", 19, 0},
+                {"foo bar", 7, 1},
+                {"foo\tbar", 7, 1},
+                {"foo\nbar", 7, 1},
+                {"foo\rbar", 7, 1},
+                {"foo\\bar", 7, 1},
+                {"foo\"bar", 7, 1},
+                {"foo\x01" "bar", 7, 1},
+                {"foo\0bar", 7, 1},
+                {"foo'bar", 7, 1},
+                {"'foo", 4, 1},
+                {"foo'", 4, 1},
+                {"'foo'", 5, 1},
+            };
+            int needsrepr_ok = 1, plain_ok = 1, repr_ok = 1;
+            size_t numcases = sizeof(cases)/sizeof(cases[0]), j;
+
+            for (j = 0; j < numcases; j++) {
+                sds str = sdsnewlen(cases[j].str, cases[j].len);
+                sds repr = sdscatrepr(sdsempty(), str, sdslen(str));
+                sds *args;
+                int numargs;
+
+                if (sdsneedsrepr(str) != cases[j].needsrepr) needsrepr_ok = 0;
+
+                if (!sdsneedsrepr(str)) {
+                    args = sdssplitargs(str, &numargs);
+                    if (args == NULL || numargs != 1 || sdscmp(args[0], str) != 0)
+                        plain_ok = 0;
+                    sdsfreesplitres(args, numargs);
+                }
+
+                args = sdssplitargs(repr, &numargs);
+                if (args == NULL || numargs != 1 || sdscmp(args[0], str) != 0)
+                    repr_ok = 0;
+                sdsfreesplitres(args, numargs);
+
+                sdsfree(repr);
+                sdsfree(str);
+            }
+            test_cond("sdsneedsrepr() reports the strings that need a repr",
+                needsrepr_ok);
+            test_cond("sdssplitargs() reads a string that needs no repr as one argument",
+                plain_ok);
+            test_cond("sdssplitargs() reads the repr of a string as one argument",
+                repr_ok);
+        }
 
         {
             unsigned int oldfree;
