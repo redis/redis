@@ -6226,16 +6226,19 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep) {
     /* entry count */
     int64_t entry_count = lpGetIntegerIfValid(p, &valid_record);
     if (!valid_record) return 0;
+    if (entry_count < 0) return 0;
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* deleted */
     int64_t deleted_count = lpGetIntegerIfValid(p, &valid_record);
     if (!valid_record) return 0;
+    if (deleted_count < 0 || entry_count > INT64_MAX - deleted_count) return 0;
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* num-of-fields */
     int64_t master_fields = lpGetIntegerIfValid(p, &valid_record);
     if (!valid_record) return 0;
+    if (master_fields < 0) return 0;
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* the field names */
@@ -6270,6 +6273,7 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep) {
             /* num-of-fields */
             fields = lpGetIntegerIfValid(p, &valid_record);
             if (!valid_record) return 0;
+            if (fields < 0) return 0;
             p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
             /* the field names */
