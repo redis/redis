@@ -1109,6 +1109,60 @@ start_server {tags {"acl external:skip"}} {
         assert {[dict get $entry username] eq {antirez}}
     }
 
+    test {CLIENT LIST reports only the authenticated ACL user} {
+        set rd [redis_client]
+        set id [$rd client id]
+        assert_match {* user=default *} [r client list id $id]
+
+        # RESET repeats connection initialization while keeping the same ID.
+        r ACL setuser list-user on >list-pass
+        r ACL setuser default off
+        $rd reset
+        assert_match {* user= *} [r client list id $id]
+        assert_error {WRONGPASS*} {$rd auth list-user wrong}
+        assert_match {* user= *} [r client list id $id]
+
+        # ACL LOG records the attempted username separately from the client identity.
+        set entry [lindex [r ACL LOG 1] 0]
+        assert_equal list-user [dict get $entry username]
+        assert_match "id=$id * user= *" [dict get $entry client-info]
+
+        $rd auth list-user list-pass
+        assert_match {* user=list-user *} [r client list id $id]
+        assert_error {WRONGPASS*} {$rd auth default wrong}
+        assert_match {* user=list-user *} [r client list id $id]
+
+        r ACL setuser default on
+        $rd auth default ""
+        assert_match {* user=default *} [r client list id $id]
+        $rd close
+        r ACL deluser list-user
+    }
+
+    test {CLIENT LIST and CLIENT INFO reflect nopass changes on an existing connection} {
+        # Open a connection without the SELECT or PING sent by redis_client.
+        r ACL SETUSER default off
+        set rd [redis [srv 0 host] [srv 0 port] 0 $::tls]
+        catch {$rd PING} denied
+        r ACL SETUSER default on nopass
+        assert_match {NOAUTH*} $denied
+
+        assert_equal PONG [$rd PING]
+        assert_equal default [$rd ACL WHOAMI]
+        set id [$rd CLIENT ID]
+        assert_match {* user=default *} [r CLIENT LIST ID $id]
+        assert_match "id=$id * user=default *" [$rd CLIENT INFO]
+
+        # The nopass bypass did not authenticate the connection permanently.
+        r ACL SETUSER default off
+        catch {$rd PING} denied
+        set info [r CLIENT LIST ID $id]
+        r ACL SETUSER default on
+        $rd close
+        assert_match {NOAUTH*} $denied
+        assert_match {* user= *} $info
+    }
+
     test {ACLLOG - zero max length is correctly handled} {
         r ACL LOG RESET
         r CONFIG SET acllog-max-len 0
