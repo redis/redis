@@ -1864,11 +1864,14 @@ void rewriteConfigLoadmoduleOption(struct rewriteConfigState *state) {
             continue;
         }
 
+        /* Always quote the path and arguments, so that spaces or quotes in
+         * them don't split a value when the config file is read back. */
         line = sdsnew("loadmodule ");
-        line = sdscatsds(line, module->loadmod->path);
+        line = sdscatrepr(line, module->loadmod->path, sdslen(module->loadmod->path));
         for (int i = 0; i < module->loadmod->argc; i++) {
             line = sdscatlen(line, " ", 1);
-            line = sdscatsds(line, module->loadmod->argv[i]->ptr);
+            sds arg = module->loadmod->argv[i]->ptr;
+            line = sdscatrepr(line, arg, sdslen(arg));
         }
         rewriteConfigRewriteLine(state,"loadmodule",line,1);
     }
