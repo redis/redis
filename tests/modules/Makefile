@@ -47,6 +47,7 @@ endif
 endif
 
 TEST_MODULES = \
+    requestvalidator.so \
     commandfilter.so \
     basics.so \
     testrdb.so \
