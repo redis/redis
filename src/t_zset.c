@@ -3060,9 +3060,14 @@ static int zuiCompareByRevCardinality(const void *s1, const void *s2) {
 /* Return the weighted contribution of a single sorted set member.
  * For COUNT aggregation the actual score is irrelevant — each member
  * contributes its set's weight (i.e. "one occurrence worth <weight>").
- * For all other aggregation modes the contribution is weight * score. */
+ * For all other aggregation modes the contribution is weight * score,
+ * normalizing NaN (from 0 * ±inf or ±inf * 0) to 0. */
 inline static double zuiWeightedScore(double score, double weight, int aggregate) {
-    return (aggregate == REDIS_AGGR_COUNT) ? weight : weight * score;
+    if (aggregate == REDIS_AGGR_COUNT) 
+        return weight;
+
+    const double res = weight * score;
+    return isnan(res) ? 0 : res;
 }
 
 inline static void zunionInterAggregate(double *target, double val, int aggregate) {
@@ -3473,7 +3478,6 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                     if (!cardinality_only) {
                         scores[n] = zuiWeightedScore(batch[n].score,
                                                      src[0].weight, aggregate);
-                        if (isnan(scores[n])) scores[n] = 0;
                     }
                     n++;
                 }
@@ -3528,7 +3532,6 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 double score, value;
 
                 score = zuiWeightedScore(zval.score, src[0].weight, aggregate);
-                if (isnan(score)) score = 0;
 
                 for (j = 1; j < setnum; j++) {
                     /* It is not safe to access the zset we are
@@ -3590,7 +3593,6 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
             while (zuiNext(&src[i],&zval)) {
                 /* Initialize value */
                 score = zuiWeightedScore(zval.score, src[i].weight, aggregate);
-                if (isnan(score)) score = 0;
 
                 /* Search for this element in the dict (which stores node pointers). */
                 sds elesds = zuiSdsFromValue(&zval);
