@@ -9,7 +9,7 @@
  * WHAT IS BITROAR?
  * ----------------
  * bitroar backs the OBJ_ENCODING_BITMAP_ROARING encoding of bitmap objects
- * with a 64-bit Roaring bitmap (CRoaring). It exposes the operations the
+ * with a 32-bit or 64-bit Roaring bitmap (CRoaring). It exposes the operations the
  * bitmap commands (SETBIT, GETBIT, BITCOUNT, BITPOS, BITFIELD, BITOP, ...)
  * and the object machinery (dup, free, defrag, dismiss, RDB persistence)
  * need, while keeping the string-bitmap semantics: a logical byte length,
