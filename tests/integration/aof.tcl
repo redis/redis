@@ -999,3 +999,50 @@ tags {"aof external:skip"} {
         }
     }
 }
+
+tags {"aof iothreads external:skip"} {
+    start_server {overrides {appendonly {yes} appendfsync always io-threads 4 io-threads-client-types all}} {
+        test {AOF fsync always with io-threads flushes before replying} {
+            set rd1 [redis_deferring_client]
+            set rd2 [redis_deferring_client]
+
+            # Warm up both clients so they are assigned to IO threads.
+            $rd1 ping
+            $rd2 ping
+            assert_equal {PONG} [$rd1 read]
+            assert_equal {PONG} [$rd2 read]
+            $rd1 client info
+            $rd2 client info
+            assert {[regexp {io-thread=[1-9]} [$rd1 read]]}
+            assert {[regexp {io-thread=[1-9]} [$rd2 read]]}
+
+            set aof [get_last_incr_aof_path r]
+            r debug aof-flush-sleep 20000
+
+            for {set i 0} {$i < 20} {incr i} {
+                set size_before [file size $aof]
+                set v1 "val1-$i"
+                set v2 "val2-$i"
+
+                $rd1 set k1 $v1
+                after 5
+                $rd2 set k2 $v2
+
+                assert_equal {OK} [$rd1 read]
+                assert_equal {OK} [$rd2 read]
+
+                set fd [open $aof rb]
+                seek $fd $size_before
+                set appended [read $fd]
+                close $fd
+
+                assert {[string first $v1 $appended] != -1}
+                assert {[string first $v2 $appended] != -1}
+            }
+
+            r debug aof-flush-sleep 0
+            $rd1 close
+            $rd2 close
+        }
+    }
+}
