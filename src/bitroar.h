@@ -73,6 +73,8 @@ void bitroarInit(void);
 robj *bitroarCreate(void);
 robj *bitroarCreateFromString(const unsigned char *buf, size_t len);
 robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t byte_len);
+robj *bitroarCreateFromImport(const char *buf, size_t len, uint64_t limit, int roaring32);
+int bitroarMergeImport(robj *dest, const robj *chunk);
 robj *bitroarDup(const robj *o);
 void bitroarFree(robj *o);
 

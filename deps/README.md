@@ -163,5 +163,9 @@ We currently vendor v4.7.2 with a few local patches, each marked with a
      `src/roaring64.c`: expose the private 64-bit bitmap layout so
      `src/bitroar.c` can walk every allocation for MEMORY USAGE accounting,
      fork-child page dismissal and active defragmentation.
+   * `src/roaring_array.c` and `src/roaring64.c` expose an optional metadata
+     check during the portable-format size scan. BITIMPORT uses it to verify
+     container offsets and run cardinalities in both the 32-bit and 64-bit
+     layouts before deserializing.
 4. Run `make -C deps/croaring test` and the bitmap test suites under
    `tests/` (`bitroar`, `bitops`).
