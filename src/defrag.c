@@ -1044,8 +1044,6 @@ void* defragStreamConsumerPendingEntry(raxIterator *ri, void *privdata) {
     streamConsumer *c = privdata;
     streamNACK *nack = ri->data;
     /* NACKs are already defragged by the CG PEL walk (defragStreamCGPendingEntry).
-     * cgroup_ref_node->value is also updated there for all NACKs (including
-     * unowned NACK-zone entries that have no consumer PEL walk).
      * Here we only fix up the back-pointer to the possibly-relocated consumer. */
     nack->consumer = c;
     return NULL;
@@ -1054,11 +1052,6 @@ void* defragStreamConsumerPendingEntry(raxIterator *ri, void *privdata) {
 void* defragStreamCGPendingEntry(raxIterator *ri, void *privdata) {
     streamCG *cg = privdata;
     streamNACK *nack = ri->data, *newnack;
-    /* Update cgroup_ref_node to the possibly-relocated CG for every NACK.
-     * Consumer-owned entries will get this overwritten again redundantly by
-     * defragStreamConsumerPendingEntry; unowned (NACK zone) entries have no
-     * consumer PEL walk, so this is their only chance. */
-    nack->cgroup_ref_node->value = cg;
     newnack = activeDefragAlloc(nack);
     if (newnack) {
         /* If this NACK is owned by a consumer, update the consumer's PEL. */
@@ -1107,6 +1100,8 @@ void* defragStreamConsumerGroup(raxIterator *ri, void *privdata) {
     streamCG *newcg, *cg = ri->data;
     if ((newcg = activeDefragAlloc(cg)))
         cg = newcg;
+    /* The cgroups_ref sets refer to the group by its ref index. */
+    s->cgroups_by_ref[cg->ref_idx] = cg;
     if (cg->pel) {
         /* Update pel back-pointer to new stream */
         cg->pel->alloc_size = &s->alloc_size;
@@ -1179,6 +1174,16 @@ void defragStream(defragKeysCtx *ctx, kvobj *ob) {
         defragLater(ctx, ob);
     } else
         defragRadixTree(&s->rax, 1, NULL, NULL);
+
+    if (s->cgroups_by_ref) {
+        /* Defrag the ref index -> consumer group table and its used bitmap */
+        streamCG **newarr = activeDefragAlloc(s->cgroups_by_ref);
+        if (newarr)
+            s->cgroups_by_ref = newarr;
+        uint64_t *newused = activeDefragAlloc(s->cgroups_by_ref_used);
+        if (newused)
+            s->cgroups_by_ref_used = newused;
+    }
 
     if (s->cgroups) {
         /* Update cgroups back-pointer to new stream */

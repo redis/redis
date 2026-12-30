@@ -43,6 +43,7 @@ int streamParseIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq)
 
 int streamEntryIsReferenced(stream *s, streamID *id);
 int streamCleanupEntryCGroupRefs(redisDb *db, stream *s, streamID *id);
+static void streamCGRefsFreeGeneric(void *refs, void *strm);
 void streamUpdateCGroupLastId(stream *s, streamCG *cg, streamID *id);
 void trackStreamClaimTimeouts(client *c, robj **keys, int numkeys, uint64_t expire_time);
 
@@ -87,6 +88,10 @@ stream *streamNew(void) {
     s->entries_added = 0;
     s->cgroups = NULL; /* Created on demand to save memory when not used. */
     s->cgroups_ref = NULL;
+    s->cgroups_by_ref = NULL;
+    s->cgroups_by_ref_used = NULL;
+    s->cgroups_by_ref_len = 0;
+    s->cgroups_by_ref_free = 0;
     s->min_cgroup_last_id.ms = UINT64_MAX;
     s->min_cgroup_last_id.seq = UINT64_MAX;
     s->min_cgroup_last_id_valid = 0;
@@ -117,7 +122,14 @@ void freeStream(stream *s) {
     if (s->cgroups)
         raxFreeWithCbAndContext(s->cgroups, streamFreeCGGeneric, s);
     if (s->cgroups_ref)
-        raxFreeWithCallback(s->cgroups_ref, listReleaseGeneric);
+        raxFreeWithCbAndContext(s->cgroups_ref, streamCGRefsFreeGeneric, s);
+    if (s->cgroups_by_ref) {
+        size_t usable;
+        zfree_usable(s->cgroups_by_ref, &usable);
+        s->alloc_size -= usable;
+        zfree_usable(s->cgroups_by_ref_used, &usable);
+        s->alloc_size -= usable;
+    }
     /* Free IDMP producers rax tree */
     if (s->idmp_producers)
         raxFreeWithCbAndContext(s->idmp_producers, streamFreeIdmpProducerGeneric, s);
@@ -470,7 +482,7 @@ robj *streamDup(robj *o) {
             streamNACK *new_nack = streamCreateNACK(new_s, NULL, &nack->id);
             new_nack->delivery_time = nack->delivery_time;
             new_nack->delivery_count = nack->delivery_count;
-            new_nack->cgroup_ref_node = streamLinkCGroupToEntry(new_s, new_cg, buf);
+            streamLinkCGroupToEntry(new_s, new_cg, buf);
             raxInsert(new_cg->pel, buf, sizeof(streamID), new_nack, NULL);
             pelListInsertAtTail(new_cg, new_nack);
             if (nack == cg->pel_nack_tail) new_cg->pel_nack_tail = new_nack;
@@ -2175,7 +2187,7 @@ static void streamCleanupDeletedPEL(stream *s, streamCG *group, streamNACK *nack
     raxRemove(group->pel,buf,sizeof(buf),NULL);
     if (nack->consumer)
         raxRemove(nack->consumer->pel,buf,sizeof(buf),NULL);
-    streamDestroyNACK(s, nack, buf);
+    streamDestroyNACK(s, group, nack, buf);
 }
 
 /* As a result of an explicit XCLAIM or XREADGROUP command, new entries
@@ -2596,7 +2608,7 @@ size_t streamReplyWithRange(client *c, stream *s, streamReplyRangeArgs *args) {
             } else {
                 /* New NACK - insert into consumer's PEL and time list */
                 raxInsert(consumer->pel,buf,sizeof(buf),nack,NULL);
-                nack->cgroup_ref_node = streamLinkCGroupToEntry(s, group, buf);
+                streamLinkCGroupToEntry(s, group, buf);
                 pelListInsertAtTail(group, nack);
             }
 
@@ -3633,84 +3645,482 @@ void streamUpdateCGroupLastId(stream *s, streamCG *cg, streamID *id) {
     cg->last_id = *id;
 }
 
-/* Link a consumer group to a stream entry in the cgroups_ref index.
- * Returns a pointer to the list node, so that it can be used for future deletion. */
-listNode *streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key) {
-    list *cglist;
+/* -----------------------------------------------------------------------
+ * cgroups_ref: message ID -> set of the consumer groups that have it pending.
+ *
+ * Every group gets a small ref index (cg->ref_idx) when it is created, and
+ * s->cgroups_by_ref maps the index back to the group. The cgroups_ref value of
+ * an entry is the set of ref indexes of the groups that have the entry in
+ * their PEL. The low bits of the value tell its form (a zmalloc pointer is at
+ * least 8-byte aligned, so they are 00 for a heap set):
+ *
+ *   ...1  Inline mask: bits 1 and up are the set of ref indexes below
+ *         STREAM_CGREF_INLINE_BITS. A free index is always reused before a
+ *         new one is taken, so a stream with fewer groups than that at the
+ *         same time only ever uses this form.
+ *   ..10  Inline single: the set is one ref index of at least
+ *         STREAM_CGREF_INLINE_BITS, stored in the bits above the tag.
+ *   ..00  A streamCGRefSet with two or more ref indexes, one of them too large
+ *         for the mask: a sorted array while the indexes are sparse, a bitmap
+ *         up to the word of the largest index once that is smaller. Counted
+ *         in s->alloc_size.
+ *
+ * So the size follows the number of groups in the set, not their indexes, and
+ * a heap set takes at most 8 + 16 * count bytes.
+ *
+ * The set is never empty: the entry leaves cgroups_ref with its last group.
+ * ----------------------------------------------------------------------- */
 
+#define STREAM_CGREF_INLINE_BITS ((uint32_t)(sizeof(uintptr_t) * 8 - 1))
+#define STREAM_CGREF_ARRAY_MIN_CAP 4
+
+typedef struct {
+    uint32_t count;       /* Ref indexes in the set, always 2 or more. */
+    uint32_t bitmap : 1;  /* 1: 'data' is a bitmap, 0: a sorted array. */
+    uint32_t cap : 31;    /* Array: capacity in indexes. Bitmap: words. */
+    uint64_t data[];      /* uint32_t indexes or uint64_t bitmap words. */
+} streamCGRefSet;
+
+static inline int streamCGRefsIsMask(void *refs) {
+    return ((uintptr_t)refs & 1) != 0;
+}
+
+static inline int streamCGRefsIsSingle(void *refs) {
+    return ((uintptr_t)refs & 3) == 2;
+}
+
+static inline uintptr_t streamCGRefsMask(void *refs) {
+    return (uintptr_t)refs >> 1;
+}
+
+static inline uint32_t streamCGRefsSingle(void *refs) {
+    return (uint32_t)((uintptr_t)refs >> 2);
+}
+
+static inline void *streamCGRefsFromMask(uintptr_t mask) {
+    return (void *)((mask << 1) | 1);
+}
+
+/* The inline value of the set holding only ref index 'idx'.
+ * streamCGAssignRefIndex() keeps every index small enough for this. */
+static inline void *streamCGRefsOne(uint32_t idx) {
+    if (idx < STREAM_CGREF_INLINE_BITS)
+        return streamCGRefsFromMask((uintptr_t)1 << idx);
+    return (void *)(((uintptr_t)idx << 2) | 2);
+}
+
+static inline uint32_t *streamCGRefSetArray(streamCGRefSet *set) {
+    return (uint32_t *)set->data;
+}
+
+/* Bitmap words needed to hold ref index 'idx'. */
+static inline uint32_t streamCGRefWords(uint32_t idx) {
+    return idx / 64 + 1;
+}
+
+static size_t streamCGRefSetBytes(int bitmap, uint32_t cap) {
+    return sizeof(streamCGRefSet) +
+           (bitmap ? sizeof(uint64_t) : sizeof(uint32_t)) * (size_t)cap;
+}
+
+/* Allocate an empty heap set. A bitmap starts all zero. */
+static streamCGRefSet *streamCGRefSetNew(stream *s, int bitmap, uint32_t cap) {
+    size_t usable;
+    streamCGRefSet *set = zcalloc_usable(streamCGRefSetBytes(bitmap, cap), &usable);
+    s->alloc_size += usable;
+    set->bitmap = bitmap;
+    set->cap = cap;
+    return set;
+}
+
+/* Change the capacity of a heap set. New bitmap words are zero. */
+static streamCGRefSet *streamCGRefSetResize(stream *s, streamCGRefSet *set, uint32_t cap) {
+    size_t usable, old_usable;
+    uint32_t old_cap = set->cap;
+    set = zrealloc_usable(set, streamCGRefSetBytes(set->bitmap, cap), &usable, &old_usable);
+    s->alloc_size += usable - old_usable;
+    if (set->bitmap && cap > old_cap)
+        memset(set->data + old_cap, 0, sizeof(uint64_t) * (cap - old_cap));
+    set->cap = cap;
+    return set;
+}
+
+static void streamCGRefSetRelease(stream *s, streamCGRefSet *set) {
+    size_t usable;
+    zfree_usable(set, &usable);
+    s->alloc_size -= usable;
+}
+
+/* Free a cgroups_ref value. An inline set owns no memory. */
+static void streamCGRefsFree(stream *s, void *refs) {
+    if (streamCGRefsIsMask(refs) || streamCGRefsIsSingle(refs)) return;
+    streamCGRefSetRelease(s, refs);
+}
+
+static void streamCGRefsFreeGeneric(void *refs, void *strm) {
+    streamCGRefsFree(strm, refs);
+}
+
+/* Position of 'idx' in a sorted array set, or where it would be inserted. */
+static uint32_t streamCGRefSetFind(streamCGRefSet *set, uint32_t idx, int *found) {
+    uint32_t *a = streamCGRefSetArray(set);
+    uint32_t lo = 0, hi = set->count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (a[mid] < idx) lo = mid + 1;
+        else hi = mid;
+    }
+    *found = lo < set->count && a[lo] == idx;
+    return lo;
+}
+
+/* Replace an array set by a bitmap holding the same indexes. */
+static streamCGRefSet *streamCGRefSetArrayToBitmap(stream *s, streamCGRefSet *set) {
+    uint32_t *a = streamCGRefSetArray(set);
+    streamCGRefSet *bm = streamCGRefSetNew(s, 1, streamCGRefWords(a[set->count - 1]));
+    for (uint32_t i = 0; i < set->count; i++)
+        bm->data[a[i] / 64] |= 1ULL << (a[i] % 64);
+    bm->count = set->count;
+    streamCGRefSetRelease(s, set);
+    return bm;
+}
+
+/* Replace a bitmap set by an array holding the same indexes, with room for
+ * at least 'cap' of them. */
+static streamCGRefSet *streamCGRefSetBitmapToArray(stream *s, streamCGRefSet *set, uint32_t cap) {
+    if (cap < STREAM_CGREF_ARRAY_MIN_CAP) cap = STREAM_CGREF_ARRAY_MIN_CAP;
+    streamCGRefSet *arr = streamCGRefSetNew(s, 0, cap);
+    uint32_t *a = streamCGRefSetArray(arr), n = 0;
+    for (uint32_t w = 0; w < set->cap; w++) {
+        uint64_t word = set->data[w];
+        while (word) {
+            a[n++] = w * 64 + (uint32_t)__builtin_ctzll(word);
+            word &= word - 1;
+        }
+    }
+    serverAssert(n == set->count);
+    arr->count = n;
+    streamCGRefSetRelease(s, set);
+    return arr;
+}
+
+/* Add ref index 'idx' to a heap set and return the set, which may move. */
+static streamCGRefSet *streamCGRefSetAdd(stream *s, streamCGRefSet *set, uint32_t idx) {
+    if (set->bitmap) {
+        uint32_t need = streamCGRefWords(idx);
+        if (need > set->cap) {
+            /* A bitmap this much larger than the set: an array is smaller.
+             * The same rule as on removal keeps a bitmap within 16 bytes per
+             * index. */
+            if (2 * (set->count + 1) < need)
+                return streamCGRefSetAdd(s, streamCGRefSetBitmapToArray(s, set, set->count * 2), idx);
+            set = streamCGRefSetResize(s, set, need);
+        }
+        uint64_t bit = 1ULL << (idx % 64);
+        debugServerAssert(!(set->data[idx / 64] & bit));
+        if (set->data[idx / 64] & bit) return set;
+        set->data[idx / 64] |= bit;
+        set->count++;
+        return set;
+    }
+
+    int found;
+    uint32_t pos = streamCGRefSetFind(set, idx, &found);
+    debugServerAssert(!found);
+    if (found) return set;
+    if (set->count == set->cap) set = streamCGRefSetResize(s, set, set->cap * 2);
+    uint32_t *a = streamCGRefSetArray(set);
+    memmove(a + pos + 1, a + pos, sizeof(uint32_t) * (set->count - pos));
+    a[pos] = idx;
+    set->count++;
+    /* 4 bytes per index against 8 bytes per 64 indexes: switch when the
+     * bitmap up to the largest index would be smaller. */
+    if (set->count > 2 * streamCGRefWords(a[set->count - 1]))
+        set = streamCGRefSetArrayToBitmap(s, set);
+    return set;
+}
+
+/* Add ref index 'idx' to 'refs' (NULL for an empty set) and return the new
+ * value, which differs from 'refs' unless 'refs' is a heap set that did not
+ * move. */
+static void *streamCGRefsAdd(stream *s, void *refs, uint32_t idx) {
+    if (refs == NULL) return streamCGRefsOne(idx);
+
+    if (streamCGRefsIsMask(refs)) {
+        uintptr_t mask = streamCGRefsMask(refs);
+        if (idx < STREAM_CGREF_INLINE_BITS) {
+            debugServerAssert(!(mask & ((uintptr_t)1 << idx)));
+            return streamCGRefsFromMask(mask | ((uintptr_t)1 << idx));
+        }
+        /* An index too large for the mask: every mask index is smaller, so
+         * the array is the mask bits in order, then 'idx'. */
+        uint32_t n = (uint32_t)__builtin_popcountll((unsigned long long)mask) + 1;
+        streamCGRefSet *set = streamCGRefSetNew(s, 0, n < STREAM_CGREF_ARRAY_MIN_CAP ?
+                                                      STREAM_CGREF_ARRAY_MIN_CAP : n);
+        uint32_t *a = streamCGRefSetArray(set);
+        while (mask) {
+            a[set->count++] = (uint32_t)__builtin_ctzll((unsigned long long)mask);
+            mask &= mask - 1;
+        }
+        a[set->count++] = idx;
+        if (set->count > 2 * streamCGRefWords(idx))
+            set = streamCGRefSetArrayToBitmap(s, set);
+        return set;
+    }
+
+    if (streamCGRefsIsSingle(refs)) {
+        uint32_t other = streamCGRefsSingle(refs);
+        debugServerAssert(other != idx);
+        if (other == idx) return refs;
+        streamCGRefSet *set = streamCGRefSetNew(s, 0, STREAM_CGREF_ARRAY_MIN_CAP);
+        uint32_t *a = streamCGRefSetArray(set);
+        a[0] = other < idx ? other : idx;
+        a[1] = other < idx ? idx : other;
+        set->count = 2;
+        return set;
+    }
+
+    return streamCGRefSetAdd(s, refs, idx);
+}
+
+/* Remove ref index 'idx' from 'refs' and return the new value, or NULL if the
+ * set is now empty. A heap set may move, or turn back into an inline value. */
+static void *streamCGRefsDel(stream *s, void *refs, uint32_t idx) {
+    if (streamCGRefsIsMask(refs)) {
+        uintptr_t mask = streamCGRefsMask(refs);
+        debugServerAssert(idx < STREAM_CGREF_INLINE_BITS && (mask & ((uintptr_t)1 << idx)));
+        if (idx < STREAM_CGREF_INLINE_BITS) mask &= ~((uintptr_t)1 << idx);
+        return mask ? streamCGRefsFromMask(mask) : NULL;
+    }
+
+    if (streamCGRefsIsSingle(refs)) {
+        debugServerAssert(streamCGRefsSingle(refs) == idx);
+        return streamCGRefsSingle(refs) == idx ? NULL : refs;
+    }
+
+    streamCGRefSet *set = refs;
+    if (set->bitmap) {
+        uint64_t bit = 1ULL << (idx % 64);
+        int present = idx / 64 < set->cap && (set->data[idx / 64] & bit);
+        debugServerAssert(present);
+        if (!present) return set;
+        set->data[idx / 64] &= ~bit;
+        set->count--;
+        if (set->count == 1) {
+            uint32_t w = 0;
+            while (set->data[w] == 0) w++;
+            uint32_t last = w * 64 + (uint32_t)__builtin_ctzll(set->data[w]);
+            streamCGRefSetRelease(s, set);
+            return streamCGRefsOne(last);
+        }
+        /* Drop the zero words at the end, which removing the largest index
+         * leaves. Some word is set, as two indexes are left. */
+        uint32_t cap = set->cap;
+        while (set->data[cap - 1] == 0) cap--;
+        if (cap == 1 && !(set->data[0] >> STREAM_CGREF_INLINE_BITS)) {
+            /* Every index left fits in the mask. */
+            uintptr_t mask = (uintptr_t)set->data[0];
+            streamCGRefSetRelease(s, set);
+            return streamCGRefsFromMask(mask);
+        }
+        /* Far fewer indexes than the bitmap has room for: an array is
+         * smaller. The 4x margin over the array -> bitmap switch keeps a set
+         * from flipping on every add and remove. */
+        if (2 * set->count < cap)
+            return streamCGRefSetBitmapToArray(s, set, set->count * 2);
+        if (cap != set->cap) set = streamCGRefSetResize(s, set, cap);
+        return set;
+    }
+
+    int found;
+    uint32_t pos = streamCGRefSetFind(set, idx, &found);
+    debugServerAssert(found);
+    if (!found) return set;
+    uint32_t *a = streamCGRefSetArray(set);
+    memmove(a + pos, a + pos + 1, sizeof(uint32_t) * (set->count - pos - 1));
+    set->count--;
+    if (set->count == 1) {
+        uint32_t last = a[0];
+        streamCGRefSetRelease(s, set);
+        return streamCGRefsOne(last);
+    }
+    if (a[set->count - 1] < STREAM_CGREF_INLINE_BITS) {
+        /* Every index left fits in the mask. */
+        uintptr_t mask = 0;
+        for (uint32_t i = 0; i < set->count; i++) mask |= (uintptr_t)1 << a[i];
+        streamCGRefSetRelease(s, set);
+        return streamCGRefsFromMask(mask);
+    }
+    if (set->cap > STREAM_CGREF_ARRAY_MIN_CAP && set->count < (uint32_t)set->cap / 4)
+        set = streamCGRefSetResize(s, set, set->cap / 2);
+    return set;
+}
+
+/* Give 'cg' a free ref index of 's', growing cgroups_by_ref if none is free.
+ * The lowest free index is used, so the indexes stay below the largest number
+ * of groups the stream ever had at once. The search starts at the
+ * cgroups_by_ref_free hint and reads the used bitmap 64 indexes at a time:
+ * O(1) unless groups were destroyed, O(groups / 64) at worst. */
+static void streamCGAssignRefIndex(stream *s, streamCG *cg) {
+    uint32_t len = s->cgroups_by_ref_len;
+    uint32_t idx = s->cgroups_by_ref_free;
+    if (idx < len) {
+        /* Every index below the hint is used, so the first clear bit of
+         * its word is not below it. */
+        uint64_t *used = s->cgroups_by_ref_used;
+        uint32_t w = idx / 64, words = streamCGRefWords(len - 1);
+        uint64_t avail = ~used[w];
+        while (avail == 0 && ++w < words) avail = ~used[w];
+        /* The bits from 'len' up are clear, so a full table gives 'len'. */
+        idx = avail ? w * 64 + (uint32_t)__builtin_ctzll(avail) : len;
+    }
+    if (idx == len) {
+        uint32_t newlen = len ? len * 2 : 4;
+        uint32_t words = len ? streamCGRefWords(len - 1) : 0;
+        uint32_t newwords = streamCGRefWords(newlen - 1);
+        size_t usable, old_usable;
+        serverAssert(newlen > len);
+        s->cgroups_by_ref = zrealloc_usable(s->cgroups_by_ref, sizeof(streamCG *) * newlen,
+                                            &usable, &old_usable);
+        s->alloc_size += usable - old_usable;
+        memset(s->cgroups_by_ref + len, 0, sizeof(streamCG *) * (newlen - len));
+        if (newwords > words) {
+            s->cgroups_by_ref_used = zrealloc_usable(s->cgroups_by_ref_used,
+                                                     sizeof(uint64_t) * newwords,
+                                                     &usable, &old_usable);
+            s->alloc_size += usable - old_usable;
+            memset(s->cgroups_by_ref_used + words, 0, sizeof(uint64_t) * (newwords - words));
+        }
+        s->cgroups_by_ref_len = newlen;
+    }
+#if UINTPTR_MAX == 0xffffffff
+    /* The inline single form keeps the index above a 2-bit tag. That limits
+     * 32-bit builds to 2^30 groups per stream, far beyond their memory. */
+    serverAssert(idx <= (UINT32_MAX >> 2));
+#endif
+    s->cgroups_by_ref[idx] = cg;
+    s->cgroups_by_ref_used[idx / 64] |= 1ULL << (idx % 64);
+    s->cgroups_by_ref_free = idx + 1;
+    cg->ref_idx = idx;
+}
+
+/* Make the ref index of 'cg' free again. The group must no longer be in any
+ * cgroups_ref set, unless the whole stream is being freed. */
+static void streamCGReleaseRefIndex(stream *s, streamCG *cg) {
+    serverAssert(cg->ref_idx < s->cgroups_by_ref_len &&
+                 s->cgroups_by_ref[cg->ref_idx] == cg);
+    s->cgroups_by_ref[cg->ref_idx] = NULL;
+    s->cgroups_by_ref_used[cg->ref_idx / 64] &= ~(1ULL << (cg->ref_idx % 64));
+    if (cg->ref_idx < s->cgroups_by_ref_free)
+        s->cgroups_by_ref_free = cg->ref_idx;
+}
+
+/* Record in the cgroups_ref index that consumer group 'cg' has the stream
+ * entry 'key' (an encoded streamID) in its PEL. */
+void streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key) {
     if (!s->cgroups_ref)
         s->cgroups_ref = raxNewEx(0, &s->alloc_size, sizeof(streamID));
 
     /* Find-or-insert in a single rax walk: raxFindLink stashes the stop
-     * position so raxInsertAt commits without re-walking the tree. */
+     * position so raxInsertAt commits, inserting the key or overwriting its
+     * value, without re-walking the tree. */
     raxNodeLink link;
-    if (!raxFindLink(s->cgroups_ref, key, sizeof(streamID),
-                     (void**)&cglist, &link)) {
-        cglist = listCreate();
+    void *refs = NULL;
+    int found = raxFindLink(s->cgroups_ref, key, sizeof(streamID), &refs, &link);
+    void *newrefs = streamCGRefsAdd(s, found ? refs : NULL, cg->ref_idx);
+    if (!found) {
         serverAssert(raxInsertAt(s->cgroups_ref, key, sizeof(streamID),
-                                 cglist, NULL, &link));
+                                 newrefs, NULL, &link));
+    } else if (newrefs != refs) {
+        raxInsertAt(s->cgroups_ref, key, sizeof(streamID), newrefs, NULL, &link);
     }
-    
-    /* Add the consumer group to the list and return the list node */
-    listAddNodeTail(cglist, cg);
-    return listLast(cglist);
 }
 
-/* Unlink a consumer group reference from the entry index for a specific stream ID.
- * This is called when a message is acknowledged or when a consumer group is deleted. */
-void streamUnlinkEntryFromCGroupRef(stream *s, streamNACK *na, unsigned char *key) {
-    list *cglist;
+/* Remove consumer group 'cg' from the groups referencing the stream entry
+ * 'key'. This is called when the entry leaves the group's PEL (acknowledged,
+ * claimed after deletion, ...) and when the consumer or group is deleted. */
+void streamUnlinkEntryFromCGroupRef(stream *s, streamCG *cg, unsigned char *key) {
     if (!s->cgroups_ref) return;
-    if (raxFind(s->cgroups_ref, key, sizeof(streamID), (void**)&cglist)) {
-        listDelNode(cglist, na->cgroup_ref_node);
-        
-        /* If the list is now empty, remove it from the index. */
-        if (listLength(cglist) == 0) {
-            raxRemove(s->cgroups_ref, key, sizeof(streamID), NULL);
-            listRelease(cglist);
-        }
+    raxNodeLink link;
+    void *refs;
+    if (!raxFindLink(s->cgroups_ref, key, sizeof(streamID), &refs, &link)) return;
+    void *newrefs = streamCGRefsDel(s, refs, cg->ref_idx);
+    if (newrefs == NULL) {
+        /* That was the last group: remove the entry from the index. */
+        raxRemove(s->cgroups_ref, key, sizeof(streamID), NULL);
+    } else if (newrefs != refs) {
+        raxInsertAt(s->cgroups_ref, key, sizeof(streamID), newrefs, NULL, &link);
     }
+}
+
+/* Remove the entry 'buf' (an encoded streamID) from the PEL of the group with
+ * ref index 'idx', as part of streamCleanupEntryCGroupRefs(). */
+static void streamCleanupEntryCGroupRef(redisDb *db, stream *s, uint32_t idx,
+                                        unsigned char *buf)
+{
+    serverAssert(idx < s->cgroups_by_ref_len && s->cgroups_by_ref[idx] != NULL);
+    streamCG *group = s->cgroups_by_ref[idx];
+    streamNACK *nack;
+
+    /* Find the message in this consumer group's PEL */
+    serverAssert(raxFind(group->pel, buf, sizeof(streamID), (void **)&nack));
+
+    /* Remove from group and consumer PELs. This is the one chokepoint where
+     * deleting a single entry can shrink the PEL of several groups at once
+     * (DELREF trims/deletes), so update the INFO Streams histogram per
+     * group here rather than at the command level. */
+    int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
+    pelListUnlink(group, nack);
+    raxRemove(group->pel, buf, sizeof(streamID), NULL);
+    if (nack->consumer)
+        raxRemove(nack->consumer->pel, buf, sizeof(streamID), NULL);
+    streamUpdateCGStat(db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel);
+    /* The caller removes the whole cgroups_ref entry, so the NACK is freed
+     * without unlinking it from there. */
+    streamFreeNACK(s, nack);
 }
 
 /* Remove all consumer group references to a specific stream message.
  * Returns 1 if any references were removed, otherwise 0. */
 int streamCleanupEntryCGroupRefs(redisDb *db, stream *s, streamID *id) {
     if (!s->cgroups_ref) return 0;
-    list *cglist;
-    listIter li;
-    listNode *ln;
+    void *refs;
     unsigned char buf[sizeof(streamID)];
     streamEncodeID(buf, id);
 
     /* If message is not in any consumer group, nothing to do */
-    if (!raxFind(s->cgroups_ref, buf, sizeof(streamID), (void **)&cglist))
+    if (!raxFind(s->cgroups_ref, buf, sizeof(streamID), &refs))
         return 0;
 
-    listRewind(cglist, &li);
-    while ((ln = listNext(&li))) {
-        streamNACK *nack;
-        streamCG *group = listNodeValue(ln);
-
-        /* Find the message in this consumer group's PEL */
-        serverAssert(raxFind(group->pel, buf, sizeof(buf), (void **)&nack));
-
-        /* Remove from group and consumer PELs. This is the one chokepoint where
-         * deleting a single entry can shrink the PEL of several groups at once
-         * (DELREF trims/deletes), so update the INFO Streams histogram per
-         * group here rather than at the command level. */
-        int64_t old_pel = streamCGroupSample(group, STREAM_DISTRIB_CGROUPS_PEL);
-        pelListUnlink(group, nack);
-        raxRemove(group->pel, buf, sizeof(buf), NULL);
-        if (nack->consumer)
-            raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
-        streamUpdateCGStat(db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel);
-        /* Since we're removing all references from the cgroups_ref, we can directly
-         * free the NACK without unlinking it from the cgroups_ref. */
-        streamFreeNACK(s, nack);
+    if (streamCGRefsIsMask(refs)) {
+        uintptr_t mask = streamCGRefsMask(refs);
+        while (mask) {
+            uint32_t idx = (uint32_t)__builtin_ctzll((unsigned long long)mask);
+            mask &= mask - 1;
+            streamCleanupEntryCGroupRef(db, s, idx, buf);
+        }
+    } else if (streamCGRefsIsSingle(refs)) {
+        streamCleanupEntryCGroupRef(db, s, streamCGRefsSingle(refs), buf);
+    } else {
+        streamCGRefSet *set = refs;
+        if (set->bitmap) {
+            for (uint32_t w = 0; w < set->cap; w++) {
+                uint64_t word = set->data[w];
+                while (word) {
+                    uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(word);
+                    word &= word - 1;
+                    streamCleanupEntryCGroupRef(db, s, idx, buf);
+                }
+            }
+        } else {
+            uint32_t *a = streamCGRefSetArray(set);
+            for (uint32_t i = 0; i < set->count; i++)
+                streamCleanupEntryCGroupRef(db, s, a[i], buf);
+        }
     }
 
     raxRemove(s->cgroups_ref, buf, sizeof(streamID), NULL);
-    listRelease(cglist);
+    streamCGRefsFree(s, refs);
     return 1;
 }
 
@@ -3762,7 +4172,6 @@ streamNACK *streamCreateNACK(stream *s, streamConsumer *consumer, streamID *id) 
     nack->delivery_time = commandTimeSnapshot();
     nack->delivery_count = 1;
     nack->consumer = consumer;
-    nack->cgroup_ref_node = NULL;  /* Will be set when added to cgroups_ref */
     nack->id = *id;
     nack->pel_prev = NULL;
     nack->pel_next = NULL;
@@ -3776,13 +4185,13 @@ void streamFreeNACK(stream *s, streamNACK *na) {
     s->alloc_size -= usable;
 }
 
-/* Free a NACK entry and remove its reference from the cgroups_ref.
- * This ensures proper cleanup of the consumer group list associated with the message ID.
+/* Free a NACK entry of group 'cg' and remove the group from the cgroups_ref
+ * set of the message ID 'key'.
  * Note: Caller must ensure NACK is unlinked from pel_time list before calling. */
-void streamDestroyNACK(stream *s, streamNACK *na, unsigned char *key) {
+void streamDestroyNACK(stream *s, streamCG *cg, streamNACK *na, unsigned char *key) {
     size_t usable;
     serverAssert(na->pel_prev == NULL && na->pel_next == NULL);
-    streamUnlinkEntryFromCGroupRef(s, na, key);
+    streamUnlinkEntryFromCGroupRef(s, cg, key);
     zfree_usable(na, &usable);
     s->alloc_size -= usable;
 }
@@ -3850,6 +4259,7 @@ streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, lo
     st->epoch = STREAM_DISTRIB_NEVER_COUNTED;
     st->counted = 0;
     raxInsertAt(s->cgroups,(unsigned char*)name,namelen,cg,NULL,&link);
+    streamCGAssignRefIndex(s, cg);
     return cg;
 }
 
@@ -3863,6 +4273,7 @@ static void streamFreeCG(stream *s, streamCG *cg) {
     serverAssert(cg->pel_time_head == NULL && cg->pel_time_tail == NULL && cg->pel_nack_tail == NULL);
     
     raxFreeWithCbAndContext(cg->consumers, streamFreeConsumerGeneric, s);
+    streamCGReleaseRefIndex(s, cg);
     size_t usable;
     zfree_usable(cg, &usable);
     s->alloc_size -= usable;
@@ -3875,8 +4286,7 @@ void streamDestroyCG(stream *s, streamCG *cg) {
     raxStart(&it, cg->pel);
     raxSeek(&it, "^", NULL, 0);
     while (raxNext(&it)) {
-        streamNACK *nack = it.data;
-        streamUnlinkEntryFromCGroupRef(s, nack, it.key);
+        streamUnlinkEntryFromCGroupRef(s, cg, it.key);
     }
     raxStop(&it);
 
@@ -3947,7 +4357,7 @@ void streamDelConsumer(stream *s, streamCG *cg, streamConsumer *consumer) {
     raxSeek(&ri,"^",NULL,0);
     while(raxNext(&ri)) {
         streamNACK *nack = ri.data;
-        streamUnlinkEntryFromCGroupRef(s, nack, ri.key);
+        streamUnlinkEntryFromCGroupRef(s, cg, ri.key);
 
         streamID id;
         streamDecodeID(ri.key, &id);
@@ -4407,7 +4817,7 @@ void xackCommand(client *c) {
             raxRemove(group->pel,buf,sizeof(buf),NULL);
             if (nack->consumer)
                 raxRemove(nack->consumer->pel,buf,sizeof(buf),NULL);
-            streamDestroyNACK(kv->ptr, nack, buf);
+            streamDestroyNACK(kv->ptr, group, nack, buf);
             acknowledged++;
             server.dirty++;
             keyModified(c,c->db,c->argv[1],kv,0);
@@ -4557,7 +4967,7 @@ void xnackCommand(client *c) {
 
             raxInsertAt(group->pel, buf, sizeof(buf), nack, NULL, &link);
             pelListInsertNacked(group, nack);
-            nack->cgroup_ref_node = streamLinkCGroupToEntry(s, group, buf);
+            streamLinkCGroupToEntry(s, group, buf);
         } else {
             continue;
         }
@@ -4646,7 +5056,7 @@ void xackdelCommand(client *c) {
             raxRemove(group->pel,buf,sizeof(buf),NULL);
             if (nack->consumer)
                 raxRemove(nack->consumer->pel,buf,sizeof(buf),NULL);
-            streamDestroyNACK(s, nack, buf);
+            streamDestroyNACK(s, group, nack, buf);
             server.dirty++;
 
             int can_delete = 1;
@@ -5110,7 +5520,7 @@ void xclaimCommand(client *c) {
                 raxRemove(group->pel,buf,sizeof(buf),NULL);
                 if (nack->consumer)
                     raxRemove(nack->consumer->pel,buf,sizeof(buf),NULL);
-                streamDestroyNACK(s, nack, buf);
+                streamDestroyNACK(s, group, nack, buf);
             }
             continue;
         }
@@ -5125,7 +5535,7 @@ void xclaimCommand(client *c) {
             nack = streamCreateNACK(s, NULL, &id);
             raxInsert(group->pel,buf,sizeof(buf),nack,NULL);
             pelListInsertAtTail(group, nack);
-            nack->cgroup_ref_node = streamLinkCGroupToEntry(s, group, buf);
+            streamLinkCGroupToEntry(s, group, buf);
         }
 
         if (nack != NULL) {
@@ -5410,7 +5820,7 @@ void xautoclaimCommand(client *c) {
             raxRemove(group->pel,ri.key,ri.key_len,NULL);
             if (nack->consumer)
                 raxRemove(nack->consumer->pel,ri.key,ri.key_len,NULL);
-            streamDestroyNACK(s, nack, ri.key);
+            streamDestroyNACK(s, group, nack, ri.key);
             /* Remember the ID for later */
             deleted_ids[deleted_id_num++] = id;
             raxSeek(&ri,">=",ri.key,ri.key_len);

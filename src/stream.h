@@ -53,11 +53,19 @@ typedef struct stream {
     uint64_t entries_added; /* All time count of elements added. */
     size_t alloc_size;      /* Total allocated memory (in bytes) by this stream. */
     rax *cgroups;           /* Consumer groups dictionary: name -> streamCG */
-    rax *cgroups_ref;       /* Index mapping message IDs to their consumer groups. */
+    rax *cgroups_ref;       /* Index mapping message IDs to the set of consumer
+                               groups that have them in their PEL. The value is
+                               the set of the groups' ref indexes, encoded as
+                               the cgroups_ref comment in t_stream.c says. */
+    struct streamCG **cgroups_by_ref; /* Ref index -> consumer group, NULL for
+                                         a free index. */
+    uint64_t *cgroups_by_ref_used; /* Bitmap of the used ref indexes. */
     streamID min_cgroup_last_id;  /* The minimum ID of consume group. */
     unsigned int min_cgroup_last_id_valid: 1;
     uint8_t distrib_counted; /* INFO Streams: bit per metric with a sample. */
     uint32_t distrib_epoch;  /* INFO Streams: generation of the bits above. */
+    uint32_t cgroups_by_ref_len; /* Allocated length of cgroups_by_ref. */
+    uint32_t cgroups_by_ref_free; /* Every ref index below this one is used. */
     uint64_t idmp_duration; /* IDMP duration in seconds. */
     uint64_t idmp_max_entries; /* Max number of IID for tracking. */
     rax *idmp_producers;   /* IDMP producers radix tree: pid -> idmpProducer */
@@ -131,6 +139,8 @@ typedef struct streamCG {
     rax *consumers;         /* A radix tree representing the consumers by name
                                and their associated representation in the form
                                of streamConsumer structures. */
+    uint32_t ref_idx;       /* This group's bit in the stream's cgroups_ref
+                               sets, and its slot in cgroups_by_ref. */
 } streamCG;
 
 /* A specific consumer in a consumer group.  */
@@ -155,7 +165,6 @@ struct streamNACK {
     uint64_t delivery_count;    /* Number of times this message was delivered.*/
     streamConsumer *consumer;   /* The consumer this message was delivered to
                                    in the last delivery. */
-    listNode *cgroup_ref_node; /* Reference to this NACK in the cgroups_ref list. */
     streamID id;                /* Stream ID for this pending entry. */
     struct streamNACK *pel_prev; /* Previous NACK in time-ordered doubly-linked list. */
     struct streamNACK *pel_next; /* Next NACK in time-ordered doubly-linked list. */
@@ -222,7 +231,7 @@ void streamEncodeID(void *buf, streamID *id);
 void streamDecodeID(void *buf, streamID *id);
 int streamCompareID(streamID *a, streamID *b);
 void streamFreeNACK(stream *s, streamNACK *na);
-void streamDestroyNACK(stream *s, streamNACK *na, unsigned char *key);
+void streamDestroyNACK(stream *s, streamCG *cg, streamNACK *na, unsigned char *key);
 int streamIncrID(streamID *id);
 int streamDecrID(streamID *id);
 void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds consumername);
@@ -246,7 +255,7 @@ void streamStatsResetMeta(kvstoreMetadata *meta);
 void streamStatsRebuild(void);
 void dbgAssertStreamStats(redisDb *db);
 
-listNode *streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key);
+void streamLinkCGroupToEntry(stream *s, streamCG *cg, unsigned char *key);
 
 /* PEL time list management (used by RDB loading) */
 void pelListInsertSorted(streamCG *cg, streamNACK *nack);
