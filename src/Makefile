@@ -27,12 +27,21 @@ CLANG := $(findstring clang,$(shell sh -c '$(CC) --version | head -1'))
 OPTIMIZATION?=-O3
 ENABLE_LTO?=
 ifeq ($(OPTIMIZATION),-O3)
+# LTO and sanitizers do not mix: the ASan module constructor lands in an LTO
+# section the linker discards ("asan.module_ctor ... defined in discarded
+# section"). When a sanitizer is requested, whether through SANITIZER= or through
+# a -fsanitize flag the caller already passed in CFLAGS/LDFLAGS, no LTO flag is
+# added at all.
+ifneq (,$(SANITIZER)$(findstring -fsanitize,$(CFLAGS) $(LDFLAGS)))
+# A sanitizer build: leave LTO out.
+else
 	ifeq (clang,$(CLANG))
 		ENABLE_LTO=-flto
 	else
 		ENABLE_LTO=-flto=auto -ffat-lto-objects
 	endif
 	OPTIMIZATION+=$(ENABLE_LTO)
+endif
 endif
 ifneq ($(OPTIMIZATION),-O0)
 	OPTIMIZATION+=-fno-omit-frame-pointer
