@@ -6225,17 +6225,17 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep) {
 
     /* entry count */
     int64_t entry_count = lpGetIntegerIfValid(p, &valid_record);
-    if (!valid_record) return 0;
+    if (!valid_record || entry_count < 0) return 0;
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* deleted */
     int64_t deleted_count = lpGetIntegerIfValid(p, &valid_record);
-    if (!valid_record) return 0;
+    if (!valid_record || deleted_count < 0) return 0;
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* num-of-fields */
     int64_t master_fields = lpGetIntegerIfValid(p, &valid_record);
-    if (!valid_record) return 0;
+    if (!valid_record || master_fields < 0) return 0;
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* the field names */
@@ -6249,6 +6249,7 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep) {
     p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
     int64_t actual_deleted = 0;
+    if (entry_count > INT64_MAX - deleted_count) return 0;
     entry_count += deleted_count;
     while (entry_count--) {
         if (!p) return 0;
@@ -6269,7 +6270,7 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size, int deep) {
         if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
             /* num-of-fields */
             fields = lpGetIntegerIfValid(p, &valid_record);
-            if (!valid_record) return 0;
+            if (!valid_record || fields < 0) return 0;
             p = next; if (!lpValidateNext(lp, &next, size)) return 0;
 
             /* the field names */
