@@ -3860,7 +3860,7 @@ static int setConfigSaveOption(standardConfig *config, sds *argv, int argc, cons
         long long val;
 
         val = strtoll(argv[j], &eptr, 10);
-        if (eptr[0] != '\0' ||
+        if (eptr == argv[j] || eptr != argv[j] + sdslen(argv[j]) ||
             ((j & 1) == 0 && val < 1) ||
             ((j & 1) == 1 && val < 0)) {
             *err = "Invalid save parameters";

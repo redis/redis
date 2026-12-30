@@ -914,6 +914,21 @@ start_server {tags {"introspection"}} {
         assert_equal [r config set save $orig_save] "OK"
     }
 
+    test {CONFIG SET save rejects missing or partially parsed numeric parameters} {
+        set orig_save [lindex [r config get save] 1]
+        assert_equal [r config set save "60 100"] "OK"
+        # A trailing separator produces an empty changes parameter. An embedded
+        # NUL may otherwise make strtoll accept just the prefix of a token.
+        foreach bad_val [list "60 " "60 100 120 " "60 1\x00junk" "60\x00junk 1"] {
+            assert_error {*Invalid save parameters*} {r config set save $bad_val}
+            assert_equal [r config get save] {save {60 100}}
+        }
+        # The intentionally empty save configuration is still accepted.
+        assert_equal [r config set save ""] "OK"
+        assert_equal [r config get save] {save {}}
+        assert_equal [r config set save $orig_save] "OK"
+    }
+
     test {CONFIG REWRITE preserves clamped save parameters} {
         set orig_save [lindex [r config get save] 1]
         assert_equal [r config set save "60 2147483648"] "OK"
