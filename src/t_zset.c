@@ -3031,7 +3031,8 @@ static inline void zsetArrayAppend(zsetArray *za, sds ele, double score,
 
 void freeZsetArray(zsetArray *za) {
     if (za->dict) dictRelease(za->dict);
-    for (size_t i = 0; i < za->length; i++) sdsfree(za->members[i].ele);
+    for (size_t i = 0; i < za->length; i++)
+        sdsfree(za->members[i].ele);
     zfree(za->members);
 }
 
