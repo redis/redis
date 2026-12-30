@@ -4444,3 +4444,100 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_asm_done
     }
 }
+
+# Return the ID of the node that owns the slot, in the given node's view.
+proc slot_owner_seen_by {node_id slot} {
+    foreach range [R $node_id cluster slots] {
+        lassign $range start end master
+        if {$start <= $slot && $slot <= $end} { return [lindex $master 2] }
+    }
+    return ""
+}
+
+start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-node-timeout 60000 cluster-allow-replica-migration no}} {
+    test "Import continues from the new owner when its source leaves the cluster" {
+        set old_source [R 1 cluster myid]
+        set new_source [R 4 cluster myid]
+        assert_equal $old_source [dict get [cluster_get_myself 4] slaveof]
+
+        # Import slots 0-100 from #1 to #0, the snapshot takes 2s
+        set task_id [setup_slot_migration_with_delay 1 0 0 100]
+        wait_for_condition 1000 10 {
+            [R 4 cluster countkeysinslot 0] == 2
+        } else {
+            fail "replica #4 did not get the keys"
+        }
+
+        # Freeze the source and let its replica take over the slots. The import
+        # on #0 is still connected to the old source.
+        set old_source_pid [srv -1 pid]
+        pause_process $old_source_pid
+        R 4 cluster failover takeover
+        wait_for_condition 1000 50 {
+            [slot_owner_seen_by 0 0] eq $new_source
+        } else {
+            fail "#0 did not learn that #4 owns the slots"
+        }
+        assert_equal $old_source [migration_status 0 $task_id source]
+        assert_no_match {*failed*} [migration_status 0 $task_id state]
+
+        # #0 forgets the old source while #4 owns the slots. The current attempt
+        # fails instead of the task being cancelled, and the retry imports the
+        # slots from #4.
+        set loglines [count_log_lines 0]
+        R 0 cluster forget $old_source
+        wait_for_condition 1000 50 {
+            [string match {*completed*} [migration_status 0 $task_id state]]
+        } else {
+            fail "ASM task did not complete -
+                 ([migration_status 0 $task_id state]
+                  [migration_status 0 $task_id last_error])"
+        }
+        assert_equal $new_source [migration_status 0 $task_id source]
+        assert_morethan [migration_status 0 $task_id retries] 0
+        assert_equal 2 [R 0 cluster countkeysinslot 0]
+        verify_log_message 0 "*Import task $task_id failed: *Source node $old_source left the cluster*" $loglines
+        verify_log_message 0 "*Import task $task_id failed for slots*" $loglines
+        assert_equal 0 [count_log_message 0 "Import task $task_id cancelled for slots"]
+
+        resume_process $old_source_pid
+        R 1 config set rdb-key-save-delay 0
+    }
+}
+
+start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-node-timeout 60000}} {
+    test "Cancelling a failed import sends the cancelled event" {
+        # Every attempt fails, so the task waits for a retry between attempts
+        assert_equal {OK} [R 0 debug asm-failpoint "import-main-channel" "connecting"]
+        set task_id [R 0 CLUSTER MIGRATION IMPORT 16383 16383]
+        wait_for_condition 1000 10 {
+            [string match {*failed*} [migration_status 0 $task_id state]]
+        } else {
+            fail "ASM task did not fail"
+        }
+        wait_for_log_messages 0 [list "*Import task $task_id failed for slots*"] 0 100 50
+
+        set loglines [count_log_lines 0]
+        assert_equal 1 [R 0 CLUSTER MIGRATION CANCEL ID $task_id]
+        assert_equal "canceled" [migration_status 0 $task_id state]
+        verify_log_message 0 "*Import task $task_id cancelled for slots*" $loglines
+        assert_equal {OK} [R 0 debug asm-failpoint "" ""]
+    }
+
+    test "Import is cancelled when its source leaves the cluster and its slots have no owner" {
+        set task_id [setup_slot_migration_with_delay 1 0 16383 16383]
+
+        # #0 forgets the source, the slots now have no owner in its view
+        set loglines [count_log_lines 0]
+        R 0 cluster forget [R 1 cluster myid]
+        wait_for_condition 1000 50 {
+            [string match {*canceled*} [migration_status 0 $task_id state]]
+        } else {
+            fail "ASM task did not cancel"
+        }
+        assert_match {*node deleted*} [migration_status 0 $task_id last_error]
+        verify_log_message 0 "*Import task $task_id cancelled for slots*" $loglines
+        assert_equal 0 [count_log_message 0 "Import task $task_id failed for slots"]
+        R 1 config set rdb-key-save-delay 0
+    }
+}
