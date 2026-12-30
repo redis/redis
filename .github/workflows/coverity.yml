@@ -20,10 +20,10 @@ jobs:
     if: github.repository == 'redis/redis'
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v6.1.0
     - name: Configure credentials
       if: env.TRACEBIT_ENABLED == 'true'
-      uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+      uses: tracebit-com/tracebit-community-action@v1.4.0
       with:
         customer-id: ${{ vars.TRACEBIT_CUST_ID }}
         api-token: ${{ secrets.SECURITY_API_TOKEN }}
