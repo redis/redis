@@ -1713,3 +1713,33 @@ start_server {tags {"external:skip"} overrides {appendonly yes appendfsync every
         r select 9
     }
 }
+
+start_server {tags {"external:skip"} overrides {appendonly yes appendfsync everysec auto-aof-rewrite-percentage 0}} {
+    test {AOF retry after a short write appends to the end of a new INCR file} {
+        # The INCR file must be one opened by a rewrite.
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        r set foo bar
+
+        r debug aof-flush-force short-write 1
+        r set foo baz
+        wait_for_condition 100 20 {
+            [s aof_last_write_status] eq {err}
+        } else {
+            fail "simulated AOF short write was not raised"
+        }
+
+        # The partial write was truncated, the retry must not leave a hole.
+        r debug aof-flush-force short-write 0
+        wait_for_condition 100 20 {
+            [s aof_last_write_status] eq {ok}
+        } else {
+            fail "AOF write error did not clear"
+        }
+        catch {exec src/redis-check-aof [get_last_incr_aof_path r]} result
+        assert_match {*is valid*} $result
+
+        r debug loadaof
+        assert_equal baz [r get foo]
+    }
+}
