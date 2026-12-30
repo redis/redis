@@ -146,6 +146,17 @@ int evictionPoolPopulate(redisDb *db, kvstore *samplekvs, struct evictionPoolEnt
     int slot = kvstoreGetFairRandomDictIndex(samplekvs, randomEvictionShouldSkipDictIndex, 1, 0);
     if (slot == -1) return 0;
     count = kvstoreDictGetSomeKeys(samplekvs,slot,samples,server.maxmemory_samples);
+
+    /* The sampled keys are random, so their objects are almost always cache
+     * misses. Their addresses are all known now, so start every miss before
+     * the loop below dereferences the first one; otherwise the misses are
+     * taken one after another. Two lines per object: the key may straddle. */
+    for (j = 0; j < count; j++) {
+        const char *kv = (const char *) dictGetKV(samples[j]);
+        redis_prefetch_read(kv);
+        redis_prefetch_read(kv + 63);
+    }
+
     for (j = 0; j < count; j++) {
         unsigned long long idle;
         
