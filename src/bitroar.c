@@ -69,27 +69,146 @@ unsigned long bitopCommandAVX512(unsigned char **keys, unsigned char *res,
  * the O(containers) allocation walk until a caller actually needs it. */
 #define BITROAR_ALLOC_SIZE_UNKNOWN SIZE_MAX
 
-/* Bitmap objects use Roaring internally. Client-visible command limits are
- * enforced by command handlers; the internal bound protects arithmetic
- * invariants. */
+/* The last bit of a 512 MiB bitmap is UINT32_MAX. Keep the compact sorted
+ * directory through that byte, including trailing zeros. Wider writes move
+ * the containers into an ART once. A non-NULL r32 selects the compact form. */
+#define BITROAR32_MAX_BYTES (UINT64_C(1) << 29)
 typedef struct bitroar {
     uint64_t byte_len;
     size_t alloc_size;          /* Total memory, or BITROAR_ALLOC_SIZE_UNKNOWN. */
-    roaring64_bitmap_t *roaring;
+    roaring_bitmap_t *r32;
+    union {
+        roaring64_bitmap_t *r64; /* r32 == NULL */
+        size_t pending; /* r32 != NULL */
+    } u;
 } bitroar;
 
-static size_t bitroarRoaringAllocSize(const roaring64_bitmap_t *r);
-static size_t bitroarRangeAllocSize(const roaring64_bitmap_t *r,
-                                    uint64_t start, uint64_t end);
-static void bitroarRefreshAllocSize(bitroar *bitmap);
-static void bitroarRefreshRangeAllocSize(bitroar *bitmap, uint64_t start,
-                                         uint64_t end, size_t old_size);
 static void bitroarArtKeyFromHigh48(uint64_t high48, art_key_chunk_t key[ART_KEY_BYTES]);
 
-static bitroar *bitroarGet(const robj *o) {
+static bitroar *bitroarGetUnordered(const robj *o) {
     serverAssert(o->type == OBJ_BITMAP);
     serverAssert(o->encoding == OBJ_ENCODING_BITMAP_ROARING);
     return o->ptr;
+}
+
+/* For scattered writes, inserting at the front of a large sorted directory
+ * shifts three arrays on every SETBIT. After a shift would span 2048 entries
+ * (22 KiB on 64-bit), insert into a sorted suffix of the same allocation.
+ * Its keys are disjoint from the sorted prefix. Keep the suffix small enough
+ * to merge using less than 3 KiB of scratch space. There are no extra slots
+ * or allocations and ra->size counts both ranges. */
+#define BITROAR_PENDING_MAX 256
+#define BITROAR_PENDING_THRESHOLD 2048
+
+static void bitroarFlush32(bitroar *bitmap) {
+    roaring_array_t *ra = &bitmap->r32->high_low_container;
+    int32_t n = bitmap->u.pending, i = ra->size - n;
+    serverAssert(n > 0 && n <= BITROAR_PENDING_MAX && i >= 0);
+    container_t *containers[BITROAR_PENDING_MAX];
+    uint16_t keys[BITROAR_PENDING_MAX];
+    uint8_t types[BITROAR_PENDING_MAX];
+    memcpy(containers, ra->containers + i, n * sizeof(*containers));
+    memcpy(keys, ra->keys + i, n * sizeof(*keys));
+    memcpy(types, ra->typecodes + i, n);
+
+    /* Move each slice of the old directory once. The two ranges contain
+     * disjoint keys, so there is no container cloning or union to do. */
+    while (n > 0) {
+        uint16_t key = keys[n - 1];
+        int32_t pos = -binarySearch(ra->keys, i, key) - 1;
+        serverAssert(pos >= 0);
+        size_t count = i - pos;
+        memmove(ra->containers + pos + n, ra->containers + pos, count * sizeof(*containers));
+        memmove(ra->keys + pos + n, ra->keys + pos, count * sizeof(*keys));
+        memmove(ra->typecodes + pos + n, ra->typecodes + pos, count);
+        i = pos;
+        --n;
+        ra_replace_key_and_container_at_index(ra, i + n, key, containers[n], types[n]);
+    }
+    bitmap->u.pending = 0;
+}
+
+/* Restore CRoaring's global ordering before passing the bitmap to library
+ * operations or ordered walks. Only point access and operations independent
+ * of container order may use bitroarGetUnordered() directly. */
+static bitroar *bitroarGet(const robj *o) {
+    bitroar *bitmap = bitroarGetUnordered(o);
+    if (bitmap->r32 && bitmap->u.pending) bitroarFlush32(bitmap);
+    return bitmap;
+}
+
+/* As in ra_get_index, a miss encodes the insertion position as -pos-1.
+ * While batching, that position is always in the sorted suffix. */
+static int32_t bitroarLookup32(const bitroar *bitmap, uint16_t key) {
+    const roaring_array_t *ra = &bitmap->r32->high_low_container;
+    if (!bitmap->u.pending) return ra_get_index(ra, key);
+    int32_t base = ra->size - bitmap->u.pending;
+    int32_t i = binarySearch(ra->keys, base, key);
+    if (i >= 0) return i;
+    int32_t j = binarySearch(ra->keys + base, bitmap->u.pending, key);
+    return j >= 0 ? base + j : j - base;
+}
+
+static bitroar *bitroarNew(uint64_t len, roaring_bitmap_t *r32, roaring64_bitmap_t *r64) {
+    serverAssert((r32 != NULL) != (r64 != NULL));
+    serverAssert(!r32 || len <= BITROAR32_MAX_BYTES);
+    bitroar *bitmap = zmalloc(sizeof(*bitmap));
+    bitmap->byte_len = len;
+    bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
+    bitmap->r32 = r32;
+    if (r32) bitmap->u.pending = 0;
+    else bitmap->u.r64 = r64;
+    return bitmap;
+}
+
+static bitroar *bitroarEmpty(uint64_t len) {
+    if (len <= BITROAR32_MAX_BYTES)
+        return bitroarNew(len, roaring_bitmap_create(), NULL);
+    return bitroarNew(len, NULL, roaring64_bitmap_create());
+}
+
+static bitroar *bitroarCopy(const bitroar *src) {
+    if (src->r32)
+        return bitroarNew(src->byte_len, roaring_bitmap_copy(src->r32), NULL);
+    return bitroarNew(src->byte_len, NULL, roaring64_bitmap_copy(src->u.r64));
+}
+
+static void bitroarRelease(bitroar *bitmap) {
+    if (bitmap->r32)
+        roaring_bitmap_free(bitmap->r32);
+    else
+        roaring64_bitmap_free(bitmap->u.r64);
+    zfree(bitmap);
+}
+
+static robj *bitroarObject(bitroar *bitmap) {
+    robj *o = createObject(OBJ_BITMAP, bitmap);
+    o->encoding = OBJ_ENCODING_BITMAP_ROARING;
+    return o;
+}
+
+static void bitroarPromote(bitroar *bitmap) {
+    if (bitmap->u.pending) bitroarFlush32(bitmap);
+    bitmap->u.r64 = roaring64_bitmap_move_from_roaring32(bitmap->r32);
+    roaring_bitmap_free(bitmap->r32); /* The move left an empty directory. */
+    bitmap->r32 = NULL;
+    bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
+}
+
+static void bitroarGrow(bitroar *bitmap, uint64_t len) {
+    if (len <= bitmap->byte_len) return;
+    if (bitmap->r32 && len > BITROAR32_MAX_BYTES) bitroarPromote(bitmap);
+    bitmap->byte_len = len;
+}
+
+static void bitroarOptimize(bitroar *bitmap) {
+    if (bitmap->r32) {
+        roaring_bitmap_run_optimize(bitmap->r32);
+        roaring_bitmap_shrink_to_fit(bitmap->r32);
+    } else {
+        roaring64_bitmap_run_optimize(bitmap->u.r64);
+        roaring64_bitmap_shrink_to_fit(bitmap->u.r64);
+    }
 }
 
 static void bitroarAdjustAllocSize(size_t *alloc_size, size_t old_size, size_t new_size) {
@@ -104,9 +223,24 @@ static void bitroarAdjustAllocSize(size_t *alloc_size, size_t old_size, size_t n
     }
 }
 
-static void bitroarAppendContainer(roaring64_bitmap_t *roaring, uint64_t high48,
+static void bitroarIndexContainer(roaring64_bitmap_t *roaring, uint64_t high48,
+                                  uint64_t index, uint8_t typecode)
+{
+    art_key_chunk_t key[ART_KEY_BYTES];
+    bitroarArtKeyFromHigh48(high48, key);
+    art_insert(&roaring->art, key, (art_val_t)((index << 8) | typecode));
+}
+
+static void bitroarAppendContainer(bitroar *bitmap, uint64_t high48,
                                    container_t *container, uint8_t typecode)
 {
+    if (bitmap->r32) {
+        serverAssert(high48 <= UINT16_MAX);
+        ra_append(&bitmap->r32->high_low_container, (uint16_t)high48, container, typecode);
+        return;
+    }
+
+    roaring64_bitmap_t *roaring = bitmap->u.r64;
     if (roaring->first_free == roaring->capacity) {
         uint64_t new_capacity;
 
@@ -128,10 +262,7 @@ static void bitroarAppendContainer(roaring64_bitmap_t *roaring, uint64_t high48,
 
     uint64_t index = roaring->first_free++;
     roaring->containers[index] = container;
-
-    art_key_chunk_t key[ART_KEY_BYTES];
-    bitroarArtKeyFromHigh48(high48, key);
-    art_insert(&roaring->art, key, (art_val_t)((index << 8) | typecode));
+    bitroarIndexContainer(roaring, high48, index, typecode);
 }
 
 static unsigned char bitroarReverseByte(unsigned char value) {
@@ -152,8 +283,8 @@ static int bitroarRawChunkFitsArray(const unsigned char *buf, size_t len, int *c
     return 1;
 }
 
-static void bitroarAppendRawArrayContainer(roaring64_bitmap_t *roaring, const unsigned char *buf,
-                                           size_t len, int cardinality, uint64_t high48)
+static container_t *bitroarRawArrayContainer(const unsigned char *buf, size_t len,
+                                              int cardinality)
 {
     array_container_t *array = array_container_create_given_capacity(cardinality);
     serverAssert(array != NULL);
@@ -169,12 +300,10 @@ static void bitroarAppendRawArrayContainer(roaring64_bitmap_t *roaring, const un
     }
     serverAssert(out == cardinality);
 
-    bitroarAppendContainer(roaring, high48, (container_t *)array, ARRAY_CONTAINER_TYPE);
+    return (container_t *)array;
 }
 
-static void bitroarAppendRawBitsetContainer(roaring64_bitmap_t *roaring,
-                                            const unsigned char *buf,
-                                            size_t len, uint64_t high48)
+static container_t *bitroarRawBitsetContainer(const unsigned char *buf, size_t len)
 {
     bitset_container_t *bitset = bitset_container_create();
     serverAssert(bitset != NULL);
@@ -193,39 +322,37 @@ static void bitroarAppendRawBitsetContainer(roaring64_bitmap_t *roaring,
     }
     bitset->cardinality = cardinality;
 
-    bitroarAppendContainer(roaring, high48, (container_t *)bitset, BITSET_CONTAINER_TYPE);
+    return (container_t *)bitset;
 }
 
-/* Build a Roaring bitmap from raw bitmap string bytes by constructing one
- * container per 2^16-bit chunk. This conversion runs on every
- * bitmap-default-roaring write that converts a string and on every string
- * BITOP source, so dense chunks must avoid per-bit roaring64_bitmap_add calls.
- * The optimize pass is only worth paying for bitmaps that are kept
- * (run_optimize/shrink_to_fit walk every container); BITOP operand temporaries
- * are freed within the command, so their callers pass optimize=0. */
-static roaring64_bitmap_t *bitroarFromRaw(const unsigned char *buf, size_t len, int optimize) {
-    roaring64_bitmap_t *roaring = roaring64_bitmap_create();
+static void bitroarAppendNotChunk(bitroar *result, const container_t *source_container,
+                                  uint8_t source_type, uint64_t high48, uint32_t chunk_end);
 
+/* Build one container per 2^16-bit chunk. For BITOP NOT, complement each
+ * chunk before appending it. Flipping a sorted directory in place can shift
+ * all remaining entries for every full or missing chunk. */
+static bitroar *bitroarFromRaw(const unsigned char *buf, size_t len, int invert) {
+    bitroar *roaring = bitroarEmpty(len);
     const size_t container_bytes = BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
     for (size_t offset = 0; offset < len; offset += container_bytes) {
-        size_t chunk_len = len - offset;
-        if (chunk_len > container_bytes)
-            chunk_len = container_bytes;
-
+        size_t chunk_len = min(len - offset, container_bytes);
         uint64_t high48 = offset / container_bytes;
+        container_t *container = NULL;
+        uint8_t type = ARRAY_CONTAINER_TYPE;
         int cardinality;
-        if (bitroarRawChunkFitsArray(buf + offset, chunk_len, &cardinality)) {
-            if (cardinality == 0) continue;
-            bitroarAppendRawArrayContainer(roaring, buf + offset,
-                                           chunk_len, cardinality, high48);
-        } else {
-            bitroarAppendRawBitsetContainer(roaring, buf + offset, chunk_len, high48);
+        if (!bitroarRawChunkFitsArray(buf + offset, chunk_len, &cardinality)) {
+            container = bitroarRawBitsetContainer(buf + offset, chunk_len);
+            type = BITSET_CONTAINER_TYPE;
+        } else if (cardinality) {
+            container = bitroarRawArrayContainer(buf + offset, chunk_len, cardinality);
         }
-    }
 
-    if (optimize) {
-        roaring64_bitmap_run_optimize(roaring);
-        roaring64_bitmap_shrink_to_fit(roaring);
+        if (invert) {
+            bitroarAppendNotChunk(roaring, container, type, high48, chunk_len * 8);
+            if (container) container_free(container, type);
+        } else if (container) {
+            bitroarAppendContainer(roaring, high48, container, type);
+        }
     }
     return roaring;
 }
@@ -319,55 +446,62 @@ void bitroarInit(void) {
 }
 
 robj *bitroarCreate(void) {
-    bitroar *bitmap = zmalloc(sizeof(*bitmap));
-    bitmap->byte_len = 0;
-    bitmap->roaring = roaring64_bitmap_create();
-    bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
-
-    robj *o = createObject(OBJ_BITMAP, bitmap);
-    o->encoding = OBJ_ENCODING_BITMAP_ROARING;
-    return o;
+    return bitroarObject(bitroarEmpty(0));
 }
 
 robj *bitroarCreateFromString(const unsigned char *buf, size_t len) {
 #if SIZE_MAX > BITROAR_MAX_BYTES_RAW
     if ((uint64_t)len > BITROAR_MAX_BYTES) return NULL;
 #endif
-
-    bitroar *bitmap = zmalloc(sizeof(*bitmap));
-    bitmap->byte_len = len;
-    bitmap->roaring = bitroarFromRaw(buf, len, 1);
-    bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
-
-    robj *o = createObject(OBJ_BITMAP, bitmap);
-    o->encoding = OBJ_ENCODING_BITMAP_ROARING;
-    return o;
+    bitroar *bitmap = bitroarFromRaw(buf, len, 0);
+    bitroarOptimize(bitmap);
+    return bitroarObject(bitmap);
 }
+
+/* A nonempty 32-bit bitmap in the portable 64-bit format is one bucket
+ * (little-endian uint64 count = 1, uint32 high word = 0). */
+static const unsigned char bitroarSingleBucket[12] = {1};
 
 /* Rebuild a bitmap from the RoaringFormatSpec 64-bit portable format. The
  * serialized containers do not encode Redis' logical byte length because
  * trailing zero bytes contain no set bits, so the RDB payload stores it
  * separately. The portable format is little-endian on every architecture. */
 robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t byte_len) {
-    roaring64_bitmap_t *roaring;
-
     if (byte_len > BITROAR_MAX_BYTES) return NULL;
 #if SIZE_MAX < UINT64_MAX
     if (byte_len > (uint64_t)SIZE_MAX) return NULL;
 #endif
-    if (roaring64_bitmap_portable_deserialize_size((const char *)buf, len) != len)
+    if (len < sizeof(uint64_t) ||
+        roaring64_bitmap_portable_deserialize_size((const char *)buf, len) != len)
         return NULL;
-
-    roaring = roaring64_bitmap_portable_deserialize_safe((const char *)buf, len);
-    if (roaring == NULL) return NULL;
 
     const char *reason = NULL;
-    if (!roaring64_bitmap_internal_validate(roaring, &reason) ||
-        (!roaring64_bitmap_is_empty(roaring) &&
-         (roaring64_bitmap_maximum(roaring) >> 3) >= byte_len))
-    {
-        roaring64_bitmap_free(roaring);
-        return NULL;
+    bitroar *bitmap;
+    if (len == sizeof(uint64_t)) {
+        /* The size check above guarantees a zero bucket count. */
+        return bitroarObject(bitroarEmpty(byte_len));
+    } else if (byte_len <= BITROAR32_MAX_BYTES && len > sizeof(bitroarSingleBucket) &&
+               !memcmp(buf, bitroarSingleBucket, sizeof(bitroarSingleBucket))) {
+        /* Decode the bucket directly, avoiding a temporary ART. */
+        size_t header = sizeof(bitroarSingleBucket);
+        roaring_bitmap_t *r = roaring_bitmap_portable_deserialize_safe(
+            (const char *)buf + header, len - header);
+        if (!r) return NULL;
+        if (!roaring_bitmap_internal_validate(r, &reason) ||
+            (!roaring_bitmap_is_empty(r) && (roaring_bitmap_maximum(r) >> 3) >= byte_len)) {
+            roaring_bitmap_free(r);
+            return NULL;
+        }
+        bitmap = bitroarNew(byte_len, r, NULL);
+    } else {
+        roaring64_bitmap_t *r = roaring64_bitmap_portable_deserialize_safe((const char *)buf, len);
+        if (!r) return NULL;
+        if (!roaring64_bitmap_internal_validate(r, &reason) ||
+            (!roaring64_bitmap_is_empty(r) && (roaring64_bitmap_maximum(r) >> 3) >= byte_len)) {
+            roaring64_bitmap_free(r);
+            return NULL;
+        }
+        bitmap = bitroarNew(byte_len, NULL, r);
     }
 
     /* Serialized containers keep the types they had when saved, and SETBIT or
@@ -376,39 +510,20 @@ robj *bitroarCreateFromPortable(const unsigned char *buf, size_t len, uint64_t b
      * containers, then trim the spare slots that inserting the containers one
      * at a time left in the container index. Both walks visit each container
      * once, the same order of work as the deserialization above. */
-    roaring64_bitmap_run_optimize(roaring);
-    roaring64_bitmap_shrink_to_fit(roaring);
-
-    bitroar *bitmap = zmalloc(sizeof(*bitmap));
-    bitmap->byte_len = byte_len;
-    bitmap->roaring = roaring;
-    bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
-
-    robj *o = createObject(OBJ_BITMAP, bitmap);
-    o->encoding = OBJ_ENCODING_BITMAP_ROARING;
-    return o;
+    bitroarOptimize(bitmap);
+    return bitroarObject(bitmap);
 }
 
 robj *bitroarDup(const robj *o) {
-    bitroar *src = bitroarGet(o);
-    bitroar *dst = zmalloc(sizeof(*dst));
-    dst->byte_len = src->byte_len;
-    dst->roaring = roaring64_bitmap_copy(src->roaring);
-    dst->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
-
-    robj *copy = createObject(OBJ_BITMAP, dst);
-    copy->encoding = OBJ_ENCODING_BITMAP_ROARING;
-    return copy;
+    return bitroarObject(bitroarCopy(bitroarGet(o)));
 }
 
 void bitroarFree(robj *o) {
-    bitroar *bitmap = bitroarGet(o);
-    roaring64_bitmap_free(bitmap->roaring);
-    zfree(bitmap);
+    bitroarRelease(bitroarGetUnordered(o));
 }
 
 uint64_t bitroarLen(const robj *o) {
-    return bitroarGet(o)->byte_len;
+    return bitroarGetUnordered(o)->byte_len;
 }
 
 /* --- ART walk helpers ---
@@ -439,8 +554,70 @@ static uint64_t bitroarArtKeyToHigh48(const art_key_chunk_t key[ART_KEY_BYTES]) 
     return v;
 }
 
+/* Walk either directory in chunk order. Keep the address of the container
+ * slot so defrag can update it without a second lookup. */
+typedef struct bitroarIterator {
+    const bitroar *bitmap;
+    union {
+        int32_t index;
+        art_iterator_t art;
+    } pos;
+    uint64_t high;
+    container_t **slot;
+    uint8_t type;
+} bitroarIterator;
+
+static void bitroarIterLoad(bitroarIterator *it) {
+    if (it->bitmap->r32) {
+        const roaring_array_t *ra = &it->bitmap->r32->high_low_container;
+        int32_t i = it->pos.index;
+        if (i >= ra->size) {
+            it->slot = NULL;
+            return;
+        }
+        it->high = ra->keys[i];
+        it->slot = &ra->containers[i];
+        it->type = ra->typecodes[i];
+    } else {
+        if (!it->pos.art.value) {
+            it->slot = NULL;
+            return;
+        }
+        roaring64_leaf_t leaf = *it->pos.art.value;
+        it->high = bitroarArtKeyToHigh48(it->pos.art.key);
+        it->slot = &it->bitmap->u.r64->containers[roaring64_leaf_index(leaf)];
+        it->type = roaring64_leaf_typecode(leaf);
+    }
+}
+
+static void bitroarIterSeek(bitroarIterator *it, const bitroar *bitmap, uint64_t high) {
+    it->bitmap = bitmap;
+    if (bitmap->r32) {
+        const roaring_array_t *ra = &bitmap->r32->high_low_container;
+        int32_t i = 0;
+        if (high > UINT16_MAX) i = ra->size;
+        else if (high) i = ra_get_index(ra, (uint16_t)high);
+        it->pos.index = i < 0 ? -i - 1 : i;
+    } else if (high == 0) {
+        it->pos.art = art_init_iterator(&bitmap->u.r64->art, true);
+    } else {
+        art_key_chunk_t key[ART_KEY_BYTES];
+        bitroarArtKeyFromHigh48(high, key);
+        it->pos.art = art_lower_bound(&bitmap->u.r64->art, key);
+    }
+    bitroarIterLoad(it);
+}
+
+static void bitroarIterNext(bitroarIterator *it) {
+    if (it->bitmap->r32)
+        it->pos.index++;
+    else
+        art_iterator_next(&it->pos.art);
+    bitroarIterLoad(it);
+}
+
 static int bitroarIsFrozen(const roaring64_bitmap_t *r) {
-    return r->flags & ROARING_FLAG_FROZEN;
+    return r && (r->flags & ROARING_FLAG_FROZEN);
 }
 
 static size_t bitroarContainerAllocSize(const roaring64_bitmap_t *r,
@@ -471,27 +648,13 @@ static size_t bitroarContainerAllocSize(const roaring64_bitmap_t *r,
     }
 }
 
-static size_t bitroarRoaringAllocSize(const roaring64_bitmap_t *r) {
-    size_t size = bitroarMallocSize(r);
-
-    if (!bitroarIsFrozen(r)) {
-        for (int i = BITROAR_ART_MIN_NODE_TYPE; i <= BITROAR_ART_MAX_NODE_TYPE; i++)
-            size += bitroarMallocSize(r->art.nodes[i]);
+static size_t bitroarTopLevelAllocSize(const bitroar *bitmap) {
+    if (bitmap->r32) {
+        /* The container pointers, keys and type codes share one allocation. */
+        return bitroarMallocSize(bitmap->r32) +
+            bitroarMallocSize(bitmap->r32->high_low_container.containers);
     }
-    size += bitroarMallocSize(r->containers);
-
-    art_iterator_t it = art_init_iterator((art_t *)&r->art, true);
-    while (it.value != NULL) {
-        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
-        size += bitroarContainerAllocSize(
-            r, r->containers[roaring64_leaf_index(leaf)],
-            roaring64_leaf_typecode(leaf));
-        art_iterator_next(&it);
-    }
-    return size;
-}
-
-static size_t bitroarTopLevelAllocSize(const roaring64_bitmap_t *r) {
+    const roaring64_bitmap_t *r = bitmap->u.r64;
     size_t size = bitroarMallocSize(r);
 
     if (!bitroarIsFrozen(r)) {
@@ -506,26 +669,16 @@ static size_t bitroarTopLevelAllocSize(const roaring64_bitmap_t *r) {
  * the containers whose high 48 bits fall inside that range. Keep hot
  * accounting updates proportional to the mutation instead of walking every
  * bitmap container. */
-static size_t bitroarRangeAllocSize(const roaring64_bitmap_t *r,
-                                    uint64_t start, uint64_t end)
-{
-    size_t size = bitroarTopLevelAllocSize(r);
-
+static size_t bitroarRangeAllocSize(const bitroar *bitmap, uint64_t start, uint64_t end) {
+    size_t size = bitroarTopLevelAllocSize(bitmap);
     if (start >= end) return size;
 
-    uint64_t last_high48 = (end - 1) >> 16;
-    art_key_chunk_t key[ART_KEY_BYTES];
-    bitroarArtKeyFromHigh48(start >> 16, key);
-    art_iterator_t it = art_lower_bound((art_t *)&r->art, key);
-    while (it.value != NULL) {
-        uint64_t high48 = bitroarArtKeyToHigh48(it.key);
-        if (high48 > last_high48) break;
-
-        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
-        size += bitroarContainerAllocSize(
-            r, r->containers[roaring64_leaf_index(leaf)],
-            roaring64_leaf_typecode(leaf));
-        art_iterator_next(&it);
+    uint64_t last = (end - 1) >> 16;
+    bitroarIterator it;
+    bitroarIterSeek(&it, bitmap, start >> 16);
+    while (it.slot && it.high <= last) {
+        size += bitroarContainerAllocSize(bitmap->r32 ? NULL : bitmap->u.r64, *it.slot, it.type);
+        bitroarIterNext(&it);
     }
     return size;
 }
@@ -534,29 +687,31 @@ static size_t bitroarRangeAllocSize(const roaring64_bitmap_t *r,
  * when allocation data is requested. Servers with memory tracking enabled ask
  * for it while inserting an object; otherwise the first MEMORY USAGE does. */
 static void bitroarRefreshAllocSize(bitroar *bitmap) {
-    bitmap->alloc_size = bitroarMallocSize(bitmap) + bitroarRoaringAllocSize(bitmap->roaring);
+    bitmap->alloc_size = bitroarMallocSize(bitmap) +
+        bitroarRangeAllocSize(bitmap, 0, bitmap->byte_len * 8);
 }
 
 static void bitroarRefreshRangeAllocSize(bitroar *bitmap, uint64_t start,
                                          uint64_t end, size_t old_size)
 {
-    size_t new_size = bitroarRangeAllocSize(bitmap->roaring, start, end);
+    size_t new_size = bitroarRangeAllocSize(bitmap, start, end);
     bitroarAdjustAllocSize(&bitmap->alloc_size, old_size, new_size);
 }
 
 size_t bitroarAllocSize(const robj *o) {
-    bitroar *bitmap = bitroarGet(o);
+    bitroar *bitmap = bitroarGetUnordered(o);
 
     if (bitmap->alloc_size == BITROAR_ALLOC_SIZE_UNKNOWN)
-        bitroarRefreshAllocSize(bitmap);
+        bitroarRefreshAllocSize(bitroarGet(o));
     return bitmap->alloc_size;
 }
 
 size_t bitroarContainerCountUpTo(const robj *o, size_t limit) {
-    bitroar *bitmap = bitroarGet(o);
+    bitroar *bitmap = bitroarGetUnordered(o);
+    if (bitmap->r32) return min(limit, (size_t)bitmap->r32->high_low_container.size);
     size_t count = 0;
 
-    art_iterator_t it = art_init_iterator((art_t *)&bitmap->roaring->art, true);
+    art_iterator_t it = art_init_iterator((art_t *)&bitmap->u.r64->art, true);
     while (it.value != NULL && count < limit) {
         count++;
         art_iterator_next(&it);
@@ -597,23 +752,27 @@ static void bitroarDismissContainer(container_t *container, uint8_t type) {
 
 void bitroarDismiss(robj *o, size_t size_hint) {
     bitroar *bitmap = bitroarGet(o);
-    roaring64_bitmap_t *r = bitmap->roaring;
     size_t count = bitroarContainerCount(o);
 
     /* Iterate the containers only when the average container payload is
      * likely to span whole pages, like the other complex types (see
      * dismissObject()). */
     if (count > 0 && size_hint / count >= server.page_size) {
-        art_iterator_t it = art_init_iterator((art_t *)&r->art, true);
-        while (it.value != NULL) {
-            roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
-            bitroarDismissContainer(
-                r->containers[roaring64_leaf_index(leaf)],
-                roaring64_leaf_typecode(leaf));
-            art_iterator_next(&it);
+        bitroarIterator it;
+        bitroarIterSeek(&it, bitmap, 0);
+        while (it.slot) {
+            bitroarDismissContainer(*it.slot, it.type);
+            bitroarIterNext(&it);
         }
     }
 
+    if (bitmap->r32) {
+        dismissMemory(bitmap->r32->high_low_container.containers, 0);
+        dismissMemory(bitmap->r32, sizeof(*bitmap->r32));
+        dismissMemory(bitmap, sizeof(*bitmap));
+        return;
+    }
+    roaring64_bitmap_t *r = bitmap->u.r64;
     for (int i = BITROAR_ART_MIN_NODE_TYPE; i <= BITROAR_ART_MAX_NODE_TYPE; i++) {
         if (r->art.nodes[i] != NULL) dismissMemory(r->art.nodes[i], 0);
     }
@@ -627,11 +786,9 @@ void bitroarDismiss(robj *o, size_t size_hint) {
  * Every allocation CRoaring makes for a bitmap goes through the zmalloc-backed
  * memory hook installed in bitroarInit(), so active defrag can relocate
  * each one with activeDefragAlloc(). The walk mirrors bitroarDismiss():
- * the wrapper struct, the Roaring bitmap struct, the per-type ART node arrays
- * (which hold indices, not pointers, so relocating them needs no fixups), the
- * flat container pointer array, and every container with its payload buffer.
- * Relocating a container only requires updating its slot in the container
- * pointer array; the ART leaf stores an index that does not change. */
+ * the wrapper, the Roaring bitmap, the directory, and every container with
+ * its payload buffer. The 32-bit directory has two interior pointers. The
+ * 64-bit ART uses indices, so relocating its nodes needs no fixups. */
 
 /* CRoaring requests this alignment for bitset container word buffers in the
  * portable build Redis uses (see align_size in CRoaring's
@@ -746,18 +903,33 @@ static container_t *bitroarDefragContainer(container_t *container,
     }
 }
 
-/* Relocate the wrapper struct, roaring struct, ART node arrays and container
- * pointer array, and refresh o->ptr. Container payloads are handled
- * separately so the walk can be split into incremental steps. */
-static roaring64_bitmap_t *bitroarDefragTopLevel(robj *o) {
+/* Relocate the wrapper, bitmap and directory. Container payloads are
+ * handled separately so the walk can be split into incremental steps. */
+static void bitroarDefragTopLevel(robj *o) {
     bitroar *bitmap = bitroarGet(o), *newbitmap;
     roaring64_bitmap_t *r, *newroaring;
 
     if ((newbitmap = bitroarActiveDefragSelf(bitmap)) != NULL)
         o->ptr = bitmap = newbitmap;
-    if ((newroaring = bitroarActiveDefragAlloc(bitmap, bitmap->roaring)) != NULL)
-        bitmap->roaring = newroaring;
-    r = bitmap->roaring;
+    if (bitmap->r32) {
+        roaring_bitmap_t *moved = bitroarActiveDefragAlloc(bitmap, bitmap->r32);
+        if (moved) bitmap->r32 = moved;
+        roaring_array_t *ra = &bitmap->r32->high_low_container;
+        if (ra->containers) {
+            container_t **block = bitroarActiveDefragAlloc(bitmap, ra->containers);
+            if (block) {
+                /* Match CRoaring's realloc_array layout, including spare slots. */
+                ra->containers = block;
+                ra->keys = (uint16_t *)(block + ra->allocation_size);
+                ra->typecodes = (uint8_t *)(ra->keys + ra->allocation_size);
+            }
+        }
+        return;
+    }
+
+    if ((newroaring = bitroarActiveDefragAlloc(bitmap, bitmap->u.r64)) != NULL)
+        bitmap->u.r64 = newroaring;
+    r = bitmap->u.r64;
 
     for (int i = BITROAR_ART_MIN_NODE_TYPE; i <= BITROAR_ART_MAX_NODE_TYPE; i++) {
         void *moved;
@@ -769,29 +941,26 @@ static roaring64_bitmap_t *bitroarDefragTopLevel(robj *o) {
         container_t **moved = bitroarActiveDefragAlloc(bitmap, r->containers);
         if (moved != NULL) r->containers = moved;
     }
-    return r;
 }
 
-static void bitroarDefragLeafContainer(roaring64_bitmap_t *r, bitroar *bitmap,
-                                       roaring64_leaf_t leaf)
-{
-    uint64_t index = roaring64_leaf_index(leaf);
-    container_t *moved = bitroarDefragContainer(
-        r->containers[index], bitmap, roaring64_leaf_typecode(leaf));
-    if (moved != NULL) r->containers[index] = moved;
-    server.stat_active_defrag_scanned++;
+static unsigned long bitroarDefragStep(robj *o, unsigned long cursor, size_t limit) {
+    if (cursor == 0) bitroarDefragTopLevel(o);
+    bitroar *bitmap = bitroarGet(o);
+    bitroarIterator it;
+    bitroarIterSeek(&it, bitmap, cursor);
+    while (it.slot) {
+        container_t *moved = bitroarDefragContainer(*it.slot, bitmap, it.type);
+        if (moved) *it.slot = moved;
+        server.stat_active_defrag_scanned++;
+        uint64_t high = it.high;
+        bitroarIterNext(&it);
+        if (--limit == 0 && it.slot) return (unsigned long)(high + 1);
+    }
+    return 0;
 }
 
 void bitroarDefrag(robj *o) {
-    bitroar *bitmap;
-    roaring64_bitmap_t *r = bitroarDefragTopLevel(o);
-    bitmap = bitroarGet(o);
-
-    art_iterator_t it = art_init_iterator(&r->art, true);
-    while (it.value != NULL) {
-        bitroarDefragLeafContainer(r, bitmap, (roaring64_leaf_t)*it.value);
-        art_iterator_next(&it);
-    }
+    bitroarDefragStep(o, 0, SIZE_MAX);
 }
 
 /* Incremental defrag step for bitmaps queued with defragLater(): 'cursor' is
@@ -804,36 +973,13 @@ void bitroarDefrag(robj *o) {
  * byte_len <= SIZE_MAX, so every set bit is below 2^35 and every high48 key
  * below 2^19. Returns the new cursor, 0 when done. */
 unsigned long bitroarDefragIncremental(robj *o, unsigned long cursor) {
-    bitroar *bitmap;
-    roaring64_bitmap_t *r;
-    art_iterator_t it;
-    long iterations = 0;
-
-    if (cursor == 0) {
-        r = bitroarDefragTopLevel(o);
-        bitmap = bitroarGet(o);
-        it = art_init_iterator(&r->art, true);
-    } else {
-        art_key_chunk_t key[ART_KEY_BYTES];
-        bitmap = bitroarGet(o);
-        r = bitmap->roaring;
-        bitroarArtKeyFromHigh48((uint64_t)cursor, key);
-        it = art_lower_bound(&r->art, key);
-    }
-
-    while (it.value != NULL) {
-        bitroarDefragLeafContainer(r, bitmap, (roaring64_leaf_t)*it.value);
-        uint64_t high48 = bitroarArtKeyToHigh48(it.key);
-        art_iterator_next(&it);
-        if (++iterations >= 128 && it.value != NULL)
-            return (unsigned long)(high48 + 1);
-    }
-    return 0;
+    return bitroarDefragStep(o, cursor, 128);
 }
 
 uint64_t bitroarCardinality(const robj *o) {
     bitroar *bitmap = bitroarGet(o);
-    return roaring64_bitmap_get_cardinality(bitmap->roaring);
+    if (bitmap->r32) return roaring_bitmap_get_cardinality(bitmap->r32);
+    return roaring64_bitmap_get_cardinality(bitmap->u.r64);
 }
 
 uint64_t bitroarRangeCardinality(const robj *o, uint64_t start, uint64_t end) {
@@ -842,7 +988,38 @@ uint64_t bitroarRangeCardinality(const robj *o, uint64_t start, uint64_t end) {
 
     if (start >= end || start >= bit_len) return 0;
     if (end > bit_len) end = bit_len;
-    return roaring64_bitmap_range_cardinality(bitmap->roaring, start, end);
+    if (bitmap->r32) return roaring_bitmap_range_cardinality(bitmap->r32, start, end);
+    return roaring64_bitmap_range_cardinality(bitmap->u.r64, start, end);
+}
+
+/* Keep the public visitors 64-bit, widening bounded batches for the
+ * compact representation. In particular UINT32_MAX + 1 must not wrap. */
+typedef struct bitroarValues {
+    roaring_uint32_iterator_t narrow;
+    roaring64_iterator_t *wide;
+} bitroarValues;
+
+static void bitroarValuesInit(bitroarValues *it, const bitroar *bitmap, uint64_t start) {
+    if (bitmap->r32) {
+        it->wide = NULL;
+        roaring_iterator_init(bitmap->r32, &it->narrow);
+        if (start) roaring_uint32_iterator_move_equalorlarger(&it->narrow, (uint32_t)start);
+    } else {
+        it->wide = roaring64_iterator_create(bitmap->u.r64);
+        if (start) roaring64_iterator_move_equalorlarger(it->wide, start);
+    }
+}
+
+#define BITROAR_RANGE_BATCH 128
+static size_t bitroarReadRanges(bitroarValues *it, roaring64_range_closed_t *ranges) {
+    if (it->wide) return roaring64_iterator_read_ranges(it->wide, ranges, BITROAR_RANGE_BATCH);
+    roaring_uint32_range_closed_t batch[BITROAR_RANGE_BATCH];
+    size_t count = roaring_uint32_iterator_read_ranges(&it->narrow, batch, BITROAR_RANGE_BATCH);
+    for (size_t i = 0; i < count; i++) {
+        ranges[i].min = batch[i].min;
+        ranges[i].max = batch[i].max;
+    }
+    return count;
 }
 
 void bitroarVisitSetBitRanges(const robj *o,
@@ -850,18 +1027,18 @@ void bitroarVisitSetBitRanges(const robj *o,
                               void *privdata)
 {
     bitroar *bitmap = bitroarGet(o);
-    roaring64_iterator_t *it = roaring64_iterator_create(bitmap->roaring);
-    roaring64_range_closed_t ranges[128];
+    bitroarValues it;
+    roaring64_range_closed_t ranges[BITROAR_RANGE_BATCH];
     size_t count;
 
+    bitroarValuesInit(&it, bitmap, 0);
     do {
-        count = roaring64_iterator_read_ranges(
-            it, ranges, sizeof(ranges) / sizeof(ranges[0]));
+        count = bitroarReadRanges(&it, ranges);
         for (size_t i = 0; i < count; i++)
             callback(ranges[i].min, ranges[i].max + 1, privdata);
-    } while (count == sizeof(ranges) / sizeof(ranges[0]));
+    } while (count == BITROAR_RANGE_BATCH);
 
-    roaring64_iterator_free(it);
+    if (it.wide) roaring64_iterator_free(it.wide);
 }
 
 /* Visit the set bits in the half-open bit interval [start, end), in ascending
@@ -870,16 +1047,19 @@ void bitroarVisitSetBitRanges(const robj *o,
 static void bitroarVisitSetBits(bitroar *bitmap, uint64_t start, uint64_t end,
                                 bitroarValuesCallback *callback, void *privdata)
 {
-    roaring64_iterator_t *it = roaring64_iterator_create(bitmap->roaring);
-    if (!roaring64_iterator_move_equalorlarger(it, start)) {
-        roaring64_iterator_free(it);
-        return;
-    }
-
+    bitroarValues it;
+    bitroarValuesInit(&it, bitmap, start);
     uint64_t values[256];
-    const uint64_t requested = sizeof(values) / sizeof(values[0]);
+    const uint32_t requested = sizeof(values) / sizeof(values[0]);
     while (1) {
-        uint64_t read = roaring64_iterator_read(it, values, requested);
+        uint64_t read;
+        if (it.wide) {
+            read = roaring64_iterator_read(it.wide, values, requested);
+        } else {
+            uint32_t batch[sizeof(values) / sizeof(values[0])];
+            read = roaring_uint32_iterator_read(&it.narrow, batch, requested);
+            for (size_t i = 0; i < read; i++) values[i] = batch[i];
+        }
         /* Drop the values at or beyond 'end' from the last batch. */
         uint64_t inrange = read;
         while (inrange != 0 && values[inrange - 1] >= end) inrange--;
@@ -887,7 +1067,7 @@ static void bitroarVisitSetBits(bitroar *bitmap, uint64_t start, uint64_t end,
         if (inrange < requested) break;
     }
 
-    roaring64_iterator_free(it);
+    if (it.wide) roaring64_iterator_free(it.wide);
 }
 
 /* Pass the offsets in [start, end) to 'callback' in batches of up to 256.
@@ -911,27 +1091,26 @@ static int bitroarVisitInterval(uint64_t start, uint64_t end,
 static void bitroarVisitClearBits(bitroar *bitmap, uint64_t start, uint64_t end,
                                   bitroarValuesCallback *callback, void *privdata)
 {
-    roaring64_iterator_t *it = roaring64_iterator_create(bitmap->roaring);
-    roaring64_range_closed_t ranges[128];
-    const size_t requested = sizeof(ranges) / sizeof(ranges[0]);
+    bitroarValues it;
+    roaring64_range_closed_t ranges[BITROAR_RANGE_BATCH];
     uint64_t next = start; /* The lowest offset not visited yet. */
     size_t count;
 
-    roaring64_iterator_move_equalorlarger(it, start);
+    bitroarValuesInit(&it, bitmap, start);
     do {
-        count = roaring64_iterator_read_ranges(it, ranges, requested);
+        count = bitroarReadRanges(&it, ranges);
         for (size_t i = 0; i < count; i++) {
             uint64_t gap_end = ranges[i].min < end ? ranges[i].min : end;
             if (!bitroarVisitInterval(next, gap_end, callback, privdata) ||
                 ranges[i].max >= end - 1)
             {
-                roaring64_iterator_free(it);
+                if (it.wide) roaring64_iterator_free(it.wide);
                 return;
             }
             next = ranges[i].max + 1;
         }
-    } while (count == requested);
-    roaring64_iterator_free(it);
+    } while (count == BITROAR_RANGE_BATCH);
+    if (it.wide) roaring64_iterator_free(it.wide);
 
     bitroarVisitInterval(next, end, callback, privdata);
 }
@@ -942,9 +1121,10 @@ static void bitroarVisitClearBits(bitroar *bitmap, uint64_t start, uint64_t end,
 void bitroarVisitBits(const robj *o, int bit, uint64_t start, uint64_t end,
                       bitroarValuesCallback *callback, void *privdata)
 {
+    bitroar *bitmap = bitroarGet(o);
+    end = min(end, bitmap->byte_len * 8);
     if (start >= end) return;
 
-    bitroar *bitmap = bitroarGet(o);
     if (bit)
         bitroarVisitSetBits(bitmap, start, end, callback, privdata);
     else
@@ -952,24 +1132,19 @@ void bitroarVisitBits(const robj *o, int bit, uint64_t start, uint64_t end,
 }
 
 static long long bitroarFirstSetBit(bitroar *bitmap, uint64_t start, uint64_t end) {
-    roaring64_bitmap_t *r = bitmap->roaring;
-
     if (start >= end) return -1;
 
-    art_key_chunk_t key[ART_KEY_BYTES];
-    bitroarArtKeyFromHigh48(start >> 16, key);
-    art_iterator_t it = art_lower_bound(&r->art, key);
-
-    while (it.value != NULL) {
-        uint64_t high48 = bitroarArtKeyToHigh48(it.key);
+    bitroarIterator it;
+    bitroarIterSeek(&it, bitmap, start >> 16);
+    while (it.slot) {
+        uint64_t high48 = it.high;
         uint64_t container_base = high48 << 16;
         uint16_t low16;
 
         if (container_base >= end) break;
 
-        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
-        uint8_t typecode = roaring64_leaf_typecode(leaf);
-        container_t *container = r->containers[roaring64_leaf_index(leaf)];
+        uint8_t typecode = it.type;
+        container_t *container = *it.slot;
 
         if (high48 == (start >> 16)) {
             roaring_container_iterator_t container_it = {0};
@@ -984,7 +1159,7 @@ static long long bitroarFirstSetBit(bitroar *bitmap, uint64_t start, uint64_t en
             if (value < end) return (long long)value;
         }
 
-        art_iterator_next(&it);
+        bitroarIterNext(&it);
     }
     return -1;
 }
@@ -1045,26 +1220,19 @@ static long long bitroarFirstClearBit(bitroar *bitmap,
                                       uint64_t start, uint64_t end,
                                       int end_given)
 {
-    roaring64_bitmap_t *r = bitmap->roaring;
     uint64_t pos = start;
 
     if (start >= end) return -1;
 
-    art_key_chunk_t key[ART_KEY_BYTES];
-    bitroarArtKeyFromHigh48(pos >> 16, key);
-    art_iterator_t it = art_lower_bound(&r->art, key);
-
+    bitroarIterator it;
+    bitroarIterSeek(&it, bitmap, pos >> 16);
     while (pos < end) {
-        if (it.value == NULL) return (long long)pos;
-
-        uint64_t container_base = bitroarArtKeyToHigh48(it.key) << 16;
+        if (!it.slot) return (long long)pos;
+        uint64_t container_base = it.high << 16;
         if (container_base > pos) return (long long)pos;
 
-        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
         int32_t clear = bitroarContainerFirstClearBit(
-            r->containers[roaring64_leaf_index(leaf)],
-            roaring64_leaf_typecode(leaf),
-            (uint32_t)(pos - container_base));
+            *it.slot, it.type, (uint32_t)(pos - container_base));
         if (clear >= 0) {
             uint64_t clear_pos = container_base + (uint64_t)clear;
             if (clear_pos < end) return (long long)clear_pos;
@@ -1072,7 +1240,7 @@ static long long bitroarFirstClearBit(bitroar *bitmap,
         }
 
         pos = container_base + (1 << 16);
-        art_iterator_next(&it);
+        bitroarIterNext(&it);
     }
 
     /* Every bit in [start, end) is set. When the caller gave no explicit end
@@ -1108,35 +1276,122 @@ int bitroarCanRepresentBit(uint64_t bitoffset) {
 }
 
 int bitroarGetBit(const robj *o, uint64_t bitoffset) {
-    bitroar *bitmap = bitroarGet(o);
+    bitroar *bitmap = bitroarGetUnordered(o);
 
     if (!bitroarCanRepresentBit(bitoffset)) return 0;
     if ((bitoffset >> 3) >= bitmap->byte_len) return 0;
-    return roaring64_bitmap_contains(bitmap->roaring, bitoffset);
+    if (bitmap->r32) {
+        const roaring_array_t *ra = &bitmap->r32->high_low_container;
+        int32_t i = bitroarLookup32(bitmap, bitoffset >> 16);
+        return i >= 0 && container_contains(ra->containers[i], (uint16_t)bitoffset, ra->typecodes[i]);
+    }
+    return roaring64_bitmap_contains(bitmap->u.r64, bitoffset);
 }
 
+/* SETBIT needs the old bit as well as the update. Search the directory
+ * once and use the container's own change indicator. In particular this
+ * avoids counting all runs twice as roaring_bitmap_add_checked does.
+ * Redis never enables CRoaring copy-on-write. */
+static int bitroarAddBit32(bitroar *bitmap, uint32_t offset) {
+    roaring_array_t *ra = &bitmap->r32->high_low_container;
+    uint16_t high = offset >> 16, low = (uint16_t)offset;
+    int32_t i = bitroarLookup32(bitmap, high);
+    int track = bitmap->alloc_size != BITROAR_ALLOC_SIZE_UNKNOWN;
+
+    if (i < 0) {
+        size_t before = track ? bitroarTopLevelAllocSize(bitmap) : 0;
+        array_container_t *a = array_container_create();
+        serverAssert(a != NULL);
+        array_container_append(a, low);
+        int32_t pos = -i - 1;
+        if (bitmap->u.pending || ra->size - pos >= BITROAR_PENDING_THRESHOLD) {
+            if (!bitmap->u.pending) pos = ra->size;
+            bitmap->u.pending++;
+        }
+        ra_insert_new_key_value_at(ra, pos, high, (container_t *)a, ARRAY_CONTAINER_TYPE);
+        if (bitmap->u.pending == BITROAR_PENDING_MAX) bitroarFlush32(bitmap);
+        if (track) {
+            size_t after = bitroarTopLevelAllocSize(bitmap) +
+                bitroarContainerAllocSize(NULL, (container_t *)a, ARRAY_CONTAINER_TYPE);
+            bitroarAdjustAllocSize(&bitmap->alloc_size, before, after);
+        }
+        return 0;
+    }
+
+    /* Only the payload can grow in an existing chunk. Bitsets have fixed
+     * storage, and a duplicate write should not dirty a page during fork. */
+    container_t *c = ra->containers[i];
+    uint8_t type = ra->typecodes[i];
+    if (type == BITSET_CONTAINER_TYPE) {
+        if (bitset_container_get(CAST_bitset(c), low)) return 1;
+        bitset_container_set(CAST_bitset(c), low);
+        return 0;
+    }
+    size_t before = track ? bitroarContainerAllocSize(NULL, c, type) : 0;
+    if (type == ARRAY_CONTAINER_TYPE) {
+        int added = array_container_try_add(CAST_array(c), low, DEFAULT_MAX_SIZE);
+        if (added == 0) return 1;
+        if (added < 0) {
+            /* The array is full. Let CRoaring replace it with a bitset. */
+            uint8_t newtype;
+            container_t *next = container_add(c, low, type, &newtype);
+            serverAssert(next != c);
+            container_free(c, type);
+            ra_set_container_at_index(ra, i, next, newtype);
+        }
+    } else {
+        serverAssert(type == RUN_CONTAINER_TYPE);
+        if (!run_container_add(CAST_run(c), low)) return 1;
+    }
+    if (track) {
+        size_t after = bitroarContainerAllocSize(NULL, ra->containers[i], ra->typecodes[i]);
+        bitroarAdjustAllocSize(&bitmap->alloc_size, before, after);
+    }
+    return 0;
+}
+
+/* Return the previous bit or C_ERR for an unrepresentable offset. */
 int bitroarSetBit(robj *o, uint64_t bitoffset, int on) {
-    bitroar *bitmap = bitroarGet(o);
-    uint64_t byte = bitoffset >> 3;
-    size_t old_size = 0;
+    bitroar *bitmap = bitroarGetUnordered(o);
+    if (!bitroarCanRepresentBit(bitoffset)) return C_ERR;
+
+    bitroarGrow(bitmap, (bitoffset >> 3) + 1);
+    if (bitmap->r32 && on)
+        return bitroarAddBit32(bitmap, (uint32_t)bitoffset);
+
+    int oldbit = bitroarGetBit(o, bitoffset);
+    if (oldbit == on) return oldbit;
+
+    if (bitmap->r32 && bitmap->u.pending) bitroarFlush32(bitmap);
     int track_alloc_size = bitmap->alloc_size != BITROAR_ALLOC_SIZE_UNKNOWN;
-
-    if (!bitroarCanRepresentBit(bitoffset))
-        return C_ERR;
-
-    if (byte + 1 > bitmap->byte_len)
-        bitmap->byte_len = byte + 1;
-
+    size_t old_size = 0;
     if (track_alloc_size)
-        old_size = bitroarRangeAllocSize(bitmap->roaring, bitoffset, bitoffset + 1);
-    if (on)
-        roaring64_bitmap_add(bitmap->roaring, bitoffset);
+        old_size = bitroarRangeAllocSize(bitmap, bitoffset, bitoffset + 1);
+    if (bitmap->r32)
+        roaring_bitmap_remove(bitmap->r32, (uint32_t)bitoffset);
+    else if (on)
+        roaring64_bitmap_add(bitmap->u.r64, bitoffset);
     else
-        roaring64_bitmap_remove(bitmap->roaring, bitoffset);
+        roaring64_bitmap_remove(bitmap->u.r64, bitoffset);
     if (track_alloc_size)
         bitroarRefreshRangeAllocSize(bitmap, bitoffset, bitoffset + 1, old_size);
+    return oldbit;
+}
 
-    return C_OK;
+static const container_t *bitroarFindContainer(const bitroar *bitmap,
+                                                uint64_t high, uint8_t *type) {
+    if (bitmap->r32) {
+        const roaring_array_t *ra = &bitmap->r32->high_low_container;
+        int32_t i = ra_get_index(ra, (uint16_t)high);
+        if (i < 0) return NULL;
+        return ra_get_container_at_index(ra, (uint16_t)i, type);
+    }
+    art_key_chunk_t key[ART_KEY_BYTES];
+    bitroarArtKeyFromHigh48(high, key);
+    roaring64_leaf_t *leaf = art_find(&bitmap->u.r64->art, key);
+    if (!leaf) return NULL;
+    *type = roaring64_leaf_typecode(*leaf);
+    return bitmap->u.r64->containers[roaring64_leaf_index(*leaf)];
 }
 
 uint64_t bitroarGetUnsignedBitfield(const robj *o, uint64_t offset, uint64_t bits) {
@@ -1154,14 +1409,8 @@ uint64_t bitroarGetUnsignedBitfield(const robj *o, uint64_t offset, uint64_t bit
         last_bit = offset + bits - 1;
         if (last_bit < bit_len && (offset >> 16) == (last_bit >> 16)) {
             uint64_t high48 = offset >> 16;
-            art_key_chunk_t key[ART_KEY_BYTES];
-            bitroarArtKeyFromHigh48(high48, key);
-            roaring64_leaf_t *leaf = (roaring64_leaf_t *)art_find(&bitmap->roaring->art, key);
-
-            if (leaf == NULL) return 0;
-
-            typecode = roaring64_leaf_typecode(*leaf);
-            container = bitmap->roaring->containers[roaring64_leaf_index(*leaf)];
+            container = bitroarFindContainer(bitmap, high48, &typecode);
+            if (!container) return 0;
             if (container_contains_range(container, (uint16_t)offset,
                                          (uint32_t)(uint16_t)last_bit + 1, typecode))
             {
@@ -1185,16 +1434,7 @@ uint64_t bitroarGetUnsignedBitfield(const robj *o, uint64_t offset, uint64_t bit
 
         uint64_t high48 = bitoffset >> 16;
         if (high48 != cached_high48) {
-            art_key_chunk_t key[ART_KEY_BYTES];
-            bitroarArtKeyFromHigh48(high48, key);
-            roaring64_leaf_t *leaf = (roaring64_leaf_t *)art_find(&bitmap->roaring->art, key);
-            if (leaf != NULL) {
-                typecode = roaring64_leaf_typecode(*leaf);
-                container = bitmap->roaring->containers[roaring64_leaf_index(*leaf)];
-            } else {
-                container = NULL;
-                typecode = 0;
-            }
+            container = bitroarFindContainer(bitmap, high48, &typecode);
             cached_high48 = high48;
         }
 
@@ -1208,11 +1448,13 @@ uint64_t bitroarGetUnsignedBitfield(const robj *o, uint64_t offset, uint64_t bit
 
 int bitroarSetUnsignedBitfield(robj *o, uint64_t offset, uint64_t bits, uint64_t value) {
     bitroar *bitmap = bitroarGet(o);
-    uint64_t positions_to_add[64];
+    union {
+        uint32_t narrow[64];
+        uint64_t wide[64];
+    } positions_to_add;
     uint64_t positions_to_remove[64];
     size_t add_count = 0, remove_count = 0;
     size_t old_size = 0;
-    int track_alloc_size = bitmap->alloc_size != BITROAR_ALLOC_SIZE_UNKNOWN;
 
     if (bits == 0) return C_OK;
     if (offset > UINT64_MAX - (bits - 1)) return C_ERR;
@@ -1221,30 +1463,33 @@ int bitroarSetUnsignedBitfield(robj *o, uint64_t offset, uint64_t bits, uint64_t
     if (!bitroarCanRepresentBit(last_bit)) return C_ERR;
 
     uint64_t byte = last_bit >> 3;
-    if (byte + 1 > bitmap->byte_len)
-        bitmap->byte_len = byte + 1;
+    bitroarGrow(bitmap, byte + 1);
+    int track_alloc_size = bitmap->alloc_size != BITROAR_ALLOC_SIZE_UNKNOWN;
 
     for (uint64_t j = 0; j < bits; j++) {
         uint64_t bitoffset = offset + j;
         int bitval = (value & ((uint64_t)1 << (bits - 1 - j))) != 0;
-        if (bitval)
-            positions_to_add[add_count++] = bitoffset;
-        else
+        if (!bitval)
             positions_to_remove[remove_count++] = bitoffset;
+        else if (bitmap->r32)
+            positions_to_add.narrow[add_count++] = (uint32_t)bitoffset;
+        else
+            positions_to_add.wide[add_count++] = bitoffset;
     }
 
     if (track_alloc_size)
-        old_size = bitroarRangeAllocSize(bitmap->roaring, offset,
-                                         last_bit + 1);
-    if (add_count)
-        roaring64_bitmap_add_many(bitmap->roaring, add_count,
-                                  positions_to_add);
-    if (remove_count) {
-        /* remove_many can keep same-container state after a removal deletes
-         * that container; BITFIELD clears may include already-clear bits after
-         * the last set bit. */
+        old_size = bitroarRangeAllocSize(bitmap, offset, last_bit + 1);
+    if (bitmap->r32) {
+        if (add_count)
+            roaring_bitmap_add_many(bitmap->r32, add_count, positions_to_add.narrow);
         for (size_t j = 0; j < remove_count; j++)
-            roaring64_bitmap_remove(bitmap->roaring, positions_to_remove[j]);
+            roaring_bitmap_remove(bitmap->r32, (uint32_t)positions_to_remove[j]);
+    } else {
+        if (add_count)
+            roaring64_bitmap_add_many(bitmap->u.r64, add_count, positions_to_add.wide);
+        /* remove_many can keep stale state after deleting a container. */
+        for (size_t j = 0; j < remove_count; j++)
+            roaring64_bitmap_remove(bitmap->u.r64, positions_to_remove[j]);
     }
     if (track_alloc_size)
         bitroarRefreshRangeAllocSize(bitmap, offset, last_bit + 1, old_size);
@@ -1324,20 +1569,17 @@ static void bitroarMaterializeContainer(unsigned char *raw, size_t byte_len, uin
     }
 }
 
-static sds bitroarMaterializeRoaring(const roaring64_bitmap_t *roaring,
+static sds bitroarMaterializeRoaring(const bitroar *bitmap,
                                      size_t byte_len, int try_alloc)
 {
     sds raw = try_alloc ? sdstrynewlen(NULL, byte_len) : sdsnewlen(NULL, byte_len);
     if (raw == NULL) return NULL;
 
-    art_iterator_t it = art_init_iterator((art_t *)&roaring->art, true);
-    while (it.value != NULL) {
-        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
-        bitroarMaterializeContainer(
-            (unsigned char *)raw, byte_len, bitroarArtKeyToHigh48(it.key),
-            roaring->containers[roaring64_leaf_index(leaf)],
-            roaring64_leaf_typecode(leaf));
-        art_iterator_next(&it);
+    bitroarIterator it;
+    bitroarIterSeek(&it, bitmap, 0);
+    while (it.slot) {
+        bitroarMaterializeContainer((unsigned char *)raw, byte_len, it.high, *it.slot, it.type);
+        bitroarIterNext(&it);
     }
     return raw;
 }
@@ -1347,7 +1589,7 @@ static sds bitroarMaterializeRaw(const robj *o, int proto_limited, int try_alloc
     if (proto_limited &&
         bitmap->byte_len > (uint64_t)server.proto_max_bulk_len) return NULL;
     if (bitmap->byte_len > (uint64_t)SIZE_MAX) return NULL;
-    return bitroarMaterializeRoaring(bitmap->roaring, (size_t)bitmap->byte_len, try_alloc);
+    return bitroarMaterializeRoaring(bitmap, (size_t)bitmap->byte_len, try_alloc);
 }
 
 /* Flatten the bitmap for DEBUG BITMAP-RAW. This is deliberately not a general
@@ -1363,26 +1605,35 @@ sds bitroarMaterializeForDebug(const robj *o) {
  * persist. */
 sds bitroarSerializePortable(const robj *o) {
     bitroar *bitmap = bitroarGet(o);
-    size_t len = roaring64_bitmap_portable_size_in_bytes(bitmap->roaring);
+    if (bitmap->r32) {
+        if (roaring_bitmap_is_empty(bitmap->r32)) return sdsnewlen(NULL, sizeof(uint64_t));
+        size_t header = sizeof(bitroarSingleBucket);
+        size_t len = roaring_bitmap_portable_size_in_bytes(bitmap->r32);
+        sds payload = sdsnewlen(SDS_NOINIT, header + len);
+        memcpy(payload, bitroarSingleBucket, header);
+        size_t written = roaring_bitmap_portable_serialize(bitmap->r32, payload + header);
+        serverAssert(written == len);
+        return payload;
+    }
+    size_t len = roaring64_bitmap_portable_size_in_bytes(bitmap->u.r64);
     sds payload = sdsnewlen(SDS_NOINIT, len);
-    size_t written = roaring64_bitmap_portable_serialize(bitmap->roaring, payload);
+    size_t written = roaring64_bitmap_portable_serialize(bitmap->u.r64, payload);
     serverAssert(written == len);
     return payload;
 }
 
-/* Roaring-space BITOP reads its sources one at a time. Native bitmaps are
- * borrowed from the keyspace, while a string source is converted into a
- * temporary Roaring bitmap only when it is read, and at most one such
- * conversion is alive at a time. Converting every string up front would make
- * the command's peak memory grow with the number of source arguments rather
- * than with the size of the data, since the same key may be listed any number
- * of times and maxmemory is only checked before the command runs. Reading the
- * same string object again (a repeated key) reuses the live conversion. */
+/* Borrow native operands of the result width. Cache at most one temporary,
+ * either an owned string conversion or a read-only view of a compact
+ * operand in a wide operation. Never promote a keyspace operand. */
 typedef struct bitroarOpSources {
     robj **objects;
     size_t numkeys;
-    const robj *converted_obj;      /* String source 'converted' was built from. */
-    roaring64_bitmap_t *converted;  /* Live string conversion, or NULL. */
+    uint64_t maxlen;
+    int wide;
+    const robj *cached_obj;
+    bitroar *cached_source;
+    bitroar view;
+    roaring64_bitmap_t wide_index;
 } bitroarOpSources;
 
 typedef struct bitroarRawOpSource {
@@ -1500,9 +1751,8 @@ static uint64_t bitroarRawOpWord(bitroarOp op,
     return output;
 }
 
-static roaring64_bitmap_t *bitroarApplyMixedRawOp(bitroarOp op, robj **objects,
-                                                  size_t numkeys, size_t maxlen,
-                                                  int try_alloc)
+static bitroar *bitroarApplyMixedRawOp(bitroarOp op, robj **objects,
+                                       size_t numkeys, size_t maxlen, int try_alloc)
 {
     bitroarRawOpSource *sources = zcalloc(sizeof(*sources) * numkeys);
     unsigned char **raw_sources = zmalloc(sizeof(*raw_sources) * numkeys);
@@ -1575,7 +1825,7 @@ static roaring64_bitmap_t *bitroarApplyMixedRawOp(bitroarOp op, robj **objects,
         memcpy(raw_result + offset, &output, maxlen - offset);
     }
 
-    roaring64_bitmap_t *result = bitroarFromRaw((unsigned char *)raw_result, maxlen, 0);
+    bitroar *result = bitroarFromRaw((unsigned char *)raw_result, maxlen, 0);
     sdsfree(raw_result);
     for (size_t i = 0; i < numkeys; i++) sdsfree(sources[i].owned);
     zfree(raw_sources);
@@ -1583,77 +1833,83 @@ static roaring64_bitmap_t *bitroarApplyMixedRawOp(bitroarOp op, robj **objects,
     return result;
 }
 
-static int bitroarHasRunContainers(const roaring64_bitmap_t *roaring) {
-    art_iterator_t it = art_init_iterator((art_t *)&roaring->art, true);
-    while (it.value != NULL) {
-        roaring64_leaf_t leaf = (roaring64_leaf_t)*it.value;
-        uint8_t typecode = roaring64_leaf_typecode(leaf);
-        serverAssert(typecode != SHARED_CONTAINER_TYPE);
-        if (typecode == RUN_CONTAINER_TYPE) return 1;
-        art_iterator_next(&it);
-    }
-    return 0;
-}
-
 static int bitroarOpSourcesBorrowedWithoutRuns(const bitroarOpSources *sources) {
     for (size_t i = 0; i < sources->numkeys; i++) {
         robj *o = sources->objects[i];
         if (o == NULL) continue;
         if (o->type != OBJ_BITMAP) return 0;
-        if (bitroarHasRunContainers(bitroarGet(o)->roaring)) return 0;
+        bitroarIterator it;
+        bitroarIterSeek(&it, bitroarGet(o), 0);
+        while (it.slot) {
+            if (it.type == RUN_CONTAINER_TYPE) return 0;
+            bitroarIterNext(&it);
+        }
     }
     return 1;
 }
 
-static void bitroarInitOpSources(bitroarOpSources *sources, robj **objects, size_t numkeys) {
-    sources->objects = objects;
-    sources->numkeys = numkeys;
-    sources->converted_obj = NULL;
-    sources->converted = NULL;
+static bitroar *bitroarEmptyOpResult(const bitroarOpSources *sources) {
+    if (sources->wide)
+        return bitroarNew(sources->maxlen, NULL, roaring64_bitmap_create());
+    return bitroarEmpty(sources->maxlen);
 }
 
-static void bitroarReleaseOpSources(bitroarOpSources *sources) {
-    if (sources->converted != NULL)
-        roaring64_bitmap_free(sources->converted);
-    sources->converted_obj = NULL;
-    sources->converted = NULL;
-}
-
-/* Return source 'i' for reading, or NULL for a missing key. Reading a string
- * source other than the one currently converted frees that conversion before
- * building the new one, so the result is only valid until the next call. */
-static const roaring64_bitmap_t *bitroarGetOpSource(bitroarOpSources *sources, size_t i) {
+/* Seed an accumulator directly from an operand in the result's width. */
+static bitroar *bitroarCopyOpSource(const bitroarOpSources *sources, size_t i) {
     robj *o = sources->objects[i];
-
-    if (o == NULL) return NULL;
-    if (o->type == OBJ_BITMAP) return bitroarGet(o)->roaring;
-
-    serverAssert(o->type == OBJ_STRING);
-    if (sources->converted_obj != o) {
-        bitroarReleaseOpSources(sources);
-        sources->converted = bitroarFromRaw((unsigned char *)o->ptr, sdslen(o->ptr), 0);
-        sources->converted_obj = o;
-    }
-    return sources->converted;
-}
-
-/* Return a new Roaring bitmap holding source 'i', used to seed an accumulator.
- * String sources are converted directly into it rather than into a temporary
- * that would then have to be copied. */
-static roaring64_bitmap_t *bitroarCopyOpSource(bitroarOpSources *sources, size_t i) {
-    robj *o = sources->objects[i];
-    roaring64_bitmap_t *copy;
-
-    if (o == NULL) {
-        copy = roaring64_bitmap_create();
-    } else if (o->type == OBJ_BITMAP) {
-        copy = roaring64_bitmap_copy(bitroarGet(o)->roaring);
+    if (!o) return bitroarEmptyOpResult(sources);
+    bitroar *copy;
+    if (o->type == OBJ_BITMAP) {
+        copy = bitroarCopy(bitroarGet(o));
     } else {
         serverAssert(o->type == OBJ_STRING);
         copy = bitroarFromRaw((unsigned char *)o->ptr, sdslen(o->ptr), 0);
     }
-    serverAssert(copy != NULL);
+    if (sources->wide && copy->r32) bitroarPromote(copy);
+    copy->byte_len = sources->maxlen;
     return copy;
+}
+
+static void bitroarReleaseOpSource(bitroarOpSources *sources) {
+    if (sources->cached_source == &sources->view)
+        art_free(&sources->wide_index.art);
+    else if (sources->cached_source)
+        bitroarRelease(sources->cached_source);
+    sources->cached_source = NULL;
+    sources->cached_obj = NULL;
+}
+
+/* Index a compact operand for read-only use by CRoaring's 64-bit operations.
+ * The view owns only the ART. The key retains the pointer array and all
+ * payloads, and remains alive until the operation finishes, even for an
+ * aliased destination. */
+static bitroar *bitroarWideView(bitroarOpSources *sources, const bitroar *bitmap) {
+    const roaring_array_t *ra = &bitmap->r32->high_low_container;
+    roaring64_bitmap_t *index = &sources->wide_index;
+    art_init_cleared(&index->art);
+    index->containers = ra->containers;
+    index->capacity = index->first_free = ra->size;
+    for (int32_t i = 0; i < ra->size; i++)
+        bitroarIndexContainer(index, ra->keys[i], i, ra->typecodes[i]);
+    sources->view.u.r64 = index;
+    sources->view.byte_len = bitmap->byte_len;
+    return &sources->view;
+}
+
+/* The returned pointer is valid until the next call. */
+static const bitroar *bitroarGetOpSource(bitroarOpSources *sources, size_t i) {
+    robj *o = sources->objects[i];
+    if (!o) return NULL;
+    if (o->type == OBJ_BITMAP && (!sources->wide || !bitroarGet(o)->r32))
+        return bitroarGet(o);
+
+    if (sources->cached_obj != o) {
+        bitroarReleaseOpSource(sources);
+        sources->cached_source = o->type == OBJ_BITMAP ?
+            bitroarWideView(sources, bitroarGet(o)) : bitroarCopyOpSource(sources, i);
+        sources->cached_obj = o;
+    }
+    return sources->cached_source;
 }
 
 /* Return the missing-chunk allocation budget for BITOP NOT. Any value clients
@@ -1670,7 +1926,7 @@ uint64_t bitroarBitopNotMissingChunkLimit(void) {
 }
 
 /* Return whether complementing this borrowed Roaring source stays within the
- * given missing-chunk allocation budget. Every nonempty ART leaf accounts for
+ * given missing-chunk allocation budget. Every nonempty container accounts for
  * one logical chunk that NOT does not have to create from nothing. Stop once
  * enough leaves have been seen, so rejecting a huge sparse value is
  * proportional to its resident containers rather than its logical length. */
@@ -1682,8 +1938,10 @@ int bitroarBitopNotWithinMissingChunkLimit(const robj *o, uint64_t max_missing) 
     if (logical_chunks <= max_missing) return 1;
 
     uint64_t required_present = logical_chunks - max_missing;
+    if (bitmap->r32)
+        return (uint64_t)bitmap->r32->high_low_container.size >= required_present;
     uint64_t present = 0;
-    art_iterator_t it = art_init_iterator(&bitmap->roaring->art, true);
+    art_iterator_t it = art_init_iterator(&bitmap->u.r64->art, true);
     while (it.value != NULL && present < required_present) {
         present++;
         art_iterator_next(&it);
@@ -1704,22 +1962,15 @@ static uint32_t bitroarNotChunkEnd(uint64_t high48, uint64_t last_high48,
  * borrowed source's complement one chunk at a time instead, using a temporary
  * RUN only when the complement's run representation is smaller than the
  * direct ARRAY or BITSET result. */
-static void bitroarAppendNotChunk(roaring64_bitmap_t *result,
-                                  const roaring64_bitmap_t *source,
-                                  const roaring64_leaf_t *leaf,
-                                  uint64_t high48, uint32_t chunk_end)
+static void bitroarAppendNotChunk(bitroar *result, const container_t *source_container,
+                                  uint8_t source_type, uint64_t high48, uint32_t chunk_end)
 {
     container_t *complement;
     uint8_t complement_type;
 
-    if (leaf == NULL) {
+    if (!source_container) {
         complement = container_range_of_ones(0, chunk_end, &complement_type);
     } else {
-        uint8_t source_type = roaring64_leaf_typecode(*leaf);
-        const container_t *source_container =
-            source->containers[roaring64_leaf_index(*leaf)];
-        source_container = container_unwrap_shared(source_container, &source_type);
-
         if (source_type == ARRAY_CONTAINER_TYPE) {
             const array_container_t *source_array = const_CAST_array(source_container);
             serverAssert(source_array->cardinality > 0);
@@ -1764,77 +2015,150 @@ static void bitroarAppendNotChunk(roaring64_bitmap_t *result,
     }
 }
 
-static roaring64_bitmap_t *bitroarNotOpSource(const roaring64_bitmap_t *source,
-                                              uint64_t bit_len)
-{
-    roaring64_bitmap_t *result = roaring64_bitmap_create();
-    serverAssert(result != NULL);
-    if (bit_len == 0) return result;
+static bitroar *bitroarNotOpSource(const bitroar *source, uint64_t bit_len) {
+    bitroar *result = bitroarEmpty(bit_len >> 3);
+    if (!bit_len) return result;
 
-    serverAssert(source != NULL);
-    uint64_t last_high48 = (bit_len - 1) >> 16;
-    uint64_t next_high48 = 0;
-    art_iterator_t it = art_init_iterator((art_t *)&source->art, true);
-
-    while (it.value != NULL) {
-        uint64_t source_high48 = bitroarArtKeyToHigh48(it.key);
-        if (source_high48 > last_high48) break;
-        serverAssert(source_high48 >= next_high48);
-
-        while (next_high48 < source_high48) {
-            bitroarAppendNotChunk(result, source, NULL, next_high48,
-                bitroarNotChunkEnd(next_high48, last_high48, bit_len));
-            next_high48++;
+    bitroarIterator it;
+    bitroarIterSeek(&it, source, 0);
+    uint64_t last = (bit_len - 1) >> 16;
+    for (uint64_t high = 0; high <= last; high++) {
+        uint32_t end = bitroarNotChunkEnd(high, last, bit_len);
+        if (it.slot && it.high == high) {
+            bitroarAppendNotChunk(result, *it.slot, it.type, high, end);
+            bitroarIterNext(&it);
+        } else {
+            bitroarAppendNotChunk(result, NULL, 0, high, end);
         }
-
-        bitroarAppendNotChunk(result, source,
-            (const roaring64_leaf_t *)it.value, source_high48,
-            bitroarNotChunkEnd(source_high48, last_high48, bit_len));
-        next_high48 = source_high48 + 1;
-        art_iterator_next(&it);
-    }
-
-    while (next_high48 <= last_high48) {
-        bitroarAppendNotChunk(result, source, NULL, next_high48,
-            bitroarNotChunkEnd(next_high48, last_high48, bit_len));
-        next_high48++;
     }
     return result;
 }
 
-static roaring64_bitmap_t *bitroarUnionOpSources(bitroarOpSources *sources, size_t start) {
-    roaring64_bitmap_t *result = roaring64_bitmap_create();
-    serverAssert(result != NULL);
+/* Merge into a new directory without retaining a third set of payloads
+ * alongside the accumulator and a converted string. CRoaring's in-place
+ * OR and XOR shift the remaining directory on each insertion/deletion,
+ * which is quadratic for interleaved keys or identical XOR operands.
+ * Move unmatched accumulator containers and free replaced ones as we go.
+ * Redis never enables CRoaring copy-on-write. */
+static void bitroarMerge32(roaring_bitmap_t *dst, const roaring_bitmap_t *src, bitroarOp op) {
+    roaring_array_t *a = &dst->high_low_container;
+    const roaring_array_t *b = &src->high_low_container;
+    if (!b->size) return;
 
+    roaring_array_t merged;
+    serverAssert(ra_init_with_capacity(&merged, a->size + b->size));
+    int32_t i = 0, j = 0;
+    while (i < a->size || j < b->size) {
+        if (j == b->size || (i < a->size && a->keys[i] < b->keys[j])) {
+            ra_append(&merged, a->keys[i], a->containers[i], a->typecodes[i]);
+            i++;
+        } else if (i == a->size || b->keys[j] < a->keys[i]) {
+            ra_append_copy(&merged, b, (uint16_t)j, false);
+            j++;
+        } else {
+            uint8_t type;
+            container_t *c = op == BITOP_OR ?
+                container_or(a->containers[i], a->typecodes[i],
+                             b->containers[j], b->typecodes[j], &type) :
+                container_xor(a->containers[i], a->typecodes[i],
+                              b->containers[j], b->typecodes[j], &type);
+            container_free(a->containers[i], a->typecodes[i]);
+            if (container_nonzero_cardinality(c, type))
+                ra_append(&merged, a->keys[i], c, type);
+            else
+                container_free(c, type);
+            i++;
+            j++;
+        }
+    }
+    ra_clear_without_containers(a);
+    *a = merged;
+}
+
+static void bitroarCombine(bitroar *dst, const bitroar *src, bitroarOp op) {
+    if (!src) {
+        if (op == BITOP_AND) {
+            if (dst->r32) roaring_bitmap_clear(dst->r32);
+            else roaring64_bitmap_clear(dst->u.r64);
+        }
+        return;
+    }
+
+    serverAssert((dst->r32 != NULL) == (src->r32 != NULL));
+    switch (op) {
+    case BITOP_AND:
+        if (dst->r32) roaring_bitmap_and_inplace(dst->r32, src->r32);
+        else roaring64_bitmap_and_inplace(dst->u.r64, src->u.r64);
+        break;
+    case BITOP_OR:
+    case BITOP_XOR:
+        if (dst->r32) {
+            bitroarMerge32(dst->r32, src->r32, op);
+        } else if (op == BITOP_OR) {
+            roaring64_bitmap_or_inplace(dst->u.r64, src->u.r64);
+        } else {
+            roaring64_bitmap_xor_inplace(dst->u.r64, src->u.r64);
+        }
+        break;
+    case BITOP_DIFF:
+        if (dst->r32) roaring_bitmap_andnot_inplace(dst->r32, src->r32);
+        else roaring64_bitmap_andnot_inplace(dst->u.r64, src->u.r64);
+        break;
+    default:
+        serverPanic("Unexpected Roaring bitmap operation");
+    }
+}
+
+/* For a compact union or XOR, build the first result directly from the
+ * borrowed pair so we do not make a redundant copy of the first bitmap. */
+static bitroar *bitroarFold(bitroarOpSources *sources, size_t start, bitroarOp op) {
+    robj **objects = sources->objects;
+    bitroar *result;
+    if (!sources->wide && (op == BITOP_OR || op == BITOP_XOR) &&
+        start + 1 < sources->numkeys &&
+        objects[start] && objects[start]->type == OBJ_BITMAP &&
+        objects[start + 1] && objects[start + 1]->type == OBJ_BITMAP)
+    {
+        const roaring_bitmap_t *a = bitroarGet(objects[start])->r32;
+        const roaring_bitmap_t *b = bitroarGet(objects[start + 1])->r32;
+        roaring_bitmap_t *merged = op == BITOP_OR ? roaring_bitmap_or(a, b) :
+                                                    roaring_bitmap_xor(a, b);
+        result = bitroarNew(sources->maxlen, merged, NULL);
+        start += 2;
+    } else {
+        result = bitroarCopyOpSource(sources, start++);
+    }
     for (size_t i = start; i < sources->numkeys; i++) {
-        const roaring64_bitmap_t *source = bitroarGetOpSource(sources, i);
-        if (source != NULL)
-            roaring64_bitmap_or_inplace(result, source);
+        /* Further intersections or subtractions cannot add bits. The
+         * result already has the longest operand's logical length. */
+        if ((op == BITOP_AND || op == BITOP_DIFF) &&
+            (result->r32 ? roaring_bitmap_is_empty(result->r32) :
+                           roaring64_bitmap_is_empty(result->u.r64)))
+            break;
+        bitroarCombine(result, bitroarGetOpSource(sources, i), op);
     }
     return result;
 }
 
-static roaring64_bitmap_t *bitroarExactlyOneOpSources(bitroarOpSources *sources) {
-    roaring64_bitmap_t *result = bitroarCopyOpSource(sources, 0);
-    roaring64_bitmap_t *multiple = roaring64_bitmap_create();
-    serverAssert(multiple != NULL);
-
+/* After each step, result holds bits seen exactly once and multiple holds
+ * bits seen at least twice. Subtract multiple to keep later occurrences
+ * from toggling a previously excluded bit back on. */
+static bitroar *bitroarExactlyOneOpSources(bitroarOpSources *sources) {
+    bitroar *result = bitroarCopyOpSource(sources, 0);
+    bitroar *multiple = bitroarEmptyOpResult(sources);
     for (size_t i = 1; i < sources->numkeys; i++) {
-        const roaring64_bitmap_t *source = bitroarGetOpSource(sources, i);
-        roaring64_bitmap_t *both;
+        const bitroar *source = bitroarGetOpSource(sources, i);
+        if (!source) continue;
 
-        if (source == NULL) continue;
-
-        both = roaring64_bitmap_and(result, source);
-        serverAssert(both != NULL);
-        roaring64_bitmap_or_inplace(multiple, both);
-        roaring64_bitmap_free(both);
-
-        roaring64_bitmap_xor_inplace(result, source);
-        roaring64_bitmap_andnot_inplace(result, multiple);
+        bitroar *both = result->r32 ?
+            bitroarNew(sources->maxlen, roaring_bitmap_and(result->r32, source->r32), NULL) :
+            bitroarNew(sources->maxlen, NULL, roaring64_bitmap_and(result->u.r64, source->u.r64));
+        bitroarCombine(multiple, both, BITOP_OR);
+        bitroarRelease(both);
+        bitroarCombine(result, source, BITOP_XOR);
+        bitroarCombine(result, multiple, BITOP_DIFF);
     }
-
-    roaring64_bitmap_free(multiple);
+    bitroarRelease(multiple);
     return result;
 }
 
@@ -1848,94 +2172,48 @@ static roaring64_bitmap_t *bitroarExactlyOneOpSources(bitroarOpSources *sources)
 robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxlen,
                      int try_alloc)
 {
-    bitroarOpSources sources;
-    const roaring64_bitmap_t *source;
-    roaring64_bitmap_t *result = NULL;
-    int optimize_result = 1;
-    int shrink_result = 1;
+    bitroarOpSources sources = {.objects = objects, .numkeys = numkeys, .maxlen = maxlen};
+    bitroar *result;
+    int optimize = 1;
 
     serverAssert(numkeys > 0);
-    /* Constructors and RDB loading reject longer logical lengths before an
-     * object can reach a command path. */
     serverAssert(maxlen <= BITROAR_MAX_BYTES);
 
     if (bitroarUseMixedRawOp(objects, numkeys, maxlen)) {
         result = bitroarApplyMixedRawOp(op, objects, numkeys, (size_t)maxlen, try_alloc);
-        if (result == NULL) return NULL;
-        optimize_result = 0;
-        shrink_result = 0;
-        goto bitop_result;
+        return result ? bitroarObject(result) : NULL;
     }
 
-    bitroarInitOpSources(&sources, objects, numkeys);
+    sources.wide = maxlen > BITROAR32_MAX_BYTES;
+    /* The general portable reader also accepts noncanonical payloads with
+     * extra empty buckets. Those can have a wide index even for short keys. */
+    for (size_t i = 0; !sources.wide && i < numkeys; i++) {
+        if (objects[i] && objects[i]->type == OBJ_BITMAP && !bitroarGet(objects[i])->r32)
+            sources.wide = 1;
+    }
 
     switch (op) {
-    case BITOP_AND: {
-        int skip_optimize = maxlen <= BITROAR_BITOP_FAST_RESULT_MAX_BYTES &&
-            bitroarOpSourcesBorrowedWithoutRuns(&sources);
-        result = bitroarCopyOpSource(&sources, 0);
-        for (size_t i = 1; i < numkeys; i++) {
-            source = bitroarGetOpSource(&sources, i);
-            if (source != NULL)
-                roaring64_bitmap_and_inplace(result, source);
-            else
-                roaring64_bitmap_clear(result);
-        }
-        if (skip_optimize) {
-            optimize_result = 0;
-            shrink_result = 0;
-        }
-        break;
-    }
+    case BITOP_AND:
     case BITOP_OR:
-        result = bitroarCopyOpSource(&sources, 0);
-        for (size_t i = 1; i < numkeys; i++) {
-            source = bitroarGetOpSource(&sources, i);
-            if (source != NULL)
-                roaring64_bitmap_or_inplace(result, source);
-        }
-        break;
     case BITOP_XOR:
-        result = bitroarCopyOpSource(&sources, 0);
-        for (size_t i = 1; i < numkeys; i++) {
-            source = bitroarGetOpSource(&sources, i);
-            if (source != NULL)
-                roaring64_bitmap_xor_inplace(result, source);
-        }
+    case BITOP_DIFF:
+        if (op == BITOP_AND && maxlen <= BITROAR_BITOP_FAST_RESULT_MAX_BYTES &&
+            bitroarOpSourcesBorrowedWithoutRuns(&sources))
+            optimize = 0;
+        result = bitroarFold(&sources, 0, op);
         break;
     case BITOP_NOT:
-        if (objects[0] != NULL && objects[0]->type == OBJ_STRING) {
-            /* String sources already occupy memory proportional to maxlen.
-             * Convert them straight into the result and complement it in
-             * place so dense strings do not require a second full set of
-             * containers. */
-            result = bitroarCopyOpSource(&sources, 0);
-            roaring64_bitmap_flip_inplace(result, 0, maxlen * 8);
+        if (objects[0] && objects[0]->type == OBJ_STRING) {
+            result = bitroarFromRaw((unsigned char *)objects[0]->ptr, maxlen, 1);
         } else {
             result = bitroarNotOpSource(bitroarGetOpSource(&sources, 0), maxlen * 8);
         }
         break;
-    case BITOP_DIFF:
-        result = bitroarCopyOpSource(&sources, 0);
-        for (size_t i = 1; i < numkeys; i++) {
-            source = bitroarGetOpSource(&sources, i);
-            if (source != NULL)
-                roaring64_bitmap_andnot_inplace(result, source);
-        }
-        break;
     case BITOP_DIFF1:
-        result = bitroarUnionOpSources(&sources, 1);
-        source = bitroarGetOpSource(&sources, 0);
-        if (source != NULL)
-            roaring64_bitmap_andnot_inplace(result, source);
-        break;
     case BITOP_ANDOR:
-        result = bitroarUnionOpSources(&sources, 1);
-        source = bitroarGetOpSource(&sources, 0);
-        if (source != NULL)
-            roaring64_bitmap_and_inplace(result, source);
-        else
-            roaring64_bitmap_clear(result);
+        result = bitroarFold(&sources, 1, BITOP_OR);
+        bitroarCombine(result, bitroarGetOpSource(&sources, 0),
+                       op == BITOP_DIFF1 ? BITOP_DIFF : BITOP_AND);
         break;
     case BITOP_ONE:
         result = bitroarExactlyOneOpSources(&sources);
@@ -1944,21 +2222,7 @@ robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxl
         serverPanic("Unknown Roaring bitmap BITOP");
     }
 
-    bitroarReleaseOpSources(&sources);
-
-bitop_result:
-    /* Large or potentially run-friendly results still pay the conversion and
-     * compaction cost before being stored; small roaring steady-state results
-     * skip both full-result CRoaring walks above. */
-    if (optimize_result) roaring64_bitmap_run_optimize(result);
-    if (shrink_result) roaring64_bitmap_shrink_to_fit(result);
-
-    bitroar *bitmap = zmalloc(sizeof(*bitmap));
-    bitmap->byte_len = maxlen;
-    bitmap->roaring = result;
-    bitmap->alloc_size = BITROAR_ALLOC_SIZE_UNKNOWN;
-
-    robj *o = createObject(OBJ_BITMAP, bitmap);
-    o->encoding = OBJ_ENCODING_BITMAP_ROARING;
-    return o;
+    bitroarReleaseOpSource(&sources);
+    if (optimize) bitroarOptimize(result);
+    return bitroarObject(result);
 }
