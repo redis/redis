@@ -1082,6 +1082,10 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
         # pattern matching with a quoted string
         assert_equal {key:2} [run_cli --scan --quoted-pattern {"*:\x32"}]
+
+        # Raw output must preserve bytes after an embedded NUL.
+        r set "binary:\x00suffix" value
+        assert_equal "binary:\x00suffix" [run_cli --raw --scan --pattern "binary:*"]
     }
 
     proc test_redis_cli_repl {} {
