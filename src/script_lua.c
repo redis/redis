@@ -120,6 +120,7 @@ static char *deny_list[] = {
 
 static int redis_math_random (lua_State *L);
 static int redis_math_randomseed (lua_State *L);
+static int redis_str_rep (lua_State *L);
 static void redisProtocolToLuaType_Int(void *ctx, long long val, const char *proto, size_t proto_len);
 static void redisProtocolToLuaType_BulkString(void *ctx, const char *str, size_t len, const char *proto, size_t proto_len);
 static void redisProtocolToLuaType_NullBulkString(void *ctx, const char *proto, size_t proto_len);
@@ -1536,6 +1537,15 @@ void luaRegisterRedisAPI(lua_State* lua) {
     lua_settable(lua,-3);
 
     lua_setglobal(lua,"math");
+
+    /* Replace string.rep with our implementation. */
+    lua_getglobal(lua,"string");
+
+    lua_pushstring(lua,"rep");
+    lua_pushcfunction(lua,redis_str_rep);
+    lua_settable(lua,-3);
+
+    lua_setglobal(lua,"string");
 }
 
 /* Set an array of Redis String Objects as a Lua array (table) stored into a
@@ -1591,6 +1601,48 @@ static int redis_math_random (lua_State *L) {
 static int redis_math_randomseed (lua_State *L) {
   redisSrand48(luaL_checkint(L, 1));
   return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Redis provided string.rep
+ * ------------------------------------------------------------------------- */
+
+/* We replace string.rep() with our implementation. It computes the size of
+ * the result before it allocates memory, and raises an error when the result
+ * is larger than 'maxmemory'. It builds the result in one buffer, so the peak
+ * memory is two times the size of the result: the buffer and the Lua string
+ * that Lua copies from it. */
+static int redis_str_rep (lua_State *L) {
+    size_t len;
+    const char *str = luaL_checklstring(L, 1, &len);
+    int count = luaL_checkint(L, 2);
+
+    if (count <= 0 || len == 0) {
+        lua_pushliteral(L, "");
+        return 1;
+    }
+
+    if (len > SIZE_MAX / (size_t)count)
+        return luaL_error(L, "resulting string too large");
+    size_t result_len = len * (size_t)count;
+    if (server.maxmemory && result_len > server.maxmemory)
+        return luaL_error(L, "resulting string exceeds maxmemory");
+
+    /* Copy the string one time, then double the filled part of the buffer
+     * with each memcpy until the buffer is full. */
+    char *result = zmalloc(result_len);
+    memcpy(result, str, len);
+    size_t filled = len;
+    while (filled < result_len) {
+        size_t chunk = filled;
+        if (chunk > result_len - filled) chunk = result_len - filled;
+        memcpy(result + filled, result, chunk);
+        filled += chunk;
+    }
+
+    lua_pushlstring(L, result, result_len);
+    zfree(result);
+    return 1;
 }
 
 /* This is the Lua script "count" hook that we use to detect scripts timeout. */
