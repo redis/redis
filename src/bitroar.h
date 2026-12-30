@@ -99,6 +99,7 @@ uint64_t bitroarBitopNotMissingChunkLimit(void);
 int bitroarBitopNotWithinMissingChunkLimit(const robj *o, uint64_t max_missing);
 
 /* Write operations */
+/* SETBIT returns the previous bit or C_ERR for an unrepresentable offset. */
 int bitroarSetBit(robj *o, uint64_t bitoffset, int on);
 int bitroarSetUnsignedBitfield(robj *o, uint64_t offset, uint64_t bits, uint64_t value);
 robj *bitroarApplyOp(bitroarOp op, robj **objects, size_t numkeys, uint64_t maxlen,

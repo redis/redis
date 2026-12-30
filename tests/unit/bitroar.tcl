@@ -775,6 +775,76 @@ start_server {tags {"bitmap" "bitmap-roaring" "needs:debug" "cluster:skip"}} {
         r del bitmap:roaring:raised-limit
     }
 
+    test {Roaring SETBIT reports the previous bit across container changes} {
+        set k bitmap:previous
+        # The first chunk is a full 4096-element array. The second is a run.
+        set raw [string repeat [binary format H* aa] 1024]
+        append raw [string repeat [binary format H* 00] 7168]
+        append raw [binary format H* ffff]
+        create_roaring_bitmap_from_raw r $k $raw
+
+        r watch $k
+        assert_equal 1 [r setbit $k 8190 1]
+        assert_equal 1 [r setbit $k 65536 1]
+        assert_equal 0 [r setbit $k 8191 0]
+        r multi
+        r ping
+        assert_equal {PONG} [r exec]
+
+        # A new bit converts the array to a bitset. Extend the run too.
+        assert_equal 0 [r setbit $k 8191 1]
+        assert_equal 1 [r setbit $k 8191 1]
+        assert_equal 0 [r setbit $k 65552 1]
+        assert_equal 1 [r setbit $k 65552 1]
+        assert_equal 4114 [r bitcount $k]
+        assert_equal 1 [r setbit $k 8191 0]
+        assert_equal 0 [r setbit $k 8191 0]
+        assert_equal 4113 [r bitcount $k]
+        r del $k
+    }
+
+    test {Roaring SETBIT keeps scattered insertions ordered across COPY, DUMP and promotion} {
+        r config set proto-max-bulk-len 536870913
+        set k bitmap:scattered
+        set bits {}
+        # Fill even chunks, then insert odd chunks in reverse order. Cross a
+        # batch boundary and leave a partial batch for the ordered reads.
+        for {set i 0} {$i < 3072} {incr i} {
+            lappend bits [expr {$i << 17}]
+        }
+        for {set i 300} {$i > 0} {incr i -1} {
+            lappend bits [expr {($i << 17) + 65536}]
+        }
+        seed_roaring_bitmap $k [lrange $bits 0 3071]
+        set before [r memory usage $k]
+        foreach bit [lrange $bits 3072 end] {assert_equal 0 [r setbit $k $bit 1]}
+        assert_morethan [r memory usage $k] $before
+        if {[string match {*jemalloc*} [s mem_allocator]]} {
+            # Compare the cached deltas with a full walk of the same layout.
+            seed_roaring_bitmap bitmap:reference $bits
+            assert_equal [r memory usage bitmap:reference] [r memory usage $k]
+            r del bitmap:reference
+        }
+        assert_equal 1 [r setbit $k 0 1]
+        assert_equal 1 [r setbit $k 196608 1]
+        assert_equal 1 [r getbit $k 196608]
+        assert_equal 0 [r getbit $k 196609]
+        assert_equal 0 [r setbit $k 196609 1]
+        lappend bits 196609
+        assert_equal 1 [r copy $k $k:copy]
+        assert_equal [lsort -integer $bits] [r bitrangeintarray $k:copy 0 -1]
+
+        assert_equal 0 [r setbit $k 65536 1]
+        lappend bits 65536
+        r restore $k:restored 0 [r dump $k]
+        assert_equal [lsort -integer $bits] [r bitrangeintarray $k:restored 0 -1]
+        assert_equal 0 [r setbit $k 65601537 1]
+        assert_equal 0 [r setbit $k 4294967296 1]
+        lappend bits 65601537 4294967296
+        assert_equal [lsort -integer $bits] [r bitrangeintarray $k 0 -1]
+        assert_equal 3 [r del $k $k:copy $k:restored]
+    } {} {config:restore}
+
     # Conversion is observable through WATCH and ordered type_changed
     # keyspace notifications; these tests pin both behaviors.
     test {WATCH aborts the transaction when bitmap-default-roaring converts the key} {

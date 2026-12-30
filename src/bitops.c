@@ -1112,21 +1112,12 @@ static void setbitCommandBitmap(client *c, robj *roaring,
                                 int transitioned)
 {
     uint64_t oldlen = bitroarLen(roaring);
-    uint64_t byte = bitoffset >> 3;
-    int changed = 0;
-    int bitval;
-    size_t oldAllocSize = 0;
+    size_t oldAllocSize = server.memory_tracking_enabled ? kvobjAllocSize(roaring) : 0;
 
-    bitval = bitroarGetBit(roaring, bitoffset);
-    if (byte >= oldlen || (!!bitval != on)) {
-        if (server.memory_tracking_enabled)
-            oldAllocSize = kvobjAllocSize(roaring);
-        /* bitroarResolveTarget() already checked the internal bound. */
-        serverAssert(bitroarSetBit(roaring, bitoffset, on) == C_OK);
-        changed = 1;
-    }
-
-    if (changed) {
+    /* bitroarResolveTarget() already checked the internal bound. */
+    int bitval = bitroarSetBit(roaring, bitoffset, on);
+    serverAssert(bitval != C_ERR);
+    if (bitval != on || oldlen != bitroarLen(roaring)) {
         /* Native SETBIT can run keyspace callbacks too. Queue it before the
          * notification unless a transition path already placed it after
          * BITCONVERT and its callbacks. This also preserves order in an
@@ -2913,16 +2904,11 @@ static int bitfieldExecuteRoaringOps(client *c, robj *o, struct bitfieldOp *ops,
     return changes;
 }
 
-/* A BITFIELD write on a string always grows the value up to the highest bit it
- * touches, even when no bit is actually set. Reproduce that on a Roaring bitmap
- * by rewriting the highest written bit with its current value, which extends
- * the tracked length without changing any content. Returns 1 if the length
- * really grew, so the caller knows the key was modified. */
+/* Like strings, grow to the highest written bit even on OVERFLOW FAIL. */
 static int bitfieldRoaringExtendLen(robj *o, uint64_t highest_write_offset) {
-    uint64_t oldlen = bitroarLen(o);
-    int bit = bitroarGetBit(o, highest_write_offset);
-    serverAssert(bitroarSetBit(o, highest_write_offset, bit) == C_OK);
-    return oldlen != bitroarLen(o);
+    if ((highest_write_offset >> 3) < bitroarLen(o)) return 0;
+    serverAssert(bitroarSetBit(o, highest_write_offset, 0) == 0);
+    return 1;
 }
 
 /* BITFIELD write against an already installed Roaring bitmap: execute the ops
