@@ -1,0 +1,72 @@
+{
+    "AUTHLOG": {
+        "summary": "Lists or clears recent successful explicit authentications.",
+        "complexity": "O(N) with N being the number of entries shown.",
+        "group": "server",
+        "since": "8.12.0",
+        "arity": -2,
+        "container": "ACL",
+        "function": "aclCommand",
+        "command_flags": [
+            "ADMIN",
+            "NOSCRIPT",
+            "LOADING",
+            "STALE",
+            "SENTINEL"
+        ],
+        "reply_schema": {
+            "oneOf": [
+                {
+                    "description": "Successful authentications, newest first.",
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "entry-id": {
+                                "type": "integer"
+                            },
+                            "timestamp-created": {
+                                "type": "integer"
+                            },
+                            "username": {
+                                "type": "string"
+                            },
+                            "client-id": {
+                                "type": "integer"
+                            },
+                            "addr": {
+                                "type": "string"
+                            },
+                            "command": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
+                {
+                    "const": "OK",
+                    "description": "The authentication log was cleared."
+                }
+            ]
+        },
+        "arguments": [
+            {
+                "name": "operation",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "count",
+                        "type": "integer"
+                    },
+                    {
+                        "name": "reset",
+                        "type": "pure-token",
+                        "token": "RESET"
+                    }
+                ]
+            }
+        ]
+    }
+}

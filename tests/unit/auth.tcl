@@ -124,3 +124,66 @@ start_server {tags {"auth_binary_password external:skip"}} {
         }
     }
 }
+
+start_server {tags {"auth external:skip"}} {
+    test {ACL AUTHLOG records only successful explicit authentication and retains no arguments} {
+        r auth default ignored
+        assert_equal {} [r acl authlog]
+        r config set acl-authlog-max-len 2
+        set rr [redis [srv host] [srv port] 0 $::tls]
+        set id [$rr client id]
+        regexp { addr=([^ ]+)} [$rr client info] -> addr
+        assert_equal {} [r acl authlog]
+        set password [r acl genpass]
+        r config set requirepass $password
+        assert_error {WRONGPASS*} {$rr auth wrong}
+        set failures [r acl log]
+        assert_equal 1 [llength $failures]
+        assert_equal {} [r acl authlog]
+        $rr auth $password
+        $rr hello 2 auth default $password
+        $rr close
+        set events [r acl authlog]
+        assert_equal 2 [llength $events]
+        assert_equal -1 [string first $password $events]
+        foreach event $events command {hello auth} {
+            assert_equal 6 [dict size $event]
+            assert_equal $command [dict get $event command]
+            assert_equal default [dict get $event username]
+            assert_equal $id [dict get $event client-id]
+            assert_equal $addr [dict get $event addr]
+            assert {[dict get $event timestamp-created] > 0}
+        }
+        set last_id [dict get [lindex $events 0] entry-id]
+        r auth default $password
+        assert_equal 2 [llength [r acl authlog]]
+        assert_equal [lindex $events 0] [lindex [r acl authlog] 1]
+        assert_equal [expr {$last_id+1}] [dict get [lindex [r acl authlog 1] 0] entry-id]
+        assert_equal [dict get [lindex $failures 0] entry-id] [dict get [lindex [r acl log] 0] entry-id]
+        r config set acl-authlog-max-len 1
+        assert_equal 1 [llength [r acl authlog]]
+        r config set acl-authlog-max-len 0
+        assert_equal {} [r acl authlog]
+        r config set requirepass ""
+    }
+
+    test {ACL AUTHLOG filters on write and requires explicit permission} {
+        r acl setuser app on nopass +acl|log
+        r config set acl-authlog-max-len 4 acl-authlog-user default
+        set rr [redis [srv host] [srv port] 0 $::tls]
+        $rr auth app ignored
+        assert_error {NOPERM*} {$rr acl authlog}
+        assert_equal {} [r acl authlog]
+        r auth default ignored
+        set event [lindex [r acl authlog] 0]
+        assert_equal default [dict get $event username]
+        assert_equal OK [r acl authlog reset]
+        assert_equal {} [r acl authlog]
+        r config set acl-authlog-user ""
+        $rr auth app ignored
+        $rr close
+        set next [lindex [r acl authlog] 0]
+        assert_equal app [dict get $next username]
+        assert_equal [expr {[dict get $event entry-id]+1}] [dict get $next entry-id]
+    }
+}
