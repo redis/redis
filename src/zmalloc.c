@@ -306,6 +306,23 @@ void *zmalloc_usable(size_t size, size_t *usable) {
     return ptr;
 }
 
+/* The usable size zmalloc_usable() would report for an allocation of 'size'
+ * bytes, without allocating: what the allocator rounds the request up to.
+ * Exact where the allocator can tell (jemalloc, the macOS libc); elsewhere
+ * the request itself, which the real usable size is never below. */
+size_t zmalloc_usable_size_for(size_t size) {
+    size_t request = MALLOC_MIN_SIZE(size)+PREFIX_SIZE, usable;
+#if defined(USE_JEMALLOC)
+    usable = je_nallocx(request, 0); /* 0 for a size it can't serve */
+#elif defined(__APPLE__) && !defined(USE_TCMALLOC)
+    usable = malloc_good_size(request);
+#else
+    usable = request;
+#endif
+    if (usable < request) usable = request;
+    return usable-PREFIX_SIZE;
+}
+
 #if defined(USE_JEMALLOC)
 void *zmalloc_with_flags(size_t size, int flags) {
     if (size >= SIZE_MAX/2) zmalloc_oom_handler(size);
@@ -1297,6 +1314,20 @@ int zmalloc_test(int argc, char **argv, int flags) {
         ptr = zmalloc(0);
         printf("Allocated 0 bytes; used: %zu\n", zmalloc_used_memory());
         zfree(ptr);
+    }
+
+    TEST("Usable size prediction") {
+        size_t sizes[] = {0, 1, 24, 123, 4000, 16400, 100016, 28*1024*1024+1};
+        for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+            size_t usable, predicted = zmalloc_usable_size_for(sizes[i]);
+            ptr = zmalloc_usable(sizes[i], &usable);
+            assert(predicted >= sizes[i]);
+            assert(predicted <= usable);
+#if defined(USE_JEMALLOC) || (defined(__APPLE__) && !defined(USE_TCMALLOC))
+            assert(predicted == usable);
+#endif
+            zfree(ptr);
+        }
     }
 
     TEST("At the end used memory is 0") {

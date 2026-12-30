@@ -38,6 +38,11 @@ static inline int _writeToClientSlave(client *c, ssize_t *nwritten);
 static pendingCommand *acquirePendingCommand(client *c);
 static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd);
 static size_t getClientOutputBufferLogicalSize(client *c);
+static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size);
+
+/* What a reply block costs on top of its buffer, as counted against the
+ * output buffer limits: its list node and its header. */
+#define REPLY_BLOCK_OVERHEAD (sizeof(listNode) + sizeof(clientReplyBlock))
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 __thread sds thread_reusable_qb = NULL;
@@ -444,6 +449,15 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         size_t usable_size;
         size_t required_size = encoded ? len + sizeof(payloadHeader) : len;
         size_t size = required_size < PROTO_REPLY_CHUNK_BYTES ? PROTO_REPLY_CHUNK_BYTES : required_size;
+        /* A block that takes the client to its hard limit gets it closed
+         * right below, and nothing more of its output is ever written, so
+         * don't allocate (and copy) it in the first place. Referenced bulk
+         * strings are left out: their block is tiny and already copy-free.
+         * So are pushes held in server.pending_push_messages: their nodes
+         * are not counted against the limit until the list joins c->reply,
+         * which the check below would not know about. */
+        if (!encoded && reply_list == c->reply &&
+            closeClientIfReplyBlockWouldReachLimit(c, size)) return;
         tail = zmalloc_usable(size + sizeof(clientReplyBlock), &usable_size);
         /* take over the allocation's internal fragmentation */
         tail->size = usable_size - sizeof(clientReplyBlock);
@@ -5459,8 +5473,7 @@ static size_t getClientOutputBufferAllocSize(client *c) {
         }
         return repl_buf_size + (repl_node_size*repl_node_num);
     } else { 
-        size_t list_item_size = sizeof(listNode) + sizeof(clientReplyBlock);
-        return c->reply_bytes + (list_item_size*listLength(c->reply));
+        return c->reply_bytes + (REPLY_BLOCK_OVERHEAD*listLength(c->reply));
     }
 }
 
@@ -5571,6 +5584,15 @@ char *getClientTypeName(int class) {
     }
 }
 
+/* The client-output-buffer-limit class of the client: its type, except that
+ * for the purpose of output buffer limiting masters are handled like normal
+ * clients. */
+static int getClientOutputBufferLimitClass(client *c) {
+    int class = getClientType(c);
+    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
+    return class;
+}
+
 /* The function checks if the client reached output buffer soft or hard
  * limit, and also update the state needed to check the soft limit as
  * a side effect.
@@ -5586,10 +5608,7 @@ int checkClientOutputBufferLimits(client *c) {
     if (used_mem > 1024 && authRequired(c))
         return 1;
 
-    class = getClientType(c);
-    /* For the purpose of output buffer limiting, masters are handled
-     * like normal clients. */
-    if (class == CLIENT_TYPE_MASTER) class = CLIENT_TYPE_NORMAL;
+    class = getClientOutputBufferLimitClass(c);
 
     /* Note that neither the soft nor the hard output buffer limit for replica
      * clients should be set below repl-backlog-size. Otherwise, the replica may
@@ -5635,6 +5654,35 @@ int checkClientOutputBufferLimits(client *c) {
     return soft || hard;
 }
 
+/* Close 'c' for overcoming its output buffer limits, and log and count it.
+ * With 'async' the client is scheduled to be closed when it is safe to free
+ * it, otherwise it is freed here. 'refused_block_size' is set when the close
+ * comes from closeClientIfReplyBlockWouldReachLimit(), to name in the log
+ * the reply block that was not allocated. */
+static void closeClientForOutputBufferLimit(client *c, int async, size_t refused_block_size) {
+    /* The client info is taken before the client is freed. */
+    sds client = catClientInfoString(sdsempty(),c);
+    const char *how = async ? "scheduled to be closed ASAP" : "closed";
+
+    if (async) {
+        freeClientAsync(c);
+    } else {
+        freeClient(c);
+    }
+    if (refused_block_size) {
+        serverLog(LL_WARNING,
+                  "Client %s %s for overcoming of output buffer limits "
+                  "(a %zu-byte reply block would reach the hard limit).",
+                  client, how, refused_block_size);
+    } else {
+        serverLog(LL_WARNING,
+                  "Client %s %s for overcoming of output buffer limits.",
+                  client, how);
+    }
+    sdsfree(client);
+    server.stat_client_outbuf_limit_disconnections++;
+}
+
 /* Asynchronously close a client if soft or hard limit is reached on the
  * output buffer size. The caller can check if the client will be closed
  * checking if the client CLIENT_CLOSE_ASAP flag is set.
@@ -5654,24 +5702,57 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     if ((c->reply_bytes == 0 && c->reply_bytes_shared == 0 && !clientTypeIsSlave(c)) ||
         c->flags & CLIENT_CLOSE_ASAP) return 0;
     if (checkClientOutputBufferLimits(c)) {
-        sds client = catClientInfoString(sdsempty(),c);
-
-        if (async) {
-            freeClientAsync(c);
-            serverLog(LL_WARNING,
-                      "Client %s scheduled to be closed ASAP for overcoming of output buffer limits.",
-                      client);
-        } else {
-            freeClient(c);
-            serverLog(LL_WARNING,
-                      "Client %s closed for overcoming of output buffer limits.",
-                      client);
-        }
-        sdsfree(client);
-        server.stat_client_outbuf_limit_disconnections++;
+        closeClientForOutputBufferLimit(c, async, 0);
         return  1;
     }
     return 0;
+}
+
+/* Called by _addReplyPayloadToList() before it allocates a new reply block
+ * of 'size' bytes for the client: if that block would take the client's
+ * output buffer to its hard limit, the client is scheduled to be closed and
+ * 1 is returned, so that the caller skips the allocation.
+ *
+ * closeClientOnOutputBufferLimitReached() would close the client the same
+ * way right after that allocation, so the only difference is that the block
+ * is never allocated and the reply never copied into it. That matters when
+ * one reply is fanned out to many clients inside a single command (Pub/Sub):
+ * otherwise every subscriber gets its own copy of a message none of them may
+ * receive, and all the copies live until the clients are freed in
+ * beforeSleep(). For a client owned by the main thread, which every client
+ * reached by such a fan-out is, nothing of a reply is written to the socket
+ * once CLIENT_CLOSE_ASAP is set (see handleClientsWithPendingWrites()), so
+ * the refused block is never missed; the request/response log skips the
+ * command (see reqresAppendResponse()).
+ *
+ * The block is counted at the size the allocator will really give it, as
+ * the check after the allocation would see it. Where zmalloc can't predict
+ * that size it counts the request, which the real size is never below, so
+ * this never closes a client that the check after the allocation would have
+ * let through; there, a client whose block rounds up to the limit is still
+ * closed by that check, after the copy. Replicas, which write to the shared
+ * replication buffer, and the time based soft limit are left to that check. */
+static int closeClientIfReplyBlockWouldReachLimit(client *c, size_t size) {
+    if (!c->conn) return 0; /* It is unsafe to free fake clients. */
+    /* Not reached today, _prepareClientToWrite() drops the write first; if it
+     * ever is, don't log and count the client a second time. */
+    if (c->flags & CLIENT_CLOSE_ASAP) return 1;
+    if (clientTypeIsSlave(c)) return 0;
+
+    unsigned long long hard_limit_bytes =
+        server.client_obuf_limits[getClientOutputBufferLimitClass(c)].hard_limit_bytes;
+    if (!hard_limit_bytes) return 0;
+
+    /* What getClientOutputBufferAllocSize() will count for the new block:
+     * the buffer the allocator will really give it, header taken out, as
+     * _addReplyPayloadToList() sets tail->size, plus its list node and
+     * header. */
+    size_t block_size = zmalloc_usable_size_for(size + sizeof(clientReplyBlock)) - sizeof(clientReplyBlock);
+    if (getClientOutputBufferLogicalSize(c) + block_size + REPLY_BLOCK_OVERHEAD < hard_limit_bytes)
+        return 0;
+
+    closeClientForOutputBufferLimit(c, 1, block_size);
+    return 1;
 }
 
 /* Helper function used by performEvictions() in order to flush slaves

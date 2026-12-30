@@ -235,6 +235,15 @@ size_t reqresAppendResponse(client *c) {
     if (!reqresShouldLog(c))
         return 0;
 
+    /* A client scheduled to be closed may have had this command's reply cut
+     * short: the addReply*() functions drop writes once CLIENT_CLOSE_ASAP is
+     * set, and closeClientIfReplyBlockWouldReachLimit() may refuse a block
+     * part way through a reply. Nothing of that reply reaches the client, and
+     * a partial response would break the log's RESP framing, so skip the
+     * record. */
+    if (c->flags & CLIENT_CLOSE_ASAP)
+        return 0;
+
     if (!c->reqres.argv_logged) /* Example: UNSUBSCRIBE */
         return 0;
 
