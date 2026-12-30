@@ -633,6 +633,12 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         file delete $tmpfile
     }
 
+    test_nontty_cli "Stdin tag does not match a binary argument prefix" {
+        set cmd [rediscli [srv host] [srv port] [list -n $::dbnum --quoted-input -X tag SET {"tag\x00suffix"} tag]]
+        assert_equal "OK" [exec {*}$cmd << payload]
+        assert_equal "payload" [r get "tag\x00suffix"]
+    }
+
     test_nontty_cli "Latency mode reports requested percentiles" {
         # Single-shot --latency in CSV mode samples for one second then exits.
         # Without percentiles the line is "min,max,avg,count" (4 fields); with
