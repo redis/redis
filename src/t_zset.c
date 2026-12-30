@@ -3624,9 +3624,13 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         }
     } else if (op == SET_OP_DIFF) {
         zdiff(src, setnum, &res, &maxelelen, &totelelen);
-        /* Both ZDIFF algorithms preserve the first input's iteration order.
-         * For sorted sets, reverse the result array instead of sorting it. */
-        reverse_sorted = (src[0].subject != NULL && src[0].type == OBJ_ZSET);
+        /* Both ZDIFF algorithms preserve the first input's reverse iteration order.
+         * A restored listpack zset may contain unordered elements (see #16167),
+         * so only B+tree inputs are guaranteed to be sorted and can be reversed 
+         * instead of sorted. */
+        reverse_sorted = (src[0].subject != NULL &&
+                          src[0].type == OBJ_ZSET &&
+                          src[0].encoding == OBJ_ENCODING_BTREE);
     } else {
         serverPanic("Unknown operator");
     }
