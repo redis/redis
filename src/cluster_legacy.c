@@ -718,12 +718,15 @@ int clusterSaveConfig(int do_fsync) {
         offset += written_bytes;
     }
 
-    if (do_fsync) {
-        server.cluster->todo_before_sleep &= ~CLUSTER_TODO_FSYNC_CONFIG;
-        if (redis_fsync(fd) == -1) {
-            serverLog(LL_WARNING,"Could not sync tmp cluster config file: %s",strerror(errno));
-            goto cleanup;
-        }
+    /* Always sync the temp file before publishing it with rename(), whatever
+     * do_fsync says. A file system may commit the rename before the file's data,
+     * so after a crash or power loss nodes.conf can be empty or zero-filled: the
+     * node then starts with a new identity, or refuses to start at all. do_fsync
+     * only decides whether the rename itself is made durable below. */
+    if (do_fsync) server.cluster->todo_before_sleep &= ~CLUSTER_TODO_FSYNC_CONFIG;
+    if (redis_fsync(fd) == -1) {
+        serverLog(LL_WARNING,"Could not sync tmp cluster config file: %s",strerror(errno));
+        goto cleanup;
     }
 
     if (rename(tmpfilename, server.cluster_configfile) == -1) {
