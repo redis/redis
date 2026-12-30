@@ -276,13 +276,33 @@ void slowlogReset(void) {
         listDelNode(server.slowlog,listLast(server.slowlog));
 }
 
+/* Emit the existing entry tuple in both retrieval modes. */
+static void slowlogReplyEntry(client *c, slowlogEntry *se) {
+    int j;
+    addReplyArrayLen(c,8);
+    addReplyLongLong(c,se->id);
+    addReplyLongLong(c,se->time);
+    addReplyLongLong(c,se->duration);
+    addReplyArrayLen(c,se->argc);
+    for (j = 0; j < se->argc; j++)
+        addReplyBulk(c,se->argv[j]);
+    addReplyBulkCBuffer(c,se->peerid,sdslen(se->peerid));
+    addReplyBulkCBuffer(c,se->cname,sdslen(se->cname));
+    addReplyLongLong(c,se->cmd_argc);
+    addReplyLongLong(c,se->cpu_duration);
+}
+
 /* The SLOWLOG command. Implements all the subcommands needed to handle the
  * Redis slow log. */
 void slowlogCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(c->argv[1]->ptr,"help")) {
         const char *help[] = {
-"GET [<count>]",
-"    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
+"GET [<count> [AFTER <id>]]",
+"    Return newest-first entries (default: 10, -1 means all).",
+"    AFTER returns up to <count> retained entries with ID greater than <id>,",
+"    oldest first. Use -1 as the initial cursor. IDs are local to a server",
+"    process; check INFO server run_id after reconnect. RESET does not reset IDs.",
+"    Entries removed by retention or RESET cannot be retrieved.",
 "    Entries are made of:",
 "    id, timestamp, time in microseconds, arguments array, client IP and port,",
 "    client name, total argument count, upper-bound estimate of CPU time in",
@@ -301,7 +321,7 @@ NULL
         addReply(c,shared.ok);
     } else if (c->argc == 2 && !strcasecmp(c->argv[1]->ptr,"len")) {
         addReplyLongLong(c,listLength(server.slowlog));
-    } else if ((c->argc == 2 || c->argc == 3) &&
+    } else if ((c->argc == 2 || c->argc == 3 || c->argc == 5) &&
                !strcasecmp(c->argv[1]->ptr,"get"))
     {
         long count = 10;
@@ -309,7 +329,7 @@ NULL
         listNode *ln;
         slowlogEntry *se;
 
-        if (c->argc == 3) {
+        if (c->argc >= 3) {
             /* Consume count arg. */
             if (getRangeLongFromObjectOrReply(c, c->argv[2], -1,
                     LONG_MAX, &count, "count should be greater than or equal to -1") != C_OK)
@@ -322,27 +342,40 @@ NULL
             }
         }
 
+        if (c->argc == 5) {
+            long long after;
+            if (strcasecmp(c->argv[3]->ptr,"after")) {
+                addReplySubcommandSyntaxError(c);
+                return;
+            }
+            if (getLongLongFromObjectOrReply(c,c->argv[4],&after,NULL) != C_OK)
+                return;
+            if (after < -1) {
+                addReplyError(c,"cursor should be greater than or equal to -1");
+                return;
+            }
+            void *replylen = addReplyDeferredLen(c);
+            long returned = 0;
+            listRewindTail(server.slowlog,&li);
+            while (returned < count && (ln = listNext(&li)) != NULL) {
+                se = ln->value;
+                if (se->id <= after) continue;
+                slowlogReplyEntry(c,se);
+                returned++;
+            }
+            setDeferredArrayLen(c,replylen,returned);
+            return;
+        }
+
         if (count > (long)listLength(server.slowlog)) {
             count = listLength(server.slowlog);
         }
         addReplyArrayLen(c, count);
         listRewind(server.slowlog, &li);
         while (count--) {
-            int j;
-
             ln = listNext(&li);
             se = ln->value;
-            addReplyArrayLen(c,8);
-            addReplyLongLong(c,se->id);
-            addReplyLongLong(c,se->time);
-            addReplyLongLong(c,se->duration);
-            addReplyArrayLen(c,se->argc);
-            for (j = 0; j < se->argc; j++)
-                addReplyBulk(c,se->argv[j]);
-            addReplyBulkCBuffer(c,se->peerid,sdslen(se->peerid));
-            addReplyBulkCBuffer(c,se->cname,sdslen(se->cname));
-            addReplyLongLong(c,se->cmd_argc);
-            addReplyLongLong(c,se->cpu_duration);
+            slowlogReplyEntry(c,se);
         }
     } else {
         addReplySubcommandSyntaxError(c);

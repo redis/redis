@@ -650,3 +650,37 @@ if {$system_name eq {linux} && !$::valgrind && ![catch {exec which taskset renic
         }
     }
 }
+
+start_server {tags {"slowlog"} overrides {slowlog-log-slower-than -1 slowlog-max-len 4}} {
+    test {SLOWLOG GET AFTER pages through retained entries in ascending order} {
+        r config set slowlog-log-slower-than 0
+        for {set i 0} {$i < 8} {incr i} { r ping }
+        r config set slowlog-log-slower-than -1
+
+        set newest [r slowlog get -1]
+        assert_equal 4 [llength $newest]
+        set expected [lreverse $newest]
+        set first [r slowlog get 2 after -1]
+        assert_equal [lrange $expected 0 1] $first
+        set cursor [lindex [lindex $first end] 0]
+        set second [r slowlog get 2 after $cursor]
+        assert_equal [lrange $expected 2 end] $second
+        set cursor [lindex [lindex $second end] 0]
+        assert_equal {} [r slowlog get 2 after $cursor]
+        assert_equal {} [r slowlog get 0 after -1]
+        assert_equal $expected [r slowlog get -1 after -1]
+        assert_equal $newest [r slowlog get -1]
+        assert_error "*cursor should be greater*" {r slowlog get 2 after -2}
+        assert_error "*not an integer*" {r slowlog get 2 after invalid}
+        assert_error "*count should be greater*" {r slowlog get -2 after -1}
+        r slowlog reset
+        assert_equal {} [r slowlog get 2 after $cursor]
+
+        r config set slowlog-log-slower-than 0
+        r ping
+        r config set slowlog-log-slower-than -1
+        set next [r slowlog get 2 after $cursor]
+        assert_morethan [llength $next] 0
+        assert_morethan [lindex [lindex $next 0] 0] $cursor
+    }
+}
