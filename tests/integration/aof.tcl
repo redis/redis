@@ -95,6 +95,22 @@ tags {"aof external:skip"} {
         }
     }
 
+    ## Test that a bulk length above ULONG_MAX is a format error. It is chosen so
+    ## that keeping only the low bits would give 3, the real length of "foo".
+    set bits32 [string match "*bits=32*" [exec src/redis-server --version]]
+    set bulklen [expr {$bits32 ? "4294967299" : "18446744073709551619"}]
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand set foo hello]
+        append_to_aof "*3\r\n\$3\r\nset\r\n\$$bulklen\r\nbar\r\n\$5\r\nworld\r\n"
+    }
+
+    set ::aof_loglines [count_file_lines $aof_stdout]
+    start_server_aof_ex [list dir $server_path aof-load-truncated yes aof-load-corrupt-tail-max-size 0] [list wait_ready false] {
+        test "Too large bulk length: Server should have logged an error" {
+            wait_for_log_messages 0 {"*Bad file format reading the append only file*"} $::aof_loglines 10 1000
+        }
+    }
+
     ## Test the server doesn't start when the AOF contains an unfinished MULTI
     create_aof $aof_dirpath $aof_file {
         append_to_aof [formatCommand set foo hello]
