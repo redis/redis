@@ -209,6 +209,23 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     }
 }
 
+static void lazyfreeFreeZsetArrayMembers(void *args[]) {
+    freeZsetArrayMembers(args[0], args[1], (size_t)(uintptr_t)args[2]);
+    atomicDecr(lazyfree_objects, 1);
+    atomicIncr(lazyfreed_objects, 1);
+}
+
+/* Free a zsetArray's members (and its optional dict), asynchronously if large. */
+void freeZsetArrayMembersAsync(dict *d, void *members, size_t length) {
+    if (length > LAZYFREE_THRESHOLD) {
+        atomicIncr(lazyfree_objects, 1);
+        bioCreateLazyFreeJob(lazyfreeFreeZsetArrayMembers, 3,
+                             d, members, (void *)(uintptr_t)length);
+    } else {
+        freeZsetArrayMembers(d, members, length);
+    }
+}
+
 /* Free an object, if the object is huge enough, free it in async way. */
 void freeObjAsync(robj *key, robj *obj, int dbid) {
     size_t free_effort = lazyfreeGetFreeEffort(key,obj,dbid);
