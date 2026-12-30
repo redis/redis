@@ -3023,6 +3023,8 @@ static inline void zsetArrayReserve(zsetArray *za, size_t capacity) {
     za->capacity = capacity;
 }
 
+/* Append an element to 'za', growing storage if needed.
+ * If non-NULL, 'maxelelen' and 'totelelen' are updated with the element's length. */
 static inline void zsetArrayAppend(zsetArray *za, sds ele, double score,
                                    size_t *maxelelen, size_t *totelelen)
 {
@@ -3033,9 +3035,13 @@ static inline void zsetArrayAppend(zsetArray *za, sds ele, double score,
     za->members[za->length].score = score;
     za->length++;
 
-    size_t elelen = sdslen(ele);
-    *totelelen += elelen;
-    if (elelen > *maxelelen) *maxelelen = elelen;
+    if (maxelelen || totelelen) {
+        size_t elelen = sdslen(ele);
+        if (totelelen)
+            *totelelen += elelen;
+        if (maxelelen && elelen > *maxelelen)
+            *maxelelen = elelen;
+    }
 }
 
 void freeZsetArray(zsetArray *za) {
@@ -3210,9 +3216,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zsetArray *res,
                 dictEntry *de = dictAddRaw(d, ele, NULL);
                 if (de != NULL) {
                     dictSetUnsignedIntegerVal(de, res->length);
-                    res->members[res->length].ele = ele;
-                    res->members[res->length].score = zval.score;
-                    res->length++;
+                    zsetArrayAppend(res, ele, zval.score, NULL, NULL);
                     cardinality++;
                 } else {
                     sdsfree(ele);
