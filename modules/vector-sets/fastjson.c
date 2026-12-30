@@ -225,6 +225,14 @@ static exprtoken *jsonParseNumberToken(const char **p, const char *end) {
 
     if (idx==0) return NULL; // No number characters found.
 
+    /* If the buffer is full and the number goes on, reject the literal rather
+     * than silently truncating it: the truncated prefix is still a valid
+     * number for strtod() and would end up as a different value. */
+    if (idx == (int)sizeof(buf)-1 && *p < end && jsonIsNumberChar(**p)) {
+        *p = start;
+        return NULL;
+    }
+
     char *ep; // End pointer for strtod validation.
     double v = strtod(buf, &ep);
 
@@ -234,6 +242,17 @@ static exprtoken *jsonParseNumberToken(const char **p, const char *end) {
         // strtod() failed; rewind p to the start and return NULL
         *p = start;
         return NULL;
+    }
+
+    /* Like jsonParseLiteralToken() does for true/false/null, a number must be
+     * followed by a valid JSON delimiter, otherwise "1x" would be parsed as 1. */
+    if (*p < end) {
+        char next_char = **p;
+        if (!isspace((unsigned char)next_char) && next_char!=',' &&
+            next_char!=']' && next_char!='}') {
+            *p = start;
+            return NULL;
+        }
     }
 
     // If strtod() succeeded, create and return the token..

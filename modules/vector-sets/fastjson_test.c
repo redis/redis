@@ -25,6 +25,7 @@
 #define NUM_TEST_ITERATIONS 100000
 #define NUM_CORRUPTION_TESTS 10000
 #define NUM_BOUNDARY_TESTS 10000
+#define NUM_NUMBER_TOKEN_TESTS 11  /* number literal parsing edge cases */
 
 /* Test state tracking */
 static char *safe_page = NULL;       /* Start of readable/writable page */
@@ -35,6 +36,7 @@ static int tests_passed = 0;
 static int tests_failed = 0;
 static int corruptions_passed = 0;
 static int boundary_tests_passed = 0;
+static int number_tests_passed = 0;
 
 /* Test metadata for tracking */
 typedef struct {
@@ -53,6 +55,7 @@ void cleanup_test_memory(void);
 void run_normal_tests(void);
 void run_corruption_tests(void);
 void run_boundary_tests(void);
+void run_number_token_tests(void);
 void print_test_summary(void);
 
 /* Signal handler for segmentation violations */
@@ -368,12 +371,120 @@ void run_boundary_tests(void) {
     }
 }
 
+/* Check that a JSON attribute is either accepted as the expected number or
+ * rejected. Used to cover number literal parsing (see issue #16626). */
+static void check_number_token(const char *json, const char *what,
+                               int expect_valid, double expect_num) {
+    exprtoken *token = safe_extract_field(json, strlen(json), "a", 1);
+
+    if (expect_valid) {
+        if (token == NULL) {
+            printf("FAIL: %s: expected a number token, got NULL\n", what);
+            tests_failed++;
+            return;
+        }
+        if (token->token_type != EXPR_TOKEN_NUM) {
+            printf("FAIL: %s: expected a number token, got type %d\n",
+                   what, token->token_type);
+            exprTokenRelease(token);
+            tests_failed++;
+            return;
+        }
+        if (token->num != expect_num) {
+            printf("FAIL: %s: expected %.17g, got %.17g\n",
+                   what, expect_num, token->num);
+            exprTokenRelease(token);
+            tests_failed++;
+            return;
+        }
+        printf("PASS: %s accepted with value %.17g\n", what, token->num);
+        number_tests_passed++;
+        exprTokenRelease(token);
+    } else {
+        if (token != NULL) {
+            printf("FAIL: %s: expected NULL (rejected), got a token\n", what);
+            exprTokenRelease(token);
+            tests_failed++;
+            return;
+        }
+        printf("PASS: %s rejected\n", what);
+        number_tests_passed++;
+    }
+}
+
+/* Number literals must not be silently truncated to the parser buffer size, and
+ * must be followed by a valid JSON delimiter, like true/false/null are. */
+void run_number_token_tests(void) {
+    printf("Running number literal parsing tests...\n");
+
+    check_number_token("{\"a\": 1}", "integer", 1, 1.0);
+    check_number_token("{\"a\": -1.5e3}", "negative exponent", 1, -1500.0);
+    check_number_token("{\"a\": 0.0001}", "small decimal", 1, 0.0001);
+    check_number_token("{\"a\": 1 }", "whitespace after number", 1, 1.0);
+    check_number_token("{\"a\": 1, \"b\": 2}", "more fields after number", 1, 1.0);
+    check_number_token("{\"a\": 1x}", "invalid character after number", 0, 0);
+    check_number_token("{\"a\": 1e5x}", "invalid character after exponent", 0, 0);
+
+    /* A 255-character literal still fits the buffer and must be accepted. */
+    char at_limit[512];
+    int pos = snprintf(at_limit, sizeof(at_limit), "{\"a\": 0.");
+    for (int i = 0; i < 252; i++) at_limit[pos++] = '0';
+    at_limit[pos++] = '1';
+    at_limit[pos++] = '}';
+    at_limit[pos] = '\0';
+
+    exprtoken *token = safe_extract_field(at_limit, strlen(at_limit), "a", 1);
+    if (token != NULL && token->token_type == EXPR_TOKEN_NUM && token->num > 0) {
+        printf("PASS: 255-character number (buffer limit) accepted\n");
+        number_tests_passed++;
+    } else {
+        printf("FAIL: 255-character number (buffer limit) should be accepted\n");
+        tests_failed++;
+    }
+    if (token != NULL) exprTokenRelease(token);
+
+    /* One more character does not fit: it must be rejected, not truncated. */
+    char over_limit[512];
+    pos = snprintf(over_limit, sizeof(over_limit), "{\"a\": 0.");
+    for (int i = 0; i < 253; i++) over_limit[pos++] = '0';
+    over_limit[pos++] = '1';
+    over_limit[pos++] = '}';
+    over_limit[pos] = '\0';
+    check_number_token(over_limit, "256-character number (truncated)", 0, 0);
+
+    /* Nested numbers go through the same parser. */
+    const char *array_ok = "{\"a\": [1, 2]}";
+    token = safe_extract_field(array_ok, strlen(array_ok), "a", 1);
+    if (token != NULL && token->token_type == EXPR_TOKEN_TUPLE &&
+        token->tuple.len == 2)
+    {
+        printf("PASS: array of numbers accepted\n");
+        number_tests_passed++;
+    } else {
+        printf("FAIL: array of numbers should be accepted\n");
+        tests_failed++;
+    }
+    if (token != NULL) exprTokenRelease(token);
+
+    const char *array_bad = "{\"a\": [1x, 2]}";
+    token = safe_extract_field(array_bad, strlen(array_bad), "a", 1);
+    if (token == NULL) {
+        printf("PASS: array with invalid number rejected\n");
+        number_tests_passed++;
+    } else {
+        printf("FAIL: array with invalid number should be rejected\n");
+        exprTokenRelease(token);
+        tests_failed++;
+    }
+}
+
 /* Print summary of test results */
 void print_test_summary(void) {
     printf("\n===== FASTJSON PARSER TEST SUMMARY =====\n");
     printf("Normal tests passed: %d/%d\n", tests_passed, NUM_TEST_ITERATIONS * 2);
     printf("Corruption tests passed: %d/%d\n", corruptions_passed, NUM_CORRUPTION_TESTS);
     printf("Boundary tests passed: %d/%d\n", boundary_tests_passed, NUM_BOUNDARY_TESTS);
+    printf("Number literal tests passed: %d/%d\n", number_tests_passed, NUM_NUMBER_TOKEN_TESTS);
     printf("Failed tests: %d\n", tests_failed);
 
     if (tests_failed == 0) {
@@ -397,6 +508,7 @@ void run_fastjson_test(void) {
     run_normal_tests();
     run_corruption_tests();
     run_boundary_tests();
+    run_number_token_tests();
 
     /* Print summary */
     print_test_summary();
