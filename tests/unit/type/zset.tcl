@@ -38,7 +38,7 @@ start_server {tags {"zset"}} {
         set payload [r dump small-load-source{t}]
         r config set zset-max-listpack-entries 128
         r restore small-load-restored{t} 0 $payload
-        assert_encoding listpack small-load-restored{t}
+        assert_encoding [small_zset_encoding] small-load-restored{t}
         assert_equal {a 1 b 2 c 3} [r zrange small-load-restored{t} 0 -1 withscores]
         r config set zset-max-listpack-entries $old_limit
         r del small-load-source{t} small-load-restored{t}
@@ -137,9 +137,11 @@ start_server {tags {"zset"}} {
     proc basics {encoding} {
         set original_max_entries [lindex [r config get zset-max-ziplist-entries] 1]
         set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
-        if {$encoding == "listpack"} {
+        set original_packed [lindex [r config get zset-hashpack-encoding] 1]
+        if {$encoding == "listpack" || $encoding == "hashpack"} {
             r config set zset-max-ziplist-entries 128
             r config set zset-max-ziplist-value 64
+            r config set zset-hashpack-encoding [expr {$encoding eq "hashpack" ? "yes" : "no"}]
         } elseif {$encoding == "btree"} {
             r config set zset-max-ziplist-entries 0
             r config set zset-max-ziplist-value 0
@@ -1663,8 +1665,10 @@ start_server {tags {"zset"}} {
 
         r config set zset-max-ziplist-entries $original_max_entries
         r config set zset-max-ziplist-value $original_max_value
+        r config set zset-hashpack-encoding $original_packed
     }
 
+    basics hashpack
     basics listpack
     basics btree
 
@@ -1921,8 +1925,9 @@ start_server {tags {"zset"}} {
         r config set zset-max-listpack-entries 128
         r del zbtx-s{t}
         r zadd zbtx-s{t} {*}$zbt_args(s)
-        assert_encoding listpack zbtx-s{t}
+        assert_encoding [small_zset_encoding] zbtx-s{t}
         foreach name {a b c r} {
+            # Built past the hashpack entry limit, so a classic listpack.
             assert_encoding listpack zbtx-$name-lp{t}
             assert_encoding btree zbtx-$name-bt{t}
         }
@@ -2000,7 +2005,7 @@ start_server {tags {"zset"}} {
         # Converting a listpack for a ZADD that repeats one pair must not
         # keep the index reserved for every pair the command carries.
         r zadd sparse{t} 1 a
-        assert_encoding listpack sparse{t}
+        assert_encoding [small_zset_encoding] sparse{t}
         set args {}
         for {set j 0} {$j < 65536} {incr j} {
             lappend args 1 a
@@ -2472,10 +2477,12 @@ start_server {tags {"zset"}} {
     proc stresses {encoding} {
         set original_max_entries [lindex [r config get zset-max-ziplist-entries] 1]
         set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
-        if {$encoding == "listpack"} {
+        set original_packed [lindex [r config get zset-hashpack-encoding] 1]
+        if {$encoding == "listpack" || $encoding == "hashpack"} {
             # Little extra to allow proper fuzzing in the sorting stresser
             r config set zset-max-ziplist-entries 256
             r config set zset-max-ziplist-value 64
+            r config set zset-hashpack-encoding [expr {$encoding eq "hashpack" ? "yes" : "no"}]
             set elements 128
         } elseif {$encoding == "btree"} {
             r config set zset-max-ziplist-entries 0
@@ -2987,9 +2994,11 @@ start_server {tags {"zset"}} {
 
         r config set zset-max-ziplist-entries $original_max_entries
         r config set zset-max-ziplist-value $original_max_value
+        r config set zset-hashpack-encoding $original_packed
     }
 
     tags {"slow"} {
+        stresses hashpack
         stresses listpack
         stresses btree
     }
@@ -3188,7 +3197,7 @@ start_server {tags {"zset"}} {
     test {ZRANGESTORE BYLEX} {
         set res [r zrangestore z3{t} z1{t} \[b \[c BYLEX]
         assert_equal $res 2
-        assert_encoding listpack z3{t}
+        assert_encoding [small_zset_encoding] z3{t}
         set res [r zrangestore z2{t} z1{t} \[b \[c BYLEX]
         assert_equal $res 2
         r zrange z2{t} 0 -1 withscores
@@ -3197,7 +3206,7 @@ start_server {tags {"zset"}} {
     test {ZRANGESTORE BYSCORE} {
         set res [r zrangestore z4{t} z1{t} 1 2 BYSCORE]
         assert_equal $res 2
-        assert_encoding listpack z4{t}
+        assert_encoding [small_zset_encoding] z4{t}
         set res [r zrangestore z2{t} z1{t} 1 2 BYSCORE]
         assert_equal $res 2
         r zrange z2{t} 0 -1 withscores
@@ -3278,7 +3287,7 @@ start_server {tags {"zset"}} {
         r del z1{t} z2{t} z3{t}
         r zadd z1{t} 1 a 2 b
         assert_equal 1 [r zrangestore z2{t} z1{t} 0 0]
-        assert_encoding listpack z2{t}
+        assert_encoding [small_zset_encoding] z2{t}
         assert_equal 2 [r zrangestore z3{t} z1{t} 0 1]
         assert_encoding btree z3{t}
         r config set zset-max-listpack-entries $original_max
@@ -3293,7 +3302,7 @@ start_server {tags {"zset"}} {
             lappend conversion_args $i m$i
         }
         r zadd conversion{t} {*}$conversion_args
-        assert_encoding listpack conversion{t}
+        assert_encoding [small_zset_encoding] conversion{t}
         r config set zset-max-listpack-entries 1
         assert_equal 2 [r zadd conversion{t} 1 x 2 y]
         assert_encoding btree conversion{t}
@@ -3462,7 +3471,7 @@ start_server {tags {"zset"}} {
             } elseif {$n > $lim || [lsearch -exact -index 1 $want $long] >= 0} {
                 assert_encoding btree zdst{t}
             } else {
-                assert_encoding listpack zdst{t}
+                assert_encoding [small_zset_encoding] zdst{t}
             }
         }
 
@@ -3477,7 +3486,7 @@ start_server {tags {"zset"}} {
         r del zsrc{t}
         r zadd zsrc{t} 1 1 2 2 3 3 4 4 5 5
         r config set zset-max-listpack-entries 2
-        assert_encoding listpack zsrc{t}
+        assert_encoding [small_zset_encoding] zsrc{t}
         assert_equal 4 [r zrangestore zdst{t} zsrc{t} 0 3 REV]
         assert_equal {2 2 3 3 4 4 5 5} [r zrange zdst{t} 0 -1 withscores]
         assert_encoding btree zdst{t}
@@ -3522,8 +3531,10 @@ start_server {tags {"zset"}} {
         }
     }
 
-    foreach {type contents} "listpack {1 a 2 b 3 c} btree {1 a 2 b 3 [randstring 70 90 alpha]}" {
+    foreach {type contents} "hashpack {1 a 2 b 3 c} listpack {1 a 2 b 3 c} btree {1 a 2 b 3 [randstring 70 90 alpha]}" {
         set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
+        set original_packed [lindex [r config get zset-hashpack-encoding] 1]
+        r config set zset-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
         r config set zset-max-ziplist-value 10
         create_zset myzset $contents
         assert_encoding $type myzset
@@ -3538,6 +3549,7 @@ start_server {tags {"zset"}} {
             assert_equal [lsort [get_keys $contents]] [lsort [array names myzset]]
         }
         r config set zset-max-ziplist-value $original_max_value
+        r config set zset-hashpack-encoding $original_packed
     }
 
     test "ZRANDMEMBER with RESP3" {
@@ -3582,9 +3594,12 @@ start_server {tags {"zset"}} {
 
     foreach {type contents} "
         btree {1 a 2 b 3 c 4 d 5 e 6 f 7 g 7 h 9 i 10 [randstring 70 90 alpha]}
-        listpack {1 a 2 b 3 c 4 d 5 e 6 f 7 g 7 h 9 i 10 j} " {
+        listpack {1 a 2 b 3 c 4 d 5 e 6 f 7 g 7 h 9 i 10 j}
+        hashpack {1 a 2 b 3 c 4 d 5 e 6 f 7 g 7 h 9 i 10 j} " {
         test "ZRANDMEMBER with <count> - $type" {
             set original_max_value [lindex [r config get zset-max-ziplist-value] 1]
+            set original_packed [lindex [r config get zset-hashpack-encoding] 1]
+            r config set zset-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
             r config set zset-max-ziplist-value 10
             create_zset myzset $contents
             assert_encoding $type myzset
@@ -3715,15 +3730,20 @@ start_server {tags {"zset"}} {
             }
         }
         r config set zset-max-ziplist-value $original_max_value
+        r config set zset-hashpack-encoding $original_packed
     }
 
-    foreach type {listpack btree} {
+    foreach type {hashpack listpack btree} {
         test "ZRANDMEMBER with a count of at least the size and integer members - $type" {
             # Members that look like integers are stored as integers in a
-            # listpack, and must be replied with their original spelling.
+            # hashpack or a listpack, and must be replied with their original
+            # spelling.
+            set original_packed [lindex [r config get zset-hashpack-encoding] 1]
+            r config set zset-hashpack-encoding [expr {$type eq "listpack" ? "no" : "yes"}]
             set contents {0 -5 1 007 2 10 3 9223372036854775807 4 -9223372036854775808 5 a}
             if {$type eq "btree"} {lappend contents 6 [string repeat x 100]}
             create_zset myzset $contents
+            r config set zset-hashpack-encoding $original_packed
             assert_encoding $type myzset
             set size [r zcard myzset]
 
@@ -3813,7 +3833,7 @@ start_server {tags {"zset"}} {
         set dblmax 179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.00000000000000000
         r del zz
         r zadd zz $dblmax dblmax
-        assert_encoding listpack zz
+        assert_encoding [small_zset_encoding] zz
         r zscore zz dblmax
     } {1.7976931348623157e+308}
 
@@ -3850,14 +3870,16 @@ start_server {tags {"zset"}} {
                 assert_encoding hashtable set_big{t}
             }
 
-            foreach zset_type {listpack btree} {
+            foreach zset_type {hashpack listpack btree} {
                 r del zset_small{t} zset_big{t}
 
-                if {$zset_type == "listpack"} {
+                if {$zset_type == "hashpack" || $zset_type == "listpack"} {
+                    r config set zset-hashpack-encoding [expr {$zset_type eq "hashpack" ? "yes" : "no"}]
                     r zadd zset_small{t} 1 1 2 2 3 3
                     r zadd zset_big{t} 1 1 2 2 3 3 4 4 5 5
-                    assert_encoding listpack zset_small{t}
-                    assert_encoding listpack zset_big{t}
+                    r config set zset-hashpack-encoding yes
+                    assert_encoding $zset_type zset_small{t}
+                    assert_encoding $zset_type zset_big{t}
                 } elseif {$zset_type == "btree"} {
                     r config set zset-max-listpack-entries 0
                     r zadd zset_small{t} 1 1 2 2 3 3
@@ -3921,7 +3943,7 @@ start_server {tags {"zset"}} {
                 r zadd myzset {*}$args
             }
 
-            assert_encoding listpack myzset
+            assert_encoding [small_zset_encoding] myzset
             assert_equal $max_entries [r zcard myzset]
             assert_equal 1 [r zadd myzset 1 b]
             assert_encoding btree myzset
@@ -4017,5 +4039,527 @@ start_server {tags {"zset"}} {
             assert_equal $digest [debug_digest]
             assert_equal OK [r save]
         }
+    }
+}
+
+start_server {tags {"zset needs:debug"}} {
+    # The hashpack encoding against the two other ones. Every command runs on a
+    # hashpack, a listpack and a B+ tree set holding the same members, and the
+    # replies must match.
+    set zpk_keys {zpk:zp{t} zpk:lp{t} zpk:bt{t}}
+
+    proc zpk_create {key encoding} {
+        r del $key
+        r config set zset-hashpack-encoding [expr {$encoding eq "listpack" ? "no" : "yes"}]
+        r config set zset-max-listpack-entries [expr {$encoding eq "btree" ? 0 : 128}]
+        r zadd $key 0 zpk:seed
+        r zrem $key zpk:seed
+        r zadd $key 0 zpk:seed
+        r config set zset-max-listpack-entries 128
+        r config set zset-hashpack-encoding yes
+        assert_encoding $encoding $key
+    }
+
+    proc zpk_reset {} {
+        foreach key {zpk:zp{t} zpk:lp{t} zpk:bt{t}} enc {hashpack listpack btree} {
+            zpk_create $key $enc
+        }
+    }
+
+    # Recreate the sets with their encodings once a command emptied them.
+    proc zpk_ensure {} {
+        if {![r exists zpk:zp{t}]} {
+            assert_equal 0 [r exists zpk:lp{t}]
+            assert_equal 0 [r exists zpk:bt{t}]
+            zpk_reset
+        }
+    }
+
+    # Run a command on every set, check the replies are the same, return one.
+    proc zpk_cmd {keys args} {
+        set replies {}
+        foreach key $keys {
+            set cmd [string map [list KEY $key] $args]
+            if {[catch {r {*}$cmd} reply]} {set reply "ERR:$reply"}
+            lappend replies $reply
+        }
+        foreach reply [lrange $replies 1 end] {
+            if {$reply ne [lindex $replies 0]} {
+                fail "'$args' differs: $replies"
+            }
+        }
+        return [lindex $replies 0]
+    }
+
+    set ::zpk_members {a b c aa ab bb zz 0 1 -1 7 42 127 128 -128 -129 32767 32768
+        9223372036854775807 -9223372036854775808 007 +1 -0 00 { 1} {} "x\x00y"
+        member:000001 member:000002 member:000003 1.5 {long member name with spaces}}
+    # No -0: the B+ tree keeps its sign while listpacks and hashpacks store 0
+    # (see the -0.0 test below), so the three replies would differ.
+    set ::zpk_scores {0 1 -1 2 3 10 100 1000 1e6 2147483648 140737488355328
+        9007199254740993 1.5 -2.25 0.1 3.14159 inf -inf 1e300 -1e-300 42}
+
+    proc zpk_member {} {
+        set m $::zpk_members
+        lindex $m [expr {int(rand() * [llength $m])}]
+    }
+    proc zpk_score {lex} {
+        set s $::zpk_scores
+        if {$lex} {return 0}
+        if {rand() < 0.3} {return [expr {int(rand() * 20) - 10}]}
+        lindex $s [expr {int(rand() * [llength $s])}]
+    }
+    proc zpk_bound {} {
+        set r [expr {rand()}]
+        if {$r < 0.1} {return -inf}
+        if {$r < 0.2} {return +inf}
+        set s [zpk_score 0]
+        if {$s eq "inf" || $s eq "-inf"} {return $s}
+        if {rand() < 0.3} {return "($s"}
+        return $s
+    }
+    proc zpk_lexbound {} {
+        set r [expr {rand()}]
+        if {$r < 0.1} {return -}
+        if {$r < 0.2} {return +}
+        return [expr {rand() < 0.5 ? "\[" : "("}][zpk_member]
+    }
+
+    foreach {lex resp iters} {0 2 1500 1 2 1500 0 3 500} {
+        test "hashpack, listpack and btree give the same replies - [expr {$lex ? {equal scores} : {mixed scores}}][expr {$resp == 3 ? { RESP3} : {}}]" {
+            r hello $resp
+            zpk_reset
+            set all $zpk_keys
+            # Lex ranges are only defined when all scores are equal, and the
+            # B+ tree answers them its own way otherwise.
+            set lexkeys [expr {$lex ? $zpk_keys : [lrange $zpk_keys 0 1]}]
+            for {set i 0} {$i < $iters} {incr i} {
+                zpk_ensure
+                set op [expr {int(rand() * 20)}]
+                switch $op {
+                    0 - 1 - 2 - 3 {
+                        set pairs {}
+                        for {set j 0} {$j < 1 + int(rand() * 3)} {incr j} {
+                            lappend pairs [zpk_score $lex] [zpk_member]
+                        }
+                        set flags {}
+                        foreach f {NX XX GT LT CH} {if {rand() < 0.15} {lappend flags $f}}
+                        zpk_cmd $all zadd KEY {*}$flags {*}$pairs
+                    }
+                    4 {
+                        zpk_cmd $all zadd KEY INCR [zpk_score $lex] [zpk_member]
+                    }
+                    5 {
+                        if {!$lex} {zpk_cmd $all zincrby KEY [zpk_score 0] [zpk_member]}
+                    }
+                    6 - 7 {zpk_cmd $all zrem KEY [zpk_member] [zpk_member]}
+                    8 {if {rand() < 0.3} {zpk_cmd $all zremrangebyscore KEY [zpk_bound] [zpk_bound]}}
+                    9 {
+                        if {rand() < 0.3} {
+                            zpk_cmd $all zremrangebyrank KEY [expr {int(rand() * 10)}] [expr {int(rand() * 20) - 5}]
+                        }
+                    }
+                    10 {if {$lex && rand() < 0.3} {zpk_cmd $all zremrangebylex KEY [zpk_lexbound] [zpk_lexbound]}}
+                    11 {
+                        set m [zpk_member]
+                        zpk_cmd $all zscore KEY $m
+                        zpk_cmd $all zmscore KEY $m [zpk_member] [zpk_member]
+                        zpk_cmd $all zrank KEY $m withscore
+                        zpk_cmd $all zrevrank KEY $m
+                    }
+                    12 {
+                        zpk_cmd $all zcount KEY [zpk_bound] [zpk_bound]
+                        zpk_cmd $lexkeys zlexcount KEY [zpk_lexbound] [zpk_lexbound]
+                    }
+                    13 {
+                        set start [expr {int(rand() * 20) - 10}]
+                        set stop [expr {int(rand() * 20) - 5}]
+                        zpk_cmd $all zrange KEY $start $stop withscores
+                        zpk_cmd $all zrange KEY $start $stop rev
+                    }
+                    14 {
+                        set limit [list limit [expr {int(rand() * 5)}] [expr {int(rand() * 6) - 1}]]
+                        zpk_cmd $all zrange KEY [zpk_bound] [zpk_bound] byscore withscores {*}$limit
+                        zpk_cmd $all zrange KEY [zpk_bound] [zpk_bound] byscore rev {*}$limit
+                        zpk_cmd $all zrangebyscore KEY [zpk_bound] [zpk_bound]
+                    }
+                    15 {
+                        set limit [list limit [expr {int(rand() * 5)}] [expr {int(rand() * 6) - 1}]]
+                        zpk_cmd $lexkeys zrange KEY [zpk_lexbound] [zpk_lexbound] bylex {*}$limit
+                        zpk_cmd $lexkeys zrevrangebylex KEY [zpk_lexbound] [zpk_lexbound]
+                    }
+                    16 {
+                        set count [expr {int(rand() * 4) + 1}]
+                        # Popped members are random only in the blocking
+                        # forms' timing, so compare the plain ones.
+                        zpk_cmd $all [lindex {zpopmin zpopmax} [expr {int(rand() * 2)}]] KEY $count
+                    }
+                    17 {
+                        # Random replies can't match, but their size can.
+                        set n [zpk_cmd $all zcard KEY]
+                        foreach key $all {
+                            set got [r zrandmember $key 5]
+                            assert_equal [expr {min(5, $n)}] [llength $got]
+                            assert_equal [expr {$n ? 7 : 0}] [llength [r zrandmember $key -7]]
+                        }
+                    }
+                    18 {
+                        # ZSCAN sends a whole small set in one reply.
+                        set got [lindex [r zscan zpk:zp{t} 0 count 1000] 1]
+                        assert_equal [lindex [r zscan zpk:lp{t} 0] 1] $got
+                        assert_equal [expr {2 * [r zcard zpk:lp{t}]}] [llength $got]
+                    }
+                    19 {
+                        zpk_cmd $all zrange KEY 0 -1 withscores
+                    }
+                }
+                if {[r exists zpk:zp{t}]} {
+                    zpk_cmd $all zrange KEY 0 -1 withscores
+                    zpk_cmd $all debug digest-value KEY
+                    assert_encoding hashpack zpk:zp{t}
+                    assert_encoding listpack zpk:lp{t}
+                    assert_encoding btree zpk:bt{t}
+                }
+            }
+            r hello 2
+        }
+    }
+
+    test {hashpack widens its score tier and narrows it again} {
+        r del zw
+        r zadd zw 1 a -5 b
+        assert_match {*hashpack_tier:int8*} [r debug object zw]
+        # The integer tiers end at +-2^62, where d2string() stops printing
+        # exact integers; the next double up is text, even though it prints
+        # as digits too.
+        foreach {score member tier} {
+            1000 c int16
+            -8000000 d int24
+            2000000000 e int32
+            140737488355327 f int48
+            -140737488355328 g int48
+            140737488355328 h int64
+            4611686018427387904 j int64
+            -4611686018427387904 k int64
+            4611686018427388928 l text21
+            0.5 i text21
+        } {
+            r zadd zw $score $member
+            assert_encoding hashpack zw
+            assert_match "*hashpack_tier:$tier" [r debug object zw]
+        }
+        assert_equal {k -4611686018427387904 g -140737488355328 d -8000000 b -5 i 0.5 a 1 c 1000 e 2000000000 f 140737488355327 h 140737488355328 j 4611686018427387904 l 4611686018427389000} \
+            [r zrange zw 0 -1 withscores]
+        # Each change that takes away the score the tier is as wide for
+        # narrows it: deletes, updates, range deletes and pops.
+        foreach {cmd tier} {
+            {zrem zw k} text20
+            {zrem zw l} text20
+            {zrem zw i} int64
+            {zrem zw j h} int48
+            {zrem zw f g} int32
+            {zadd zw xx 1000 e} int24
+            {zremrangebyscore zw -8000000 -8000000} int16
+            {zpopmax zw 2} int8
+        } {
+            r {*}$cmd
+            assert_match "*hashpack_tier:$tier" [r debug object zw]
+        }
+        assert_equal {b -5 a 1} [r zrange zw 0 -1 withscores]
+        r debug reload
+        assert_match {*hashpack_tier:int8} [r debug object zw]
+        assert_equal {b -5 a 1} [r zrange zw 0 -1 withscores]
+        # A text tier narrows to a narrower text tier, and an update that
+        # widens it still narrows for the score it replaced.
+        r del zt
+        r zadd zt 0.5 a 1.2345678 b
+        assert_match {*hashpack_tier:text10} [r debug object zt]
+        r zadd zt xx 1.5 b
+        assert_match {*hashpack_tier:text4} [r debug object zt]
+        r del zt
+        r zadd zt 100000 a 7 b
+        r zadd zt xx 0.5 a
+        assert_match {*hashpack_tier:text4} [r debug object zt]
+        assert_equal {a 0.5 b 7} [r zrange zt 0 -1 withscores]
+        # Digits alone don't make an integer an integer tier holds: past
+        # 2^62 a score is text even when it prints as 19 digits or more.
+        foreach big {4611686018427389000 -1.2345678901234567e23} {
+            r del zt
+            r zadd zt $big a 5 b
+            assert_match {*hashpack_tier:text*} [r debug object zt]
+            r zrem zt a
+            assert_match {*hashpack_tier:int8} [r debug object zt]
+        }
+    }
+
+    test {hashpack takes back its memory once a wide score is gone} {
+        r del zn
+        for {set i 0} {$i < 100} {incr i} {r zadd zn $i member:$i}
+        set before [r memory usage zn]
+        r zadd zn -1.2345678901234567e23 wide
+        assert_match {*hashpack_tier:text*} [r debug object zn]
+        r zrem zn wide
+        assert_match {*hashpack_tier:int8} [r debug object zn]
+        assert_equal $before [r memory usage zn]
+        # A GEO set's scores are 52-bit integers: an integer tier.
+        r del zgeo
+        r geoadd zgeo 13.361389 38.115556 Palermo 15.087269 37.502669 Catania
+        assert_match {*hashpack_tier:int64} [r debug object zgeo]
+    }
+
+    test {hashpack loads in the narrowest tier, whatever the payload says} {
+        # One member "a" whose score slot is 'slot' in tier 'tier'.
+        proc zpk_payload {tier slot} {
+            set bytes [expr {8 + [string length $slot] + 3}]
+            set blob [binary format iscca*cca1 $bytes 1 $tier 0 $slot 0 1 a]
+            binary format cca*sw 37 $bytes $blob 17 0
+        }
+        r debug set-skip-checksum-validation 1
+        foreach {tier slot score want} [list \
+            8 [binary format w 1] 1 int8 \
+            0x4a "\0015[string repeat \x00 8]" 5 int8 \
+            0x4a "\0031.5[string repeat \x00 6]" 1.5 text4 \
+        ] {
+            r restore zload 0 [zpk_payload $tier $slot] replace
+            assert_encoding hashpack zload
+            assert_match "*hashpack_tier:$want" [r debug object zload]
+            assert_equal $score [r zscore zload a]
+        }
+        # A hashpack with no members is an empty key, which RESTORE refuses.
+        set empty [binary format cca*sw 37 8 [binary format iscc 8 0 1 0] 17 0]
+        assert_error {*Bad data format*} {r restore zempty 0 $empty}
+        assert_equal 0 [r exists zempty]
+        r debug set-skip-checksum-validation 0
+    }
+
+    test {hashpack results built in one pass match listpack ones} {
+        set scores {0 1 -1 1.5 -2.25 inf -inf 1e300 140737488355328
+            4611686018427387904 4611686018427388928 3471579339700058}
+        r del zsrc{t} zsrc2{t} zsrc3{t} zd1{t} zd2{t} zd3{t} zbt{t}
+        set i 0
+        foreach s $scores {
+            r zadd zsrc{t} $s m$i
+            r zadd zsrc2{t} $s [expr {$i * 7}]
+            incr i
+        }
+        # A skiplist result converted to the small encoding.
+        foreach packed {yes no} dst {zd1{t} zd2{t}} {
+            r config set zset-hashpack-encoding $packed
+            r zunionstore $dst 2 zsrc{t} zsrc2{t} WEIGHTS 1 2
+        }
+        r config set zset-hashpack-encoding yes
+        assert_encoding hashpack zd1{t}
+        assert_encoding listpack zd2{t}
+        assert_equal [r zrange zd2{t} 0 -1 withscores] [r zrange zd1{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zd2{t}] [r debug digest-value zd1{t}]
+        # A small B+ tree set loaded from an RDB file.
+        r config set zset-max-listpack-entries 0
+        foreach {m s} [r zrange zd2{t} 0 -1 withscores] {r zadd zbt{t} $s $m}
+        assert_encoding btree zbt{t}
+        r config set zset-max-listpack-entries 128
+        r debug reload
+        assert_encoding hashpack zbt{t}
+        assert_equal [r zrange zd2{t} 0 -1 withscores] [r zrange zbt{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zd2{t}] [r debug digest-value zbt{t}]
+        # Short text scores and a longer integer one: in a text tier the
+        # integer is text too, so it sizes the slots.
+        r zadd zsrc3{t} 0.5 a 123456 b
+        r zunionstore zd3{t} 1 zsrc3{t}
+        assert_match {*hashpack_tier:text7*} [r debug object zsrc3{t}]
+        assert_match {*hashpack_tier:text7*} [r debug object zd3{t}]
+        assert_equal {a 0.5 b 123456} [r zrange zd3{t} 0 -1 withscores]
+    }
+
+    test {hashpack loads a listpack past 256 members and past 65535 entries} {
+        set old_limit [lindex [r config get zset-max-listpack-entries] 1]
+        r del zlarge{t}
+        # Built as a B+ tree, saved and loaded as a listpack, then as a hashpack.
+        r config set zset-max-listpack-entries 0
+        set args {}
+        for {set i 0} {$i < 33000} {incr i} {lappend args [expr {$i % 1000}] m$i}
+        r zadd zlarge{t} {*}$args
+        set digest [r debug digest-value zlarge{t}]
+        r config set zset-max-listpack-entries 40000
+        r config set zset-hashpack-encoding no
+        r debug reload
+        assert_encoding listpack zlarge{t}
+        r config set zset-hashpack-encoding yes
+        r debug reload
+        assert_encoding hashpack zlarge{t}
+        assert_equal 33000 [r zcard zlarge{t}]
+        assert_equal $digest [r debug digest-value zlarge{t}]
+        r del zlarge{t}
+        r config set zset-max-listpack-entries $old_limit
+    }
+
+    test {hashpack stores -0.0 as 0, like the listpack} {
+        r del zneg{t} zneglp{t}
+        r zadd zneg{t} -0 a -0.0 b 1 c
+        r config set zset-hashpack-encoding no
+        r zadd zneglp{t} -0 a -0.0 b 1 c
+        r config set zset-hashpack-encoding yes
+        assert_encoding hashpack zneg{t}
+        assert_encoding listpack zneglp{t}
+        assert_equal 0 [r zscore zneg{t} a]
+        assert_equal [r zrange zneglp{t} 0 -1 withscores] [r zrange zneg{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zneglp{t}] [r debug digest-value zneg{t}]
+        # Also when the set holds doubles.
+        r zadd zneg{t} 0.5 d -0 e
+        r zadd zneglp{t} 0.5 d -0 e
+        assert_equal [r zrange zneglp{t} 0 -1 withscores] [r zrange zneg{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zneglp{t}] [r debug digest-value zneg{t}]
+    }
+
+    test {hashpack integer members and non-canonical integer strings} {
+        set members {-9223372036854775808 9223372036854775807 0 -1 127 128 -128 -129
+            32767 32768 2147483648 007 +1 -0 00 { 1} {1 } 9223372036854775808}
+        r del zint{t} zintlp{t}
+        r config set zset-hashpack-encoding no
+        foreach m $members {r zadd zintlp{t} 1 $m}
+        r config set zset-hashpack-encoding yes
+        foreach m $members {r zadd zint{t} 1 $m}
+        assert_encoding hashpack zint{t}
+        assert_encoding listpack zintlp{t}
+        assert_equal [r zrange zintlp{t} 0 -1] [r zrange zint{t} 0 -1]
+        foreach m $members {
+            assert_equal 1 [r zscore zint{t} $m]
+            assert_equal [r zrank zintlp{t} $m] [r zrank zint{t} $m]
+        }
+        assert_equal {} [r zscore zint{t} 01]
+        assert_equal [r debug digest-value zintlp{t}] [r debug digest-value zint{t}]
+        assert_equal [r zrange zintlp{t} - + bylex] [r zrange zint{t} - + bylex]
+    }
+
+    test {hashpack survives DEBUG RELOAD, DUMP/RESTORE and COPY} {
+        r del zcopy{t} zcopy2{t} zrest{t}
+        r zadd zcopy{t} 1 a 2.5 b -3 7 inf c -inf d 0 e
+        set digest [r debug digest-value zcopy{t}]
+        set contents [r zrange zcopy{t} 0 -1 withscores]
+        r debug reload
+        assert_encoding hashpack zcopy{t}
+        assert_equal $digest [r debug digest-value zcopy{t}]
+        r restore zrest{t} 0 [r dump zcopy{t}]
+        assert_encoding hashpack zrest{t}
+        assert_equal $contents [r zrange zrest{t} 0 -1 withscores]
+        r copy zcopy{t} zcopy2{t}
+        assert_encoding hashpack zcopy2{t}
+        assert_equal $digest [r debug digest-value zcopy2{t}]
+        # A hashpack payload loads as a listpack when the hashpack encoding is off.
+        r config set zset-hashpack-encoding no
+        r restore zrest{t} 0 [r dump zcopy{t}] replace
+        assert_encoding listpack zrest{t}
+        assert_equal $digest [r debug digest-value zrest{t}]
+        r config set zset-hashpack-encoding yes
+    }
+
+    test {hashpack has its own RDB type, listpacks from older versions load as hashpacks} {
+        set old_limit [lindex [r config get zset-max-listpack-entries] 1]
+        r del zfmt{t} zold{t} zrest{t}
+        r zadd zfmt{t} 1 a 2.5 b -3 7
+        # The first byte of a DUMP payload is the RDB type.
+        binary scan [r dump zfmt{t}] c type
+        assert_equal 37 $type
+        # A listpack payload, as versions before the hashpack encoding wrote.
+        r config set zset-hashpack-encoding no
+        r zadd zold{t} 1 a 2.5 b -3 7
+        assert_encoding listpack zold{t}
+        set payload [r dump zold{t}]
+        binary scan $payload c type
+        assert_equal 17 $type
+        r config set zset-hashpack-encoding yes
+        r restore zrest{t} 0 $payload
+        assert_encoding hashpack zrest{t}
+        assert_equal [r zrange zold{t} 0 -1 withscores] [r zrange zrest{t} 0 -1 withscores]
+        assert_equal [r debug digest-value zold{t}] [r debug digest-value zrest{t}]
+        assert_equal [r dump zfmt{t}] [r dump zrest{t}]
+        # Over the entry limit a hashpack payload loads as a B+ tree.
+        r config set zset-max-listpack-entries 2
+        r restore zrest{t} 0 [r dump zfmt{t}] replace
+        assert_encoding btree zrest{t}
+        assert_equal [r debug digest-value zfmt{t}] [r debug digest-value zrest{t}]
+        r config set zset-max-listpack-entries $old_limit
+        r del zfmt{t} zold{t} zrest{t}
+    }
+
+    test {hashpack tags are computed again on load, under another hash seed} {
+        r del ztags
+        for {set i 0} {$i < 50} {incr i} {r zadd ztags $i m$i $i.5 $i}
+        set payload [r dump ztags]
+        # Another server has another hash seed, so the saved tags are wrong.
+        start_server {tags {"external:skip"}} {
+            r restore ztags 0 $payload
+            assert_encoding hashpack ztags
+            for {set i 0} {$i < 50} {incr i} {
+                assert_equal $i [r zscore ztags m$i]
+                assert_equal $i.5 [r zscore ztags $i]
+            }
+            # A member that is there must not be added again.
+            assert_equal 0 [r zadd ztags 7 m3]
+            assert_equal 100 [r zcard ztags]
+        }
+        r del ztags
+    }
+
+    test {hashpack config switch: new sets follow it, existing ones keep working} {
+        r del zon{t} zoff{t}
+        r zadd zon{t} 1 a 2 b
+        r config set zset-hashpack-encoding no
+        r zadd zoff{t} 1 a 2 b
+        assert_encoding hashpack zon{t}
+        assert_encoding listpack zoff{t}
+        r zadd zon{t} 3 c
+        r zrem zon{t} a
+        r zincrby zon{t} 10 b
+        assert_equal {c 3 b 12} [r zrange zon{t} 0 -1 withscores]
+        assert_encoding hashpack zon{t}
+        # Loaded with the switch off, small sets are listpacks.
+        r debug reload
+        assert_encoding listpack zon{t}
+        r config set zset-hashpack-encoding yes
+        r debug reload
+        assert_encoding hashpack zon{t}
+        assert_encoding hashpack zoff{t}
+        assert_equal {c 3 b 12} [r zrange zon{t} 0 -1 withscores]
+    }
+
+    test {hashpack converts to btree on both limits, and back like a listpack} {
+        r del zconv{t} zdst{t}
+        for {set i 0} {$i < 128} {incr i} {r zadd zconv{t} $i m$i}
+        assert_encoding hashpack zconv{t}
+        r zadd zconv{t} 128 m128
+        assert_encoding btree zconv{t}
+        r del zconv{t}
+        r zadd zconv{t} 1 a
+        r zadd zconv{t} 2 [string repeat x 65]
+        assert_encoding btree zconv{t}
+        # Small results of set operations and stores take the small encoding
+        # again: hashpacks, or listpacks with the hashpack encoding off.
+        r zrem zconv{t} [string repeat x 65]
+        foreach {packed small} {yes hashpack no listpack} {
+            r config set zset-hashpack-encoding $packed
+            r zunionstore zdst{t} 1 zconv{t}
+            assert_encoding $small zdst{t}
+            r zrangestore zdst{t} zconv{t} 0 -1
+            assert_encoding $small zdst{t}
+        }
+        r config set zset-hashpack-encoding yes
+        # So are small B+ tree sets loaded from an RDB.
+        r debug reload
+        assert_encoding hashpack zconv{t}
+        assert_equal {a 1} [r zrange zconv{t} 0 -1 withscores]
+    }
+
+    test {hashpack hands over to a listpack when the limits outgrow it} {
+        set old_value [lindex [r config get zset-max-listpack-value] 1]
+        r del zbig
+        r zadd zbig 1 a
+        assert_encoding hashpack zbig
+        r config set zset-max-listpack-value 200
+        assert_equal listpack [small_zset_encoding]
+        # 150 bytes fit a listpack but not a hashpack.
+        r zadd zbig 2 [string repeat y 150]
+        assert_encoding listpack zbig
+        assert_equal 2 [r zcard zbig]
+        r config set zset-max-listpack-value $old_value
     }
 }
