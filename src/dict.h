@@ -338,7 +338,7 @@ uint64_t dictGetUnsignedIntegerVal(const dictEntry *de);
 /* State of a single key lookup that is broken into steps, so that the memory
  * prefetcher (memory_prefetch.c) can interleave the lookups of several keys.
  * The caller owns the storage; except for `done`, the fields are private to
- * dict.c. Usage:
+ * dict.c and read through the macro below. Usage:
  *
  *     dictPrefetchInit(&st, d, key);
  *     while (!st.done) {
@@ -362,6 +362,9 @@ typedef struct dictPrefetchState {
 
 void dictPrefetchInit(dictPrefetchState *st, dict *d, const void *key);
 void *dictPrefetchNext(dictPrefetchState *st);
+/* The hash of the key, valid from dictPrefetchInit() on unless the lookup was
+ * done right away (NULL or empty dict). */
+#define dictPrefetchHash(st) ((st)->hash)
 
 #ifdef REDIS_TEST
 int dictTest(int argc, char *argv[], int flags);
