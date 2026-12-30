@@ -2334,7 +2334,12 @@ int dictShrinkIfNeeded(dict *d) {
         (can_resize != DICT_RESIZE_FORBID &&
          d->ht_used[0] * HASHTABLE_MIN_FILL * dict_force_resize_ratio <= slots))
     {
-        if (dictTypeResizeAllowed(d, d->ht_used[0]))
+        /* A shrink allocates a smaller table and frees the old one, so it
+         * lowers memory. Ask the type with no extra memory, otherwise a dict
+         * at maxmemory refuses to shrink. */
+        if (d->type->resizeAllowed == NULL ||
+            d->type->resizeAllowed(0, (double)d->ht_used[0] /
+                                      (DICTHT_SIZE(d->ht_size_exp[0]) * DICT_BUCKET_SLOTS)))
             dictShrink(d, d->ht_used[0]);
         return DICT_OK;
     }
