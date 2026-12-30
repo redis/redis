@@ -1258,12 +1258,6 @@ void addReplyLongLong(client *c, long long ll) {
     }
 }
 
-void addReplyLongLongFromStr(client *c, robj *str) {
-    addReplyProto(c,":",1);
-    addReply(c,str);
-    addReplyProto(c,"\r\n",2);
-}
-
 /* Reply with unsigned 64-bit value. Uses integer reply when value fits in
  * signed long long, otherwise big number (RESP3) or bulk string (RESP2). */
 void addReplyUnsignedLongLong(client *c, uint64_t v) {
