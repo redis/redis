@@ -28,6 +28,19 @@ A million repetitions of "a"
 #include "sha1.h"
 #include "config.h"
 
+/* Keep the wipe even when the buffer is not read again. */
+static void sha1Wipe(void *ptr, size_t len)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    memset(ptr, 0, len);
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#else
+    volatile unsigned char *p = ptr;
+    while (len--)
+        *p++ = 0;
+#endif
+}
+
 #define rol(value, bits) (((value) << (bits)) | ((value) >> (32 - (bits))))
 
 /* blk0() and blk() perform the initial expand. */
@@ -107,7 +120,7 @@ void SHA1Transform(uint32_t state[5], const unsigned char buffer[64])
     /* Wipe variables */
     a = b = c = d = e = 0;
 #ifdef SHA1HANDSOFF
-    memset(block, '\0', sizeof(block));
+    sha1Wipe(block, sizeof(block));
 #endif
 }
 
@@ -203,8 +216,8 @@ void SHA1Final(unsigned char digest[20], SHA1_CTX* context)
          ((context->state[i>>2] >> ((3-(i & 3)) * 8) ) & 255);
     }
     /* Wipe variables */
-    memset(context, '\0', sizeof(*context));
-    memset(&finalcount, '\0', sizeof(finalcount));
+    sha1Wipe(context, sizeof(*context));
+    sha1Wipe(finalcount, sizeof(finalcount));
 }
 /* ================ end of sha1.c ================ */
 
