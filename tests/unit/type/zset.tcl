@@ -1419,6 +1419,31 @@ start_server {tags {"zset"}} {
             }
         }
 
+        test "ZINTER/ZINTERSTORE with NaN from 0*inf and inf*0 - $encoding" {
+            # 0 * ±inf on non-first input (|z1| < |z2|) and first input (|z1| > |z2|)
+            r del z1{t} z2{t} out{t}
+            r zadd z1{t} 10 a -10 b
+            r zadd z2{t} +inf a -inf b 1 c
+            assert_equal {b -10 a 10} [r zinter 2 z1{t} z2{t} weights 1 0 withscores]
+            assert_equal 2 [r zinterstore out{t} 2 z1{t} z2{t} weights 1 0]
+            assert_equal {b -10 a 10} [r zrange out{t} 0 -1 withscores]
+
+            r zadd z1{t} 1 x 2 y
+            assert_equal {b -10 a 10} [r zinter 2 z1{t} z2{t} weights 1 0 withscores]
+
+            # ±inf * 0 on non-first input
+            r del z1{t} z2{t}
+            r zadd z1{t} 10 a -10 b
+            r zadd z2{t} 0 a 0 b 1 c
+            assert_equal {b -10 a 10} [r zinter 2 z1{t} z2{t} weights 1 +inf withscores]
+
+            # Same-key input (src[j].subject == src[0].subject)
+            r del z1{t}
+            r zadd z1{t} +inf a -inf b
+            assert_equal {b -inf a inf} [r zinter 2 z1{t} z1{t} weights 1 0 withscores]
+            r del z1{t} z2{t} out{t}
+        }
+
         test "ZDIFFSTORE basics - $encoding" {
             assert_equal 1 [r zdiffstore zsetc{t} 2 zseta{t} zsetb{t}]
             assert_equal {a 1} [r zrange zsetc{t} 0 -1 withscores]
