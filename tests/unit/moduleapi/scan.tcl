@@ -14,13 +14,13 @@ start_server {tags {"modules external:skip"}} {
 
     test {Module scan hash listpack} {
         r hmset hh f1 v1 f2 v2
-        assert_encoding listpack hh
+        assert_encoding [small_hash_encoding] hh
         lsort [r scan.scan_key hh]
     } {{f1 v1} {f2 v2}}
 
     test {Module scan hash listpack with int value} {
         r hmset hh1 f1 1
-        assert_encoding listpack hh1
+        assert_encoding [small_hash_encoding] hh1
         lsort [r scan.scan_key hh1]
     } {{f1 1}}
 

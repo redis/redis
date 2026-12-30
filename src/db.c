@@ -20,6 +20,7 @@
 #include "latency.h"
 #include "script.h"
 #include "functions.h"
+#include "hashpack.h"
 #include "cluster_asm.h"
 #include "redisassert.h"
 
@@ -2113,6 +2114,43 @@ void scanGenericCommand(client *c, robj *o, unsigned long long cursor) {
                 zsetBtreeScanAddReply(c, data.buffered[i].ele,
                                       data.buffered[i].len, data.buffered[i].score);
         }
+        return;
+    } else if (o->type == OBJ_HASH && o->encoding == OBJ_ENCODING_HASHPACK) {
+        /* Like a listpack: the whole hash in one reply, cursor 0. */
+        const unsigned char *hp = o->ptr;
+        const unsigned int n = hashpackCount(hp);
+        unsigned long array_reply_len = 0;
+        void *replylen = NULL;
+        vecRelease(&keys);
+
+        addReplyArrayLen(c, 2);
+        addReplyBulkLongLong(c,0);
+        if (use_pattern) {
+            replylen = addReplyDeferredLen(c);
+        } else {
+            array_reply_len = no_values ? n : 2 * (unsigned long)n;
+            addReplyArrayLen(c, array_reply_len);
+        }
+        unsigned long cur_length = 0;
+        hashpackPos pos = {0, 0};
+        for (unsigned int i = 0; i < n; i++, hashpackPosNext(HASHPACK_HASH, hp, &pos)) {
+            unsigned char buf[HASHPACK_ENTRY_BUF];
+            size_t len;
+            const unsigned char *str = hashpackKeyString(HASHPACK_HASH, hp, i, pos.off, buf, &len);
+            if (use_pattern && !stringmatchlen(pat, patlen, (char *)str, len, 0))
+                continue;
+            addReplyBulkCBuffer(c, str, len);
+            cur_length++;
+            if (!no_values) {
+                str = hashpackValueString(hp, i, pos.off, buf, &len);
+                addReplyBulkCBuffer(c, str, len);
+                cur_length++;
+            }
+        }
+        if (use_pattern)
+            setDeferredArrayLen(c,replylen,cur_length);
+        else
+            serverAssert(cur_length == array_reply_len);
         return;
     } else if ((o->type == OBJ_HASH || o->type == OBJ_ZSET) &&
                o->encoding == OBJ_ENCODING_LISTPACK)

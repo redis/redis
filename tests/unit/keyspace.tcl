@@ -358,7 +358,7 @@ foreach {type large} [array get largevalue] {
         r config set hash-max-listpack-entries 512
         r del hash1{t} newhash1{t}
         r hset hash1{t} tmp 17179869184
-        assert_encoding listpack hash1{t}
+        assert_encoding [small_hash_encoding] hash1{t}
         r copy hash1{t} newhash1{t}
         set digest [debug_digest_value hash1{t}]
         assert_equal $digest [debug_digest_value newhash1{t}]

@@ -1342,7 +1342,8 @@ void defragKey(defragKeysCtx *ctx, dictEntry *de, dictEntryLink link) {
             serverPanic("Unknown sorted set encoding");
         }
     } else if (ob->type == OBJ_HASH) {
-        if (ob->encoding == OBJ_ENCODING_LISTPACK) {
+        if (ob->encoding == OBJ_ENCODING_LISTPACK || ob->encoding == OBJ_ENCODING_HASHPACK) {
+            /* One allocation, with no pointers into it. */
             if ((newzl = activeDefragAlloc(ob->ptr)))
                 ob->ptr = newzl;
         } else if (ob->encoding == OBJ_ENCODING_LISTPACK_EX) {

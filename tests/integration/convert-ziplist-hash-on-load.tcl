@@ -8,7 +8,7 @@ start_server [list overrides [list "dir" $server_path "dbfilename" "hash-ziplist
     test "RDB load ziplist hash: converts to listpack when RDB loading" {
         r select 0
 
-        assert_encoding listpack hash
+        assert_encoding [small_hash_encoding] hash
         assert_equal 2 [r hlen hash]
         assert_match {v1 v2} [r hmget hash f1 f2]
     }
