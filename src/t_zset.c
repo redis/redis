@@ -3013,6 +3013,21 @@ int zuiCompareByCardinality(const void *s1, const void *s2) {
     return 0;
 }
 
+typedef struct {
+    sds ele;
+    double score;
+} zsetArrayEntry;
+
+/* Lightweight flat-array zset for intermediate results */
+typedef struct {
+    zsetArrayEntry *members; /* Owns member SDS strings */
+    size_t length;
+    size_t capacity;
+    /* Optional member->index map for O(1) lookup while building;
+     * stale after compact/reorder, kept here for unified free. */
+    dict *dict;
+} zsetArray;
+
 /* Ensure 'za->members' has capacity for at least 'capacity' entries. */
 static inline void zsetArrayReserve(zsetArray *za, size_t capacity) {
     if (capacity <= za->capacity)
@@ -3044,12 +3059,13 @@ static inline void zsetArrayAppend(zsetArray *za, sds ele, double score,
     }
 }
 
-void freeZsetArray(zsetArray *za) {
-    if (za->dict)
-        dictRelease(za->dict);
-    for (size_t i = 0; i < za->length; i++)
-        sdsfree(za->members[i].ele);
-    zfree(za->members);
+void freeZsetArrayMembers(dict *d, void *members, size_t length) {
+    zsetArrayEntry *entries = members;
+    if (d)
+        dictRelease(d);
+    for (size_t i = 0; i < length; i++)
+        sdsfree(entries[i].ele);
+    zfree(entries);
 }
 
 /* Sort by score, then by member (matching zbtCompareElements). */
@@ -3635,7 +3651,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         zdiff(src, setnum, &res, &maxelelen, &totelelen);
         /* Both ZDIFF algorithms preserve the first input's reverse iteration order.
          * A restored listpack zset may contain unordered elements (see #16167),
-         * so only B+tree inputs are guaranteed to be sorted and can be reversed 
+         * so only B+tree inputs are guaranteed to be sorted and can be reversed
          * instead of sorted. */
         reverse_sorted = (src[0].subject != NULL &&
                           src[0].type == OBJ_ZSET &&
@@ -3710,7 +3726,9 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
                 addReplyDouble(c, res.members[k].score);
         }
 
-        server.lazyfree_lazy_server_del ? freeZsetArrayAsync(&res) : freeZsetArray(&res);
+        server.lazyfree_lazy_server_del ?
+            freeZsetArrayMembersAsync(res.dict, res.members, res.length) :
+            freeZsetArrayMembers(res.dict, res.members, res.length);
     }
     zfree(src);
 }

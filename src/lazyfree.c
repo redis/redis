@@ -209,26 +209,20 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     }
 }
 
-static void lazyfreeFreeZsetArray(void *args[]) {
-    zsetArray za = {
-        .dict = args[0],
-        .members = args[1],
-        .length = (size_t)(uintptr_t)args[2],
-    };
-    freeZsetArray(&za);
+static void lazyfreeFreeZsetArrayMembers(void *args[]) {
+    freeZsetArrayMembers(args[0], args[1], (size_t)(uintptr_t)args[2]);
     atomicDecr(lazyfree_objects, 1);
     atomicIncr(lazyfreed_objects, 1);
 }
 
-/* Free a zsetArray (and its optional dict), asynchronously if large. */
-void freeZsetArrayAsync(zsetArray *za) {
-    if (za->length > LAZYFREE_THRESHOLD) {
-        /* The zsetArray is on the caller's stack. Pass only its fields to BIO. */
+/* Free a zsetArray's members (and its optional dict), asynchronously if large. */
+void freeZsetArrayMembersAsync(dict *d, void *members, size_t length) {
+    if (length > LAZYFREE_THRESHOLD) {
         atomicIncr(lazyfree_objects, 1);
-        bioCreateLazyFreeJob(lazyfreeFreeZsetArray, 3, (void *)za->dict,
-                             (void *)za->members, (void *)(uintptr_t)za->length);
+        bioCreateLazyFreeJob(lazyfreeFreeZsetArrayMembers, 3,
+                             d, members, (void *)(uintptr_t)length);
     } else {
-        freeZsetArray(za);
+        freeZsetArrayMembers(d, members, length);
     }
 }
 
