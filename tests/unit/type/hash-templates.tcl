@@ -417,6 +417,8 @@ start_server {tags {"hash" "needs:debug" "cluster:skip"} overrides {hash-min-tem
         r himport prepare fieldset a b c
         assert_equal [r himport set key1 fieldset v1 v2 v3] OK
         r reset
+        set auth [::redis::external_auth [srv host] [srv port]]
+        if {$auth ne {}} { r auth $auth }
         assert_error "*no such fieldset*" {r himport set key2 fieldset v1 v2 v3}
         r del key1
     }

@@ -882,7 +882,8 @@ proc find_valgrind_errors {stderr on_termination} {
 # MOVED/ASK replies while draining pipelined writes in the load helper.
 proc start_write_load {host port seconds {key ""} {size 0} {sleep 0} {ignore_error_reply 0}} {
     set tclsh [info nameofexecutable]
-    exec $tclsh tests/helpers/gen_write_load.tcl $host $port $seconds $::tls $key $size $sleep $ignore_error_reply &
+    binary scan [::redis::external_auth $host $port] H* auth
+    exec $tclsh tests/helpers/gen_write_load.tcl $host $port $seconds $::tls $key $size $sleep $ignore_error_reply $auth &
 }
 
 # Stop a process generating write load executed with start_write_load.
@@ -938,7 +939,8 @@ proc lshuffle {list} {
 # of ops to the specified Redis instance.
 proc start_bg_complex_data {host port db ops} {
     set tclsh [info nameofexecutable]
-    exec $tclsh tests/helpers/bg_complex_data.tcl $host $port $db $ops $::tls &
+    binary scan [::redis::external_auth $host $port] H* auth
+    exec $tclsh tests/helpers/bg_complex_data.tcl $host $port $db $ops $::tls $auth &
 }
 
 # Stop a process generating write load executed with start_bg_complex_data.

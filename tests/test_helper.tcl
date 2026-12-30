@@ -54,6 +54,7 @@ set ::next_test 0
 
 set ::host 127.0.0.1
 set ::port 6379; # port for external server
+set ::auth {}
 set ::baseport 21111; # initial port for spawned redis servers
 set ::portcount 8000; # we don't wanna use more than 10000 to avoid collision with cluster bus ports
 set ::traceleaks 0
@@ -438,6 +439,9 @@ proc request_client_stack_traces {} {
 
 proc accept_test_clients {fd addr port} {
     fconfigure $fd -translation binary
+    if {$::external && $::auth ne {}} {
+        send_data_packet $fd auth $::auth
+    }
     fileevent $fd readable [list read_from_test_client $fd]
 }
 
@@ -796,7 +800,9 @@ proc test_client_main server_port {
         set bytes [gets $::test_server_fd]
         set payload [encoding convertfrom utf-8 [read $::test_server_fd $bytes]]
         foreach {cmd data} $payload break
-        if {$cmd eq {run}} {
+        if {$cmd eq {auth}} {
+            set ::auth $data
+        } elseif {$cmd eq {run}} {
             execute_test_file $data
         } elseif {$cmd eq {run_code}} {
             foreach {name filename code} $data break
@@ -854,6 +860,7 @@ proc print_help_screen {} {
         "--tls-module       Run tests in TLS mode with Redis module."
         "--host <addr>      Run tests against an external host."
         "--port <port>      TCP port to use against external host."
+        "--auth <password>  Authenticate connections to the external host."
         "--baseport <port>  Initial port number for spawned redis servers."
         "--portcount <num>  Port range for spawned redis servers."
         "--singledb         Use a single database, avoid SELECT."
@@ -925,6 +932,16 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         incr j
     } elseif {$opt eq {--port}} {
         set ::port $arg
+        incr j
+    } elseif {$opt eq {--auth}} {
+        set auth_env REDIS_TEST_AUTH_[expr {$j+1}]
+        if {[info exists ::env($auth_env)]} {
+            set ::auth [binary format H* $::env($auth_env)]
+        } else {
+            set ::auth [encoding convertto utf-8 $arg]
+        }
+        # Tcl exec treats some passwords as operators; use the controller socket instead.
+        lset argv [expr {$j+1}] {}
         incr j
     } elseif {$opt eq {--baseport}} {
         set ::baseport $arg
@@ -1008,6 +1025,10 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
     }
 }
 
+foreach name [array names ::env REDIS_TEST_AUTH_*] {
+    unset ::env($name)
+}
+
 set filtered_tests {}
 
 # Set the filtered tests to be the short list (single_tests) if exists.
@@ -1060,6 +1081,20 @@ proc attach_to_replication_stream_on_connection {conn} {
         set s [socket [srv $conn "host"] [srv $conn "port"]]
     }
     fconfigure $s -translation binary
+    set auth [::redis::external_auth [srv $conn "host"] [srv $conn "port"]]
+    if {$auth ne {}} {
+        if {[catch {
+            puts -nonewline $s "*2\r\n\$4\r\nAUTH\r\n\$[string length $auth]\r\n$auth\r\n"
+            flush $s
+            set reply [string trimright [gets $s] "\r"]
+            if {$reply ne "+OK"} {
+                error "attach_to_replication_stream authentication error. Received '$reply'."
+            }
+        } message options]} {
+            close $s
+            return -options $options $message
+        }
+    }
     puts -nonewline $s "SYNC\r\n"
     flush $s
 

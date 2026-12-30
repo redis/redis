@@ -147,12 +147,15 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
 
     test {SLOWLOG - Certain commands are omitted that contain sensitive information} {
         r config set slowlog-max-len 100
+        # Read before logging every command so the lookup is not counted below.
+        set orig_requirepass [lindex [r config get requirepass] 1]
         r config set slowlog-log-slower-than 0
         r slowlog reset
         catch {r acl setuser "slowlog test user" +get +set} _
         r config set masteruser ""
         r config set masterauth ""
-        r config set requirepass ""
+        # Keep the actual password so external authenticated clients keep working.
+        r config set requirepass $orig_requirepass
         r config set tls-key-file-pass ""
         r config set tls-client-key-file-pass ""
         r acl setuser slowlog-test-user +get +set
