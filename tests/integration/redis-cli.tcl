@@ -569,6 +569,30 @@ start_server {tags {"cli"}} {
     }
 
 if {!$::tls} { ;# fake_redis_node doesn't support TLS
+    test_nontty_cli "keystats skips a key that disappears after TYPE" {
+        set port [find_available_port $::baseport $::portcount]
+        # A missing MEMORY USAGE reply should skip STRLEN for the vanished
+        # key without dropping the surviving zero-length string.
+        set pid [exec [info nameofexecutable] tests/helpers/fake_redis_node.tcl $port \
+            "DBSIZE" ":2" "READONLY" "+OK" "CLIENT NO-TOUCH ON" "+OK" \
+            "SCAN 0 COUNT 10" "*2\n\$1\n0\n*2\n\$4\ngone\n\$5\nempty" \
+            "TYPE gone" "+string" "TYPE empty" "+string" \
+            "MEMORY USAGE gone" {$-1} "MEMORY USAGE empty" ":36" \
+            "STRLEN empty" ":0" &]
+        wait_for_condition 50 50 {
+            [catch {close [socket "127.0.0.1" $port]}] == 0
+        } else {
+            catch {exec kill $pid}
+            fail "Failed to start fake Redis node"
+        }
+        set code [catch {run_cli_host_port_db "127.0.0.1" $port 0 -2 --keystats} result]
+        catch {exec kill $pid}
+        assert_equal 0 $code
+        assert_match {*Keys sampled: 1*} $result
+        assert_match {*"empty" has 0B*} $result
+        assert_no_match {*gone*} $result
+    }
+
     test_nontty_cli "ASK redirect test" {
         # Set up two fake Redis nodes.
         set tclsh [info nameofexecutable]
@@ -1359,6 +1383,17 @@ start_server {tags {"cli external:skip"}} {
             assert_equal "The database is empty." [keystats_output $options]
             assert_no_match "*cmdstat_scan:*" [r info commandstats]
         }
+    }
+
+    test "keystats looks up each key type once for both size and cardinality" {
+        r set str value
+        r rpush list a b c
+        r config resetstat
+        set result [keystats_output {}]
+        assert_match {*"str" has 5B*} $result
+        assert_match {*"list" has 3 items*} $result
+        assert_match {*cmdstat_type:calls=2,*} [r info commandstats]
+        r del str list
     }
 
     test "keystats reports when no keys match the pattern" {
