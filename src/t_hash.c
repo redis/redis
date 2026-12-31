@@ -2081,6 +2081,11 @@ GetFieldRes hashTypeGetFromHashTable(robj *o, sds field, sds *value, uint64_t *e
     return GETF_OK;
 }
 
+static int hashTypeCanLazyExpire(void) {
+    return !server.masterhost && !server.loading &&
+           !isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE);
+}
+
 /* Higher level function of hashTypeGet*() that returns the hash value
  * associated with the specified field.
  * Arguments:
@@ -2161,14 +2166,9 @@ GetFieldRes hashTypeGetValue(redisDb *db, kvobj *o, sds field, unsigned char **v
          * identified using the CLIENT_MASTER flag. */
         if (server.current_client && (server.current_client->flags & CLIENT_MASTER))
             return GETF_OK;
-
-        /* For replica, if user client, then act as if expired, but don't delete! */
-        if (server.masterhost) return GETF_EXPIRED;
     }
 
-    if ((server.loading) ||
-        (hfeFlags & HFE_LAZY_AVOID_FIELD_DEL) ||
-        (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)))
+    if ((hfeFlags & HFE_LAZY_AVOID_FIELD_DEL) || !hashTypeCanLazyExpire())
         return GETF_EXPIRED;
 
     /* delete the field and propagate the deletion */
@@ -5207,7 +5207,7 @@ void hmgetCommand(client *c) {
     for (i = 2; i < c->argc ; i++) {
         if (!deleted) {
             res = addHashFieldToReply(c, o, c->argv[i]->ptr, HFE_LAZY_NO_NOTIFICATION);
-            if (res == GETF_EXPIRED) {
+            if (res == GETF_EXPIRED && hashTypeCanLazyExpire()) {
                 vecPush(vexpired, c->argv[i]);
             }
             deleted += (res == GETF_EXPIRED_HASH);
