@@ -1107,6 +1107,9 @@ start_server {tags {"introspection"}} {
         assert_match {*'replicaof "--127.0.0.1" "abc"'*Invalid master port*} $err
         catch {exec src/redis-server --replicaof --127.0.0.1 --abc} err
         assert_match {*'replicaof "--127.0.0.1"'*wrong number of arguments*} $err
+
+        catch {exec src/redis-server --unixsocketperm {}} err
+        assert_match {*argument couldn't be parsed as an octal number*} $err
     } {} {external:skip}
 
     test {redis-server command line arguments - allow passing option name and option value in the same arg} {
