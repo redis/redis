@@ -2194,6 +2194,32 @@ start_server {tags {"external:skip needs:debug"}} {
                 fail "Replication not started."
             }
 
+            test "HMGET on a replica does not notify for fields it cannot expire ($type)" {
+                wait_for_sync $replica
+                $primary debug set-active-expire 0
+                $primary hset hmget-replica expired old keep v
+                $primary hpexpire hmget-replica 1 FIELDS 1 expired
+                wait_for_ofs_sync $primary $replica
+                after 10
+
+                set db [expr {$::singledb ? 0 : 9}]
+                set channel "__keyspace@${db}__:hmget-replica"
+                set subscriber [redis_deferring_client]
+                subscribe $subscriber [list $channel]
+                $replica config set notify-keyspace-events Kh
+                assert_equal {{} v} [$replica hmget hmget-replica expired keep]
+                assert_equal {{} v} [$replica hmget hmget-replica expired keep]
+                assert_equal 2 [$replica hlen hmget-replica]
+                $subscriber ping
+                assert_equal {pong {}} [$subscriber read]
+
+                assert_equal {{} v} [$primary hmget hmget-replica expired keep]
+                assert_equal [list message $channel hdel] [$subscriber read]
+                $subscriber close
+                $replica config set notify-keyspace-events ""
+                $primary debug set-active-expire 1
+            }
+
             # Based on test, with same name, at expire.tcl
             test {For all replicated TTL-related commands, absolute expire times are identical on primary and replica} {
                 # Apply each TTL-related command to a unique key on primary
