@@ -597,4 +597,21 @@ start_server [list overrides [list "dir" $server_path "aclfile" "userwithselecto
         assert_equal "-@all +get" [dict get $test_selector "commands"]
         assert_equal "%R~r*" [dict get $test_selector "keys"]
     }
+
+    test {Quotes in the patterns of a selector are kept by ACL LIST, ACL SAVE and ACL LOAD} {
+        r ACL SETUSER quotes on nopass {("~it's:*" "&\"chan\"" +get)}
+        set before [r ACL GETUSER quotes]
+        set selector [lindex [dict get $before selectors] 0]
+        assert_equal "~it's:*" [dict get $selector keys]
+        assert_equal "&\"chan\"" [dict get $selector channels]
+
+        # The rules reported by ACL LIST can be used to create the same user.
+        set line [lsearch -inline [r ACL LIST] "user quotes *"]
+        r ACL SETUSER copy {*}[lrange [split $line " "] 2 end]
+        assert_equal $before [r ACL GETUSER copy]
+
+        r ACL SAVE
+        r ACL LOAD
+        assert_equal $before [r ACL GETUSER quotes]
+    }
 }

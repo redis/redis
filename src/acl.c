@@ -843,6 +843,17 @@ sds ACLDescribeSelectorCommandRules(aclSelector *selector) {
     return rules;
 }
 
+/* Append a key or channel pattern to the description of a selector. The rules
+ * inside the parentheses of a non-root selector are parsed with sdssplitargs(),
+ * so there a pattern containing quotes must be escaped. */
+static sds ACLCatSelectorPattern(sds res, aclSelector *selector, sds pattern) {
+    if (!(selector->flags & SELECTOR_FLAG_ROOT) && strpbrk(pattern,"\"'"))
+        res = sdscatrepr(res,pattern,sdslen(pattern));
+    else
+        res = sdscatsds(res,pattern);
+    return sdscatlen(res," ",1);
+}
+
 sds ACLDescribeSelector(aclSelector *selector) {
     listIter li;
     listNode *ln;
@@ -854,8 +865,9 @@ sds ACLDescribeSelector(aclSelector *selector) {
         listRewind(selector->patterns,&li);
         while((ln = listNext(&li))) {
             keyPattern *thispat = (keyPattern *)listNodeValue(ln);
-            res = sdsCatPatternString(res, thispat);
-            res = sdscatlen(res," ",1);
+            sds pattern = sdsCatPatternString(sdsempty(), thispat);
+            res = ACLCatSelectorPattern(res,selector,pattern);
+            sdsfree(pattern);
         }
     }
 
@@ -867,9 +879,9 @@ sds ACLDescribeSelector(aclSelector *selector) {
         listRewind(selector->channels,&li);
         while((ln = listNext(&li))) {
             sds thispat = listNodeValue(ln);
-            res = sdscatlen(res,"&",1);
-            res = sdscatsds(res,thispat);
-            res = sdscatlen(res," ",1);
+            sds pattern = sdscatsds(sdsnew("&"),thispat);
+            res = ACLCatSelectorPattern(res,selector,pattern);
+            sdsfree(pattern);
         }
     }
 
