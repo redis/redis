@@ -959,3 +959,44 @@ start_server {tags {"multi"}} {
         $rd close
     }
 }
+
+start_server {tags {"multi" "repl" "external:skip" "cluster:skip"}} {
+    set master [srv 0 client]
+    start_server {} {
+        set replica [srv 0 client]
+        $replica replicaof [srv -1 host] [srv -1 port]
+        wait_for_sync $replica
+
+        test {WATCH on expired key invalidated for all watchers on replica overwrite} {
+            $master set k1 v1 px 2000
+            $master set k2 v1 px 2000
+            wait_for_ofs_sync $master $replica
+
+            # Hold master writes until k1 and k2 logically expire on the replica.
+            $replica client pause 100000 write
+            $master set k1 v2
+            $master set k2 v2 px 60000
+            assert_equal 0 [s -1 expired_keys]
+            wait_for_condition 200 20 {[$replica exists k1 k2] == 0} else {
+                fail "keys did not expire on the replica"
+            }
+
+            set c1 [redis_client]
+            set c2 [redis_client]
+            $c1 watch k1
+            $c2 watch k1
+            set c3 [redis_client]
+            $c3 watch k2
+
+            $replica client unpause
+            wait_for_ofs_sync $master $replica
+
+            foreach {c k} [list $c1 k1 $c2 k1 $c3 k2] {
+                $c multi
+                $c get $k
+                assert_equal {} [$c exec]
+                $c close
+            }
+        }
+    }
+}
