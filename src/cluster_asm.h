@@ -61,5 +61,6 @@ void asmActiveTrimCycle(void);
 int asmIsKeyInTrimJob(sds keyname);
 int asmModulePropagateForSlotMigration(struct redisCommand *cmd, robj **argv, int argc);
 int asmTrimSlots(struct slotRangeArray *slots, uint64_t client_id, int migration_cleanup);
+void asmTrimSlotsIfNotOwned(struct slotRangeArray *slots);
 int asmIsBgTrimRunning(void);
 #endif
