@@ -2194,6 +2194,38 @@ start_server {tags {"external:skip needs:debug"}} {
                 fail "Replication not started."
             }
 
+            test "HRANDFIELD hides expired fields when lazy expiry is deferred ($type)" {
+                wait_for_sync $replica
+                $primary debug set-active-expire 0
+                $replica config set hash-max-listpack-entries [lindex [$primary config get hash-max-listpack-entries] 1]
+                $primary hset rand-deferred expired old keep 123
+                $primary hset rand-all-expired expired old
+                $primary hpexpire rand-deferred 1 FIELDS 1 expired
+                $primary hpexpire rand-all-expired 1 FIELDS 1 expired
+                wait_for_ofs_sync $primary $replica
+                after 10
+
+                $primary client pause 5000 WRITE
+                set result [catch {
+                    foreach client [list $replica $primary] {
+                        assert_equal 2 [$client hlen rand-deferred]
+                        assert_equal keep [$client hrandfield rand-deferred]
+                        assert_equal {keep} [$client hrandfield rand-deferred 3]
+                        assert_equal {keep keep keep} [$client hrandfield rand-deferred -3]
+                        assert_equal {keep 123} [$client hrandfield rand-deferred 3 WITHVALUES]
+                        assert_equal {} [$client hrandfield rand-deferred 0]
+                        assert_equal {} [$client hrandfield rand-all-expired]
+                        assert_equal {} [$client hrandfield rand-all-expired 2]
+                        assert_equal {} [$client hrandfield rand-all-expired -2]
+                    }
+                } message options]
+                $primary client unpause
+                $primary debug set-active-expire 1
+                if {$result} {
+                    return -options $options $message
+                }
+            }
+
             # Based on test, with same name, at expire.tcl
             test {For all replicated TTL-related commands, absolute expire times are identical on primary and replica} {
                 # Apply each TTL-related command to a unique key on primary

@@ -4051,35 +4051,24 @@ uint64_t hashTypeExpire(redisDb *db, kvobj *o, uint32_t *quota, int updateSubexp
     return (info.nextExpireTime == EB_EXPIRE_TIME_INVALID) ? noExpireLeftRes : info.nextExpireTime;
 }
 
-/* Delete all expired fields in hash if needed (Currently used only by HRANDFIELD)
- *
- * NOTICE: If we call this function in other places, we should consider the slot
- * migration scenario, where we don't want to delete expired fields. See also
- * expireIfNeeded().
- *
- * Return 1 if the entire hash was deleted, 0 otherwise.
- * This function might be pricy in case there are many expired fields.
- */
-static int hashTypeExpireIfNeeded(redisDb *db, kvobj *o) {
-    uint64_t nextExpireTime;
+typedef enum {
+    HASH_EXPIRE_UNCHANGED,
+    HASH_EXPIRE_REMOVED,
+    HASH_EXPIRE_DEFERRED,
+} HashExpireResult;
+
+/* Expire all overdue fields for HRANDFIELD, or report that sampling must
+ * filter them without deleting them. */
+static HashExpireResult hashTypeExpireIfNeeded(redisDb *db, kvobj *o) {
     uint64_t minExpire = hashTypeGetMinExpire(o, 1 /*accurate*/);
+    if (minExpire >= (uint64_t) commandTimeSnapshot() || server.allow_access_expired)
+        return HASH_EXPIRE_UNCHANGED;
 
-    /* Nothing to expire */
-    if ((mstime_t) minExpire >= commandTimeSnapshot())
-        return 0;
+    if (server.loading || server.masterhost || isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE))
+        return HASH_EXPIRE_DEFERRED;
 
-    /* Follow expireIfNeeded() conditions of when not lazy-expire */
-    if ( (server.loading) ||
-         (server.allow_access_expired) ||
-         (server.masterhost) ||  /* master-client or user-client, don't delete */
-         (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)))
-        return 0;
-
-    /* Take care to expire all the fields */
     uint32_t quota = UINT32_MAX;
-    nextExpireTime = hashTypeExpire(db, o, &quota, 1, 0);
-    /* return 1 if the entire hash was deleted */
-    return nextExpireTime == 0;
+    return hashTypeExpire(db, o, &quota, 1, 0) == 0 ? HASH_EXPIRE_REMOVED : HASH_EXPIRE_UNCHANGED;
 }
 
 /* Return the next/minimum expiry time of the hash-field.
@@ -5842,6 +5831,78 @@ static void hrandfieldAddTmplReply(client *c, robj *hash, hashTemplate *tmpl,
     }
 }
 
+/* Sample the visible fields when lazy expiry is deferred. For draws without
+ * replacement, keep a bounded reservoir. For draws with replacement, collect
+ * the live entries once so all-expired hashes and sparse live sets terminate. */
+static void hrandfieldReplyWithLiveFields(client *c, robj *hash, unsigned long count,
+                                         int unique, int withvalues, int single)
+{
+    typedef struct {
+        unsigned char *str;
+        size_t len;
+        long long integer;
+    } HashSampleEntry;
+    typedef struct {
+        HashSampleEntry field;
+        HashSampleEntry value;
+    } HashSamplePair;
+
+    if (count == 0) {
+        addReply(c, shared.emptyarray);
+        return;
+    }
+
+    unsigned long capacity = hashTypeLength(hash, 0);
+    if (unique && count < capacity)
+        capacity = count;
+
+    HashSamplePair *sample = zmalloc(sizeof(*sample) * capacity);
+    unsigned long seen = 0;
+    hashTypeIterator hi;
+    hashTypeInitIterator(&hi, hash);
+    while (hashTypeNext(&hi, 1) != C_ERR) {
+        unsigned long index = seen < capacity ? seen : randomULong() % (seen + 1);
+        seen++;
+        if (index >= capacity) continue;
+        HashSamplePair *pair = &sample[index];
+        hashTypeCurrentObject(&hi, OBJ_HASH_KEY, &pair->field.str, &pair->field.len,
+                              &pair->field.integer, NULL);
+        if (withvalues)
+            hashTypeCurrentObject(&hi, OBJ_HASH_VALUE, &pair->value.str, &pair->value.len,
+                                  &pair->value.integer, NULL);
+    }
+    hashTypeResetIterator(&hi);
+
+    if (seen == 0) {
+        addReply(c, single ? shared.null[c->resp] : shared.emptyarray);
+        zfree(sample);
+        return;
+    }
+
+    if (unique && seen < count)
+        count = seen;
+    if (!single)
+        addReplyArrayLen(c, withvalues && c->resp == 2 ? count * 2 : count);
+
+    for (unsigned long i = 0; i < count; i++) {
+        HashSamplePair *pair = &sample[unique ? i : randomULong() % seen];
+        if (withvalues && c->resp > 2)
+            addReplyArrayLen(c, 2);
+        if (pair->field.str)
+            addReplyBulkCBuffer(c, pair->field.str, pair->field.len);
+        else
+            addReplyBulkLongLong(c, pair->field.integer);
+        if (withvalues) {
+            if (pair->value.str)
+                addReplyBulkCBuffer(c, pair->value.str, pair->value.len);
+            else
+                addReplyBulkLongLong(c, pair->value.integer);
+        }
+        if (c->flags & CLIENT_CLOSE_ASAP) break;
+    }
+    zfree(sample);
+}
+
 void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
     unsigned long count, size;
     int uniq = 1;
@@ -5858,13 +5919,16 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
         uniq = 0;
     }
 
-    /* Delete all expired fields. If the entire hash got deleted then return empty array. */
-    if (hashTypeExpireIfNeeded(c->db, hash)) {
+    HashExpireResult expired = hashTypeExpireIfNeeded(c->db, hash);
+    if (expired == HASH_EXPIRE_REMOVED) {
         addReply(c, shared.emptyarray);
         return;
     }
+    if (expired == HASH_EXPIRE_DEFERRED) {
+        hrandfieldReplyWithLiveFields(c, hash, count, uniq, withvalues, 0);
+        return;
+    }
 
-    /* Delete expired fields */
     size = hashTypeLength(hash, 0);
 
     /* If count is zero, serve it ASAP to avoid special cases later. */
@@ -6188,9 +6252,13 @@ void hrandfieldCommand(client *c) {
         return;
     }
 
-    /* Delete all expired fields. If the entire hash got deleted then return null. */
-    if (hashTypeExpireIfNeeded(c->db, hash)) {
-        addReply(c,shared.null[c->resp]);
+    HashExpireResult expired = hashTypeExpireIfNeeded(c->db, hash);
+    if (expired == HASH_EXPIRE_REMOVED) {
+        addReply(c, shared.null[c->resp]);
+        return;
+    }
+    if (expired == HASH_EXPIRE_DEFERRED) {
+        hrandfieldReplyWithLiveFields(c, hash, 1, 1, 0, 1);
         return;
     }
 

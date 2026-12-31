@@ -1,7 +1,7 @@
 {
     "HRANDFIELD": {
         "summary": "Returns one or more random fields from a hash.",
-        "complexity": "O(N) where N is the number of fields returned",
+        "complexity": "O(N) where N is the number of fields returned. When expired fields cannot be deleted, also O(M) where M is the number of stored fields.",
         "group": "hash",
         "since": "6.2.0",
         "arity": -2,
