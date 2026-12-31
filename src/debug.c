@@ -1506,7 +1506,9 @@ void _serverAssertPrintClientInfo(const client *c) {
     serverLog(LL_WARNING,"client->flags = %llu", (unsigned long long) c->flags);
     serverLog(LL_WARNING,"client->conn = %s", connGetInfo(c->conn, conninfo, sizeof(conninfo)));
     serverLog(LL_WARNING,"client->argc = %d", c->argc);
-    if (server.hide_user_data_from_log) {
+    /* serverAssertWithInfo() can be called outside command execution
+     * (e.g. during parsing or client cron), where c->argc is 0. */
+    if (server.hide_user_data_from_log && c->argc > 0) {
         cmd = lookupCommand(c->argv, c->argc);
         if (cmd)
             cmdTokenGetFromCommand(&tokens, cmd);
