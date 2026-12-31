@@ -10014,6 +10014,11 @@ static void getKeySizes(redisReply *keys, typeinfo **types,
             fprintf(stderr, "Error getting size for key '%s' (%d: %s)\n",
                 keys->element[i]->str, context->err, context->errstr);
             exit(1);
+        } else if (memkeys && reply->type == REDIS_REPLY_NIL) {
+            /* The key disappeared after TYPE. Skip it in any subsequent size
+             * requests and in the final statistics. */
+            types[i] = NULL;
+            sizes[i] = 0;
         } else if(reply->type != REDIS_REPLY_INTEGER) {
             /* Theoretically the key could have been removed and
              * added as a different type between TYPE and SIZE */
@@ -11242,7 +11247,7 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     unsigned long long *memkeys_sizes = NULL, *bigkeys_sizes = NULL;
     redisReply *reply, *keys;
     unsigned int array_size = 0, i;
-    typeinfo **memkeys_types = NULL, **bigkeys_types = NULL;
+    typeinfo **types = NULL;
     list *top_sizes;
     long long refresh_time = mstime();
 
@@ -11272,8 +11277,7 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
     typeinfo_add(memkeys_types_dict, "stream", &type_stream);
     typeinfo_add(memkeys_types_dict, "bitmap", &type_bitmap);
 
-    /* We could use only one typeinfo dictionary if we add new fields to save
-     * both memkey and bigkey info. Not sure it would make sense in findBigKeys(). */
+    /* Keep length and cardinality counters separate from memory statistics. */
     dict *bigkeys_types_dict = dictCreate(&typeinfoDictType);
     typeinfo_add(bigkeys_types_dict, "string", &type_string);
     typeinfo_add(bigkeys_types_dict, "list", &type_list);
@@ -11326,13 +11330,11 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
 
         /* Reallocate our type and size array if we need to */
         if (keys->elements > array_size) {
-            memkeys_types = zrealloc(memkeys_types, sizeof(typeinfo*)*keys->elements);
+            types = zrealloc(types, sizeof(typeinfo*)*keys->elements);
             memkeys_sizes = zrealloc(memkeys_sizes, sizeof(unsigned long long)*keys->elements);
-
-            bigkeys_types = zrealloc(bigkeys_types, sizeof(typeinfo*)*keys->elements);
             bigkeys_sizes = zrealloc(bigkeys_sizes, sizeof(unsigned long long)*keys->elements);
 
-            if (!memkeys_types || !memkeys_sizes || !bigkeys_types || !bigkeys_sizes) {
+            if (!types || !memkeys_sizes || !bigkeys_sizes) {
                 fprintf(stderr, "Failed to allocate storage for keys!\n");
                 exit(1);
             }
@@ -11340,27 +11342,27 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
             array_size = keys->elements;
         }
 
-        /* Retrieve types and sizes for memkeys */
-        getKeyTypes(memkeys_types_dict, keys, memkeys_types);
-        getKeySizes(keys, memkeys_types, memkeys_sizes, 1, memkeys_samples);
-
-        /* Retrieve types and sizes for bigkeys */
-        getKeyTypes(bigkeys_types_dict, keys, bigkeys_types);
-        getKeySizes(keys, bigkeys_types, bigkeys_sizes, 0, memkeys_samples);
+        /* Both measurements use the same TYPE reply for each key. */
+        getKeyTypes(memkeys_types_dict, keys, types);
+        getKeySizes(keys, types, memkeys_sizes, 1, memkeys_samples);
+        getKeySizes(keys, types, bigkeys_sizes, 0, memkeys_samples);
 
         for (i=0; i<keys->elements; i++) {
-            /* Skip keys that disappeared between SCAN and TYPE */
-            if (!memkeys_types[i] || !bigkeys_types[i]) {
-                continue;
-            }
+            /* Skip keys that disappeared before TYPE or MEMORY USAGE. */
+            typeinfo *type = types[i];
+            if (!type) continue;
+
+            typeinfo *bigkey_type = dictFetchValue(bigkeys_types_dict, type->name);
+            if (!bigkey_type)
+                bigkey_type = typeinfo_add(bigkeys_types_dict, type->name, &type_other);
 
             total_size += memkeys_sizes[i];
             sampled++;
 
             updateTopSizes(keys->element[i]->str, keys->element[i]->len, memkeys_sizes[i],
-                           memkeys_types[i]->name, top_sizes, top_sizes_limit);
-            updateKeyType(keys->element[i], memkeys_sizes[i], memkeys_types[i]);
-            updateKeyType(keys->element[i], bigkeys_sizes[i], bigkeys_types[i]);
+                           type->name, top_sizes, top_sizes_limit);
+            updateKeyType(keys->element[i], memkeys_sizes[i], type);
+            updateKeyType(keys->element[i], bigkeys_sizes[i], bigkey_type);
 
             /* Key Size distribution */
             if (hdr_record_value(keysize_histogram, memkeys_sizes[i]) == 0) {
@@ -11427,8 +11429,7 @@ static void keyStats(long long memkeys_samples, unsigned long long cursor, unsig
         cleanPrintfln("Use 'redis-cli --keystats --cursor %llu' to restart from the last cursor.", it);
     }
 
-    if (memkeys_types) zfree(memkeys_types);
-    if (bigkeys_types) zfree(bigkeys_types);
+    if (types) zfree(types);
     if (memkeys_sizes) zfree(memkeys_sizes);
     if (bigkeys_sizes) zfree(bigkeys_sizes);
     dictRelease(memkeys_types_dict);
