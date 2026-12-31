@@ -2600,9 +2600,23 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
          * a slave.
          *
          * In order to maintain a consistent state between keys and slots
-         * we need to remove all the keys from the slots we lost. */
-        for (j = 0; j < dirty_slots_count; j++)
-            clusterDelKeysInSlot(dirty_slots[j], 0);
+         * we need to remove all the keys from the slots we lost.
+         *
+         * If replica actions are paused (e.g. during a manual failover),
+         * deleting keys synchronously would hit the propagateNow() assertion
+         * because deletions are propagated to replicas. Defer trimming via
+         * the ASM trim job queue, which waits until the pause ends (and
+         * cancels if this node becomes a replica after failover). */
+        if (isPausedActions(PAUSE_ACTION_REPLICA)) {
+            slotRangeArray *trim_slots = NULL;
+            for (j = 0; j < dirty_slots_count; j++)
+                trim_slots = slotRangeArrayAppend(trim_slots, dirty_slots[j]);
+            asmTrimSlotsIfNotOwned(trim_slots);
+            slotRangeArrayFree(trim_slots);
+        } else {
+            for (j = 0; j < dirty_slots_count; j++)
+                clusterDelKeysInSlot(dirty_slots[j], 0);
+        }
     }
 }
 
