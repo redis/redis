@@ -4886,7 +4886,11 @@ void hsetexCommand(client *c) {
     vec *vdeleted = fieldvecInit(&fvdeleted, field_count);
     vec *vupdated = fieldvecInit(&fvupdated, field_count);
 
-    if (flags & (HFE_FXX | HFE_FNX)) {
+    /* An expired field has no TTL to preserve. Lazily delete it before the
+     * update so replicas and the AOF receive the deletion before HSETEX. */
+    int check_keepttl = (flags & HFE_KEEPTTL) && !server.loading &&
+                        hashTypeGetMinExpire(o, 1) < (uint64_t) commandTimeSnapshot();
+    if ((flags & (HFE_FXX | HFE_FNX)) || check_keepttl) {
         int found = 0;
         for (int i = 0; i < field_count; i++) {
             sds field = c->argv[first_field_pos + (i * 2)]->ptr;
@@ -4901,7 +4905,7 @@ void hsetexCommand(client *c) {
 
             GetFieldRes res = hashTypeGetValue(c->db, o, field, &vstr, &vlen, &vll, opt, NULL);
             int exists = (res == GETF_OK);
-            if (res == GETF_EXPIRED) {
+            if (res == GETF_EXPIRED && !server.masterhost) {
                 vecPush(vexpired, c->argv[first_field_pos + (i * 2)]);
             }
             found += exists;
@@ -4945,6 +4949,12 @@ void hsetexCommand(client *c) {
              * it as part of set operation now. */
             if (flags & (HFE_EX | HFE_PX | HFE_EXAT | HFE_PXAT | HFE_KEEPTTL))
                 opt |= HASH_SET_KEEP_TTL;
+
+            /* A writable replica can overwrite a logically expired field
+             * even though the preflight lookup could not delete it. */
+            if (check_keepttl && server.masterhost && !(c->flags & CLIENT_MASTER) &&
+                !hashTypeExists(c->db, o, field, HFE_LAZY_AVOID_FIELD_DEL, NULL))
+                opt &= ~HASH_SET_KEEP_TTL;
 
             hashTypeSet(c->db, o, field, value, opt);
             vecPush(vset, c->argv[first_field_pos + (i * 2)]);

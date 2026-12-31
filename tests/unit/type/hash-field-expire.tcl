@@ -1431,6 +1431,21 @@ start_server {tags {"external:skip needs:debug"}} {
             assert_range [r httl myhash FIELDS 1 f3] 9000 10000
         }
 
+        test "HSETEX KEEPTTL replaces an expired field without keeping its TTL ($type)" {
+            r debug set-active-expire 0
+            r del myhash
+            r hset myhash expired old live old
+            r hpexpire myhash 1 FIELDS 1 expired
+            r hpexpire myhash 100000 FIELDS 1 live
+            set live_expire [r hpexpiretime myhash FIELDS 1 live]
+            after 10
+
+            assert_equal [r hsetex myhash KEEPTTL FIELDS 2 expired new live new] 1
+            assert_equal [r hmget myhash expired live] {new new}
+            assert_equal [r hpexpiretime myhash FIELDS 2 expired live] [list $T_NO_EXPIRY {*}$live_expire]
+            r debug set-active-expire 1
+        }
+
         test "HSETEX - Test multiple 'FIELDS' arguments raise error ($type)" {
             r del myhash
             assert_error {*FIELDS keyword specified multiple times*} {r hsetex myhash FIELDS 1 f1 v1 FIELDS 1 f2 v2}
