@@ -2496,7 +2496,7 @@ static int numericParseString(standardConfig *config, sds value, const char **er
         char *endptr;
         errno = 0;
         *res = strtoll(value, &endptr, 8);
-        if (errno == 0 && *endptr == '\0')
+        if (errno == 0 && endptr != value && *endptr == '\0')
             return 1; /* No overflow or invalid characters */
     }
 
