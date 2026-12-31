@@ -252,6 +252,15 @@ static size_t rioFileLoadRead(rio *r, void *dst, size_t len) {
         rioFileLoadChecksumChunk(r, r->io.file.read_buf, n);
         r->io.file.read_buf_pos = 0;
         r->io.file.read_buf_valid = (size_t)n;
+
+        /* rioRead() can copy these bytes without calling us, unless they
+         * reach the next progress event of rdbLoadProgressCallback(). */
+        off_t end = r->io.file.read_offset;
+        off_t interval = server.loading_process_events_interval_bytes;
+        if (!interval || (end - n) / interval == end / interval)
+            r->flags |= RIO_FLAG_READ_BUFFERED;
+        else
+            r->flags &= ~RIO_FLAG_READ_BUFFERED;
     }
     return 1;
 }
