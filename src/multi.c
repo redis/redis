@@ -421,8 +421,11 @@ void touchWatchedKey(redisDb *db, robj *key) {
     clients = dictFetchValue(db->watched_keys, key);
     if (!clients) return;
 
+    /* Lazily cached dbFind() result (-1 = unchecked, 0 = exists, 1 = deleted)
+     * to avoid a lookup on the common path when no watcher has wk->expired. */
+    int key_deleted = -1;
+
     /* Mark all the clients watching this key as CLIENT_DIRTY_CAS */
-    /* Check if we are already watching for this key */
     listRewind(clients,&li);
     while((ln = listNext(&li))) {
         watchedKey *wk = redis_member2struct(watchedKey, node, ln);
@@ -430,16 +433,14 @@ void touchWatchedKey(redisDb *db, robj *key) {
 
         if (wk->expired) {
             /* The key was already expired when WATCH was called. */
-            if (db == wk->db &&
-                equalStringObjects(key, wk->key) &&
-                dbFind(db, key->ptr) == NULL)
-            {
+            if (key_deleted == -1)
+                key_deleted = (dbFind(db, key->ptr) == NULL);
+            if (key_deleted) {
                 /* Already expired key is deleted, so logically no change. Clear
                  * the flag. Deleted keys are not flagged as expired. */
                 wk->expired = 0;
-                goto skip_client;
+                continue;
             }
-            break;
         }
 
         c->flags |= CLIENT_DIRTY_CAS;
@@ -447,9 +448,6 @@ void touchWatchedKey(redisDb *db, robj *key) {
          * again in case that key (or others) are modified again (or keep the
          * memory overhead till EXEC). */
         unwatchAllKeys(c);
-
-    skip_client:
-        continue;
     }
 }
 
