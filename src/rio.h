@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include "sds.h"
 #include "connection.h"
 
@@ -29,6 +30,9 @@
  * normally checksum every rioRead() — e.g. rdbLoadProgressCallback —
  * must skip that step here, or bytes get checksummed twice. */
 #define RIO_FLAG_CKSUM_AT_SOURCE (1<<3)
+/* Set while the bytes in read_buf (see rioInitWithFileLoad) only need to be
+ * copied, because no progress event is due within them. */
+#define RIO_FLAG_READ_BUFFERED (1<<4)
 
 #define RIO_TYPE_FILE (1<<0)
 #define RIO_TYPE_BUFFER (1<<1)
@@ -138,6 +142,14 @@ static inline size_t rioWrite(rio *r, const void *buf, size_t len) {
 
 static inline size_t rioRead(rio *r, void *buf, size_t len) {
     if (r->flags & (RIO_FLAG_READ_ERROR)) return 0;
+    if ((r->flags & RIO_FLAG_READ_BUFFERED) &&
+        len <= r->io.file.read_buf_valid - r->io.file.read_buf_pos)
+    {
+        memcpy(buf, r->io.file.read_buf + r->io.file.read_buf_pos, len);
+        r->io.file.read_buf_pos += len;
+        r->processed_bytes += len;
+        return 1;
+    }
     while (len) {
         size_t bytes_to_read = (r->max_processing_chunk && r->max_processing_chunk < len) ? r->max_processing_chunk : len;
         if (r->read(r,buf,bytes_to_read) == 0) {
