@@ -2121,6 +2121,40 @@ start_server {tags {"external:skip needs:debug"}} {
             } {} {needs:debug}
         }
 
+        start_server {tags {needs:repl external:skip}} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica replicaof [srv -1 host] [srv -1 port]
+
+            test "HEXPIRE on a writable replica does not notify for fields it cannot expire ($type)" {
+                wait_for_sync $replica
+                $primary debug set-active-expire 0
+                $replica config set replica-read-only no
+                $replica config set hash-max-listpack-entries [lindex [$primary config get hash-max-listpack-entries] 1]
+                $primary hset hexpire-replica expired old keep v
+                $primary hpexpire hexpire-replica 1 FIELDS 1 expired
+                wait_for_ofs_sync $primary $replica
+                after 10
+
+                set db [expr {$::singledb ? 0 : 9}]
+                set channel "__keyspace@${db}__:hexpire-replica"
+                set subscriber [redis_deferring_client]
+                subscribe $subscriber [list $channel]
+                $replica config set notify-keyspace-events Kh
+                assert_equal {-2} [$replica hexpire hexpire-replica 100 FIELDS 1 expired]
+                assert_equal {-2} [$replica hpexpire hexpire-replica 100 FIELDS 1 expired]
+                assert_equal {-2} [$replica hexpireat hexpire-replica [expr {[clock seconds] + 100}] FIELDS 1 expired]
+                assert_equal {-2} [$replica hpexpireat hexpire-replica [expr {[clock milliseconds] + 100000}] FIELDS 1 expired]
+                assert_equal 2 [$replica hlen hexpire-replica]
+                $subscriber ping
+                assert_equal {pong {}} [$subscriber read]
+                $subscriber close
+                $replica config set notify-keyspace-events ""
+                $replica config set replica-read-only yes
+                $primary debug set-active-expire 1
+            }
+        }
+
         # Based on test, with same name, at expire.tcl:
         test {All TTL in commands are propagated as absolute timestamp in replication stream} {
             # Make sure that both relative and absolute expire commands are propagated

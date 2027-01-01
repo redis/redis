@@ -175,7 +175,7 @@ static inline int isDictWithMetaHFE(dict *d) {
 /* Returned value of hashTypeSetEx() */
 typedef enum SetExRes {
     HSETEX_OK =                1,   /* Expiration time set/updated as expected */
-    HSETEX_EXPIRED =          -3,   /* Field already expired, not updated */
+    HSETEX_EXPIRED =          -3,   /* Field already expired and lazily deleted */
     HSETEX_NO_FIELD =         -2,   /* No such hash-field */
     HSETEX_NO_CONDITION_MET =  0,   /* Specified NX | XX | GT | LT condition not met */
     HSETEX_DELETED =           2,   /* Field deleted because the specified time is in the past */
@@ -1880,21 +1880,20 @@ static void listpackExUpdateExpiry(robj *o, sds field,
     sdsfree(tmpval);
 }
 
-/* Returns 1 if the field is already expired and must not be updated. Lazy
- * deletes it, unless that is not allowed (replica, loading, paused). */
-static int hashTypeSetExFieldExpired(HashTypeSetEx *ex, sds field, uint64_t prevExpire) {
+/* Check the field's existing deadline before changing it. Only a lazy
+ * deletion should be reported as a field expiration event. */
+static SetExRes hashTypeSetExCheckExpired(HashTypeSetEx *ex, sds field, uint64_t prevExpire) {
     if (!ex->rejectExpired || mustObeyClient(ex->c) ||
         !hashTypeIsExpired(ex->hashObj, prevExpire))
-        return 0;
+        return HSETEX_OK;
 
-    if (!server.masterhost && !server.loading &&
-        !isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE))
-    {
-        propagateHashFieldDeletion(ex->db, ex->key->ptr, field, sdslen(field));
-        hashTypeDelete(ex->hashObj, field);
-        server.stat_expired_subkeys++;
-    }
-    return 1;
+    if (server.masterhost || server.loading || isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE))
+        return HSETEX_NO_FIELD;
+
+    propagateHashFieldDeletion(ex->db, ex->key->ptr, field, sdslen(field));
+    hashTypeDelete(ex->hashObj, field);
+    server.stat_expired_subkeys++;
+    return HSETEX_EXPIRED;
 }
 
 /* Update field expire time. */
@@ -1909,8 +1908,9 @@ SetExRes hashTypeSetExpiryListpack(HashTypeSetEx *ex, sds field,
 
     if (expireTime != HASH_LP_NO_TTL) {
         prevExpire = (uint64_t) expireTime;
-        if (hashTypeSetExFieldExpired(ex, field, prevExpire))
-            return HSETEX_EXPIRED;
+        SetExRes expired = hashTypeSetExCheckExpired(ex, field, prevExpire);
+        if (expired != HSETEX_OK)
+            return expired;
     }
 
     /* Special value of EXPIRE_TIME_INVALID indicates field should be persisted.*/
@@ -2514,9 +2514,11 @@ SetExRes hashTypeSetExpiryHT(HashTypeSetEx *exInfo, sds field, uint64_t expireAt
 
     dictEntry *existingEntry = *link;
     HashEntry *hOldEntry = dictGetKey(existingEntry);
-    if (hEntryHasExpiry(hOldEntry) &&
-        hashTypeSetExFieldExpired(exInfo, field, hEntryGetExpiry(hOldEntry)))
-        return HSETEX_EXPIRED;
+    if (hEntryHasExpiry(hOldEntry)) {
+        SetExRes expired = hashTypeSetExCheckExpired(exInfo, field, hEntryGetExpiry(hOldEntry));
+        if (expired != HSETEX_OK)
+            return expired;
+    }
 
     /* Special value of EXPIRE_TIME_INVALID indicates field should be persisted.*/
     if (expireAt == EB_EXPIRE_TIME_INVALID) {
