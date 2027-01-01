@@ -6259,9 +6259,26 @@ clusterNode *clusterNodeGetSlaveof(clusterNode *node) {
     return node->slaveof;
 }
 
+/* Return the master at the end of the 'slaveof' chain of 'node', or 'node'
+ * itself if it is a master. The result is never NULL, callers rely on that.
+ *
+ * The chain is built from what other nodes tell us, so an outdated message can
+ * leave two nodes listed as replicas of each other. Following such a cycle
+ * would never end and would block the event loop, so detect it with Floyd's
+ * tortoise and hare: the hare takes two steps for every step of the tortoise,
+ * so they can only meet again inside a cycle. In that case return 'node'.
+ * Newer messages from those nodes will then correct the chain. */
 clusterNode *clusterNodeGetMaster(clusterNode *node) {
-    while (node->slaveof != NULL) node = node->slaveof;
-    return node;
+    clusterNode *tortoise = node, *hare = node;
+
+    while (hare->slaveof != NULL) {
+        hare = hare->slaveof;
+        if (hare->slaveof == NULL) break;
+        hare = hare->slaveof;
+        tortoise = tortoise->slaveof;
+        if (tortoise == hare) return node;
+    }
+    return hare;
 }
 
 char *clusterNodeGetName(clusterNode *node) {
