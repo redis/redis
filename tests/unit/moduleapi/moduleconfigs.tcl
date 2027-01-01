@@ -202,6 +202,13 @@ start_server {tags {"modules external:skip"}} {
         assert_match {*ERR*} $e
     }
 
+    test {loadex with unconsumed config does not crash when OnUnload fails} {
+        catch {[r module loadex $testmodule CONFIG unknown_config 1 ARGS fail_onunload]} e
+        assert_match {*ERR*} $e
+        assert_equal [r ping] "PONG"
+        r module unload moduleconfigs
+    }
+
     test {test loadex rejects bad configs} {
         # Bad config 200gb is over the limit
         catch {[r module loadex $testmodule CONFIG moduleconfigs.memory_numeric 200gb ARGS]} e

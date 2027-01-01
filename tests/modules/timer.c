@@ -1,5 +1,6 @@
 
 #include "redismodule.h"
+#include <strings.h>
 
 static void timer_callback(RedisModuleCtx *ctx, void *data)
 {
@@ -86,8 +87,6 @@ int test_stoptimer(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 
 
 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-    REDISMODULE_NOT_USED(argv);
-    REDISMODULE_NOT_USED(argc);
     if (RedisModule_Init(ctx,"timer",1,REDISMODULE_APIVER_1)== REDISMODULE_ERR)
         return REDISMODULE_ERR;
 
@@ -97,6 +96,19 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
         return REDISMODULE_ERR;
     if (RedisModule_CreateCommand(ctx,"test.stoptimer", test_stoptimer,"",0,0,0) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
+
+    if (argc == 3) {
+        size_t len;
+        const char *mode = RedisModule_StringPtrLen(argv[0], &len);
+        if (len == 12 && !strncasecmp(mode, "onload_timer", 12)) {
+            long long period;
+            if (RedisModule_StringToLongLong(argv[1], &period) != REDISMODULE_OK)
+                return REDISMODULE_ERR;
+            RedisModuleString *keyname = argv[2];
+            RedisModule_RetainString(ctx, keyname);
+            RedisModule_CreateTimer(ctx, period, timer_callback, keyname);
+        }
+    }
 
     return REDISMODULE_OK;
 }

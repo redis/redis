@@ -10,6 +10,7 @@ RedisModuleString *strval = NULL;
 RedisModuleString *strval2 = NULL;
 int enumval, no_prefix_enumval;
 int flagsval;
+static int fail_next_unload = 0;
 
 /* Series of get and set callbacks for each type of config, these rely on the privdata ptr
  * to point to the config, and they register the configs as such. Note that one could also just
@@ -276,9 +277,12 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
     }
 
     RedisModule_Log(ctx, "debug", "Registered configuration");
+    fail_next_unload = 0;
     size_t len;
     if (argc && !strcasecmp(RedisModule_StringPtrLen(argv[0], &len), "noload")) {
         return REDISMODULE_OK;
+    } else if (argc && !strcasecmp(RedisModule_StringPtrLen(argv[0], &len), "fail_onunload")) {
+        fail_next_unload = 1;
     } else if (argc && !strcasecmp(RedisModule_StringPtrLen(argv[0], &len), "override-default")) {
         if (RedisModule_LoadDefaultConfigs(ctx) == REDISMODULE_ERR) {
             RedisModule_Log(ctx, "warning", "Failed to load default configuration");
@@ -309,6 +313,10 @@ err:
 
 int RedisModule_OnUnload(RedisModuleCtx *ctx) {
     REDISMODULE_NOT_USED(ctx);
+    if (fail_next_unload) {
+        fail_next_unload = 0;
+        return REDISMODULE_ERR;
+    }
     cleanup(ctx);
     return REDISMODULE_OK;
 }
