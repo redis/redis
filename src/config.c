@@ -1697,12 +1697,25 @@ void rewriteConfigUserOption(struct rewriteConfigState *state) {
             continue;
         }
 
-        sds line = sdsnew("user ");
-        line = sdscatsds(line,u->name);
-        line = sdscatlen(line," ",1);
         robj *descr = ACLDescribeUser(u);
-        line = sdscatsds(line,descr->ptr);
+        sds rules = sdscatfmt(sdsempty(),"%S %S",u->name,(sds)descr->ptr);
         decrRefCount(descr);
+
+        /* The config file is parsed with sdssplitargs(), where quotes have a
+         * special meaning: escape the arguments containing them. The others
+         * are written as they are. */
+        int argc;
+        sds *argv = sdssplitlen(rules,sdslen(rules)," ",1,&argc);
+        sds line = sdsnew("user");
+        for (int j = 0; j < argc; j++) {
+            line = sdscatlen(line," ",1);
+            if (strpbrk(argv[j],"\"'"))
+                line = sdscatrepr(line,argv[j],sdslen(argv[j]));
+            else
+                line = sdscatsds(line,argv[j]);
+        }
+        sdsfreesplitres(argv,argc);
+        sdsfree(rules);
         rewriteConfigRewriteLine(state,"user",line,1);
     }
     raxStop(&ri);

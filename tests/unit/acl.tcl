@@ -1933,6 +1933,29 @@ start_server {overrides {user "default on nopass ~* +@all -flushdb"} tags {acl e
     }
 }
 
+start_server {tags {acl external:skip}} {
+    test {ACL users with quotes in the name or in the patterns survive a config rewrite} {
+        r ACL SETUSER o'neil on >pass ~* +@all
+        r ACL SETUSER quotes on nopass {~it's:*} {%R~"json":*} {~"exact"} {~back\"slash\*} {&"chan'1"} +@all
+        r ACL SETUSER plain on nopass {~back\slash\*} &chan:* +@read (%W~key:* +set)
+        r ACL SETUSER selector on nopass {("~it's:*" "&\"chan'1\"" +get)} {(~a\b "%R~\"b\"" +set)}
+
+        set users {default o'neil quotes plain selector}
+        foreach user $users {set before($user) [r ACL GETUSER $user]}
+        set list [lsort [r ACL LIST]]
+
+        r config rewrite
+        restart_server 0 true false
+
+        foreach user $users {assert_equal $before($user) [r ACL GETUSER $user]}
+        assert_equal $list [lsort [r ACL LIST]]
+
+        # Rules without quotes are still written as they are.
+        assert_match {*user plain on *nopass*~back\\slash\\* *(%W~key:\* *+set)*} \
+            [exec cat [srv 0 config_file]]
+    }
+}
+
 tags {modules external:skip cluster} {
     set testmodule [file normalize tests/modules/internalsecret.so]
 
