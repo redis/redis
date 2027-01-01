@@ -4391,7 +4391,9 @@ void clusterSendFailoverAuthIfNeeded(clusterNode *node, clusterMsg *request) {
     /* We can vote for this slave. */
     server.cluster->lastVoteEpoch = server.cluster->currentEpoch;
     node->slaveof->voted_time = mstime();
-    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|CLUSTER_TODO_FSYNC_CONFIG);
+    /* Save before sending the vote, clusterBeforeSleep() is not called while
+     * we are blocked in processEventsWhileBlocked(). */
+    clusterSaveConfigOrDie(1);
     clusterSendFailoverAuth(node);
     serverLog(LL_NOTICE, "Failover auth granted to %.40s (%s) for epoch %llu",
         node->name, node->human_nodename, (unsigned long long) server.cluster->currentEpoch);

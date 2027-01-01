@@ -209,3 +209,40 @@ start_cluster 3 7 {tags {external:skip cluster} overrides {
         assert_equal 0 [count_log_message -$candidate "Manual failover timed out"]
     }
 }
+
+start_cluster 3 1 {tags {external:skip cluster}} {
+    test "Failover vote is saved before it is sent while a script is blocking the voter" {
+        wait_for_condition 1000 50 {
+            [s -3 master_link_status] eq {up}
+        } else {
+            fail "Replica 3 did not synchronize"
+        }
+
+        set dir [lindex [R 2 CONFIG GET dir] 1]
+        set filename [lindex [R 2 CONFIG GET cluster-config-file] 1]
+        R 2 CONFIG SET busy-reply-threshold 1
+        set rd [redis_deferring_client -2]
+        $rd eval {while true do end} 0
+        wait_for_condition 100 50 {
+            [catch {R 2 PING} e] && [string match {BUSY*} $e]
+        } else {
+            fail "Primary 2 is not blocked by the script"
+        }
+
+        # Wait for the votes of all the primaries, including the blocked one.
+        R 3 CLUSTER FAILOVER FORCE
+        wait_for_condition 1000 50 {
+            [s -3 role] eq {master} &&
+            [CI 3 cluster_stats_messages_auth-ack_received] eq {3}
+        } else {
+            fail "Replica 3 did not receive the votes of all the primaries"
+        }
+
+        # Once the script ends, the config is saved anyway.
+        set nodes_conf [exec cat [file join $dir $filename]]
+        R 2 SCRIPT KILL
+        assert_error {ERR*killed*} {$rd read}
+        $rd close
+        assert_match "*lastVoteEpoch [CI 3 cluster_my_epoch]" $nodes_conf
+    }
+}
