@@ -14228,7 +14228,12 @@ int moduleOnLoad(int (*onload)(void *, void **, int), const char *path, void *ha
     }
 
     if (post_load_err) {
-        serverAssert(moduleUnload(ctx.module->name, NULL, 1) == C_OK);
+        const char *errmsg = NULL;
+        if (moduleUnload(ctx.module->name, &errmsg, 1) != C_OK) {
+            serverLog(LL_WARNING,
+                "Failed to unload module %s after load error: %s",
+                ctx.module->name, errmsg ? errmsg : "operation not possible.");
+        }
         moduleFreeContext(&ctx);
         return C_ERR;
     }
@@ -14252,25 +14257,25 @@ int moduleUnload(sds name, const char **errmsg, int forced_unload) {
     struct RedisModule *module = dictFetchValue(modules,name);
 
     if (module == NULL) {
-        *errmsg = "no such module with that name";
+        if (errmsg) *errmsg = "no such module with that name";
         return C_ERR;
     } else if (sdslen(module->loadmod->path) == 0) {
-        *errmsg = "the module can't be unloaded";
+        if (errmsg) *errmsg = "the module can't be unloaded";
         return C_ERR;
     } else if (listLength(module->types) && !forced_unload) {
-        *errmsg = "the module exports one or more module-side data "
+        if (errmsg) *errmsg = "the module exports one or more module-side data "
                   "types, can't unload";
         return C_ERR;
     } else if (listLength(module->usedby)) {
-        *errmsg = "the module exports APIs used by other modules. "
+        if (errmsg) *errmsg = "the module exports APIs used by other modules. "
                   "Please unload them first and try again";
         return C_ERR;
     } else if (module->blocked_clients) {
-        *errmsg = "the module has blocked clients. "
+        if (errmsg) *errmsg = "the module has blocked clients. "
                   "Please wait for them to be unblocked and try again";
         return C_ERR;
     } else if (moduleHoldsTimer(module)) {
-        *errmsg = "the module holds timer that is not fired. "
+        if (errmsg) *errmsg = "the module holds timer that is not fired. "
                   "Please stop the timer or wait until it fires.";
         return C_ERR;
     }

@@ -95,6 +95,24 @@ start_server {tags {"modules external:skip"}} {
         # Timer has stopped, can be unloaded now.
         assert_equal {OK} [r module unload timer]
     }
+
+    test "MODULE LOADEX with unconsumed config does not crash when module holds a timer" {
+        # Timers created during OnLoad inherit the temp client's DB 0.
+        r select 0
+        r set "loadex-timer-key" 0
+        catch {r module loadex $testmodule CONFIG nonexistent_cfg 1 ARGS onload_timer 200 loadex-timer-key} err
+        assert_match {*ERR Error loading the extension*} $err
+        assert_equal {PONG} [r ping]
+
+        # Wait for the timer created during OnLoad to fire, then unload cleanly.
+        wait_for_condition 50 100 {
+            [r get loadex-timer-key] == 1
+        } else {
+            fail "OnLoad timer did not fire"
+        }
+        assert_equal {OK} [r module unload timer]
+        r select 9
+    }
 }
 
 start_server {tags {"modules external:skip"}} {
