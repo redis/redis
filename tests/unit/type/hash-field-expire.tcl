@@ -146,6 +146,21 @@ start_server {tags {"external:skip needs:debug"}} {
             assert_equal [r HPEXPIREAT myhash 1000 FIELDS 2 a b] [list $E_NO_FIELD $E_NO_FIELD]
         }
 
+        test "HEXPIRE - Does not revive a field that already expired ($type)" {
+            r debug set-active-expire 0
+            foreach cond {"" XX GT} {
+                r del myhash
+                r hset myhash f secret g other
+                r hpexpire myhash 1 FIELDS 1 f
+                after 10
+                assert_equal [r hexpire myhash 100 {*}$cond FIELDS 1 f] [list $E_NO_FIELD]
+                assert_equal [r hget myhash f] {}
+                assert_equal [r httl myhash FIELDS 1 f] [list $E_NO_FIELD]
+                assert_equal [r hlen myhash] 1
+            }
+            r debug set-active-expire 1
+        }
+
         test "HEXPIRE/HEXPIREAT/HPEXPIRE/HPEXPIREAT - Verify that the expire time does not overflow" {
             r del myhash
             r hset myhash f1 v1
@@ -1470,6 +1485,19 @@ start_server {tags {"external:skip needs:debug"}} {
             assert_equal [r hexists myhash field1] 0
         }
 
+        test "HSETEX - Same expired PXAT as the field's TTL deletes it ($type)" {
+            r debug set-active-expire 0
+            r del myhash
+            r hset myhash f1 v1 f2 v2
+            set ts [expr {[clock milliseconds] + 100}]
+            r hpexpireat myhash $ts FIELDS 1 f1
+            after 200
+            assert_equal [r hsetex myhash PXAT $ts FIELDS 1 f1 v1] 1
+            assert_equal [r hlen myhash] 1
+            assert_equal [r hkeys myhash] {f2}
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
         test "Hash field expire - test allow-access-expired parameter enabled" {
             r debug set-active-expire 0
             r debug set-allow-access-expired 1
@@ -2072,6 +2100,59 @@ start_server {tags {"external:skip needs:debug"}} {
                 assert_equal [r httl h1 FIELDS 2 f1 f2] {-2 -1}
                 r debug set-active-expire 1
             } {OK} {needs:debug}
+
+            test {HEXPIRE extending a TTL is replayed from AOF after the old field expiry time} {
+                assert_with_retry 3 iter {
+                    set ttl [expr {50 << ($iter - 1)}]
+                    r flushall
+                    r hset h1 f1 v1 f2 v2
+                    r hpexpire h1 $ttl FIELDS 1 f1
+                    # Extended before the first TTL passes on the live server
+                    set res [r hpexpire h1 600000 FIELDS 1 f1]
+                } {$res eq {1}}
+                after [expr {$ttl + 50}]
+
+                # On replay the first HPEXPIREAT is already in the past, the
+                # second one must still be applied.
+                r debug loadaof
+                assert_equal [r hget h1 f1] v1
+                assert_range [r hpttl h1 FIELDS 1 f1] 1 600000
+                assert_equal [lsort [r hkeys h1]] {f1 f2}
+            } {} {needs:debug}
+        }
+
+        start_server {tags {needs:repl external:skip}} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica replicaof [srv -1 host] [srv -1 port]
+
+            test "HEXPIRE on a writable replica does not notify for fields it cannot expire ($type)" {
+                wait_for_sync $replica
+                $primary debug set-active-expire 0
+                $replica config set replica-read-only no
+                $replica config set hash-max-listpack-entries [lindex [$primary config get hash-max-listpack-entries] 1]
+                $primary hset hexpire-replica expired old keep v
+                $primary hpexpire hexpire-replica 1 FIELDS 1 expired
+                wait_for_ofs_sync $primary $replica
+                after 10
+
+                set db [expr {$::singledb ? 0 : 9}]
+                set channel "__keyspace@${db}__:hexpire-replica"
+                set subscriber [redis_deferring_client]
+                subscribe $subscriber [list $channel]
+                $replica config set notify-keyspace-events Kh
+                assert_equal {-2} [$replica hexpire hexpire-replica 100 FIELDS 1 expired]
+                assert_equal {-2} [$replica hpexpire hexpire-replica 100 FIELDS 1 expired]
+                assert_equal {-2} [$replica hexpireat hexpire-replica [expr {[clock seconds] + 100}] FIELDS 1 expired]
+                assert_equal {-2} [$replica hpexpireat hexpire-replica [expr {[clock milliseconds] + 100000}] FIELDS 1 expired]
+                assert_equal 2 [$replica hlen hexpire-replica]
+                $subscriber ping
+                assert_equal {pong {}} [$subscriber read]
+                $subscriber close
+                $replica config set notify-keyspace-events ""
+                $replica config set replica-read-only yes
+                $primary debug set-active-expire 1
+            }
         }
 
         # Based on test, with same name, at expire.tcl:
