@@ -5040,9 +5040,10 @@ void waitaofCommand(client *c) {
  * waiting for replica acks. Never call it directly, call unblockClient()
  * instead. */
 void unblockClientWaitingReplicas(client *c) {
-    listNode *ln = listSearchKey(server.clients_waiting_acks,c);
-    serverAssert(ln != NULL);
+    listNode *ln = c->bstate.wait_acks_node;
+    serverAssert(ln != NULL && ln->value == c);
     listDelNode(server.clients_waiting_acks,ln);
+    c->bstate.wait_acks_node = NULL;
     updateStatsOnUnblock(c, 0, 0, 0);
 }
 
