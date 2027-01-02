@@ -683,6 +683,7 @@ void blockForReplication(client *c, uint64_t timeout, long long offset, long num
     c->bstate.reploffset = offset;
     c->bstate.numreplicas = numreplicas;
     listAddNodeHead(server.clients_waiting_acks,c);
+    c->bstate.wait_acks_node = listFirst(server.clients_waiting_acks);
     blockClient(c,BLOCKED_WAIT);
 }
 
@@ -693,6 +694,7 @@ void blockForAofFsync(client *c, uint64_t timeout, long long offset, int numloca
     c->bstate.numreplicas = numreplicas;
     c->bstate.numlocal = numlocal;
     listAddNodeHead(server.clients_waiting_acks,c);
+    c->bstate.wait_acks_node = listFirst(server.clients_waiting_acks);
     blockClient(c,BLOCKED_WAITAOF);
 }
 
